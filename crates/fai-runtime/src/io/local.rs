@@ -8,9 +8,13 @@ use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 
 #[cfg(windows)]
-use interprocess::local_socket::traits::Listener as _;
+use interprocess::os::windows::named_pipe::{
+    DuplexPipeStream, PipeListener, PipeListenerOptions, pipe_mode::Bytes as ByteMode,
+};
 #[cfg(windows)]
-pub(super) use interprocess::local_socket::{Listener as Port, Stream as Socket};
+pub(super) type Port = PipeListener<ByteMode, ByteMode>;
+#[cfg(windows)]
+pub(super) type Socket = DuplexPipeStream<ByteMode>;
 #[cfg(unix)]
 pub(super) use std::os::unix::net::{UnixListener as Port, UnixStream as Socket};
 
@@ -24,21 +28,28 @@ fn bind(path: &Path) -> io::Result<Port> {
 }
 
 #[cfg(windows)]
-fn pipe_name(path: &Path) -> io::Result<interprocess::local_socket::Name<'static>> {
-    use interprocess::local_socket::{GenericNamespaced, ToNsName};
-    if path.file_name() != Some(path.as_os_str()) {
+fn pipe_name(path: &Path) -> io::Result<PathBuf> {
+    if path.file_name() != Some(path.as_os_str())
+        || path.as_os_str().as_encoded_bytes().contains(&0)
+    {
         return Err(io::Error::new(ErrorKind::InvalidInput, "expected a local pipe name"));
     }
-    path.as_os_str().to_owned().to_ns_name::<GenericNamespaced>()
+    Ok(Path::new(r"\\.\pipe").join(path))
 }
+
+const WINDOW: usize = 65536;
 
 #[cfg(windows)]
 fn bind(path: &Path) -> io::Result<Port> {
-    use interprocess::local_socket::{ListenerNonblockingMode, ListenerOptions};
-    ListenerOptions::new()
-        .name(pipe_name(path)?)
-        .nonblocking(ListenerNonblockingMode::Both)
-        .create_sync()
+    // A PIPE_NOWAIT write larger than the available quota can make zero
+    // progress even on an empty pipe. Reserve one complete write in each
+    // direction instead of the local-socket wrapper's 512-byte defaults.
+    PipeListenerOptions::new()
+        .path(pipe_name(path)?)
+        .nonblocking(true)
+        .input_buffer_size_hint(WINDOW as u32)
+        .output_buffer_size_hint(WINDOW as u32)
+        .create_duplex::<ByteMode>()
 }
 
 #[cfg(unix)]
@@ -50,12 +61,11 @@ fn connect(path: &Path) -> io::Result<Socket> {
 
 #[cfg(windows)]
 fn connect(path: &Path) -> io::Result<Socket> {
-    use interprocess::{ConnectWaitMode, local_socket::ConnectOptions};
-    ConnectOptions::new()
-        .name(pipe_name(path)?)
-        .nonblocking_stream(true)
-        .wait_mode(ConnectWaitMode::Timeout(Duration::from_millis(250)))
-        .connect_sync()
+    use interprocess::ConnectWaitMode;
+    let wait = ConnectWaitMode::Timeout(Duration::from_millis(250));
+    let stream = Socket::connect_by_path_with_wait_mode(pipe_name(path)?, wait)?;
+    stream.set_nonblocking(true)?;
+    Ok(stream)
 }
 
 #[cfg(unix)]
@@ -88,13 +98,12 @@ fn receive(mut stream: &Socket, buffer: &mut [u8]) -> io::Result<usize> {
     // PIPE_NOWAIT can report ERROR_NO_DATA for an open, empty pipe. The
     // stream reader translates some pipe errors to EOF, so inspect available
     // bytes before reading. A disconnected peer still drains buffered bytes.
-    let Socket::NamedPipe(pipe) = stream;
     let mut available = 0;
     // SAFETY: the stream retains the pipe handle, `available` is a writable
     // DWORD, and no output buffer or other optional output is requested.
     let ok = unsafe {
         PeekNamedPipe(
-            pipe.as_handle().as_raw_handle(),
+            stream.as_handle().as_raw_handle(),
             null_mut(),
             0,
             null_mut(),
@@ -306,7 +315,7 @@ pub extern "C" fn fai_local_write(value: Value, bytes: Value, offset: Value) -> 
         let suffix = data
             .get(index..)
             .ok_or_else(|| Error::new(Kind::InvalidArgument, "invalid local write offset"))?;
-        Ok(try_io(|| (&*stream).write(&suffix[..suffix.len().min(65536)]))?.unwrap_or(0))
+        Ok(try_io(|| (&*stream).write(&suffix[..suffix.len().min(WINDOW)]))?.unwrap_or(0))
     });
     crate::fai_drop(bytes);
     finish(result, |n| crate::imm_int(n as i64))
@@ -407,6 +416,24 @@ pub extern "C" fn fai_local_output(stderr: Value, bytes: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_full_nonblocking_window_fits_in_an_empty_local_pipe_in_both_directions() {
+        let path = PathBuf::from(format!("fai-window-test-{}", std::process::id()));
+        let port = bind(&path).unwrap();
+        let mut client = connect(&path).unwrap();
+        let mut server = accept(&port).unwrap();
+        let input = vec![42; WINDOW];
+        let output = vec![123; WINDOW];
+        assert_eq!(client.write(&input).unwrap(), WINDOW);
+        assert_eq!(server.write(&output).unwrap(), WINDOW);
+        let mut buf = vec![0; WINDOW];
+        server.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, input);
+        client.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, output);
+    }
 
     #[test]
     fn connected_empty_stream_is_pending_until_the_writer_closes() {

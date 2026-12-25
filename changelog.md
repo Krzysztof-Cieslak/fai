@@ -12,6 +12,9 @@
   the macOS byte limit.
 - Windows JIT images, object caches, link responses and executables now
   retain native separators under verbatim temporary and SDK paths.
+  Git receives drive or UNC paths, extensionless build outputs gain `.exe`,
+  and relative diagnostic labels use `/` across platforms. Windows daemon
+  connections reserve space for a complete write in each direction.
 - Interactive `fai run --no-daemon` workers share the caller's terminal
   process group. `SystemHost.System` implementations must provide
   `runForeground`, which waits for a child with inherited standard streams.

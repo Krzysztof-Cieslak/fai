@@ -44,7 +44,7 @@ let file base directory owner selected readOnly role name =
   let path = Host.child directory name
   let label =
     if HostFiles.inside base path then
-      HostFiles.spelling (Result.withDefault path (Path.relativeTo base path))
+      HostFiles.label (Result.withDefault path (Path.relativeTo base path))
     else
       HostFiles.spelling path
   {

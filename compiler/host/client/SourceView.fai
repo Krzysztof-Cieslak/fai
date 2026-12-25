@@ -136,7 +136,7 @@ let remember source state =
     { state with ids = Dict.insert source.key source.id state.ids, next = state.next + 1 }
 
 let plain label path = {
-  label = label,
+  label = HostFiles.slash label,
   owner = "",
   path = path,
   readOnly = false,

@@ -134,10 +134,17 @@ let defaultName context entry release =
     let stem = Option.map HostFiles.spelling (Path.stem entry.input.path)
     Host.child root (Host.binary (Option.withDefault "a.out" stem))
 
+internal outputPath : Bool -> Path -> Result Path String
+let outputPath windows path =
+  if windows && Path.extension path = None then
+    Result.mapError Path.errorToString (Path.withExtension (Host.child Path.empty "exe") path)
+  else
+    Ok path
+
 let destination context entry args =
   match text "out" args with
   | "" -> Ok (defaultName context entry (flag "release" args))
-  | name -> HostFiles.byName context.view.plan.root name
+  | name -> HostFiles.byName context.view.plan.root name |> Host.bind (outputPath Host.windows)
 
 let executable context worker kind file args =
   let request = { (WorkspacePipe.job kind [file]) with
