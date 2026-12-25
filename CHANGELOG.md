@@ -23,7 +23,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Busy multi-worker servers can run other ready tasks between a TCP write
   and the next read on the same connection, reducing failed read attempts.
 - Gzip, zlib and raw DEFLATE encoding reuse one compressor per encoding
-  thread and size pending output to the bytes produced.
+  thread and size pending output to the bytes produced. Tasks reserve stack
+  space for compressor initialization and snapshot copies only when needed.
 - Native code can load more fields of small records, tuples and unions
   directly when both their layout and ownership are known.
 - HTTPS handshake and application reads now reuse 15 KiB TCP buffers, avoiding

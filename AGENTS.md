@@ -1173,6 +1173,8 @@ snapshots have content-based equality/hashing and copy-on-share transitions.
 Canonical 64 KiB compression blocks bound encoder state independently of input
 chunking. Each encoding thread may keep one resettable compressor outside
 the snapshots. A block appends emitted pieces into its drained pending buffer.
+Fresh compressor construction and shared snapshot copies run out of line.
+Their temporary buffers stay off the stack of ordinary codec steps.
 Decoders retain a fixed history window. Explicit limits cover total
 input/output, chunk size, gzip headers and members. Gzip validates concatenated
 members; strict whole-buffer decoding rejects trailing bytes. Typed streaming
