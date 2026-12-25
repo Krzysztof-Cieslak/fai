@@ -4,6 +4,8 @@
 
 ### Changed
 
+- Updated the development, testing and benchmark guides for the self-hosted
+  compiler. Historical build instructions are available in `fai-old`.
 - The original bootstrap comparisons, test mappings and private list
   experiment now live in the archive. Use `compiler/tests/NativeListTests.fai`
   for list lowering and `scripts/bootstrap_sensitivity.py` for fault coverage.

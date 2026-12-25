@@ -23,42 +23,6 @@ TLS roots, and the JIT/AOT commands. `packages/ci/actions/postgres` provisions t
 service and executes the Fai examples directly whenever dependency-aware
 selection includes `postgres`; pure contracts still run through `fai test`.
 
-## Historical Rust ownership locality report
-
-Use the `v0.2.0` checkout for this report. Current ownership tests live in
-[`compiler/perceus`](../compiler/perceus/README.md).
-
-`cargo run -p fai-tests --example locality_report -- ROOT ENTRY` prints JSON
-diagnostics for the final ownership IR of a program. Package preparation is
-locked and offline; the program is lowered but not executed. The report keeps
-fresh data constructions separate from explicit `Dup`, `Drop` and `Reset` sites.
-It includes lifted functions, generated loops and emitted reuse entries.
-
-`ProvenRoot` means the root has a known unpublished allocation lifetime at that
-site. It does not prove unique ownership, descendant locality or worker affinity.
-The whole-program report also infers bounded helper summaries: which inputs may
-reach publication and whether a result is fresh, an input alias or an input field.
-Known representation-preserving fields retain their origins. Each call gets new
-identities for its fresh results, while aliases preserve the caller's identities.
-Summaries start conservative and use only sound prior summaries; the report
-includes its propagation-round count and convergence status. Recursive inputs,
-unknown callbacks and representation-changing boundaries remain conservative.
-Result shapes retain at most three root levels. Deeper fields become unknown
-while retaining dependencies on inputs and aliases to exposed sibling roots;
-recursive result shapes therefore do not expand without bound.
-Captures and ordinary parameters remain unknown at function entry, independently
-of observed callers. The JSON includes both the original local-only reason and
-the whole-program reason at each site.
-Calls, opaque projections, primitive contracts, branch joins, loop inputs and
-analysis limits have explicit conservative reasons. This diagnostic is not
-consumed by code generation and does not change Perceus ownership decisions.
-
-Site counts describe IR, not dynamic executions or runtime RC mutations. Some
-sites disappear through scalar/immortal lowering, and code generation may add
-representation-boundary operations. Use a separately identified execution census
-for coverage estimates; a function containing an eligible site does not make all
-of that function's runtime count operations eligible.
-
 ## Daily package development
 
 Use an installed Fai release. Package CI pins **0.3.0-alpha** in
@@ -354,8 +318,16 @@ adapter. The published compiler uses its own SDK to build `compiler/src`.
 The resulting executable builds the compiler again with the current SDK.
 `ensure` installs this second generation. A bare Cargo build produces only
 the host components.
-The old compiler crates and `rust-reference` feature are for historical
-comparisons. Avoid `--workspace` and `--all-features` in the native build.
+`check-graph` checks the complete Cargo workspace. Its default selection must
+include every member. It resolves optional, build and test dependencies and
+checks local package identities, paths and declared features against
+[`self_hosted.py`](../scripts/self_hosted.py). Review this inventory when
+introducing a new native library or feature. Keep the `allocation-stats` feature
+for the [measurement SDK](BENCHMARK.md#allocation-evidence).
+
+The [compiler archive](https://github.com/Krzysztof-Cieslak/fai-old) contains the earlier compiler,
+its release tags, developer workflows and comparison tools. Working on the
+current compiler requires only this checkout and its pinned producer.
 
 When editing `std/`, update each affected SHA-256 in
 `compiler/src/resolution/Library.fai` after formatting the source. Check
@@ -531,7 +503,7 @@ Rust test jobs use Cargo's `ci` profile (`--cargo-profile ci` for nextest):
 optimization level 1 and no debug symbols, with debug assertions and
 overflow checks explicitly enabled. Runtime counters and native leak guards
 remain enabled. The nextest `unit` and optional `proptest` filters partition
-the native default members. Doctests, test-partition validation and the relocation
+the complete native workspace. Doctests, test-partition validation and the relocation
 launcher reuse the same Cargo profile. The task-migration regression still runs
 separately with `--release` to check the fully optimized runtime.
 
@@ -574,7 +546,7 @@ closed rather than silently dropping coverage.
 
 `python scripts/cross_os.py plan` shows the derived Cargo arguments;
 `python scripts/cross_os.py run` runs that scope with the existing `ci` Cargo and
-`cross-os` nextest profiles. Linux builds all native default members and runs
+`cross-os` nextest profiles. Linux builds the entire native workspace and runs
 `python scripts/cross_os.py verify`: it lists tests under both the full build and
 the narrowed selectors, comparing exact binary/test identities. In CI,
 `--archives DIR` lists the independently built `unit.tar.zst` and `cross-os.tar.zst`

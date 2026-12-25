@@ -1,6 +1,6 @@
 # Fai — Design Memory
 
-The durable design rationale for the Fai compiler: the **locked decisions** and
+The durable design rationale for Fai: the **locked decisions** and
 the **standing risks** — the "why" behind the code. Read it alongside
 `AGENTS.md`, which carries the project conventions and a summary table of the
 locked decisions.
@@ -39,17 +39,21 @@ retired; IDs are not reused).
 | R6 | Exhaustiveness checking bugs (rows/literals) | Med | Med | A known algorithm (Maranget-style); golden tests for false pos/neg. An unresolved/ill-typed pattern that left an arity-inconsistent matrix row once panicked the checker (#27); such rows are now lowered to a distinct unmatchable value and the matrix splits guard against short rows. |
 | R8 | Scope creep from "AI-first" features | Med | Med | Effect rows are built (D115); extension/restriction remains a proposal (#36). The package system has a bounded design and pure metadata foundation (D160, #37); compiler integration proceeds through explicit package/source boundaries. |
 | R9 | Docs drifting from implementation | Med | Low | Self-hosted check: `samples/` files are part of the test suite (DoD #6). |
-| R11 | salsa API churn / version instability | Med | Med | Pin a version; wrap behind `fai-db` so the engine is swappable; keep query definitions framework-agnostic. |
+| R11 | Native snapshot API changes | Med | Med | Pin a version; wrap behind `fai-db` so the engine is swappable; keep query definitions framework-agnostic. |
 | R12 | Incremental-cache correctness (stale results → wrong diagnostics) | Med | High | Incremental-vs-clean **verifier** in CI; content-addressed keys stamped with compiler version + flags; determinism is a locked invariant. |
 | R13 | Span/position instability collapses incrementality | Med | High | Position-independent item tree + spans in a side-table; edit-churn test asserts "add a comment → near-zero recompute". |
 | R14 | Daemon lifecycle: stale/version-mismatch, spawn races, memory growth | Med | Med | Version handshake + auto-restart; version-stamped socket path + spawn-lock; LRU eviction + idle-timeout shutdown. `stop`/`restart` are synchronous — they block until the prior daemon's endpoint refuses connections, so `restart` spawns a genuinely fresh daemon instead of reattaching to the one still shutting down. The Windows spawn clears inheritance on the client's std handles so the detached daemon no longer holds them open; the daemon e2e suite runs on Windows CI. |
 | R15 | JIT'd user code crashes/hangs the toolchain | Med | High | Run in an isolated **worker process** with timeouts/resource limits; the daemon survives worker death. `run` *and* `test` both supervise isolated workers (D63–D65, D103). |
 | R16 | Large mutually-recursive SCCs reduce per-def granularity | Low | Med | SCCs computed from actual references (usually small); consider a lint for accidental large cycles. |
-| R18 | The editor grammars (TextMate, tree-sitter) re-encode the lexer/parser and drift from the canonical `fai-syntax` | Med | Low | The hand-written `fai-syntax` stays the single source of truth; grammars are highlighting/structure aids only, pinned with tests over `samples/` so drift fails CI. The TextMate grammar (in `editors/vscode/`) and its samples tokenization test (no `invalid`/unscoped spans) are realized (D103); the tree-sitter grammar (no `ERROR` nodes) remains a stretch goal to bound the dual-maintenance cost. Tracked in #31, #33 (#32 done). |
+| R18 | The editor grammars (TextMate, tree-sitter) re-encode the lexer/parser and drift from the canonical `compiler/src/syntax` | Med | Low | The parser in `compiler/src/syntax` stays the single source of truth; grammars are highlighting/structure aids only, pinned with tests over `samples/` so drift fails CI. The TextMate grammar (in `editors/vscode/`) and its samples tokenization test (no `invalid`/unscoped spans) are realized (D103); the tree-sitter grammar (no `ERROR` nodes) remains a stretch goal to bound the dual-maintenance cost. Tracked in #31, #33 (#32 done). |
 
 ---
 
 ## Decision log
+
+The [archived implementation notes](https://github.com/Krzysztof-Cieslak/fai-old/blob/0251d3f4a7010ca4dd35611c7898a506656c0069/docs/MEMORY.md) preserve the original
+compiler-specific analysis, measurements and alternatives under the same
+decision numbers. The compiler in this repository is maintained in Fai.
 
 - Ordinary HTTP response heads use a pure, generic terminated text-pair encoder
   after response-local validation and field selection. It sizes the complete
@@ -628,96 +632,72 @@ Initial design decisions (summarized in the locked table in `AGENTS.md` §3):
   remove the interface concept). Notes: `{ … with … }` is disambiguated by its
   head (interface name → instance; record expr → update), and from `match … with`;
   instance methods don't see sibling methods as bare names.
-- **D14 Incremental engine:** **salsa** as the compiler spine from the front-end
-  milestones (not deferred). Every phase is a memoized query in `fai-db`;
-  parse produces a **position-independent item tree** with spans in a side-table
-  so trivial edits cut off early; granularity is per-def/SCC. salsa is pinned and
-  wrapped behind `fai-db` so the engine is swappable. Rejected: hand-rolled
-  engine (subtle, risky) and deferring incrementality to a late milestone
-  (painful retrofit — query boundaries touch every crate).
-- **D15 Runtime topology:** a per-workspace **daemon** (`fai-server`) holds the
-  hot DB; the CLI is a **thin client** over **MessagePack-encoded JSON-RPC 2.0**
-  (length-prefixed; unix socket / named pipe; `0600`; version-stamped path). LSP
-  stays standard JSON. Stateless requests; cancellation on input change;
-  **file-state sync** by incremental disk scan + optional client dirty-set;
-  hypothetical overlays deferred. Full spec in `docs/CLI.md` §7. Rejected: text
-  JSON-RPC on this link (binary is more compact for large dumps; a JSON tap keeps
-  debuggability), stateless-CLI-only (no warm DB), and FS-watch (race-prone with
-  agents).
-- **D16 Execution:** **JIT** (Cranelift) for `run`/`test`/contracts — no link on
-  the inner loop — and **AOT** for `build`. JIT'd user code runs in an isolated
-  **worker process** (crash/timeout safety; capability sandboxing); stdio is
-  streamed over the protocol.
-- **D17 Caching:** local **content-addressed artifact cache** — `object_code`
-  keyed by `hash(rc(Def)) + target + compiler-version` — designed so a
-  shared/remote cache layers on later (#15). Determinism makes this sound; an
-  incremental-vs-clean **verifier** runs in CI.
-- **D18 Code intelligence:** a **read-only** `fai query` surface (namespaced),
-  sharing the `fai-ide` engine with the LSP; addressing by name path or
-  `file:line:col`; JSON by default; best-effort under errors. **No write/refactor
-  commands** (no `rename`/`fix`) — agents perform edits themselves. Full command
-  reference in `docs/CLI.md`.
+- **D14 Incremental engine.** The Fai query engine records the dependencies actually
+  requested by an evaluator. Distinguish verification of an existing answer from a
+  change to that answer. A changed input invalidates only its readers; an equivalent
+  result cuts off propagation. Definition and recursive-group keys, plus
+  position-independent summaries, keep private edits local.
 
-Cross-cutting conventions (workspace, spans, diagnostics, the database seam):
+- **D15 Runtime topology.** Keep a warm compiler workspace behind the thin client.
+  Native services provide local sockets or named pipes and length-prefixed MessagePack
+  frames. The Fai tools handle command policy and editor requests. See [the CLI
+  protocol](CLI.md) for the handshake, versioning, lifetimes and request formats.
+
+- **D16 Execution.** Use Cranelift JIT workers for `run`, `test` and contracts.
+  Supervision protects the client and daemon from program crashes and timeouts.
+  Programs retain their OS authority. `build` emits native objects and invokes the
+  host linker.
+
+- **D17 Caching.** The installation identity isolates executable and SDK revisions.
+  `ObjectStore` uses the emitted instruction batch and tool identity to index
+  immutable native objects. Warm and clean checks must produce equivalent answers.
+
+- **D18 Code intelligence.** Read-only `fai query` and the language server share the
+  compiler's document index. Resolve positions against the same source revision that
+  supplied the result. See [CLI](CLI.md) for command and JSON contracts.
 
 - **D19 Edition & toolchain:** Rust **edition 2024**, toolchain pinned to
   `1.96.0` (`rust-toolchain.toml`); `resolver = "3"`; `Cargo.lock` committed.
   Canonical formatting pinned via `rustfmt.toml` (`use_small_heuristics = "Max"`).
-- **D20 Lints:** denied workspace-wide in `[workspace.lints]` — `warnings`,
-  `unsafe_code`, `clippy::all`. `unsafe_code` is `deny` (not `forbid`) so `fai-db`
-  can carry salsa's macro-generated `unsafe impl`s via a scoped crate allow; the
-  query-defining phase crates (e.g. `fai-syntax`) scope the same allow for salsa's
-  `tracked`/`Update` macros (still no hand-written unsafe). `missing_docs` is
-  **not** denied (it fights
-  macro-generated public items); docs on public items stay a convention.
-- **D21 Tooling error codes:** the **`FAI0xxx`** range is owned by the
-  tooling/driver layer (`fai-driver`): `FAI0001` not-implemented, `FAI0002`
-  workspace/I/O. Codes live as per-crate `CODES` slices; `fai-tests` aggregates
-  them for the format/uniqueness catalog test.
-- **D22 Span model & source authority:** `fai-span` is engine-agnostic
-  (`SourceId`, `ByteOffset`, file-relative `TextRange`, file-qualified `Span`,
-  `LineIndex` with 1-based **character** columns). The salsa `SourceFile` input is
-  the **authoritative** source text; rendering resolves spans through the
-  `SpanResolver` trait (impls: `SourceMap` for tests/one-shot, `DbSpanResolver`
-  backed by the database). Machine output uses **workspace-relative** paths.
-  CLI position targets use the inverse of the same Unicode-scalar mapping,
-  backed by the cached line-start table. Zero and out-of-range coordinates are
-  rejected; end-of-line and EOF coordinates are valid boundaries. This keeps
-  reported diagnostic locations reusable as query targets without changing byte
-  offsets or the LSP's separately negotiated position encoding.
-- **D23 Diagnostics flow:** deeper phases emit into the salsa **accumulator**
-  `Diag`; callers collect at the boundary. One model, two renderers (human +
-  JSON wire schema, `schemaVersion = 1`); output is ordered deterministically by
-  `(file, byteStart, code)`.
-- **D24 Database shape:** a single `#[salsa::db]` trait `Db` plus the concrete
-  `FaiDatabase`, both in `fai-db`; downstream phases add tracked *functions* over
-  `&dyn fai_db::Db` rather than new DB traits. `fai-db` and the query-defining
-  phase crates depend on `salsa` directly (its macros resolve `salsa::` from the
-  crate root); other crates use `fai-db`'s re-exports. Identifier interning
-  will use a separate non-salsa `Symbol`; salsa interning is reserved for derived
-  keys.
-- **D25 Client seam:** driver command entry points take `&dyn Db` and return a
-  `CommandResult` the CLI (and, later, the daemon) renders; envelope schema types
-  live in `fai-driver`. The CLI is in-process-testable via
-  `fai_cli::run(args, out, err) -> exit_code`. Tests/e2e + the incremental
-  verifier live in the `fai-tests` crate (the literal top-level `tests/` from the
-  original layout became `crates/fai-tests`).
+- **D20 Lints.** Native code follows the checked workspace lints. Keep unsafe
+  operations limited to documented runtime, system and code generation boundaries. Fai
+  sources must pass canonical formatting and type checking with their frozen package
+  graphs.
 
-Syntax front end (lexer, layout, parser, AST, formatter, incremental queries):
+- **D21 Diagnostic codes.** Codes are stable public identifiers allocated by phase.
+  The host reads [the public catalogue](ERROR_CODES.md). Tests check format,
+  uniqueness, phase, native descriptions and compiler emissions; retain retired codes
+  to prevent reuse.
 
-- **D26 Identifier interning:** a non-salsa `Symbol` wrapping `lasso::Spur`,
-  resolved through a process-global `LazyLock<ThreadedRodeo>`, homed in
-  `fai-syntax` (`lasso` added to `[workspace.dependencies]`). Keeps `Symbol` a
-  `Copy` value with no `'db` lifetime, so the item tree is a plain `Eq` value and
-  early cutoff stays sound within a process. Rejected: a db-scoped interner
-  (forces `'db` through the lexer/parser) and hand-rolling (lasso is mature).
-- **D27 Syntax tree & firewall:** per-category **arena AST** (`Expr`/`Pat`/
-  `Type`/`Item` with newtyped ids) carrying **inline file-relative spans**. The
-  incremental firewall is the **span-free item tree** (the value semantic queries
-  depend on) plus `ItemId` = arena index as the stable id; the "AstId map" is
-  `parse` output indexed by `ItemId`. Inline spans cost nothing incrementally
-  because the firewall is the item tree, not the syntax tree. Per-body
-  local-arena lowering (for body-level cutoff) is deferred (future work).
+- **D22 Spans and source authority.** Maintain half-open UTF-8 byte ranges and convert
+  positions only at a client boundary. The host registry distinguishes embedded
+  sources, project sources and overlays. A filename alone cannot grant a capability or
+  primitive access.
+
+- **D23 Diagnostic flow.** Preserve errors and warnings as structured values through
+  analysis. Bind them to source locations in the current revision before rendering
+  human output, JSON, JUnit or LSP diagnostics. Never reuse an earlier revision's byte
+  offsets after a source edit.
+
+- **D24 Database ownership.** A native `fai-db` snapshot holds synchronized file
+  inputs and package environments. The incremental compiler owns its typed query
+  database in Fai. Immutable snapshots allow cancellation and retry while retaining
+  the last valid revision for readers.
+
+- **D25 Client boundary.** The native host verifies a single installation and
+  transfers command facts, streams and project snapshots. Fai owns the command grammar
+  and report rendering. Input and execution errors remain distinguishable across the
+  transport.
+
+- **D26 Name identity.** Use scoped module, package and definition keys. Preserve
+  source spelling for diagnostics and resolve qualified names before comparing their
+  identities. Compiler indices are local to the arena and revision that allocated
+  them.
+
+- **D27 Syntax and invalidation.** Separate declaration identity and structural
+  summaries from source positions. Comments and layout changes can refresh displayed
+  ranges while preserving equivalent semantic inputs.
+
 - **D28 Lexer:** emits **significant tokens** (`{ kind, range }`) plus a side
   `Vec<Comment>` (`Line`/`Block`/`Doc`); no whitespace/newline tokens (layout
   derives line/column from `LineIndex`). Character-literal vs type-variable is
@@ -749,85 +729,35 @@ Syntax front end (lexer, layout, parser, AST, formatter, incremental queries):
   tokens need no column calculation. Long lines take linear work and constant
   position-tracking memory, guarded by deterministic scan counts and reference-
   index properties covering Unicode and CRLF.
-- **D30 Parser & AST shapes:** Pratt expression parsing, precedence tight→loose
-  `.` > application > unary `-` > `* / %` > `+ -` > `:: ++` (right) >
-  comparison/equality (left) > `&&` > `||` > `>>` > `|>`. Curried `App`; flat
-  `Block { stmts, tail }` (sequential, non-recursive local `let`s); explicit
-  `Paren` nodes; literals stored as their raw lexeme; `else` required; patterns
-  limited to var/`_`/tuple/paren; types are var/con/app/arrow/tuple (record types
-  added later). The binding `=` is consumed by the declaration parser, so `=`
-  in expressions is always equality. **Error nodes in every category** with
-  multi-level recovery (synchronize on layout `Sep`/`Close` and item keywords).
-  A successful declaration must end at a layout boundary; trailing significant
-  tokens are reported as `FAI1020` before recovery discards them. This applies to
-  nested modules, local bindings, and interface methods as well as file-level
-  declarations. The formatter refuses such malformed files without overwriting
-  them, and recovery still parses later declarations.
-  Native-stack use is bounded by 128 recursive grammar layers and 256
-  expression/type-tree layers, including trees built by iterative operator,
-  application, and field loops. Excess depth reports `FAI1023`, skips the rest
-  of the top-level declaration in linear time, and unwinds through a virtual
-  EOF before resuming. Layout-only wrappers do not consume an extra layer, so
-  canonical formatting preserves boundary acceptance.
-  `public` is accepted on signature and binding items; sig↔binding association and
-  the "public needs a signature" rule belong to name resolution and the type
-  system. A reserved-but-unimplemented construct (`type`, records, `match`,
-  `interface`, nested `module … =`) emits **`FAI1030` "not yet supported"** and
-  recovers, going dormant as those constructs landed.
-  The module header is required, first, and the single top-level module
-  (`FAI1022`).
+- **D30 Parser and syntax trees.** Use recursive descent for declarations and a
+  precedence parser for expressions. Track both grammar recursion and syntax tree
+  depth, including iterative application, operator and field chains. Recover at the
+  next declaration after a nesting error. Syntax nodes use per-file arena indices and
+  retain source spans.
+
 - **D31 Comments:** attached **fine-grained to all nodes** via a per-category
   side-table keyed by node id (no node-struct bloat), placed Prettier-style
   (enclosing node → preceding/following sibling → same-line ⇒ trailing, own-line
   ⇒ leading, none ⇒ dangling). In the canonical formatter an **own-line comment
   forces its surrounding group to break**, so a commented construct never
   collapses. Doc is *derived* from leading `///` entries.
- - **D32 Formatter:** `fai-fmt` is a **pure crate** (`format_module(&ParsedModule)
-   -> String`) lowering the AST to a Wadler/Prettier **document IR** printed at
-   **width 100**. It is **fully canonical** — input line breaks are ignored and
-   the AST carries no layout hints — collapsing anything that fits and using fixed
-   broken shapes otherwise (blocks always multi-line; branches via `then`/`else`
-   blocks; a **collection that overflows the width wraps one item per line** with
-   a dangling close delimiter and **no trailing comma** — value lists `[…]`,
-   arrays `[| … |]`, records/updates/instances `{ … }`, and a record-type **alias
-   body** like `Runtime`; tuples, effect rows, and a record type nested in a
-    signature stay flat (commented tuples/parentheses may wrap); a binding/lambda/arm body that **is or ends in** such a
-   collection keeps its opening delimiter on the `=`/`->` line ("hugged") rather
-   than indenting it onto its own line; signature + binding + contracts grouped
-   with exactly one blank line between groups; trailing newline). Explicit parens
-   and literal spellings are preserved verbatim. (The earlier leading-comma
-   sketch was dropped in favor of the trailing-comma, dangling-bracket layout,
-   which needs no column-alignment primitive and keeps function application
-    unbroken.) Leading expression comments survive body/block collapsing, and
-    trailing line comments are deferred suffixes: a collection's comma is
-    printed before the suffix, with a required newline before the next element
-    or closing delimiter. Tests preserve comment contents and the parsed shape
-    in addition to checking idempotence.
-- **D33 Front-end queries:** pure cores (`lex`/`layout`/`parse_module`/
-  `build_item_tree`) wrapped by thin `#[salsa::tracked]` functions in
-  `fai-syntax`. `parse(db, file) -> Arc<ParsedModule>` (AST + attached comments +
-  a `has_errors` flag) emits parse diagnostics via the `Diag` accumulator.
-  `item_tree(db, file)` is span-free and `Eq`/`Update` (names/kinds/visibility/
-  order; `Error` items as anonymous entries) — the early-cutoff firewall;
-  signature types are added by the resolution/type layer. `fai-db` gains
-  `Db::all_source_files` and re-exports `salsa::Update`.
-- **D34 `check`/`fmt` wiring:** the driver computes, the CLI does I/O.
-  `check(db, files)` parses the filtered files and reports `Diag` (`ok` = no
-  error-severity diagnostics). `fmt(db, files)` returns per-file results; the CLI
-  writes changed files unless `--check`; the JSON envelope is `FmtOutput
-  { schemaVersion, changed, diagnostics }` (the additive `diagnostics` reports
-  files skipped for parse errors). The optional `[path]` argument is resolved to a
-  `SourceFile` set by the CLI. The front end is one-shot in-process (the daemon
-  layered on later; see D56–D65).
-- **D35 Samples as files:** the language tour lives as canonical `.fai` files in
-  **`samples/`** (one self-contained module per file), replacing the former
-  `Samples.md`. The test suite buckets each file by parse result: zero diagnostics
-  ⇒ must round-trip under `fai fmt` and be idempotent; ≥1 `FAI1030` ⇒
-  future-surface, skipped; any diagnostic without `FAI1030` ⇒ failure (a real
-  syntax bug). A known-module guard asserts the implemented-surface modules stay
-  clean; files auto-promote to the round-trip set as later milestones land.
+- **D32 Formatting.** `compiler/src/format` prints a canonical form from parsed
+  syntax, token spellings and trivia. Keep trailing comments next to their constructs
+  and preserve meaning on reparse. A file with syntax errors stays unchanged.
 
-Type system (name resolution, inference, code intelligence):
+- **D33 Front-end queries.** The compiler memoizes syntax, declaration summaries, name
+  resolution and inferred groups. Text identity must distinguish edits even when token
+  kinds and spans agree. Read source positions from the current file when publishing
+  answers.
+
+- **D34 Checking and formatting.** Both commands select a workspace revision through
+  the installed compiler. `fmt --check` never writes. `check --no-examples` performs
+  analysis only; ordinary `check` also runs closed examples.
+
+- **D35 Executable samples.** Keep the language examples as standalone Fai sources.
+  Exercise formatting, checking and contracts in their declared scopes. Dedicated test
+  roots use named cases. Fixtures with deliberately invalid inputs stay outside those
+  scopes.
 
 - **D36 Cross-module access:** **qualified only**, no imports and no implicit
   workspace scope. A bare name resolves local → this-module top-level → prelude,
@@ -849,14 +779,13 @@ Type system (name resolution, inference, code intelligence):
   body is `FAI3004` (the signature is checked, not trusted). One signature pairs
   with one binding (orphan/duplicate signatures and duplicate bindings are
   `FAI2005`/`FAI2006`/`FAI2004`).
-- **D39 The firewall:** `module_exports`/inference of a binding depends on its
-  callees' **declared signatures**, never their bodies. Cross-module signature
-  lookup goes through a tracked `signature_scheme` query whose body-edit-stable
-  value gives early cutoff, so editing a private body never re-checks another
-  module. Proven by the incremental verifier + event-log tests.
+- **D39 The signature boundary.** Resolve cross-module uses through declared
+  signatures. Private body edits leave these signatures unchanged, so callers can
+  reuse their inferred types. Check query traces and compare answers with a fresh
+  workspace after both private and exported edits.
 - **D40 SCC granularity:** within a module, a signature **cuts** a dependency
   edge, so only signature-less bindings can form a cycle; such cycles are always
-  intra-module, so SCCs are computed **per file** (`module_sccs`). An SCC is the
+  intra-module, so SCCs are computed **per file**. An SCC is the
   inference cache unit; recursion inside a signature-less SCC is monomorphic,
   then generalized.
   Cross-file references use only declared signatures. If an export is missing
@@ -865,51 +794,37 @@ Type system (name resolution, inference, code intelligence):
   located `FAI3003`. The same boundary applies to expression-type, local-type,
   effect, and contract inference, preserving recovery for malformed import cycles
   and early cutoff even while signatures are missing.
-- **D41 Type representation:** an immutable, structural, span-free `Ty` (`Arc`
-  tree) reified after solving; the mutable union-find solver is local to one
-  inference call. Constrained type-variable flavors **Numeric** (Int/Float),
-  **Eq** (non-function), and **Ord** (Int/Float/String/Char) are realized as the
-  std `Num`/`Eq`/`Ord` interface constraints (D75). Numeric defaults to `Int`;
-  `=`/`<>` on a function type is `FAI3006`; no implicit Int/Float coercion
-  (`FAI3001`).
+- **D41 Type representation.** Use a shared graph with typed variable identities, an
+  occurs check, path compression and level-based generalization. Record and effect
+  rows carry their own constraints. Preserve variable sharing when reading back types
+  for diagnostics.
+
 - **D42 Operators:** `++` is **String-only** (lists use the prelude `append`);
   `::` is cons; `|>`/`>>` are pipe/compose; comparison is `Ord`, equality is
   `Eq`, arithmetic is `Num`. The overloaded operators are std interface methods
   (D75) — a monomorphic use lowers to the direct primitive, so concrete-type
   operators pay no dictionary cost.
-- **D43 Prelude visibility:** the standard library is embedded and loaded as
-  synthetic high-durability inputs; the auto-imported `Prelude` is reachable
-  unqualified everywhere (the one exception), excluded from default
-  `symbols`/`check`, and shadowing a `Prelude` name warns (`FAI2010`). The
-  curated multi-file `std/` layout and the prelude-private `Prim.*` intrinsics
-  are D73/D74; primitive `Scheme`s live in a Rust table consumed by codegen.
-- **D44 Code intelligence:** `fai-ide` returns typed serde envelopes (one per
-  command) with `schemaVersion`; targets address by `Module.name`, bare-unique
-  name, or `file:line:col`. `refs`/`dependents` assemble reverse indices on
-  demand from each file's cached resolution, keyed by `ExprId` with spans
-  resolved late (firewall-safe). Results are deterministically sorted and
-  best-effort under errors.
+- **D43 Prelude visibility.** Auto-import the Prelude. Reference other standard
+  modules by qualified path. The loader assigns a trusted identity to each standard
+  source; user names and disk paths cannot create this identity.
 
-Native backend (Core IR, reference counting, codegen, runtime, object cache):
+- **D44 Navigation.** Build navigation from typed, resolved definitions in the Fai
+  workspace. Definitions, references, type inspection and completion share a revision,
+  with an explicit source map for converting client coordinates.
 
-- **D45 Capability shape (historical, superseded):** the initial native slice
-  predated records and interfaces, so `Runtime` was an **opaque built-in type
-  constructor** threaded through `main` (`main : Runtime -> Unit`), and
-  `Console.writeLine : Runtime -> String -> Unit` was a **qualified builtin**
-  resolved through the prelude/qualified-name path. This honored "capabilities
-  flow from `main`" without the record/interface machinery; the real capability
-  records/interfaces (`runtime.console.writeLine`) later replaced it.
-- **D46 `fai run` worker:** `fai run` JIT-compiles and executes in an **isolated
-  worker subprocess** (a hidden `__run-worker` subcommand that opens its own
-  session); stdio is inherited and the worker's exit code is returned. Timeouts,
-  resource limits, and daemon-survival are handled by the daemon supervision
-  (D63–D65, R15).
-- **D47 Object cache = salsa query:** `object_code(Def)` is a tracked query
-  producing one relocatable object per definition; salsa's dependency graph *is*
-  the content-addressed cache, and the per-function cache hit is asserted via the
-  query event log. Symbols and arities feeding it are derived from
-  **body-edit-stable** information, so the codegen layer keeps the cross-module
-  firewall. On-disk persistence layered on later (D56).
+- **D45 Capability declarations.** The standard interfaces and instances define the
+  runtime surface. Native host calls are reached through trusted declarations. The
+  current public effect rules are recorded in the language guide.
+
+- **D46 Execution worker.** Compile `run` to an image containing the selected
+  definitions, runtime initializer, entry, native library inputs and application
+  arguments. Pass the image to the verified adapter in a separate process. Compilation
+  failure prevents execution.
+
+- **D47 Native objects.** Demand native batches per definition, including generated
+  loops and caller-visible layout facts. Check the object format, target and cache key
+  before reuse. Equivalent instructions can reuse unchanged objects across revisions.
+
 - **D48 Value representation:** a uniform 64-bit **LSB-tagged** word — immediate
   `payload<<1|1` (Int/Bool/Unit/Runtime), boxed = 8-aligned pointer (tag 0).
   `dup`/`drop` are tag-checked, so polymorphic code reference-counts correctly
@@ -934,74 +849,35 @@ Native backend (Core IR, reference counting, codegen, runtime, object cache):
    calls. Every operation **consumes** its operands, so RC insertion reduces to
    dup-at-use + one drop per owned binding (no reuse; precise reuse layered on
    later, D76–D79).
-- **D52 Typed Core IR:** `fai-core` carries a `Ty` on every node, from a new
-  `body_types` query, so the later record-field-offset work need not retrofit
-  types — even though the thin-slice codegen leans on tagging and uses the types
-  lightly.
-- **D53 Entry & scope:** the entry file must define `public main : R -> Unit`,
-  where `R` is whatever the **runtime root** produces — by default the standard
-  `defaultRuntime` (`R = Runtime`), or, when the entry file defines a `runtime`
-  builder, that builder's record (an *extended* bundle; see D137). The backend
-  compiles only the transitive closure reachable from `main` (over the lowered
-  `Global` references, so prelude helpers are included), plus the runtime root as a
-  second root (the trampoline injects it; it is not referenced from `main`'s body).
-  *(Amended by D137: the root was the fixed `defaultRuntime` before.)*
-- **D54 Runtime embedding (amended by D139):** the driver's build script compiles
-  `fai-runtime` to a static archive and embeds it (`include_bytes!`); produced
-  executables are self-contained. Host target only (cross-compilation is future).
-  The runtime is also linked as an `rlib` so the JIT can resolve its symbols by
-  address. *Originally* `fai-runtime` was **std-only** so the archive came from a
-  single `$RUSTC` invocation; the concurrency runtime (D139) needs native crates
-  (stackful coroutines, work-stealing deques, an IO reactor), so the build script
-  now produces the archive with a **nested `cargo`** build into a private target
-  directory (a `staticlib` bundles those dependencies into the one archive). See
-  D139.
-- **D55 Backend error range & runtime ABI:** the **`FAI7xxx`** range is owned by
-  the backend (`fai-core`/`fai-codegen`/`fai-runtime`): `FAI7001` "construct not
-  supported by the native backend yet" (e.g. `Float`, tuples, lists), reported
-  only for *reachable* definitions. The runtime ABI (tagged values, the
-  `fn(env, args) -> i64` calling convention, the `fai_*` symbols) is the contract
-  shared by codegen and the runtime.
+- **D52 Typed core.** `compiler/src/core` lowers source expressions in strict
+  evaluation order, with explicit targets and physical representations. A-normal
+  bindings and block parameters expose transfers to ownership analysis. The Fai
+  emitter constructs low-level operations for the Cranelift adapter.
 
-Daemon, persistence & protocol:
+- **D53 Program entry.** Select the entry from an executable scope or a standalone
+  module. Check the runtime builder, main argument and Unit result before emission.
+  Reachability includes the launcher, lifted functions and generated definitions.
 
-- **D56 Persistent object cache:** the on-disk cache lives in a **non-salsa
-  wrapper** (`fai-driver`'s `load_or_build_object`) around the pure `object_code`
-  query, so the query stays side-effect-free: a disk hit skips code generation; a
-  miss generates then writes atomically (temp file + rename). The content key is
-  **blake3** over a portable `fingerprint_def` (`fai-core`) — which renders every
-  `Global` through the backend namer (module-qualified symbol + arity, never a
-  process-local `DefId`/`SourceId`) and includes canonical node types — stamped
-  with the target triple, compiler version, and a codegen-config tag. Derived
-  `Hash` is unusable (interner ids and file indices are process-local). The cache
-  is global per-user (`$FAI_CACHE_DIR` → platform cache dir; a process-global
-  override for embedding/tests), unbounded for now (GC is future work), and
-  benefits **AOT `build`** only (the JIT can't consume objects). Determinism of
-  `object_code` (already verified) makes it sound.
-  The fingerprint consumes the **emit-ready primary lowering** (`rc_emit`),
-  including forwarded reuse tokens, spread-parameter local mappings, and whether
-  lifted functions must be exported for a specialized reuse entry. The separate
-  reuse entry's body is not part of the primary key. Call metadata uses the same
-  synthetic-loop arity/ABI overrides as emission, and keys each callee's register
-  transport, scalar/aggregate representation, borrow flags, and result bounds,
-  plus the definition's entry bounds. Stable metadata preserves cache reuse
-  across unrelated callee-body edits.
-  Compiler builds also carry a deterministic fingerprint of relevant Rust and
-  embedded-standard-library sources, manifests/lockfile, rustc version, and build
-  settings. Relative source names and sorted inputs make it independent of
-  checkout location and traversal order. Both codegen's allocation-instrumentation
-  flag and the embedded runtime's matching debug-counter mode are explicit key
-  inputs, so debug/release or same-version rebuilt compilers cannot exchange
-  incompatible objects.
-- **D57 Daemon concurrency (serialized — superseded by D112):** the daemon
-  initially served per-connection threads but serialized **all** database access
-  through one `Mutex<Session>` (true serialization, sidestepping salsa's
-  concurrent-read/cancellation machinery), with control messages and `run`
-  supervision off-lock. **D112 lifts the serialization:** read commands now run
-  off-lock on cloned snapshots (concurrent reads), and an input change cancels and
-  retries in-flight reads. The mutex remains (the brief sync/snapshot section is
-  exclusive, and `Session` is not `Sync`), but it no longer guards command
-  execution.
+- **D54 Runtime SDK.** The native SDK exporter packages the runtime archive, ordered
+  linker flags, bundled import libraries, ABI layout and standard sources. Verify the
+  kit as a unit. A relocated installation can link applications without the compiler's
+  Cargo build tree.
+
+- **D55 Backend diagnostics and ABI.** Preserve the `FAI7xxx` range for native
+  diagnostics. Verify typed representations, field offsets, calling conventions and
+  ownership before emitting instruction batches. Runtime ABI changes require matching
+  consumer checks.
+
+- **D56 Persistent object cache.** The cache key includes the compiler, target,
+  adapter, SDK and emitted operations. Check payload integrity on reads. Concurrent
+  writers publish complete entries and can keep an existing identical object; a
+  corrupt entry must be rebuilt. Mutable working files are never the authoritative
+  object.
+
+- **D57 Daemon concurrency.** Read commands take independent synchronized snapshots.
+  Use cancellation and retry for superseded reads. Do not replay an effectful
+  operation whose submission outcome is uncertain.
+
 - **D58 Transport:** the client↔daemon link uses the **`interprocess`** crate
   (sync) for one safe cross-platform code path — Unix-domain sockets on POSIX,
   named pipes on Windows — with our `u32`-LE + MessagePack framing layered on top
@@ -1010,15 +886,11 @@ Daemon, persistence & protocol:
   a stale socket from a crash is reclaimed (probe-connect → unlink → rebind).
   Both platforms run in CI; the Windows named-pipe path is exercised by the daemon
   end-to-end suite on the `windows-latest` job.
-- **D59 Result exchange (rendered bytes):** because the thin client has **no
-  database** (so it cannot resolve spans), the daemon runs the command and returns
-  the already-rendered `{stdout, stderr, exit}`; the client passes its resolved
-  `message_format`/`color` and writes the bytes verbatim. A single
-  `fai_driver::run_command` powers both the daemon and the `--no-daemon` path, so
-  warm output equals one-shot output by construction. This deviates from CLI.md
-  §7.6's structured per-method results (a documented simplification); `$/output`
-  for `run` is the streaming exception, and `$/diagnostic`/`$/progress` are
-  deferred.
+- **D59 Command replies.** The Fai tools render output from coordinates resolved in
+  the matching workspace snapshot. The native client and daemon exchange rendered byte
+  streams and exit status. Program output and test progress have their own streaming
+  frames. See [CLI](CLI.md) for framing and schemas.
+
 - **D60 Daemon detachment & lifecycle:** the client spawns a detached
   `__daemon-serve` (null stdio; on Windows the `DETACHED_PROCESS`/
   `CREATE_NEW_PROCESS_GROUP` flags) and the daemon calls **`nix::setsid()`** at
@@ -1041,61 +913,22 @@ Daemon, persistence & protocol:
   error/disconnect/unwind exits. Request admission and the idle-shutdown decision
   share a lock so expiry cannot race already-admitted work. Tap subscriptions
   release their guard after acknowledgement and remain passive observers.
-- **D61 File-state sync:** before each request the daemon re-scans the workspace,
-  **stat-gated** (mtime/size) and **hash-confirmed** (blake3), updating a salsa
-  input only when content truly changed (so a `touch` doesn't break early cutoff).
-  New files are added; deleted files leave both selection and semantic lookup.
-  Active membership is a tracked high-durability input, so additions and removals
-  invalidate cached module lookup and cancel older snapshots. Tombstoned paths
-  retain their stable source id and input for reactivation. A per-id lookup query
-  cuts off unrelated membership edits before dependent analysis, and text edits
-  do not change membership. A client dirty-set (`{path, hash|content}`) is honored as a
-  scan-skip fast path; the CLI does not populate it (it is for an editor/LSP
-  client), and unwritten overlays remain deferred.
-  Command selections normalize path components relative to the workspace. An
-  explicit missing/outside target is `FAI0002` with exit 3, rather than an empty
-  successful check/format/test. Existing empty directories and deliberately empty
-  library selections remain valid; daemon and in-process paths share validation.
-- **D62 Routing & graceful fallback:** the routing layer sits **above**
-  `fai_cli::run` (which stays the pure in-process executor, so the existing suite
-  is unchanged); the daemon server calls `fai_driver` directly. `fmt`/`build` I/O
-  is performed by whoever runs the command — the daemon writes the formatted files
-  and links the artifact (client sends absolute paths), the `--no-daemon` path
-  does it locally (a documented relaxation of "the CLI does I/O" for the daemon
-  path). When the daemon is unreachable before submission, the client warns
-  (`FAI0005`) and runs in-process. A possibly submitted run/build/writing-fmt
-  request is never replayed after a lost result: it reports `FAI0008`, preserving
-  at-most-once submission. A bounded connection reader detects client EOF while
-  execution is in progress; the supervisor reaps a disconnected client's worker
-  even when it produces no output. New tooling codes:
-  `FAI0005` daemon-unavailable (warning), `FAI0006` run-timeout.
-- **D63 `run` via a warm IR bundle:** rather than re-deriving in a cold worker or
-  shipping a JIT image (impossible across processes), the warm daemon front end
-  lowers the closure reachable from `main`, serializes it as a portable
-  **`WireBundle`** (`fai-core`'s `wire`), and hands it to the worker, which
-  reconstructs `LoweredDef`s and JITs them with **no database** — so the warm DB
-  accelerates `run`, not just `check`/`query`. The wire form drops node **types**
-  (codegen ignores them) and renders every `Global` as a module-qualified
-  `{module, name}` (the worker re-mangles via the same pure `mangle` the backend
-  uses, assigning a synthetic `SourceId` per module label). The bundle travels via
-  a temp file; the worker is unified — both the daemon and the `--no-daemon` path
-  build a bundle and spawn the same `__run-worker`. (Transferring the warm bundle
-  is the realistic best-latency option; the alternatives — cold re-derive, or AOT
-  re-link per edit — are slower or contradict JIT-for-run.)
-  Application arguments travel separately after `__run-worker <bundle> --` and
-  initialize a scoped, process-wide runtime argument source before execution.
-  `Env.args` therefore exposes only user arguments to the main task and its
-  children, including an explicitly empty list; native executables retain their
-  host argv source. The compiled bundle and its cache identity do not depend on
-  command-line arguments.
-  Native symbols use `fai2_<module>__<member>` with lowercase-alphanumeric
-  components and every other UTF-8 byte escaped as `_xNN`, including underscores
-  and uppercase letters. The doubled separator cannot occur inside a component;
-  generated suffixes (`__closure`, `__fnN`, `__owned`, `__reuse`, …) therefore
-  cannot collide with source names. Canonical lowercase also prevents object-file
-  collisions on case-insensitive filesystems. The driver, run/test bundle workers,
-  and object-cache fingerprints all use the same encoder; changing this format
-  invalidates earlier native objects.
+- **D61 File-state synchronization.** The native session registers additions, edits,
+  removals and changes to package membership. Warm Fai workspaces can receive only
+  changed source contents once the receiving side has the matching registry. A failed
+  update must leave the previous snapshot valid.
+
+- **D62 Command routing.** The client selects the owning project and installed
+  compiler before contacting a daemon. Commands can use a warm workspace or request a
+  fresh one with `--no-daemon`. An unavailable daemon permits local execution before
+  submission. If an effectful request may already have run, report `FAI0008` without
+  replay.
+
+- **D63 Warm execution.** The daemon can reuse checked and encoded worker units across
+  commands. Supervise a fresh adapter process for execution, with explicit program
+  arguments and ordered output. Release the compiler snapshot before waiting for the
+  program.
+
 - **D64 Run supervision:** the daemon spawns the worker with piped stdio, streams
   it back as `$/output`, and enforces a wall-clock timeout (`FAI_RUN_TIMEOUT_MS`,
   default 300s) via a `wait-timeout` waiter that kills the worker on expiry
@@ -1118,45 +951,26 @@ Daemon, persistence & protocol:
 
 Data layer (ADTs, pattern matching, structural records with rows):
 
-- **D66 ADT type & value representation:** a declared union is a nullary type
-  head `Ty::Adt(AdtRef)` applied to its arguments through the existing `App`
-  machinery (so `Option 'a` reuses ordinary type application); `List` keeps its
-  dedicated `Con::List`. At runtime a **nullary constructor is an immediate**
-  `(tag << 1) | 1` (no allocation); a constructor with fields is a boxed
-  composite `{ rc, descriptor, size, tag, fields… }` sharing the tuple/record
-  runtime. Constructors are ordinary functions (curried) typed by a
-  `constructor_scheme` query.
-- **D67 Resolution identity:** constructors, ADTs, and value defs get distinct
-  newtyped ids (`CtorRef`, `AdtRef`, `DefId`); name resolution adds `Res::Ctor`
-  so a capitalized head in an expression or pattern resolves to a constructor,
-  with `FAI2012` for an unbound one and `FAI3011` for constructor arity misuse.
-- **D68 Rows via a parallel union-find:** `InferCtx` carries a second union-find
-  for **row variables** alongside the type one. A record type is
-  `Ty::Record(RecordRow { fields, tail })` where `fields` are **sorted by label
-  text** and `tail` is `Closed` or `Open(RowVarId)`; `Scheme` gained `row_vars`
-  (and `row_names` for rendering). Sorting fields by label text **everywhere**
-  (inference, layout, fingerprint) is what makes the monomorphic memory layout
-  and the content-addressed cache key sound. Duplicate labels are `FAI3010`.
-- **D69 Match & records lower to four Core primitives:** desugaring introduces
-  `MakeData`/`DataTag`/`DataField` (plus a `Lit::Float`); `match` becomes a
-  decision tree emitted as `DataTag` tests in `if`-chains with `DataField`
-  projections, and records reuse the same nodes with **tag 0**. `DataTag` and
-  `DataField` **consume** their base operand, which keeps them reference-count
-  correct under the existing dup-at-use discipline.
-  A compound arm with several possible failures uses a short-circuit Boolean
-  guard before a nontrivial fallback. Nested tests can reject with a scalar
-  `false`; the following arms occur once outside the guard. Successful arms
-  project just the fields needed for their bindings, preserving the original
-  scrutinee, projection layout, first-match order and tail positions. Alternatives
-  without bindings share their success body as well. A sequence of singleton
-  literal-list patterns thus needs linear Core space.
-  Or-patterns bind one lexical local per name across every alternative.
-  Different sets or repeated names within an alternative produce `FAI2025`;
-  incompatible types produce `FAI3001`. The first matching alternative
-  supplies its bindings, in lexical slot order, to a shared continuation.
-  One binding flows directly and several use an ordinary typed tuple.
-  Coverage checks specialize choices only at the current column, avoiding
-  the eager Cartesian product of independent choices.
+- **D66 Algebraic data types.** A union has a nominal identity and constructor tags in
+  source order. Instantiate the union parameters together across each constructor's
+  payload and result. Nullary alternatives can use immediate values. Keep ordinary
+  structural comparison independent of physical layout.
+
+- **D67 Resolution identity.** Resolve a constructor in its declaring package and
+  module, including nested qualifications. Preserve its declaring identity when
+  imported or re-exported. A local binding can shadow a visible name without changing
+  any already resolved references.
+
+- **D68 Record rows.** Sort structural record labels canonically and enforce lacks
+  constraints through row unification. Closed annotations require exactly the stated
+  fields. An open parameter accepts additional fields and its named tail can preserve
+  them in a result. Generalize row variables only at sound binding boundaries.
+
+- **D69 Patterns and records in the core.** Preserve strict evaluation of the
+  scrutinee, constructor checks and conditional projections. Precompute field
+  positions for closed shapes, and supply offset evidence for open rows. Reuse the
+  checked control-flow graph for ownership and native code.
+
 - **D70 Structural ordering is lenient, like equality (amends D42):** `<`, `<=`,
   `>`, `>=` are admitted on **any non-function type** and lowered to a single
   runtime `fai_compare` (constructor tags order by declaration order, records by
@@ -1171,69 +985,22 @@ Data layer (ADTs, pattern matching, structural records with rows):
   boxed; the arithmetic/comparison primitive is selected from the operand type
   during Core lowering. The curated multi-file `std/` layout and auto-import are
   D73.
-- **D72 Field-access codegen:** a **monomorphic closed** record compiles field
-  access/update to a **constant offset**; a **row-polymorphic** access or
-  `{ r with … }` update compiles via **offset-evidence passing** — per-row
-  lacks-constraint integer offsets threaded in as leading arguments, like
-  dictionaries (D75) — and the type system infers the fully general signatures
-  (e.g. `getX : { x : 'a | _ } -> 'a`). A residual row-polymorphic case with no
-  available offset evidence still reports `FAI7002` (help: give the value a
-  closed record type). Diagnostics: `FAI3012` (type-constructor arity),
-  `FAI3013` (recursive alias), `FAI4001`/`FAI4002` (non-exhaustive / unreachable
-  `match`); the unused `FAI3009` is retired (the catalog test allows the
-  `FAI4xxx` range in `fai-types`).
-  Pattern usefulness compares decoded literals rather than their spellings:
-  integer radices/separators and equivalent string/character escapes share a
-  key. Float keys retain exact bits, including distinct signed zeros. Native
-  lowering and pattern analysis use the same decoders; diagnostics keep the
-  original arm's source span.
+- **D72 Field-access code generation.** A closed record uses canonical sorted labels
+  and a known slot offset. Thread row offsets as leading evidence for polymorphic
+  uses, including partial applications and forwarding calls. Preserve scalar-slot
+  conversion and lifetime rules at uniform boundaries.
 
-Standard library & operators:
+- **D73 Standard-library identity.** Use actual Fai modules in `std/`, with one
+  auto-imported Prelude and qualified operations elsewhere. The native registry embeds
+  the sources. `Library.fai` authenticates the SDK modules before granting access to
+  primitive names. Update the checked digests and run the full contract suite whenever
+  a standard module changes.
 
-- **D73 The standard library is a curated, multi-file `std/`:**
-  the embedded library is real `.fai` modules under a top-level **`std/`**,
-  embedded at build time by
-  `crates/fai-types/build.rs` (a generated `include_str!` table) and loaded as
-  synthetic high-durability inputs with explicit `SourceOrigin::StandardLibrary`
-  metadata. The `<std>/` prefix is display-only: embedded and user inputs have
-  separate identity registries, so even identical paths cannot overwrite each
-  other, and disk files never acquire intrinsic/internal/raw-FFI access by name.
-  IDE spans retain in-process source identity separately from their stable JSON
-  fields, so locations with identical display paths still navigate to the right
-  user file or embedded document.
-  Auto-import is **curated, Elm-style**: a single
-  module **`Prelude`** is visible unqualified everywhere; a public type's
-  constructors travel with it (except an **opaque** type, which exports its name
-  only — see D113), so the core types are auto-imported. `Prelude` owns
-  `Option`/`Result` (+ constructors), re-exports the opaque `Dict`/`Set` type
-  names, and provides the free functions
-  `identity`/`const`/`not`/`compare`; **every other operation is reached
-  qualified** through a per-type module (`List.map`, `Option.withDefault`,
-  `Dict.insert`, `String.split`, `Int.toString`, `Float.sqrt`, …). So
-  `Prelude`/`List`/`Option`/`Result`/`Dict`/`Set`/`String`/`Int`/`Float` are
-  reserved module names; `Dict`/`Set` are **opaque** types declared in their own
-  modules, with their node constructors hidden (D113). Auto-import is a pure tracked
-  `prelude_exports` (the merged interface of the auto-imported set, keyed on the
-  public **name set** for early cutoff: a Prelude *body* edit recomputes nothing
-  downstream) shared by resolution and the type-name fallback; the `Prelude`
-  module is located **among `std/` files only**, so a stray user `module Prelude`
-  cannot hijack or collapse auto-import. The whole sample/fixture/test corpus is
-  rewritten to the qualified form (a hard cutover; no compatibility aliases).
-- **D74 Intrinsics are prelude-private (`Prim.*`):** the Rust
-  intrinsics are no longer bare names anywhere. They are reached only as
-  `Prim.<name>`, and only from inside `std/` modules (`FAI2014` otherwise); the
-  standard library re-exports the user-facing ones under clean qualified names
-  (`Int.toString` wraps `Prim.intToString`, `String.split` wraps `Prim.split`,
-  `Prelude.not` wraps `Prim.not`, …). A saturated call to such a wrapper is
-  collapsed back to the primitive by the intrinsic inliner (D121), so the
-  re-export adds no call of indirection at a use site. New resolution
-  diagnostics: **`FAI2013`** (a
-  name exported by more than one auto-imported module — contributor-facing,
-  detected by the auto-import merge so it stays unit-testable even while the
-  auto-imported set is a single module) and **`FAI2014`** (`Prim` referenced
-  outside `std/`). The `INTRINSICS` name list moves to `fai_resolve::intrinsics`;
-  the loader and built-in `Scheme` table move to `fai_types::std_lib`
-  (`load_std`/`builtin_scheme`).
+- **D74 Private primitives.** Standard modules can refer to runtime intrinsics as
+  `Prim.<name>`. Other files receive `FAI2014`. Publish ordinary wrappers such as
+  `Int.toString`. Eliminate the wrapper only for a saturated call to a recognized
+  definition, preserving evaluation order and the primitive's argument ownership.
+
 - **D75 Operators are symbolic identifiers with F#-style precedence; the
   overloaded ones are std interface methods; user-defined operators are allowed
   (supersedes the earlier solver constraint-flavor handling; see D41, D42, D70):**
@@ -1270,231 +1037,17 @@ Standard library & operators:
 
 Reuse & in-place update:
 
-- **D76 Precise reference counting is the foundation; reuse layers on it.** The
-  scope-end dup-at-every-use scheme cannot reuse a matched cell: `Drop{x; body}`
-  releases `x` *after* `body` runs, so the cell is freed after any reconstruction
-  inside `body`. `fai-rc` is rewritten to precise, ownership-based counting so a
-  dead cell is released exactly where reuse will recycle it. The pieces:
-  - **A-normal form (in `fai-rc`).** Each function is normalized so every
-    operation operand is an atom; compound operands bind to fresh `let`s. This
-    makes sequence points explicit (so the dup/drop rules are exact) and makes
-    every projection base a local — including a projection off a forced
-    zero-arity global, which **must** be bound so the value it allocates is
-    released. Every read of a zero-arity global in operand position is bound
-    in source order, since an initializer can have effects or trap. This
-    includes an initializer returning a function. Only a function definition
-    with actual parameters can be copied through a local alias as an inert
-    closure reference. The distinction follows the binding's calling
-    convention and survives a change of arity with the same arrow type.
-  - **Borrowing projections.** `fai_data_field`/`fai_data_tag` no longer drop
-    their base; they read through it (the field is duplicated out). The base is an
-    ordinary owned local that reference counting drops once at its last use — the
-    drop that reuse will turn into a reset.
-  - **Drop-early, dup-only-when-live.** A consuming use is preceded by `Dup` only
-    when the value is still needed afterward; the last consuming use transfers
-    ownership. An owned binding whose last use is a borrow (or which is unused) is
-    dropped right after that use. Per-branch drops handle `if`.
-  - **`MakeClosure` consumes its captures.** The capture duplication moves from
-    code generation into the IR (explicit `Dup` nodes), so "operations consume
-    their operands" holds uniformly; `make_closure` stores the values directly.
-  - **Borrow-signature seam.** The consume-vs-borrow classification of call
-    arguments and primitive operands flows from a provider that currently reports
-    every argument owned (matching prior behavior); inferred argument borrowing
-    fills it in a later stage.
-  - **Soundness guard.** An abstract reference-count interpreter walks the
-    reference-counted IR on every path (owned consumed-or-dropped once; no
-    use-after-release or double drop; captures never dropped; consistent branches)
-    over a corpus and a whole reachable program.
+- **D76 Precise reference counting.** Insert ownership operations after lowering. Each
+  consuming use transfers an owner; later users require an acquisition. Keep a loan's
+  root alive through every read and acquire escaping fields before releasing the
+  parent. Verify every outgoing edge independently. A release cannot move across an
+  observable resource lifetime.
 
-- **D77 Reuse recycles a dead cell into a same-size construction.** On the precise
-  reference-counted IR, `fai-rc` rewrites the release of a dead, data-typed cell
-  into reuse:
-  - **IR.** A new `Reset { value, token, body }` releases the cell and binds a
-    reuse `token`; `MakeData` gains an optional `reuse` slot. The token is a raw
-    value — never duplicated or dropped by ordinary reference counting — consumed
-    by exactly one construction per path. Both flow through the daemon-run wire
-    form.
-  - **Runtime.** `fai_drop_reuse(v)` decrements `v`; if it was unique it runs the
-    cell's child scan and returns the cell's raw memory as the token (without
-    freeing or untracking it), otherwise the null token. `fai_reuse(token, …)`
-    builds into the token's memory in place when it is non-null and exactly the
-    right size, else allocates fresh (freeing a wrong-sized token). A cumulative
-    `ALLOCATIONS` counter (incremented only on real allocation, and compiled in
-    only under `debug_assertions` — see D110) makes reuse observable.
-  - **Reset at the death point, not the construction.** The reset is placed where
-    the cell dies — at its last projection, *before* any recursive call — so the
-    cell's now-released fields (e.g. a list tail) are unique for that call and can
-    themselves be reused; the token is threaded forward to the construction. (A
-    reset placed just before the construction would only recycle the outermost
-    cell, since the parent's tail projection keeps the tail shared.)
-  - **Branches.** Where an `if` precedes the construction, the release is pushed
-    into the branches: a branch that reconstructs resets-and-reuses; one that does
-    not drops — so no path leaks an unconsumed token and no separate
-    free-token operation is needed.
-  - **Same size, checked at runtime.** Pairing is greedy (the first construction
-    on a path); the runtime size check makes any pairing correct, recycling in
-    place only when the sizes match and otherwise falling back to allocation. Only
-    data-typed cells (records, tuples, ADTs, lists, interface dictionaries) are
-    reset, recognized from typed bindings and local/parameter uses. Candidate
-    selection follows simple aliases and rejects a projected child while its
-    parent or an ancestor is still referenced by the continuation. The bounded
-    intra-function scan leaves unknown cases to the runtime uniqueness check.
-    This prevents a guaranteed-shared tail from taking the reuse slot needed by
-    the consumed head cell when merging lists.
-    Fixed-state space guards compare short and long iteration counts using peak
-    live object and byte counters, including native inline allocation paths.
-    Separate debug allocator counters include whole retained slabs, requested
-    large mappings (including their alignment prefix), and unpooled system
-    allocations. The guards require bounded storage for fixed-size live state
-    and fixed concurrency, including after values die, and prompt final-drop
-    release of large buffers. They also check allocation reuse, buffer copies
-    and release of the final state. OS rounding and the host allocator's arenas
-    remain outside these counters and need separate process RSS measurements.
-    Native list tag tests need only the immediate bit (`[]` is immediate, a cons
-    is boxed). Cons slots are always uniform, so even generic/Float list heads
-    skip scalar-descriptor checks while retaining their ordinary owned result.
-    Bounded allocation-free scalar-result loops over primitive-element lists can
-    retain one original owner through the scan and borrow descendant cursors.
-    Only numeric operations and proven descendant back-edges qualify; the final
-    path releases an owned root once. This removes per-node cursor count traffic
-    while keeping zero extra heap storage and preserving early-return results.
-    Primitive list-element classes survive wire erasure for the same worker path.
-    Final native linking enables platform dead-section elimination (ELF/MinGW
-    section GC, Apple dead stripping and MSVC reference elimination), reducing
-    unused runtime text/data and startup memory. Referenced foreign functions and
-    native initialization sections retain their ordinary linker reachability.
-    A bounded native entry specialization can replace constant field projections
-    from the default Runtime with the actual field initializers, bound once in
-    field order. All default initializers must be finite data/closure constructions
-    so removing unused ones skips no effects, traps or divergence. Whole-runtime
-    uses, captured entry environments, custom builders and uncertain shapes keep
-    the normal typed launch path. The synthetic entry and unit runtime are emitted
-    at final native assembly, leaving per-definition objects and their ABI intact.
-    It uses the final transformed main body, preserving synthesized loops. Those
-    generated definitions are supplied by the normal loop gather rather than
-    treated as source-backed dependencies.
-    Iterative destruction handles compact data with one inlined scan-and-recycle
-    path: decode the shape, enqueue boxed children in their existing order, and
-    return the cell to its exact pool class. Extended cells and native resources
-    keep their established finalization paths; live-byte counters stay balanced.
-    A dead array is drained in bounded suffix batches. Its inaccessible remaining
-    prefix becomes an internal worklist continuation until the final batch, so
-    auxiliary destruction storage scales with nesting depth rather than array
-    width. Reverse element-release order is preserved; raw Float arrays remain
-    leaves and live shared arrays are never shortened. Variable-size release
-    dispatch stays outside the inlined compact-data drain path.
-    The standard `Array.repeat` implementation fills its pre-sized buffer with a
-    private bulk primitive, publishing the length once after initialization.
-    This retains strict single evaluation, immutable sharing, nonpositive-count
-    behavior and checked allocation, including raw Float slots. The primitive is
-    recognized as a repeat producer for fusion; standard-library and first-class
-    calls benefit too.
-    Bounded loops with one scalar-element array, scalar companion parameters and
-    only same-buffer updates can select a unique-owner version at entry. The
-    in-place version omits repeated count loads; shared inputs keep the ordinary
-    copy-on-share loop. Array aliases may not escape or gain references, and
-    callbacks, other arrays, construction and growth are conservative barriers.
-    Index checks and old-element releases remain intact. The proof and code
-    duplication are bounded to small bodies.
-    A small private same-file function with only Int parameters/results can
-    specialize a literal leading control value in 0..8 when all self-calls keep
-    or decrease it. At most eight variants share the ordinary synthesized-function
-    emission path. Exact wrapping constant folding removes known decisions;
-    resulting scalar recursion uses normal ownership and loop lowering. Dynamic
-    argument evaluation remains strict, including unused arguments. Other calls,
-    allocation, effects, exported definitions and unsupported control changes are
-    conservative barriers; generic functions are not specialized by type.
-    Compact tag-zero pairs with two immediate fields have guarded runtime hash
-    and equality paths. They preserve the existing hash formula exactly and
-    bypass general kind/field traversal only after validating both the header
-    shape and immediate tags. Boxed fields, scalar slots and other shapes retain
-    general traversal, including mixed compact/extended representations.
-    Native hosts with a constant tag and field count can use the compact
-    constructor directly for owned uniform fields. The layout is checked
-    at compile time; dynamic shapes and scalar bitmaps retain the general ABI.
-    Destruction follows compact cells in a direct loop. Fields are released
-    in reverse order. A surviving child is finished immediately; when a child
-    dies, the worklist takes only remaining siblings, excluding the consumed
-    suffix. The dead child is processed once, before earlier siblings. A
-    worklist already in use queues earlier fields and follows the last boxed
-    field directly, preserving the same order. Inline strings, Bytes, boxed
-    numbers, raw Float arrays and immediate-only arrays and closure environments
-    complete without a worklist. Only dead arrays can trim immediate suffixes.
-    String views still release their base, and cached TCP buffers and native
-    handles retain their specialized cleanup. A compact reset keeps the parent
-    storage and drops its uniform children in reverse order, each through the
-    iterative release path. Extended data retains its descriptor-based traversal.
-    Bounded scalar-only tail traversals of one primitive list can borrow the
-    root from their caller rather than acquire a transient scan owner. The
-    borrow signature exposes that choice; explicit borrowed tail projections
-    and ordinary loop lowering keep every cursor inside the root's lifetime.
-    Escaping/rebuilt lists, callbacks and unknown or resource-bearing elements
-    retain normal ownership. Scalar head conversions stay owned.
-    Ownership lowering removes a field acquire immediately paired with a discard
-    while the already-evaluated parent stays live. This runs after array-slot
-    borrowing, preserving any intervening parent release or operation, so unused
-    fields need no duplicate/drop or scalar reboxing and resource lifetimes remain
-    unchanged.
-    Data-shape evidence also records a unique boxed or immediate constructor tag
-    when one exists. Native matches can select the known boxed tag without a
-    header read, or derive the complete tag from the immediate bit when each side
-    has one alternative. Multiple immediate variants still decode their own tags;
-    multiple boxed variants retain header reads. Missing wire evidence defaults
-    to unknown and the facts participate in native fingerprints.
-    Matches needing constructor-header decoding bind one typed root tag before
-    their decision chain; inexpensive word-bit tests keep short live ranges. The
-    scalar
-    tag does not extend the scrutinee's ownership lifetime, and known-constructor
-    reduction propagates it before visiting unreachable field projections.
-    Cached shape metadata separately records a wholly boxed constructor domain;
-    missing older metadata remains conservative. Branch-local tag equalities
-    eliminate repeated constructor decisions. A
-    rejected alternative implies its opposite only for a type proven to have
-    exactly one immediate and one boxed constructor. Boxed tag bounds alone do
-    not constrain additional immediate alternatives. Facts are restored at
-    control-flow joins and cleared when entering a new loop.
-    Equality against a known alternative can test the original value's immediate
-    bit directly instead of materializing its logical tag. SSA provenance keeps
-    this tied to the value that produced the tag, even after its owner is released
-    or a loop local changes. Numeric tag users retain the ordinary computation.
-    A projected uniform field used only by borrowing readers can itself be
-    borrowed. The bounded proof follows borrowed array slots and fields to their
-    ultimate owner and requires that owner to survive the field's last use and
-    release point. An explicit internal projection carries that ownership through
-    verification, native emission and worker serialization. Unknown/raw scalar
-    slots, niche-Option or spread conversions, captures, escaping values and
-    owner-changing operations keep ordinary owned field reads; resource release
-    order is preserved.
-    The same retained-root proof covers data searches with scalar or niche-scalar
-    results when the reachable type contains no resources or functions. A bounded
-    type walk records this conservative fact alongside data-shape metadata, keeping
-    it in native cache keys and worker bundles; opaque/native handles and unknown
-    generic fields cannot establish it. Only proven descendant field reads borrow,
-    and calls, construction or escaping cursors retain ordinary ownership.
-    Structural equality, ordering and hashing read a data cell's tag, field count,
-    scalar bitmap and field offset together, sharing one immutable shape snapshot
-    through the field walk. Compact metadata uses one atomic header read; extended
-    cells retain their descriptor-backed layout. Hash values are unchanged.
-    Generic local drops share array-slot releases' immediate-tag guard, skipping
-    the runtime call for immediate values. Concurrent duplicate and release
-    sites guard uniform locals and slots according to their representation.
-    The tag test precedes any atomic header read. The immortal bit is disjoint
-    from shared counts and compact metadata; a counted value still uses the
-    runtime's full sharing, overflow and final-release protocol. Niche options
-    can carry immediates, the permanent sentinel or a boxed payload; projecting
-    a payload gives it a separate standard SSA identity even when no call runs.
-    Known boxed data skips both guards. To limit code growth, concurrent
-    emission omits adjacent release-only sequences immediately before the
-    unreachable match fallthrough trap. Reachable releases keep their order.
-    After borrow inference, representation-preserving local data aliases are
-    coalesced before ownership insertion. Equal observed types are required and
-    niche/scalar conversion bindings stay explicit. Removed bindings transfer
-    their type metadata to the surviving local's marker-typed uses, so native
-    projection, reset and drop specialization retain the original shape.
-  - **Acceptance.** `map`/`filter`/`inc` over a unique list allocate zero fresh
-    cells; a shared list copies (the rc==1 guard). A differential allocation-count
-    test pins both, and the soundness interpreter is extended to reset/reuse
-    (a token created once, consumed once per path).
+- **D77 Storage reuse.** A reset consumes the last local owner of a projected cell. A
+  matching construction may use its storage when the runtime confirms uniqueness and
+  layout. Aliases preserve value semantics through ordinary allocation. On each
+  reachable path consume, forward or free every reuse token exactly once. Exercise
+  this rule with unique and shared inputs and malformed schedules.
 
 - **D78 In-place `{ r with … }` and immediate drop specialization.**
   - **Row-polymorphic update** (`fai_record_update`): when the record is the
@@ -1522,46 +1075,10 @@ Reuse & in-place update:
     disproportionate to the gain), but is **now implemented for monomorphic records
     and tuples — see D101**.
 
-- **D79 Argument borrowing — sound by construction, self-contained inference,
-  two-entry-point ABI.** Borrowing lends a parameter (the caller keeps ownership)
-  instead of transferring it, cutting dup/drop churn for inspectors.
-  - **Always sound.** A borrowed parameter is treated exactly like a capture
-    (duplicated on a consuming use, never dropped), and the caller releases it at
-    its own last use. So the inference can never cause a leak or double free — it
-    is purely a performance choice.
-  - **Direct calls (prerequisite).** Code generation gained a direct-call path: a
-    saturated application of a top-level function calls its code symbol directly
-    (null environment — top-level functions capture nothing), skipping the generic
-    `apply_n` and the static closure. Borrowing is exploited only at such direct
-    calls; partial/over/indirect applications stay all-owned.
-  - **Self-contained inference.** `borrow_signature(def)` inspects one function's
-    body: it lends a parameter that only flows to inspecting positions (projection
-    bases, primitive operands, borrowed self-call arguments), and owns one that
-    *escapes* (returned, stored in a constructor/closure, or passed to a function)
-    or is *matched-and-reconstructed* (so the matched cell is reused in place — a
-    field-transformed rebuild like `(x + 1) :: …` still owns). Self-recursion is a
-    local monotone fixpoint; every other call's arguments are treated as consumed.
-    Originally the query never read another function's signature, so it was
-    **acyclic** (a caller depended on a callee's small signature, computed at the
-    call site). Row-polymorphic functions (curried through evidence) stay
-    all-owned. Cross-module borrowing — the inter-procedural fixpoint that lets a
-    forwarded parameter be borrowed — is **now implemented (see D100)**, which
-    supersedes that self-contained/acyclic property.
-  - **Two-entry-point ABI (escape without whole-program analysis).** A function
-    that borrows a parameter is compiled with a borrowed entry (used by direct
-    callers) and an owned-ABI wrapper that calls the entry and then releases the
-    borrowed arguments; the static closure (the first-class value form reached via
-    `apply_n`) points at the wrapper. So passing a borrowing function as a value
-    is sound with no escape analysis. Chosen over the planned "escaping functions
-    forced all-owned," which on implementation needs a whole-program escape
-    analysis that does not fit the per-definition incremental model. The borrow
-    signature travels with the lowered definition (`entry_borrowed`), through the
-    cache fingerprint and the daemon-run wire form.
-  - **Primitive borrowing** (inspect-only `=`/`compare`/string reads) is left as a
-    refinement: on the hot path (a `match` tag test) it would add a no-op drop, so
-    it is not worth it without a per-operand-type guard.
-
-Contracts (examples & properties):
+- **D79 Argument borrowing.** Record inspection and transfer separately at direct
+  calls. A loan cannot pay for a transfer or outlive its root. Preserve the ordinary
+  owned entry for first-class uses. Compute recursive call facts to a bounded fixed
+  point.
 
 - **D80 The property-testing framework is a dogfooded standard-library module.**
   Because Fai has **no implicit instance resolution** (interfaces are explicit
@@ -1578,43 +1095,20 @@ Contracts (examples & properties):
   (not dogfooded; loses user-extensibility) and a generic `TypeRep`+`Dyn` Fai
   interpreter (a `Dyn` universal value cannot be coerced to a binder's real static
   type without dependent types).
-- **D81 `forall` binders are patterns; residual type variables default to `Int`.**
-  `Forall { binders }` carries `PatId` (`PatKind::Var`) rather than bare `Symbol`s,
-  so binders flow through resolution (`pat_locals`), inference (`bind_param` →
-  `pat_type`, which closes the prior "binders type as `Error`" gap), and lowering
-  (`param_local`) exactly like function parameters. A new `contract_body_types`
-  query infers a contract body with the binders bound and then **monomorphizes**:
-  every residual unconstrained type variable becomes `Int`, so the harness lowers
-  to monomorphic code and the generators know each binder's shape. `Int` is the
-  standard QuickCheck witness; for parametric functions parametricity makes the
-  choice irrelevant, and structural `=`/`compare` work at `Int`.
-- **D82 Synthesis: dedicated, plain (non-tracked), in `fai-contracts`.** Contracts
-  are lowered by parallel pieces that leave the normal-def queries untouched (so
-  the cross-module firewall and perf guards are unaffected): `contract_body_types`
-  (`fai-types`), the exposed `lower_params_body` (`fai-core`), and `rc_lowered`
-  (`fai-rc`). `fai-contracts::synthesize` (a plain function — JIT execution needs
-  no `object_code`, so no salsa key is required) builds, per contract, a *property*
-  def (`contract#k$prop`: `fun binders -> body`, or a single tuple projected back
-  out for ≥2 binders) and an *entry* def (`contract#k : Seed -> Int -> Size ->
-  TestResult`) that calls the `Test` driver with an `Arbitrary` composed from the
-  combinators for the binder types. Synthesis (and the `Test`/`Arb` name
-  knowledge) lives in `fai-contracts`, not `fai-core`, which stays
-  testing-agnostic.
-- **D83 In-process JIT execution; one module per run; leak-guarded.** `fai test`
-  runs in-process (matching the existing CLI wiring). The driver builds **one**
-  `JitProgram` (`fai-codegen`) from all runnable contracts' synthesized defs plus
-  the deduped reachable callees, fetches each contract's static-closure pointer,
-  and applies it via the runtime's safe `apply` wrapper, decoding the returned
-  `TestResult` (`Passed`/`Failed counterexample`). After the run it asserts the
-  runtime's global live-object count returned to its baseline (an RC soundness
-  guard). A contract whose reachable closure fails to compile, or whose lowering
-  reports an unsupported/invalid construct, is reported rather than run. Lowering
-  carries that status explicitly: the unreachable final fallthrough of an
-  exhaustive match is valid even though it shares the backend's trap node. Direct
-  matches and matches inside contract lambdas therefore execute normally. (This
-  in-process path is retained as the `fai_driver::test` library entry point and
-  for the corpus tests; the CLI/daemon now check in an isolated worker — see
-  D103.)
+- **D81 `forall` binder types.** Resolve a binder as a local variable and infer
+  its type together with the contract body. Default remaining unconstrained type
+  variables to `Int` before synthesizing the harness. This gives the generator
+  a concrete type that supports structural equality and comparison.
+- **D82 Contract synthesis.** Fai's contract modules select how to generate, shrink
+  and render each binder and synthesize an executable harness. Resolve Prelude
+  families by identity. The trusted `Test` library implements the property runner; the
+  host supplies supervision and transport.
+
+- **D83 Contract execution.** Supervise inline examples, properties, suite discovery
+  and named cases. Each selected case runs in an isolated worker; repeated programs
+  can share verified native code. Discovery and test failures remain distinct, and a
+  failing case cannot erase the results of other cases.
+
 - **D84 Diagnostics & output.** `FAI6001` (`CONTRACT_FAILED`, error) for a failing
   `example`/`forall`, located at the contract span, with the shrunk counterexample
   in its help (binder names + the Fai-rendered value); `FAI6002`
@@ -1665,14 +1159,14 @@ Contracts (examples & properties):
   fraction and the full-domain `Test.floatAll` generator (the default `Test.float`
   is finite — see D110). Both are ordinary `Prim.*` intrinsics re-exported under
   clean names, mirroring the existing intrinsic wiring.
-- **D86 Generation policy (Stage 1).** Deterministic by default (a fixed seed; a
+- **D86 Generation policy.** Deterministic by default (a fixed seed; a
   `--seed` flag overrides), 100 trials, size ramping `0..maxSize` with `Int` drawn
   from `[-size, size]` and `List` length ≤ size — bounded so `abs`/`clamp`-style
   laws hold (no `i64::MIN`/overflow surprises). Generators cover the primitives
   and built-in constructors via the std combinators (which the compiler composes).
   (`Char` was initially omitted while the native backend lacked it; it is now a
   native type with a generator, so a `Char` binder is runnable — see D107.)
-- **D87 Per-type `Arbitrary` synthesis for records and ADTs (Stage 2).** A user
+- **D87 Per-type `Arbitrary` synthesis for records and ADTs.** A user
   record or ADT has no generic combinator, so the compiler synthesizes a
   top-level `Arbitrary` *definition* per type, referenced as a `Global`.
   The `Option`/`Result` combinators are selected only for the exact Prelude
@@ -1695,48 +1189,21 @@ Contracts (examples & properties):
   shrinker dispatches on the tag, shrinking fields (rebuilt via per-constructor
   setters) and yielding recursive subterms; its renderer dispatches on the tag and
   parenthesizes a constructor argument only when it actually renders with a space
-  (`Test.parenIfSpaced`). Field types come from `constructor_scheme` instantiated
-  against the binder's concrete type arguments. The recursion budget and
+  (`Test.parenIfSpaced`). Instantiate the constructor's field types with the
+  binder's concrete type arguments. The recursion budget and
   user-overridable generators are refined in D109.
 
 Nested modules, qualified-type syntax, advanced code intelligence & the language
 server:
 
-- **D88 Nested modules group declarations under a qualified path; qualified-type
-  syntax is introduced (amends D73's "no qualified-type syntax").**
-  - **Representation & identity.** A nested `module Name = <indented items>` is an
-    `ItemKind::Module { name, body }` whose children are entries in the file's one
-    shared item arena (so every item, nested or not, keeps a single-index
-    `ItemId`); `Module.roots` lists the top-level items. A nested member is keyed
-    by a **qualified `Symbol`** (`Internal.pi`, `Outer.Inner.Shape`), so
-    `DefId`/`AdtRef`/`CtorRef`/`InterfaceRef` stay `(SourceId, Symbol)` and `Copy`,
-    the content-addressed cache and the daemon wire form need no change (the
-    backend namer already escapes `.`), and a top-level name keeps its bare
-    spelling (qualified == bare). Chosen over a structured path id (which collapses
-    to this once the path is interned).
-  - **Scoping.** Transparent lexical nesting: a bare name resolves locals → this
-    scope → enclosing scopes → the auto-imported `Prelude`, inner shadowing outer;
-    the enclosing file sees *every* nested member (no privacy edge inside a file),
-    while another file sees only `public` members. A qualified field/con chain
-    resolves by a greedy path walk — leading segments that name a visible module
-    (same-file nested first, then a workspace file module, then nested modules
-    within it) form the module path, the next segment is the member, and any
-    further segments are record-field accesses; same-file access is ungated,
-    cross-file requires the member `public`. Mutual recursion and SCCs stay
-    per-file over qualified `DefId`s. A nested module takes no visibility marker
-    (`public module` is rejected). New diagnostics: `FAI2016` (a nested module's
-    name collides with a module/type/interface/constructor in the same scope) and
-    `FAI2017` (a module name used where a value/type is expected).
-  - **Qualified-type syntax.** A dotted upper-case path in type position is one
-    `TypeKind::Con` with an interned dotted name, resolved the same way as values
-    (lexically when bare, by path walk when dotted); this also enables cross-file
-    `File.Type` for top-level types, which D73 had ruled out. A constructor
-    application is identified by the type's **resolved canonical** qualified name,
-    so `T` (inside its module), `Inner.T` (enclosing), and `File.Inner.T` (another
-    file) all unify. Constructors in patterns parse a dotted head (`Inner.MyCtor`).
+- **D88 Nested modules.** A nested module groups declarations and adds a component to
+  their qualified path. Resolve bare names lexically from the innermost module
+  outwards. A file can see all its own nested members. Other files see public members,
+  and internal members with the same origin. Visibility applies to members; a nested
+  module takes no visibility marker.
 
-- **D89 As-patterns `p as name`.** A new reserved keyword `as` introduces the
-  alias pattern `PatKind::As { pat, name }`, which matches `pat` and also binds
+- **D89 As-patterns `p as name`.** The keyword `as` introduces an
+  alias pattern that matches `p` and also binds
   the whole matched value to `name`. It binds **looser than every other pattern
   form** (parsed at the top of the pattern grammar), so `(A | B) as w` and
   `(x :: xs) as w` alias the whole alternative/cons. The alias name is keyed by
@@ -1746,190 +1213,21 @@ server:
   (match arms, `let`, parameters); `forall` binders stay plain variables.
   (Reserving `as` is safe — it appeared only in comments across the corpus.)
 
-- **D90 Advanced code-intelligence queries (`callers`/`callees`/`caps`/`search`,
-  `dependents --transitive`).** All build on the resolution reference graph
-  (`deps_by_def`) and the type queries; no new compiler phase.
-  - **Call hierarchy & transitive dependents.** `dependents --transitive` is a
-    breadth-first walk of the reverse reference graph. `callers`/`callees` return
-    edges with per-edge *sites*: `callees` walks the target's body collecting
-    referencing expressions; `callers` finds referencing definitions (reverse
-    graph) and walks each for its sites. The graph is the raw reference graph
-    (every reference), not the signature-firewalled SCC graph, so the hierarchy is
-    complete.
-  - **`caps`** reads a function's directly-requested capabilities from its
-    signature — a bare interface parameter, or a record parameter's
-    interface-typed fields (so `{ console : Console | _ }` and a `Runtime` both
-    surface their capabilities) — then adds those of its (transitive) callees over
-    the forward call graph, tagged with the callees they come through. Because
-    capabilities are explicit values, a well-typed function's signature already
-    captures its footprint; the transitive pass covers capabilities a callee
-    requests that the caller only constructs locally.
-  - **`search`** matches a type pattern structurally against each definition's
-    type, **without lowering the pattern through the type checker** (which would
-    emit diagnostics outside a tracked query): the pattern is parsed as a
-    signature and both sides are normalized to a shape tree. A pattern type
-    variable is a hole binding consistently to a candidate subtree; an open
-    pattern record admits extra candidate fields (row polymorphism); names match
-    by qualified or local segment. An alpha-equivalent match scores highest; a
-    hole-to-concrete or loose-name match scores lower. Search spans the whole
-    workspace, the standard library included.
-- **D91 Language server (`fai-lsp`).** A standard LSP server, speaking JSON-RPC
-  over stdio, reusing the warm workspace `Session` and the `fai-ide` engine so its
-  answers match the `fai query`/`fai check` ones; `fai lsp` runs it (the server
-  owns its own stdio loop, bypassing the CLI's command envelopes). Editors use it;
-  agents use `fai query`.
-  - **Transport.** The `lsp-server` (synchronous framing/connection) and
-    `lsp-types` crates. `lsp-types` is pinned at `0.95` because `0.97` replaced
-    `Url` (with `to_file_path`/`from_file_path`) with a `Uri` type lacking
-    filesystem-path helpers.
-    Request dispatch preserves the original id and returns one terminal
-    JSON-RPC response: invalid parameters are `-32602`, unsupported methods
-    `-32601`, and result-serialization failures `-32603`. Unknown notifications
-    are ignored; a bad request does not terminate the session.
-    Embedded standard-library locations are backed by actual read-only files in
-    a hidden, content-addressed source cache. The cache key covers the full set
-    of embedded paths and text, so different compiler source versions coexist
-    and different workspace roots share identical documents. URI conversion maps
-    those files back to their embedded identities for navigation, while edit/save
-    notifications cannot overwrite embedded inputs.
-  - **Surface.** `textDocument` sync (incremental; see below),
-    `publishDiagnostics`, `hover`, `definition`, and `formatting`, since grown
-    with the features in the following notes. Open buffers are overlaid into the
-    database as in-memory edits, so analysis tracks unsaved changes; diagnostics
-    reuse `fai check` and formatting reuses `fai fmt`.
-    The server registers source-file watchers with capable clients and consumes
-    `workspace/didChangeWatchedFiles` events. Session overlays explicitly own
-    open inputs, so disk scans skip both their text and deletion while refreshing
-    closed dependencies. Closing releases that ownership and forces a disk read
-    (or deactivation); actual disk changes clear cached example results and
-    refresh all open diagnostics, while unchanged events keep query memoization.
-  - **Position-addressed queries.** Hover and go-to-definition are offset-keyed
-    (an editor addresses a byte position, not a name), so `fai-ide` gains
-    `hover_at`/`definition_at`. Both answer on a *declaration* as well as a use:
-    they consider the narrowest of the expression, the local binding, and the
-    definition whose name is under the cursor. `hover_at` reports that thing's
-    type — a subexpression's inferred type, a local `let`/parameter binder's type,
-    or a top-level definition's declared-or-inferred scheme (so hovering the name
-    in `let t = 1` shows `Int`, private and signature-less bindings included);
-    `definition_at` jumps to what a reference resolves to — a definition, a
-    constructor variant, or a local's binding pattern. The narrowest-first choice
-    makes a binder win over the block that also spans it, while use sites and
-    subexpressions are unchanged.
-  - **Positions.** LSP positions are `(0-based line, 0-based column)` while Fai
-    spans are UTF-8 byte offsets; a per-document line map converts both ways,
-    clamping an out-of-range column to the line's content rather than spilling
-    onto the next line. The column unit is the **negotiated encoding**: the split
-    initialize handshake reads the client's `general.positionEncodings` and picks
-    UTF-8 when offered (Fai's native byte offsets — no re-encoding) else the LSP
-    default UTF-16, and advertises the choice; the line map measures columns
-    accordingly (exact across non-BMP characters either way).
-  - **Editing fidelity & dependent diagnostics.** Sync is **incremental**: each
-    change's range is applied to the open buffer in order (a range-less change is
-    a full replacement), and `didSave` re-checks. On any change the server
-    re-publishes diagnostics for **every open file**, not just the edited one, so
-    a cross-module edit refreshes its open dependents (salsa's early cutoff keeps
-    the unaffected files cheap). Range formatting reuses the whole-file formatter
-    and line-diffs its output against the original, keeping only the changed hunks
-    whose lines overlap the requested range, so "format selection" rewrites just
-    the selection. On-type formatting shares that machinery: a newline trigger
-    scopes the same line-diffed edits to the line just completed and the cursor's
-    line, so typing reformats the current construct and nothing else. Because the
-    whole-file formatter skips a file with parse errors, a mid-edit buffer that
-    does not yet parse simply yields no edits rather than disturbing the typing.
-  - **Navigation & structure.** `documentSymbol` and `workspace/symbol` reuse the
-    outline/symbol queries (nested-module aware; `documentSymbol` is keyed by file
-    and `outline` delegates to it, so the two never drift). `references` first
-    resolves what the cursor names — a definition, a constructor, or a local —
-    then collects every occurrence across the workspace (uses in expressions and
-    patterns), adding the declaration when the client asks for it. Each reported
-    range is the bare name: a qualified use `A.inc` reports only the trailing
-    `inc`, and a constructor pattern reports only its head. A definition's own
-    name is itself a reference site, so find-references and rename work when
-    invoked on the declaration, not just a use.
-  - **Rename.** `prepareRename` returns the bare-name range under the cursor (the
-    editor's placeholder) and rejects what cannot be renamed: builtins, and
-    standard-library symbols (the embedded std is read-only). `rename` is
-    find-references with the declaration always included, replacing each
-    occurrence with the new name — so the same bare-name precision applies (a
-    qualified `A.inc` edits only `inc`, a constructor pattern only its head). The
-    new name must be a plain identifier in the symbol's casing namespace (a
-    constructor stays upper-case, a value or local lower-case), so a rename can
-    never move a symbol between namespaces. The lexer rejects keywords, `_`, and
-    boolean literals. Before returning edits, an independent copy of the active
-    workspace is re-resolved: every expression and constructor pattern must keep
-    its original identity, apart from the selected global's renamed symbol and
-    remapped file ids. Declaration counts and error sets must agree as well.
-    This detects capture of both edited and unedited references and duplicate
-    declarations without modifying live/unsaved inputs. Operators, punned record
-    binders, and as-pattern binders require syntax-aware edits and are excluded.
-    An invalid rename returns an explanatory JSON-RPC `InvalidParams` error.
-  - **Completion.** The candidate set is chosen by the context immediately before
-    the cursor, determined lexically so a half-typed buffer with a trailing `.`
-    still works (the parser recovers a `Field` with an empty member): after
-    `Module.` the module's members (cross-file public exports, or a same-file
-    nested module's members), after `value.` the fields of the value's record
-    type, and otherwise the names in scope — locals visible at the cursor
-    (reconstructed by a scope walk down to the offset, innermost binding winning),
-    this module's scope-visible definitions, the visible constructors, and the
-    auto-imported prelude values. Each item carries a kind and a rendered type;
-    the editor filters by the typed prefix. Lazy doc resolution
-    (`completionItem/resolve`) waits on `///` doc extraction, so detail is the
-    type only for now.
-  - **Docs, richer hover & signature help.** `///` doc prose is extracted by
-    attaching the leading doc trivia to a definition (its signature when present,
-    else its binding) and stripping the markers — filling the previously-empty
-    `doc` of the `docs`/`api` queries and enriching hover, which now reports the
-    referenced definition's type, doc prose, and attached `example`/`forall`
-    contracts. Signature help finds the enclosing application (or a function name
-    followed by whitespace), takes the head's inferred function type, and splits
-    its arrow chain into parameters (a function-typed parameter is parenthesized);
-    the active parameter is the number of arguments lying strictly before the
-    cursor, so a separating space — not mere adjacency — advances it.
-  - **Code actions / quick fixes.** Two sources feed `codeAction`: the
-    machine-applicable `Suggestion`s a diagnostic already carries become a
-    one-edit quick fix, and an unbound/ambiguous bare name (`FAI2001`/`FAI2002`)
-    becomes a "qualify as `Module.name`" fix per module that publicly exports that
-    name (the standard library included, the prelude-private `Prim` excluded) —
-    the qualified form Fai requires for cross-module access. The missing
-    public-signature diagnostic (`FAI3003`) now carries such a suggestion: it
-    moves `public` onto a freshly inserted signature line (the inferred type),
-    matching the binding's indentation and the member's bare name. The engine
-    re-derives the file's diagnostics from the salsa accumulators, so the
-    suggestions exactly match `fai check`'s.
-  - **Inlay hints & semantic tokens.** Inlay hints annotate every variable binder
-    (parameters, lambda binders, local `let`s, match binders — Fai binders carry
-    no inline annotation) with its inferred type, read from the per-body pattern
-    types. Semantic tokens classify the lexer's token stream: keywords, literals,
-    operators, and comments syntactically; identifiers by resolution (a function
-    vs. value definition, a constructor, a local, a builtin) where a name
-    reference resolves, the qualifier of a `Module.member` as a namespace, and
-    otherwise by casing (a lower name is a variable, an upper one a type). The
-    engine yields byte-range tokens; the server splits any multi-line token and
-    delta-encodes them in UTF-16 against the advertised legend.
+- **D90 Code-intelligence queries.** CLI and editor lookups share resolved names and
+  typed document facts. Index both incoming references and outgoing calls. Return
+  precise spans in the requested coordinate system and keep capability and type
+  information attached to the relevant definition.
 
-Inference tuning, primitive borrowing & intra-build parallelism
-(measurement-driven; correctness-neutral — inferred types, diagnostics, and
-program output are unchanged, guarded by the full type/golden suite):
+- **D91 Language server.** The Fai editor service owns request handling and document
+  revisions. The native LSP host handles framing, workspace inputs, file identities
+  and transport. Keep overlays authoritative during restoration; invalidate outdated
+  work, negotiate UTF-8 or UTF-16 positions and publish diagnostics for affected open
+  documents. Check rename operations on a speculative snapshot.
 
-- **D92 Solver representation & read walks: `Rc`-shared types, borrowing, and
-  memoization.** The mutable solver's `SolveTy` represented application/arrow
-  children with `Box`, so `resolve_shallow` deep-cloned the whole structure on
-  every call — quadratic when unifying large types, cubic for the occurs check
-  over a growing curried type (the dominant cost the benches surfaced). The fix:
-  application/arrow children are now `Rc`, so resolving/cloning a representative
-  is O(1); the read-only walks (occurs, free-variable collection) **borrow**
-  (no clone) and **memoize** bound representatives, so a variable shared across a
-  type (a DAG, e.g. `(p, p)` repeated) is expanded once. Unification also
-  **path-compresses** the variable→variable chain it walks (only variable links
-  are rewritten, never structures), keeping the repeated resolution of long
-  result-variable chains (left-nested arithmetic / if-else) linear. Always-on
-  thread-local **work counters** (`fai-types/src/perf.rs`) make this observable
-  and let `perf_guards.rs` gate the complexity deterministically. Rejected as
-  measured-not-worthwhile: a structural "variable-free" cache to skip ground
-  subtrees in the occurs walk (a residual O(n²) over long *ground* application
-  chains) — once `Rc` removed the clone cost the residual walk is microseconds,
-  dominated by fixed overhead, and the cache only added a per-node lookup to every
-  unification (it regressed the common path), so it was dropped.
+- **D92 Solver costs.** Share type graph nodes and avoid repeated traversal of already
+  visited representatives. Exercise occurs checks, substitution and generalization
+  with generated type laws and deterministic work bounds. Compare incremental answers
+  against fresh inference after each edit.
 
 - **D93 Local-`let` generalization by binding level (rank-based).** Generalizing a
   local `let` recomputed the environment's free type variables by walking every
@@ -1946,81 +1244,25 @@ program output are unchanged, guarded by the full type/golden suite):
   `Numeric` local still defaults to `Int`), and the "locals do not generalize row
   variables" behavior are all preserved exactly.
 
-- **D94 Primitive borrowing for inspect-only operations (two-variant ABI).** `=`,
-  structural `compare`, and the `String` operations that only read their inputs —
-  the readers (`length`, `contains`) and the read-and-rebuild builders
-  (`toUpper`/`toLower`/`trim`/`split`/`++`/`join`) — were consumed (dropped) by
-  the runtime, forcing a caller to duplicate a value it still needed (and, by
-  sharing it, defeating in-place reuse). They now have **non-consuming runtime
-  variants** (`fai_equal_borrowed`, `fai_to_upper_borrowed`, …), and the operands
-  are **borrowed when boxed**. (`++` was later removed from this borrowing set: it
-  **owns** both operands so it can append into a uniquely-owned left buffer in
-  place — see D124.) One predicate — `Prim::borrows_operand`, on the
-  operand type, in `fai-core` — drives reference counting, the RC soundness
-  interpreter, and code generation's choice of runtime symbol, so the caller's
-  drop and the runtime's (non-)consumption always agree by construction.
-  **Immediate operands keep the consuming variant** (the hot `match` tag-test path
-  is unchanged), so borrowing only applies where it removes real dup/drop churn.
-  Chosen over a single uniformly-non-consuming variant, which would have pushed
-  drops and let-bindings onto the immediate operand path.
+- **D94 Borrowing primitive inputs.** Describe ownership per operand, keeping
+  inspect-only arguments borrowed. Indexes and lengths can be consumed independently
+  of the buffer. An operation returning part of a value must establish the result's
+  owner before its borrowed input expires.
 
-- **D95 Intra-build parallelism via per-worker database clones.** salsa databases
-  are `Send` but not `Sync`, so a `&dyn Db` cannot be shared across threads;
-  parallelism instead gives each worker its own database handle (a cheap clone
-  sharing the underlying storage and memoization, with salsa coordinating
-  concurrent query execution). To keep the `&dyn Db` seam, the `Db` trait gains a
-  `clone_box(&self) -> Box<dyn Db>` and `Box<dyn Db>` implements `Clone` (via
-  `clone_box`; sound by the orphan rule because `Box` is `#[fundamental]` and
-  `dyn Db` is local), so it is `Clone + Send` and works as a rayon `map_with`
-  seed (cloned per worker). The per-definition AOT object emission and the
-  lower/reference-count gathers for the run paths (`jit_run_program`,
-  `build_run_bundle`) run across the rayon pool; **order is preserved** (indexed
-  `collect`), so the linker input and the run bundle stay deterministic. This is
-  **intra-command** parallelism only — it does not change the daemon's
-  per-command serialization (D57); concurrent *requests* remain future work. (The
-  JIT compile's per-function code generation is parallelized too — see D96.)
-  Chosen over a generic `build_native<DB: Db + Clone>` (which would push the
-  concrete database type through the driver seam) and over sharing a `&dyn Db`
-  (impossible: not `Sync`).
+- **D95 Parallel native work.** Batch independent native misses in deterministic
+  order. Keep compiler query states private to their revisions. The adapter can
+  parallelize independent machine-code compilation while preserving the declared order
+  of results.
 
-- **D96 Parallel per-function JIT code generation (compile/define split).** The
-  JIT compiles all definitions into one shared `JITModule`, which a worker cannot
-  mutate concurrently, so the naive loop is serial. Split the work the way
-  `Module::define_function` does internally: build each function's Cranelift IR
-  serially (it must mutate the module — declaring callees, runtime imports, and
-  string data), then run `Context::compile` (the expensive
-  legalize/register-allocate/encode step) **in parallel** across a rayon pool —
-  it needs only the module's read-only, `Sync` ISA — and finally register the
-  compiled machine code serially via `define_function_bytes`. Code generation is
-  factored into `build_def`/`build_fn` (build only, returning an uncompiled
-  `Context`) shared by both back ends: the AOT path defines each context
-  serially (it is already parallel across whole per-definition modules, D95), the
-  JIT path compiles the collected contexts in parallel. The remaining serial
-  parts — IR building and `finalize_definitions` (linking/relocating the shared
-  image) — bound the speedup (~1.4× on a 200-tiny-function program; more as
-  per-function code grows). Parallelizing IR building too would require
-  pre-declaring every symbol so building never mutates the module — a larger
-  refactor, deferred.
+- **D96 JIT code generation.** Build and verify the low-level program before executing
+  it. Cache compatible worker code across repeated named tests, rebinding symbols and
+  checking the current image in each process. Bound both stencil and machine-code
+  storage.
 
-- **D97 Daemon hardening: a bounded native-object cache and per-command latency.**
-  The warm daemon keeps one salsa database for its lifetime. Salsa stores one
-  memo per query *key* (replaced, not accumulated, across edits), so the warm
-  front-end memos track workspace size — that is the daemon's intended working
-  set and is left unbounded. The one explicitly growable, large payload is
-  `object_code` (a relocatable object per definition, also backed by the on-disk
-  cache), so it is made LRU-capable (`#[salsa::tracked(lru = 0)]` — `0` is
-  unbounded, so the one-shot CLI and tests are unaffected) and the daemon caps it
-  at startup via `Session::set_object_cache_capacity` (`FAI_DAEMON_OBJECT_CACHE`,
-  default 1024); over-capacity blobs are evicted at the next revision (salsa's
-  per-revision hook, driven by the daemon's disk-sync) and re-read from the
-  on-disk cache on demand, so eviction only trades memory for a lookup. For
-  latency profiling, the daemon times each served `Command` (the check/query/fmt/
-  build path; `run` is excluded — it is dominated by the worker's own execution)
-  and reports the count, total, and slowest in `fai daemon status`. Chosen over
-  bounding the front-end queries (which would defeat the daemon's whole purpose)
-  and over a coarse RSS-watchdog Session rebuild (unnecessary given memory tracks
-  workspace size; deferred as a safety valve if a pathological case appears).
-  Cross-request concurrency remains future work (D57).
+- **D97 Daemon lifetime.** Limit retained work in long-lived sessions. Use the
+  complete executable identity for daemon selection and verify a compatible handshake
+  before serving requests. Track request counts and uptime without making elapsed time
+  a correctness condition.
 
 - **D98 Iterative drop: release a dead structure with an explicit worklist.**
   Releasing a dead heap object recursed through a per-kind child scan that called
@@ -2037,224 +1279,21 @@ program output are unchanged, guarded by the full type/golden suite):
   and bounded by the structure's branching otherwise (always heap, never native
   stack).
 
-- **D99 Flatten self-tail-recursion into a loop (tail-call/TRMC).** A transform in
-  `fai-rc`, run after dup/drop and reuse, rewrites a self-tail-recursive entry
-  function into a loop.
-  - **Full constructor-modulo eligibility.** Every reference to the function itself is a
-    **saturated self-call in tail position** — either plain (a tail-call loop) or
-    threaded through a **chain of one or more tail constructors** (the "modulo cons"
-    case, e.g. `x :: f r` or `x :: x :: f r`). The recursive call may sit at any
-    field index; a constructor argument after it (in evaluation order) is hoisted
-    ahead of the back-edge only when it is **pure and total**, preserving observable
-    effect/abort order. Purity/totality is decided by the `is_pure_total` analysis:
-    no capability effect, no integer division/remainder that could abort (a non-zero
-    *literal* divisor cannot), and no call except a saturated/partial application of
-    a statically known top-level function that is itself pure and total. Since Fai
-    has no loops, an acyclic call graph implies termination, so **recursion is
-    conservatively excluded** (a function reachable from itself is treated as
-    not-total — proving its termination is undecidable); this falls out of a salsa
-    cycle whose members resolve to "not pure-total". The recursion must flow
-    *linearly* — used exactly once at each step, carried whole through each cell — so
-    two self-calls in one constructor (`Node (f l) (f r)`), a non-tail self-call, or
-    another self-reference prevents this constructor-modulo rewrite. A separate
-    fallback still flattens ordinary saturated tail calls: non-tail calls in
-    conditions, arguments and constructors keep their normal entries and order.
-    Thus Ackermann's outer recursive call is a back-edge while its inner argument
-    call still uses the stack. A function with no ordinary tail call remains
-    unchanged when the full constructor-modulo rule does not apply.
-    Remaining evidence-fused row-polymorphic calls use their actual uniform entry:
-    arguments are spilled, scalar Floats are raw slot bits, and borrowed operands
-    remain caller-owned. They do not take the register ABI or the owned wrapper.
-    Small scalar-only ABI definitions with no ordinary self-tail call can peel
-    bounded levels of non-tail self-calls. Parameter count, source size and
-    copied-body work are bounded. Small branching bodies can use a second layer,
-    and the smallest a third, within the same shared copy budget. Inserted bodies
-    are not revisited within a traversal. Argument
-    bindings retain types and evaluation order. Mixed tail/non-tail recursion is
-    left to loop lowering, avoiding duplicated loop branches and register pressure.
-    Tail recursion modulo wrapping Int addition can carry pending additions in
-    an internal join parameter without changing the public ABI. The recursive
-    result must be used once by an immediate addition with an already-evaluated
-    Int; unsupported cleanup or result uses remain ordinary calls. Other recursive
-    calls retain their order, and Float arithmetic is never reassociated. Linear
-    integer recursion stays unpeeled so this accumulator lowering can see it.
-    Generated function entries use a 64-byte minimum alignment in both AOT and
-    JIT images, reducing instruction-fetch sensitivity to unrelated object sizes.
-  - **Row-polymorphic functions flatten too.** A function carrying leading
-    offset-evidence parameters calls itself *curried* — lowering partially applies
-    it to its evidence and then to the real arguments
-    (`App { App { self, [ev…] }, [args] }`). A fusion pre-pass **before** reference
-    counting normalizes that nested application back to a single saturated
-    `self ev… args`; the flattened loop then carries the evidence as ordinary
-    loop-carried parameters, passed unchanged on every back-edge (Fai has no
-    polymorphic recursion, so a self-call always threads its own evidence). Fusing
-    before reference counting is essential: done afterward, a plain tail call's
-    evidence — consumed early by the partial application and so `dup`/`drop`-balanced
-    around it — would strand that `drop` once the call became a back-edge. As a side
-    effect every saturated row-polymorphic self-call (even in a non-flattened
-    function) becomes a direct call rather than building a partial-application
-    closure.
-  - **Mutual recursion flattens too (intra-module, plain-tail first cut).** A group
-    of functions that tail-call one another in a cycle (e.g. `isEven`/`isOdd`) is
-    reduced to *self*-recursion: a per-file analysis (`mutual_groups`) finds the
-    plain-saturated-tail-call SCCs of size ≥ 2 whose every member is monomorphic,
-    lambda-free, and references group members only through plain tail calls, then a
-    synthetic **combined** function is built whose body dispatches on a leading tag
-    parameter (`if tag == 0 then <member 0> else …`) with every group-internal tail
-    call rewritten to a saturated *self*-call of the combined function carrying the
-    target's tag. Ordinary reference counting and this very transform then turn it
-    into one `Join`/`Recur` loop — so no new IR or code generation. Each member
-    becomes a thin wrapper (`f args = combined(tag, args, padding)`). The combined
-    function is not source-backed, so (like a contract harness) it is
-    reference-counted in memory and assembled at build time — emitted as an extra
-    object/def per group alongside the `fai_main` trampoline — leaving the cached
-    per-definition `object_code` path untouched; reachability still finds members
-    (and their callees) through their original bodies. Cross-module groups and
-    constructor-wrapped ("modulo cons") mutual calls are left as ordinary recursion.
-  - **Borrowing and loop lowering.** A changing parameter of a saturated tail
-    self-call stays owned: releasing a fresh lent argument after the call would
-    defeat loop lowering. Unchanged inspect-only parameters may remain borrowed.
-    Consumed list cursors still release their cells as they advance, and arrays
-    that are read and rebuilt stay owned to preserve in-place update opportunities.
-    Structural comparisons and hashes borrow type-variable operands too; borrow
-    inference follows the primitive's actual consuming-or-borrowing convention.
-    Concrete Float array loads and owned-map transfers use typed `f64` loads,
-    avoiding integer-register detours while preserving every stored bit pattern.
-    Generic reads retain their layout check and uniform boxing boundary.
-    Existing borrowed array parameters provide read-only evidence for length
-    loads: the caller already retains their owner throughout the call, and an
-    owned alias must copy before growing. This does not extend a lifetime.
-    Consumed or changing array parameters retain ordinary memory dependencies.
-    Concrete Bool, Char, Unit and raw-Float arrays are reference-free leaves at
-    a typed release site. Their final buffer is freed without a slot scan; the
-    wire projection preserves this element class. Int arrays still scan because
-    full-width elements can own boxes. Unknown and nested arrays retain ordinary
-    child release, and all paths retain the same final-owner and mapping policy.
-    Counted Array builders carry an internal reserved-append operation. Their
-    output starts empty in a fresh pre-sized buffer, is never supplied to a
-    callback, and contains at most one output per input. Completed stores advance
-    the initialized prefix in order. Debug/shadow builds check the capacity and
-    uniqueness proof; concurrent execution uses the ordinary runtime push.
-    List capacity hints alone do not establish this proof.
-    The bulk repeat primitive also contributes its clamped length to bounds
-    inference. A successful result has length at least its requested count;
-    equality requires nonnegativity. Negative counts stay empty, and wrapping
-    index arithmetic retains its own proof obligation.
-    Typed Int field and array loads place the boxed full-width fallback out of the ordinary
-    immediate scan, keeping the hot loop contiguous without changing stored values.
-  - **IR.** A generic loop (`Join`/`Recur`) plus, for a constructor-wrapped
-    recursion, **destination passing**: a non-reference-counted "hole" token (the
-    same shape as a reuse token) threads through the loop; each iteration builds its
-    cell with a placeholder recursive field, links it into the spine (`HoleFill`),
-    and advances, and the base case fills the final hole (`HoleClose`). A recursion
-    nested several constructors deep links a **chain** of `HoleFill`s (one per cell)
-    — no new node: the cells are built in their original (reference-count) order and
-    then linked outermost-first, so the outer cell goes at the loop hole and each
-    inner cell into its parent's recursive field. The per-iteration reuse token is
-    consumed by one cell build **before** the back-edge, so a unique list still
-    rebuilds with zero fresh allocations for that cell. The nodes flow through the
-    pretty-printer, the content fingerprint, and the daemon wire form.
-  - **Code generation.** A Cranelift loop: the header carries the loop locals as
-    variables (sealed after its `Recur` back-edges), the holes lower to inline
-    pointer stores into a per-frame result slot, and a tail-position translator
-    routes `Recur` to the header and the base/`HoleClose` to the loop exit.
-  - **Soundness.** The abstract reference-count interpreter models the new nodes
-    (the hole as a linear token; loop balance via the existing per-path consistency
-    check), so the corpus and whole-program oracles cover the transformed output;
-    the differential allocation tests confirm a unique list still recycles its
-    spine (for monomorphic, row-polymorphic, *and* nested-constructor rebuilds), and
-    deep end-to-end runs (JIT and AOT) confirm constant stack and a leak-free exit
-    (including a deep mutual `isEven`/`isOdd`). The reorder-safety of hoisting a
-    later argument is **not** covered by the reference-count oracle (it does not
-    model effect ordering), so the `is_pure_total` analysis is the guarantee and
-    carries its own conservative test matrix; likewise the combined function for a
-    mutual group is reference-counted and checked like any other definition. The
-    remaining noted future generalizations are **cross-module** mutual groups and
-    **constructor-wrapped ("modulo cons") mutual** calls (the test harness also does
-    not flatten mutual recursion, which is harmless on its small generated inputs).
+- **D99 Tail recursion and recursive constructors.** Turn eligible self-tail calls
+  into simultaneous argument transfers on a loop edge. Preserve non-tail calls and
+  evaluation order. A recursive construction can carry an empty destination slot when
+  it belongs to a fresh, unpublished cell. Check the slot, ownership of the next
+  arguments and the absence of spare tokens on every back-edge. Keep ordinary calls
+  where the proof fails.
 
-- **D100 Inter-procedural argument borrowing (amends D79).** Borrow inference now
-  consults callees' signatures, so a parameter only *forwarded* to another
-  function's borrowing parameter is itself borrowed. This implements the
-  "future refinement" D79 named, superseding its self-contained/acyclic property.
-  - **The exploit.** In `call_arg_borrows`, a saturated direct call to another
-    function reads that function's `borrow_signature` (gated by `exploitable_at`,
-    the same saturation test code generation uses for a direct call), so the args
-    it lends mirror the callee's borrowed parameters. A self-call still uses the
-    in-progress signature from the function's own local fixpoint (so self-recursion
-    — the common case — never enters a salsa cycle).
-  - **Sound regardless of precision.** Borrowing is sound by construction (a
-    borrowed parameter is a capture: duplicated on a consuming use, never dropped;
-    the caller releases it), so over- or under-borrowing only adds or removes a
-    dup — never a leak or double free. The same `borrow_signature` feeds the RC
-    pass (`arg_borrows`), code generation (the two-entry-point ABI), and the
-    soundness interpreter, so the caller-side drops always match the assumed sig.
-  - **Cycles: the first deliberate salsa cycle.** An acyclic call graph resolves
-    as ordinary query dependencies. Cross-module mutual recursion (which the call
-    graph permits — unlike the type-SCC graph, signatures do **not** cut a real
-    call, so a borrow SCC can span files) forms a salsa cycle resolved by a
-    **monotone fixpoint** (`cycle_fn`/`cycle_initial`, `CycleRecoveryStrategy::
-    Fixpoint`). It starts **optimistic** — every parameter borrowed (the top of the
-    lattice) — so it converges to the *greatest*, most precise, sound signature; an
-    all-owned start would be a trivial fixpoint that never borrows across a cycle.
-    The step is monotone (a more-borrowed callee can only make a forwarding caller
-    more-borrowed) over a finite lattice, so it converges in a few rounds; a
-    high-iteration **fallback to all-owned** keeps the query total for a
-    pathologically large recursion cluster, well below salsa's own iteration cap.
-    This is the project's first use of salsa cycle recovery — chosen over a manual
-    cross-module call-SCC + joint fixpoint because it is far smaller and keeps the
-    per-definition incremental model (no whole-call-graph SCC query).
-  - **Firewall.** `borrow_signature(A)` now depends on its saturated callees'
-    `borrow_signature`. Early cutoff on the small `BorrowSig` value bounds the
-    ripple: editing a callee body re-runs a forwarding caller's
-    `borrow_signature`/`rc`/`object_code` only when the callee's borrow signature
-    actually changes — analogous to a public-signature change, and confirmed
-    workspace-size-independent by the perf guards.
+- **D100 Interprocedural borrowing.** Propagate borrowing through direct calls,
+  including mutually recursive definitions and module boundaries. An unchanged tail
+  parameter may stay borrowed; a changing parameter must have an owner for the next
+  iteration. A changed borrowing summary invalidates affected callers.
 
-- **D101 Inline drops of monomorphic data cells (extends D78).** Code generation
-  now releases a dropped local whose static type is a fixed-shape data cell — a
-  non-empty **closed record** or a **tuple** — with inlined IR instead of a
-  `fai_drop` call.
-  - **What it emits.** Decrement the cell's reference count in place; branch on
-    zero; on the dead path load each **boxed** field at its constant offset and
-    release it with `fai_drop` (immediate fields — `Bool`/`Unit`/`Char` — are
-    skipped at compile time), then reclaim the cell's memory with a new `fai_free`
-    runtime export. The common still-shared case is the bare decrement-and-branch.
-  - **What it actually saves (premise corrected).** There is no indirect "scan"
-    call to remove: `fai_drop` recovers a dead object's children by **comparing its
-    descriptor address** against the known kinds (data is compared first), not by an
-    indirect call through a function pointer. The inlining saves the `fai_drop`
-    call, that descriptor load and comparison, the field-count-from-size
-    arithmetic, and the per-immediate-field `is_boxed` checks of the runtime's
-    field loop. The win is small (after reuse, hot-path cells are recycled, not
-    dropped); it is taken because it is correctness-neutral and immediate fields
-    then drop for free.
-  - **Scope (sound by construction).** Only **closed** records (exact field count)
-    and tuples qualify: a value of such a type is always a boxed cell with exactly
-    those fields at the canonical layout offsets (records sorted by label, tuples
-    positional), with no constructor-tag variation. Excluded — discriminated unions
-    and `List` (field count varies by tag), open/row-polymorphic records (unknown
-    count), the empty record (a tagged immediate), and anything reached only as a
-    **parameter** (parameter types are absent from code generation's `let`-value
-    type map, so they take the runtime path). Children are released through
-    `fai_drop` rather than recursing the inlining, so deep structures stay
-    iterative and the emitted code stays small; the cell is freed **last** — the
-    heap is acyclic, so a child drop can never reach the parent, and the field
-    pointers are read before the free.
-  - **Width cap.** A cell with more than eight **boxed** fields takes the runtime
-    path, bounding generated-code growth (immediate fields are free to skip and do
-    not count toward the cap, so a wide mostly-immediate record still inlines).
-  - **The IR is unchanged.** This is purely a code-generation lowering of the
-    existing `Drop` node, so the reference-count soundness interpreter is
-    unaffected. `fai_free(v)` reclaims a dead, child-released cell's memory and
-    decrements the live-object counter (debug-only; see D110) — an
-    `unsafe extern "C"` carrying the precondition the inlined drop establishes.
-  - **Acceptance.** A classifier unit-test matrix pins which static types
-    specialize; an IR-inspection test pins that a specialized drop emits a
-    reference-count branch (`brif`) while a `List` drop does not; and a behavioral
-    matrix (record with a boxed child, tuple, all-immediate record, nested record,
-    tail-position loop drop, shared `rc > 1` drop) exits leak-free with the expected
-    output.
+- **D101 Inline releases.** Use the known storage layout to specialize local release
+  paths. Keep tag, immortality and shared-count checks where applicable. The runtime
+  owns the final destruction of descendants and resources.
 
 - **D102 A leading `|` on a union is optional (refines D-era union syntax).** A
   discriminated union may be written without the leading pipe — `type T = A | B`,
@@ -2284,60 +1323,10 @@ program output are unchanged, guarded by the full type/golden suite):
     matrix split/first-column reads guard against short rows. The unbound-name
     error is reported as before; the bogus arm is no longer also flagged
     unreachable.
-- **D103 Isolated-worker contract execution + daemon `test`, resume-on-crash
-  (supersedes the in-process part of D83; reuses D63–D65).** `fai test` no longer
-  checks contracts in-process. The warm front end builds a portable
-  **`TestWireBundle`** — the synthesized harness/property/`Arbitrary` defs plus
-  the reachable callees, and the list of contract entries with their generator
-  configuration — and a supervisor ships it to the same isolated worker `fai run`
-  uses (a hidden `__test-worker` subcommand) under a wall-clock timeout
-  (`FAI_TEST_TIMEOUT_MS`) and the self-imposed `RLIMIT_CPU`. The worker JIT-compiles
-  the bundle once and applies each contract from a start index, streaming one
-  newline-delimited result frame per contract (position, pass/fail, raw
-  counterexample, live-object delta) **after** fully dropping each result.
-  - **Resume on crash.** A generated input that drives a body into a runtime trap
-    (e.g. integer division by zero, which the runtime turns into a process abort)
-    kills *the worker*, not the run: the supervisor takes the first un-acked
-    contract as the culprit, records it as **`FAI6003`** (aborted; a timeout is the
-    same code), and re-spawns a worker to resume after it. Each spawn advances past
-    at least one contract, so the loop terminates in at most *n* spawns. The
-    happy path is a single worker, a single JIT. The resume state machine is pure
-    over a spawn closure (unit-tested with a mock spawner).
-  - **One execution path.** The worker, the in-process `fai_driver::test` library
-    entry point (retained for the corpus tests; no isolation, for known-safe
-    inputs), and the daemon all share one `run_contracts` over the reconstructed
-    bundle, so behavior is identical; only the spawn/resume wrapper is worker-only.
-  - **Daemon + streaming.** The daemon serves `test` as a dedicated streaming
-    request (like `run`): it builds the plan under the session lock, supervises the
-    worker(s) **off-lock** streaming each contract as a `$/testEvent`, then renders
-    the report under the lock as the terminal result. The CLI prints live
-    per-contract lines (human mode) from the same shared formatter in both paths
-    and the same final report, so warm output is byte-identical to `--no-daemon`.
-  - **Per-contract config + richer output.** Each contract carries its own
-    `seed`/`trials`/`max_size` in the bundle (uniform — the global flags — for now;
-    the structure admits a future per-property source override) and the JSON
-    `TestOutput` gains a top-level `seed` and an `events` array (one `TestEvent`
-    per contract: source key, ordinal, subject symbol, kind, status, counterexample, and the
-    config it ran with). The per-contract live-object soundness check moves into
-    the worker (a nonzero delta is a located internal error).
-    Contract identity is the logical source path plus loader-controlled origin
-    and file-local ordinal; optional subjects are only labels. These keys survive
-    filtering and worker restarts, including failed and not-runnable contracts.
-    JSON adds the source key compatibly; daemon protocol 3 requires it.
-  - **Wire types fix (corrects D63).** Codegen does *not* fully ignore node types:
-    it reads the first operand's type to pick the borrowed vs owned runtime variant
-    of an inspect-only primitive (`=`, `compare`, the `String` ops), the same
-    decision reference counting made when it inserted the matching drops. The wire
-    form drops types, so that decision was being re-derived from a placeholder type
-    and silently flipped — a latent double-free for any boxed structural `=`/
-    `compare`/`String` op shipped to a worker (it never bit `run` because such
-    programs were rare, but property bodies hit it constantly). The bundle now
-    carries the borrow decision per primitive and restores it as a boxed-type
-    marker on the first operand; the other type uses in codegen
-    (immediate/fixed-shape drop) are optimizations that safely fall back when the
-    type is a placeholder.
-
-Editor integration:
+- **D103 Supervised tests.** Streaming test events describe each selected case. Run
+  the checked program in an isolated worker, distinguish an assertion failure, runtime
+  fault and timeout, and resume with the next case. A lost reply after submission must
+  not duplicate effects. The CLI and daemon use the same Fai report renderer.
 
 - **D103 VS Code extension (`editors/vscode/`).** An official editor integration:
   a thin `vscode-languageclient` for the `fai lsp` server, a `fai` language
@@ -2361,7 +1350,7 @@ Editor integration:
     authored as ES modules. Only `vscode` is external; everything else
     (including `vscode-languageclient`) is bundled, so the package ships no
     `node_modules`.
-  - **The grammar is a highlighting aid, pinned against drift.** `fai-syntax`
+  - **The grammar is a highlighting aid, pinned against drift.** `compiler/src/syntax`
     stays the single source of truth (R18). The grammar mirrors the lexer's
     dispatch order (the `'a'` char-literal vs `'a` type-variable rule, the three
     comment forms, `_`-separated/hex/oct/bin/float numerics, maximal-munch
@@ -2371,108 +1360,11 @@ Editor integration:
     lexer change that the grammar does not track breaks CI. Stronger golden token
     snapshots were rejected to keep maintenance low.
 
-- **D104 Informational CI benchmark report (optional, manual-only).** The wall-clock
-  bench workflow is disabled by default. Intentional runs exist to **publish a report**, never to
-  gate on timings. A separate `Benchmarks` workflow (`.github/workflows/bench.yml`)
-  can run `cargo bench` on demand after explicitly re-enabling it (a single
-  Linux runner, `DIVAN_MAX_TIME` bounding the heavy cases), renders a Markdown
-  summary onto the run page, and uploads the raw output plus a parsed
-  `bench-results.json` as artifacts. The deterministic guard tests remain the
-  **sole** performance gate (shared runners are too noisy to gate on timings);
-  every other CI run still merely compiles the benches to prevent bitrot.
-  Trend-over-time tracking is deliberately left to the artifacts (no
-  gh-pages/threshold automation) to keep the anti-flakiness stance intact.
-  - **Required-check-only automation.** Automatic CI reserves runner capacity for
-    the four branch-protection checks: lint, Linux unit/e2e, macOS platform tests,
-    and Windows platform tests. Miri and the property job are disabled; the
-    Benchmarks, Editors, Fuzz, and deep-property workflows have manual-only triggers
-    and are disabled in repository settings. The test code and local commands
-    remain available, and the named unit/property partition is still checked.
-    Intentional benchmark runs use `DIVAN_MAX_TIME=120`, fail on crashes or wrong
-    results, and never gate on timings.
-  - **Delivered-binary validation.** Timing and memory suites share answer validation across Fai,
-    Rust, and available OCaml baselines. An untimed AOT run checks the exact
-    workload's answer; every timed subprocess checks its exit status. Memory
-    measurements check both answer and status before reporting, with the oracle
-    computed once outside measurements. Failure output includes stdout/stderr.
-  - **Parsing divan, not a new harness.** divan has no machine-readable output,
-    so a small in-tree tool (`fai-tests`' `bench_summary` module + `bench-summary`
-    bin, unit-tested over a captured fixture) parses its Unicode-tree text. Writing
-    the parser in Rust (rather than a shell/Python script) keeps it covered by the
-    normal test suite; it degrades gracefully (an unrecognized line is skipped)
-    so a divan format change thins the report instead of failing the job.
-  - **Generated current-state trackers.** A strict `performance-report` layer
-    validates complete snapshots before generating the Perceus allocation/space,
-    cross-language process-memory and cross-language runtime issue bodies. It
-    reuses the benchmark parser and eligibility policy, rejects missing/corrupt
-    observations, and retains explicit source, executable and instrumentation
-    identities. `scripts/performance.py` pins a freshly fetched main revision,
-    runs suites serially, supports same-snapshot resumption and publishes verified
-    bodies. Prior snapshots live in versioned evidence archives. The configured
-    superseded trackers close only after all three replacements are verified;
-    concrete bug and implementation issues remain separate work items.
-    Process-memory ratios retain application cases and baseline-dominated
-    observations as explicitly labelled whole-process comparisons. Eligibility
-    is pairwise provenance, instrumentation and sample coverage; floor share is
-    descriptive. The timing report keeps its separate matched-kernel/floor gate.
-    Memory schema `isolated-memory-v3` uses independently declared input curves
-    and additional materialized-storage fixtures. A parent observes current and
-    peak RSS while native children pause before work and after consuming their
-    results; neither self-measurement allocations nor forced collection change
-    those boundaries. Snapshot schema 2 requires the paired current-RSS records;
-    retained peak-only checkpoints keep their own identities and interpretation.
-    Matched kernels and application comparisons have independent report sections.
-    Kernel runtime summaries and rankings include only qualified kernels;
-    application warm and end-to-end timings have their own tables. Total-RSS
-    summaries report arithmetic/geometric means and nearest-rank p90 of unrounded
-    case ratios with paired coverage within each category, accompanied by its
-    own peak/residency tables and input axes. There is no blended all-case average.
-    Equal weighting is per workload/input/repetition case within a category;
-    aggregate process footprints are not a count of compiler-memory wins.
-    Reader-facing headings use **Shared algorithms** and **Standard-library
-    workloads**, retaining the raw classification tags. Overview tables select
-    the largest registered input consistently, with the lowest repetition count
-    for RSS, while summaries retain every declared case. Full curves, overhead,
-    complete-process timing, before/after residency and provenance are expandable.
-    Readable names link to measured source, units are human-sized, and ratios use
-    unrounded observations. Omitted ratios have short explanations rather than
-    repeated status columns or a classification legend.
-    Presentation is a standalone Python package outside the compiler build
-    fingerprint. The Rust validator exports versioned full-precision report data,
-    including qualified ratios, omission reasons and statistics. Python formats
-    that data and has two representative integration fixtures. CI selects a
-    Python-only lane for presentation edits; exporter and infrastructure changes
-    retain full checks. Retained exporter identities and Python source hashes
-    bind each published presentation to the original measurement snapshot.
-    Reviewed workload contracts fix the logical algorithm, construction and
-    materialization phases, and traversal order before measurement. Sorting uses
-    explicit shared algorithms and general shuffled input; native library sorts
-    retain separate distribution controls. Parser evaluation uses linked work
-    and value stacks on all peers, keeping deep inputs off the native stack.
-    String prefixes and split results remain materialized until their consumers;
-    native views, copies, ASCII evidence and reclamation are observable costs.
-    Hash tables start empty without insertion-count reservation, while their
-    distinct probing, chaining and growth policies keep them application cases.
-    UTF-8 builders use one classification policy across compute and memory.
-    Catalogs retain per-pair differences, and separate-process input preflights
-    record raw answers bound to the exact measured executables. Correcting a
-    workload requires a new contract and fresh measurements, not reclassification
-    of historical observations.
-  - **`edit→test` measured at two levels.** The contract loop is benched both
-    in-process (`fai-tests`' `contracts` bench — front end + synthesize + JIT +
-    run, scaling to large workspaces) and end-to-end through the real binary and
-    its daemon (`fai-cli`'s `test_loop` bench — adding the client/daemon round trip
-    and the worker subprocess + IPC). No new deterministic guard was added: the
-    incremental front end it exercises is already guarded, and synthesis + JIT are
-    per-run by design and so not deterministically countable.
-  - **Language-server benches over real code, linked to source.** Beyond the
-    synthetic corpus, the `lsp` bench probes a hand-written multi-module
-    application (`fai-corpus`'s `realworld` fixtures, living under `samples/` so the
-    sample suite keeps them green). Each probe's divan argument label is its
-    `<path>.fai#Lnn` source location, so the rendered report links every
-    real-world row to the exact line it measured. The corpus generator itself moved
-    into the standalone `fai-corpus` crate so both `fai-tests` and `fai-cli`'s
-    benches can share it without a dependency cycle.
+- **D104 Benchmark evidence.** The Fai suites check deterministic work and storage
+  invariants. `fai-bench` builds user programs with the selected installed compiler.
+  Record exact sources, tool and workload identities for warm AOT, end-to-end and
+  process memory reports. An optimized instrumented runtime is reserved for the
+  allocation controls. See [Benchmarking](BENCHMARK.md).
 
 - **D105 Daemon traffic tap (realizes the D15 "JSON tap").** `fai daemon tap`
   observes a workspace daemon's live traffic for debugging. A `Tap` request turns
@@ -2496,42 +1388,12 @@ Editor integration:
     observes every later frame with no startup race. `tap` auto-spawns a daemon
     like `start`. Rejected: an unbounded buffer (a forgotten tap could grow daemon
     memory without bound).
-- **D106 `fai check` evaluates closed `example` contracts (extends D12/D84;
-  reuses D103).** A closed `example` has no binders, so it can be evaluated
-  eagerly without generation. `fai check` now does so: after the selection
-  type-checks clean, each closed `example` in the selected files is run and a
-  failure is reported as the located **`FAI6001`** — the same diagnostic `fai
-  test` produces — so a wrong example is caught in the fast inner loop, not only
-  by `fai test`.
-  - **Reuse the isolated worker, not in-process evaluation.** An example can trap
-    (e.g. division by zero) or loop, which would crash or hang the checker — fatal
-    in the warm daemon. So check reuses the **same `__test-worker` subprocess**
-    `fai test` uses (D103): it builds an example-only `TestPlan`
-    (`build_example_plan`, `forall`s excluded) and runs it under a **shorter
-    wall-clock limit** (`FAI_CHECK_TIMEOUT_MS`, default 10s) than the test limit,
-    because the daemon serves check **under the session lock** (the generic
-    command path, not a dedicated off-lock handler — a deliberate
-    simplicity/responsiveness trade, since the happy path is one fast JIT and a
-    runaway example is bounded by the short limit). Off-lock execution and
-    memoizing results by the reachable rc-hash are noted as future work.
-  - **Definite failures only.** Check reports `FAI6001` and nothing else: an
-    example that aborts/times out (`FAI6003`), one that cannot be compiled
-    (`FAI6002`), and a live-object leak are all dropped here, leaving `fai test`
-    authoritative for them and for every `forall`. A type error skips example
-    evaluation entirely (the body could not be compiled soundly), and a file with
-    no example pays nothing (no plan, no worker).
-  - **Opt-out.** `fai check --no-examples` restores a pure type-check (an
-    `examples` flag on the `Check` command spec, flowing to the daemon). The
-    front-end `check` query stays pure — example evaluation lives in the command
-    path — so the LSP's per-keystroke diagnostics and the incremental firewall are
-    unchanged.
-  - **Editor: on save, not per keystroke.** The language server evaluates the
-    saved file's examples on `didSave` (in the worker) and caches the failures per
-    file, re-attaching them to that file's published diagnostics until the file is
-    edited (which clears them, to be recomputed on the next save) or closed.
-    Running on save — not on every change — keeps typing responsive; the
-    `examples` initialization option (surfaced as the `fai.examples` VS Code
-    setting) disables it.
+- **D106 Checking examples.** After successful type checking, evaluate the selected
+  closed examples in supervised workers. An example that returns false produces a
+  located `FAI6001`. `fai check --no-examples` skips evaluation. Use `fai test` for
+  generated properties, named suites and detailed crash or timeout reports. Editor
+  save checks can run examples without invoking them on each keystroke.
+
 - **D107 Native `Char` (supersedes the `Char` omission in D86).** `Char` is a
   first-class native type, not just a lexer distinction. The lexer/parser/types
   already handled it; this makes it compile, run, and generate.
@@ -2541,8 +1403,7 @@ Editor integration:
     `Float`, which is boxed because it needs all 64 bits). Because it is an
     immediate that shares the `Int` encoding, structural equality and ordering
     work through the existing immediate paths with no new `fai_equal`/`fai_compare`
-    branch, and reference counting treats it as a no-op. Codegen already
-    classified `Con::Char` as immediate; lowering now emits `Lit::Char`.
+    branch, and reference counting treats it as a no-op.
   - **Four prelude-private intrinsics.** `charToString` (a one-character
     `String`), `charToCode`/`charFromCode` (the Char/Int conversions — typed
     bitcasts, implemented as the identity at runtime since the encodings
@@ -2562,56 +1423,11 @@ Editor integration:
     a `Char` binder to it, so a `forall` over a `Char` is runnable (no longer
     `FAI6002`).
 
-- **D108 Inline integer/boolean primitives with an immediate fast path (extends
-  D70/D71; companion to the `opt=speed` codegen).** The hot integer primitives —
-  `+ - *`, the `< <= > >=` comparisons, the bitwise `and/or/xor`, the shifts,
-  unary `complement`, boolean `not`, and structural `=`/`compare` **on
-  immediate-representable operands** — compile to inline machine code instead of an
-  out-of-line runtime call per operation. Division and remainder were left as calls
-  here (they fault on a zero divisor) but are inlined by a later refinement (see
-  D117); the `Float` operations stay calls (a boxed `Float` would add a heap box and
-  operand drops, so inlining waits on unboxing them).
-  - **What it emits.** The fast path mirrors the runtime (`unbox_int` / operate /
-    `fai_box_int`): a both-operands-immediate guard (`(a & b) & 1`), then untag
-    (`sshr` by one), the native operation, and re-tag (`value << 1 | 1`). For the
-    operations whose result can exceed the 63-bit immediate (`+ - *` and the
-    shifts) the re-tag is guarded by `sadd_overflow(r, r)` — `r + r` overflows i64
-    signed exactly when `r`'s top two bits differ, i.e. exactly when `r` no longer
-    fits the immediate, which is the precise `fai_box_int` boundary; its result is
-    the `r << 1` we need. `and/or/xor/complement` of immediates always fit (the
-    operands' top two bits agree), so they skip the fit check. Comparisons build a
-    `Bool` immediate (`false`=1, `true`=3) from the `icmp`; `compare` builds
-    `-1/0/1` as `(a > b) - (a < b)` (no overflowing subtraction). `not` is
-    `x ^ 2` (no guard — its operand is always an immediate `Bool`).
-  - **The fallback is today's call, and it is always correct.** Whenever an
-    operand is boxed (a large `Int`) or the result overflowed the immediate,
-    control branches to the same runtime symbol the operation used before, which
-    unboxes, operates, boxes, and consumes both operands. Because the slow path is
-    unchanged and valid for *any* operands, the fast path is a pure optimization.
-  - **Reference counting is unaffected.** Operands are consumed exactly as before:
-    in the fast path both are immediates, so the runtime drops the operation would
-    perform are no-ops and are correctly omitted; a boxed operand always takes the
-    fallback, which consumes it. The IR (the `Prim` node) is unchanged — this is
-    purely a code-generation lowering — so the reference-count soundness
-    interpreter is untouched. Operands are evaluated once, up front, in source
-    order; the fast and fallback paths reuse those values.
-  - **Equality/ordering are type-directed.** `Bool`/`Char`/`Unit` are never boxed,
-    so `=`/`compare` on them inline with no guard and no fallback (a small
-    immediate never equals a boxed `Int`, so the mixed case the guard excludes is
-    already handled correctly by the runtime). `Int` adds the guard and the
-    `fai_equal`/`fai_compare` fallback. Every other operand type (strings, floats,
-    records, ADTs, type variables) keeps the structural runtime path **including its
-    operand borrowing**, so only the listed primitives change.
-  - **Cache invalidation.** The change alters the generated object for identical
-    IR/target/compiler-version, so the object cache's codegen-config stamp gains an
-    `int-prims-inlined` token; a cache warmed before the change can never serve a
-    pre-inlining object.
-  - **Acceptance.** IR-inspection tests pin the inline op + guard `brif` + a lone
-    fallback `call` for `+`/`<`/`=`, the bare (no-guard, no-call) shape for `Char`
-    `=`, and that `/` stays a plain call; a boundary matrix exercises the
-    immediate maximum/minimum, overflow-to-box, `wrapping_mul`, logical-shift of a
-    negative, and boxed-operand fallbacks; and the JIT-vs-Rust-reference property
-    test now spans the bitwise operators over full `i64`.
+- **D108 Integer and Boolean operations.** Keep native scalar arithmetic and
+  comparisons where types justify them. Preserve full-width wrapping, signed division
+  and short-circuit evaluation. Uniform boundaries retain tagged immediates and boxed
+  full-width integers.
+
 - **D109 Fuel-guarded generation and custom `Arbitrary` overrides (refines
   D87).** Two gaps in the per-type `Arbitrary` synthesis are closed: recursion
   that the size budget did not guard, and the inability to supply one's own
@@ -2681,33 +1497,11 @@ Editor integration:
   peer), preserving signaling/quiet NaN payloads. Numeric-equivalence laws must
   normalize signed zeros or use a tolerance rather than assume bitwise equality.
 
-- **D110 Debug-gated leak counters (refines D77/D-era runtime).** The runtime's
-  live-object and cumulative-allocation counters (`LIVE`/`ALLOCATIONS`, behind
-  `live_count`/`allocations`/`reset_allocations`) exist only to detect leaks and
-  to make reuse observable in tests, so they are compiled in only under
-  `debug_assertions`. A release build performs no per-alloc/free atomics (three
-  relaxed atomics per allocation pair were pure hot-path overhead on every
-  allocating program); with the counters absent, `live_count`/`allocations`
-  report zero and `run_entry`'s end-of-run leak check and the per-contract
-  `live_delta` are no-ops.
-  - **Why this is safe to gate.** All heap allocation already flows through
-    `alloc_obj`/`free_obj` (every constructor, box, closure, and reuse-miss calls
-    them), which is why the counter was accurate; routing the increments through
-    `note_alloc`/`note_free` (no-ops in release) keeps that invariant while
-    centralizing the gate. The accessors stay `pub` and return zero in release so
-    callers in other crates compile unchanged.
-  - **The toolchain has counters iff it was built with debug assertions.** The
-    in-process JIT runtime inherits `debug_assertions` from the cargo profile (on
-    for `cargo test`, off for release/bench). The embedded AOT runtime archive is
-    built by the driver's build script with a matching `-C debug-assertions`
-    (read from `CARGO_CFG_DEBUG_ASSERTIONS`), still optimized — so the native
-    end-to-end tests keep their leak check under `cargo test`, while a shipped
-    `fai build` and the benchmarks link a counter-free runtime. An optimized build
-    can opt the counters back in with `[profile.release] debug-assertions = true`.
-  - **Tests are debug-only by nature.** The counter-asserting tests (the runtime
-    unit/property/reuse tests, the codegen JIT tests, and the end-to-end reuse
-    allocation-count tests) are meaningful only in a debug build, which CI always
-    uses; a `--release` test run would see zero and is not supported.
+- **D110 Runtime accounting.** Development and CI builds include leak checks and
+  allocation counters. A release kit keeps them disabled. A separately identified
+  optimized runtime with the allocation statistics feature supports controlled
+  measurements. Require identical layouts, standard sources and linker settings across
+  the two SDKs.
 
 - **D111 Size-class recycling allocator.** `alloc_obj`/`free_obj` no longer go to
   the system allocator per object. A freed cell is kept on a free list and handed
@@ -2770,160 +1564,28 @@ Editor integration:
     cargo-fuzz target (its own workspace, nightly-only, run by a non-gating `fuzz`
     workflow — never on the stable merge path).
 
-- **D112 Cross-request daemon concurrency (concurrent reads + cancel-on-edit;
-  supersedes D57's serialization).** The daemon no longer serializes database
-  access through one mutex. A read command now runs on a **cloned database
-  snapshot off-lock**, so distinct requests are served concurrently; the mutex is
-  held only briefly — to sync inputs to disk and clone the snapshot — not for the
-  command itself.
-  - **Cloned handles, not shared borrows.** A salsa database is `Send` but not
-    `Sync`, so a `&Session` cannot be shared across threads; an `RwLock<Session>`
-    therefore cannot be `Sync` either. Concurrency comes from each request taking
-    its own snapshot (`Session::snapshot`: a database clone sharing salsa's storage
-    and memoization, plus a copy of the live-file set), exactly as intra-build
-    parallelism clones handles (D95). The lock stays a `Mutex` (the brief
-    sync/snapshot critical section is exclusive); the win is off-lock execution.
-  - **Cancel-and-retry on input change (the policy).** salsa's input setters
-    unconditionally set a cancellation flag and then block until every other handle
-    is dropped (`cancel_others` waits for the clone count to reach one). So a sync
-    that actually changes an input cancels in-flight reads — they unwind at the next
-    query boundary and are caught (`catch_cancellation`) and retried on the new
-    revision. A no-op sync touches no setter, so concurrent reads of an unchanged
-    workspace never cancel each other. This policy is therefore forced by the
-    engine, not chosen; it matches what CLI.md already documented. Retries do not
-    re-sync (the cancelling edit is already in shared storage), which also keeps a
-    side-effecting command (`fmt`/`build` writing to disk) from observing its own
-    writes on a retry.
-  - **A held snapshot blocks writes, not reads.** Because `cancel_others` waits for
-    all clones to drop, a snapshot held across a long, non-salsa operation would
-    stall edits. So `run`/`test` build their bundle/plan on a snapshot and **drop it
-    before supervising the worker** (which runs up to minutes); only the brief,
-    bounded eager-example worker of `fai check` keeps its snapshot (its 10 s cap
-    already exists for this reason), and even then concurrent reads are unaffected —
-    only an interleaved edit waits, normally for milliseconds.
-  - **Registry shareable for O(1) snapshots.** The historical file identities
-    (`files`, `ids_by_path`) are wrapped in `Arc`, mutated copy-on-write
-    (`Arc::make_mut`), so a snapshot shares them instead of copying every path
-    string. Active membership lives in shared salsa storage and follows the same
-    cancellation protocol as source text.
-  - **Observability + tests.** The daemon tracks peak concurrent reads and reports
-    it in `daemon status` (`max_concurrency`), which a test drives over a threshold
-    deterministically via a test-only per-read hold (`FAI_DAEMON_TEST_HOLD_MS`).
-    Coverage: concurrent snapshot reads agree; an edit cancels an in-flight read;
-    reads survive a storm of edits without deadlock; and end-to-end, concurrent
-    `check`/`query` equal `--no-daemon`, peak concurrency exceeds one, and reads
-    interleaved with edits stay well-formed.
-  - **Still future work.** Client-initiated `$/cancelRequest`, client-disconnect
-    cancellation, and a debounced/background sync cadence (today every request
-    syncs under the brief lock).
-- **D113 Unboxed monomorphic `Float` (amends the "uniform representation" of
-  D-era backend; companion to D108's inline primitives).** A value whose static
-  type is exactly `Float` is represented as an **unboxed `f64`** in a register,
-  not a heap cell — the first representation specialization away from the uniform
-  64-bit word. The boundary rule is purely type-directed (so it round-trips
-  through the wire form, which carries each node's projected type): a `Float`-typed
-  node yields an `f64`; it is **boxed** only where it crosses a *uniform slot* — a
-  data/record/tuple field, a closure environment, an `apply_n`/first-class
-  argument or result, or a generic (type-variable) position — and **unboxed** when
-  read back out (a field read is a borrowing load of the box's bits; an
-  `apply_n`/generic-call result is read and released). Direct reads of a
-  scalar `Float` initializer receive its raw bits.
-  - **Calling convention.** A definition's *entry* uses an unboxed-float ABI —
-    scalar `Float` parameters and a scalar `Float` result travel as raw `f64`
-    bits — derived from its stable type signature (the tracked `definition_abi` query, so
-    a caller's object depends on a callee's *signature*, not its body; the
-    firewall holds). Saturated direct calls between monomorphic float functions
-    thus allocate nothing — a tail-recursive float accumulator loops allocation
-    free (gated by an iteration-independent allocation-count test). The
-    first-class form keeps the uniform boxed representation (`apply_n`/PAP slots
-    are `i64`): the static closure points at a wrapper that unboxes incoming boxed
-    float arguments (releasing the boxes), drops borrowed arguments, and boxes a
-    raw float result — generalizing the borrow-only owned wrapper. Both the entry
-    ABI and each referenced callee's ABI are part of the object-cache key (the
-    instantiated call-site type cannot distinguish a monomorphic-`Float` callee
-    from a generic one instantiated at `Float`).
-  - **Primitives & reference counting.** Float arithmetic, comparison, `sqrt`, the
-    `Int`/`Float` conversions, bit reinterpretation, and float `=`/ordering are
-    inline machine instructions on `f64` (float `=` compares raw bits, matching
-    the boxed runtime's bit equality; ordering uses a no-alloc
-    `fai_float_compare_bits`). An unboxed float carries no reference count, so its
-    `dup`/`drop` are no-ops; a `Float` *field* inside a cell stays a boxed child.
-    The boxed runtime float operations are retained as the **uniform fallback**
-    for a boxed float operand — reached when a value's representation is forced
-    uniform, e.g. the mutual-recursion combined function, whose shared, padded
-    positional slots cannot carry an unboxed `f64`, so it erases `Float` from its
-    body. A local is unboxed only when *every* observation of its type is `Float`
-    (a contract binder projected by an untyped synthesized access stays boxed).
-  - **Scope.** Only a *scalar* `Float` is unboxed; floats nested in
-    records/tuples/lists/ADTs stay boxed heap fields. Scalarizing those (record
-    SROA / multi-value returns) is future work.
-  - **Cross-block representation follows the value, not the static type.** A value
-    flowing across a block edge — a branch merge or a tail-loop (`Join`) exit —
-    carries an `f64` for an unboxed scalar `Float`, else the uniform word. The edge
-    type must be read from the **actual** value being passed, because a desugared
-    `match` wraps its arms in `If` nodes typed `Error`, so the node's *static* type
-    is unreliable. The branch merge and the loop exit therefore both fix their
-    parameter type from the first value that reaches them (later values coerce to
-    it). A `Float`-returning tail-recursive fold built from a `match` (e.g.
-    summing a `List Float`) relies on this: taking the loop-exit type from the
-    static type instead made the `f64` result a uniform word that the float-return
-    path then unboxed as a pointer — a wild dereference. (`samples/algorithms/`'s
-    `SpectralNorm` and the float folds in the runtime benchmarks cover it; before
-    them only `if`-based float loops like `Pi` were exercised.)
+- **D112 Concurrent workspace reads.** Hold the native session lock through
+  synchronization and snapshot creation. Release it before analysis, native
+  compilation or worker execution. Publish results only for a matching revision. See
+  the [daemon protocol](CLI.md) for cancellation and disconnection behavior.
 
-- **D114 Opaque types (`public opaque type`; resolves the D73/D74 note that
-  `Dict`/`Set` had to expose their node constructors).** A `public opaque type`
-  exports a type's **name** but not its **definition** — a union's constructors,
-  an alias's underlying type. Opacity is **file-scoped**: transparent within the
-  declaring file (constructors, field access, and pattern matching all work
-  there), abstract in every other file (the type may be named, held, passed, and
-  compared structurally, but not constructed, deconstructed, or seen through). It
-  requires `public` (a private type already hides everything); a lone `opaque`
-  is reported and recovered as `public opaque`.
-  - **Surface & representation.** A single `opaque: bool` on the `Type` item
-    (only meaningful with `Public`); the formatter prints `public opaque type`.
-    No new `Ty`: a *union* is already a nominal `Ty::Adt`, so opacity only hides
-    its constructors; an *opaque alias* is lowered to a nominal `Ty::Adt` (its
-    own canonical name) **from another file**, suppressing expansion, while the
-    declaring file keeps expanding it transparently. Signature lowering keeps
-    the **observer** separate from the lexical declaration file and preserves it
-    through transparent aliases, constructor fields, and interface methods.
-    External clients therefore see one nominal identity and cannot infer the
-    hidden representation from a returned value. Native lowering then expands
-    aliases independently for layout, ownership, and ABI analysis: hidden scalar
-    and aggregate types use the same unboxed/spread/niche conventions on both
-    sides of the call. A representation edit leaves the abstract signature
-    stable while invalidating the affected native representation queries.
-  - **Enforcement.** The hiding is one rule: `module_interface` keeps an opaque
-    type's name in `types` but **omits its constructors** from `ctors`, which
-    cascades through `prelude_exports`/auto-import (the constructors leave the
-    unqualified set) and the cross-file path resolver (a hidden constructor is the
-    new **`FAI2018`**, distinct from the plain-private `FAI2003`). Treating an
-    opaque type structurally from another file — field access, record
-    construction, or `{ r with … }` — is **`FAI3018`**, detected where a record
-    shape fails to unify with an opaque `Ty::Adt` (and at the body-vs-signature
-    check, so a construction in a binder's body reports `FAI3018`, not the bare
-    `FAI3004`). An opaque type's constructor-field / alias-body types are no
-    longer a public surface, so the `FAI2015` privacy-leak check skips them.
-  - **Structural operations stay.** `= <> < <= > >=` / `compare` remain available
-    on an opaque type cross-file (they are universal structural runtime ops keyed
-    on the cell header, not the static type); opacity hides construction and
-    projection, not identity — consistent with the language's structural model
-    and needed so `Dict`/`Set` (and sets of them) stay comparable.
-  - **Contracts.** A property-test generator may **peek past opacity** to build
-    values (the synthesized `Arbitrary` is compiler-generated, not user code), so
-    a cross-file `forall` over an opaque type still runs. `arb` expands an opaque
-    alias to its representation (`expand_alias_ty`) wherever a type enters its
-    analysis (binders, constructor fields, generation), honoring a user-supplied
-    `Arbitrary` override as a leaf. Opaque *unions* already generated, since `arb`
-    reads `type_decls` directly.
-  - **Standard library (amends D73/D74).** `Dict`/`Set` move from `Prelude` into
-    their own `Dict`/`Set` modules as `public opaque type`s (so their operations,
-    same-file, still build and match the nodes), and `Prelude` keeps the names
-    auto-imported by **re-exporting** them as transparent aliases
-    (`public type Dict 'k 'v = Dict.Dict 'k 'v`), which uses the qualified-type
-    syntax of D88. No re-export mechanism or auto-import special-casing was
-    needed; the alias re-export was validated against the embedded-std typecheck.
+- **D113 Unboxed monomorphic `Float`.** Carry scalar Floats in `f64` registers
+  across direct calls, branches and tail loops. Derive the representation from
+  the callee's signature: a generic function instantiated at `Float` still uses
+  its uniform calling convention. A first-class wrapper consumes boxed arguments
+  and boxes its result. Verify the representation on every block edge so a loop
+  returning a Float through a `match` preserves all 64 bits.
+  Concrete Float fields can occupy raw slots in a data cell. The scalar bitmap
+  tells generic readers and the runtime which slots contain bits. Raw Floats
+  require no reference counting. Equality uses exact bits and ordering uses the
+  IEEE total order, including both signed zeros and NaN payloads.
+
+- **D114 Opacity.** The declaring file can see an opaque union's constructors or an
+  alias's representation. Other files retain the nominal type, including through
+  transparent re-exports. They can hold, pass and structurally compare values without
+  constructing, destructuring or projecting through the hidden representation. Resolve
+  names in their declaring scope and apply opacity from the observer's file. Native
+  lowering separately expands the physical representation.
 
 - **D115 Register calling convention for direct calls (amends the D-era uniform
   `fn(env, args)` ABI; companion to D113's unboxed `Float`).** A saturated direct
@@ -2941,11 +1603,8 @@ Editor integration:
     can call its code symbol directly with null environment and argument
     pointers. It still runs on every read, including each use of a returned
     function. A scalar Float result avoids the first-class wrapper's temporary
-    box. The `FnAbi::register_abi` flag
-    (from the stable signature) records this; it is part of the object fingerprint,
-    and a `reg-direct-call` code-generation cache token retires old-convention
-    objects. The synthetic mutual-recursion combined loop is direct-called by its
-    member wrappers, so it carries the flag too.
+    box. Each emitted batch records the calling convention for the entry and
+    its callees, so a convention change produces a different native cache key.
   - **Incremental call metadata.** The signature, arity and ABI queries share
     an interned key that includes the declaring file, name and observing scope.
     Native calls use the declaration's own scope. Retaining the preceding
@@ -3022,188 +1681,21 @@ Editor integration:
     with the same entries built differently are unequal), so laws compare via
     `toList`, never `=` on a map/set.
 
-- **D117 Inline integer division and remainder (extends D108).** `/` and `%` on
-  `Int` were the last arithmetic primitives compiled as out-of-line runtime calls
-  (`fai_int_div`/`fai_int_rem`); D108 left them out because they fault on a zero
-  divisor. They now compile inline, which removes the per-operation call from
-  integer code — the bottleneck for `collatz` (`if n % 2 = 0 then n / 2 else
-  3 * n + 1`) once register direct calls (D115) erased the call overhead. The
-  runtime fallbacks are retained unchanged for the cases the fast paths exclude, so
-  the fault behavior and `wrapping_div`/`wrapping_rem` overflow semantics are
-  preserved exactly.
-  - **Shape chosen from the divisor.** A literal divisor is always non-negative —
-    a negation lowers to `0 - n`, never a negative literal — so a literal `d` is
-    `0` or a positive constant, and three constant shapes plus a general path
-    cover everything:
-    - **`d == 0`** keeps the plain runtime call, so a literal `10 / 0` still aborts
-      with the located message (a native `sdiv`/`srem` by zero is a raw hardware
-      trap with no message).
-    - **`d` a positive power of two `2^k`** (immediate) **strength-reduces to a
-      shift**: `q = (x + bias) >> k` with `bias = (x >> 63) >>u (64 - k)` (the
-      signed-truncation correction — an arithmetic shift alone floors), and the
-      remainder is `x - (q << k)`. No zero or overflow guard is needed (the divisor
-      is a known nonzero power of two and the result always fits the immediate).
-    - **any other in-range positive constant** divides with the native
-      `sdiv`/`srem` and **no zero guard and no fit check** — the divisor is
-      statically nonzero and never `-1`, and with `|d| >= 1` the result always fits
-      (the backend further strength-reduces a constant divide to a multiply).
-    - **a variable divisor** (or a constant too large to be immediate) takes the
-      **general path**: a both-operands-immediate guard, then a zero-divisor branch
-      to the runtime fault, the native op, and — for division only — the immediate
-      fit check.
-  - **The fit check is division-only and lives only in the general path.** With two
-    immediate operands the hardware `INT_MIN / -1` overflow trap is unreachable
-    (an immediate untags to `[-2^62, 2^62-1]`, never `i64::MIN`), so only a zero
-    divisor must be guarded before the native op. The one quotient that overflows
-    the *immediate* is `(-2^62) / -1 = 2^62`; the existing `sadd_overflow(r, r)`
-    fit check (shared with `inline_arith`) routes that lone case to the fallback,
-    which boxes it. A remainder is always strictly smaller in magnitude than the
-    divisor, so it never needs a fit check.
-  - **Reference counting and the IR are unchanged.** As with D108 this is purely a
-    code-generation lowering — the Core `Prim` node is untouched, so the
-    reference-count soundness interpreter and the reorder-safety analysis (which
-    already treats a non-literal/zero divisor as fault-capable) are unaffected. In
-    every fast path the dividend is an immediate, so its drop is a no-op and is
-    correctly omitted; a boxed dividend takes the fallback, which consumes the
-    operands. The constant paths gate on the divisor fitting the immediate so an
-    unused-in-the-fast-path divisor is never a heap box that could leak.
-  - **Cache invalidation.** The generated object changes for identical
-    IR/target/compiler-version, so the codegen-config stamp gains a
-    `divrem-inlined` token; a cache warmed before the change cannot serve a
-    pre-inlining object.
-  - **Acceptance.** IR-inspection tests pin each shape — the general `sdiv`+fit
-    check, the `srem` with no fit check, the power-of-two strength reduction (no
-    native op, the sign-bias `ushr`), the guard-elided constant divide, and the
-    bare `x / 0` call; behavior tests cover truncation and remainder sign for both
-    operand signs across the paths, the overflow-to-box, and boxed-operand
-    fallbacks; two JIT-vs-Rust property tests (variable and constant divisors)
-    check agreement with `wrapping_div`/`wrapping_rem` over arbitrary operands; and
-    end-to-end tests confirm a variable zero divisor and a remainder by zero still
-    abort with the located fault.
+- **D117 Integer division and remainder.** Truncate signed division toward zero.
+  Remainder retains the dividend's sign and a zero divisor traps. Specialize powers of
+  two only under the appropriate sign or equality proof. Preserve the minimum signed
+  integer divided by minus one with wrapping arithmetic.
 
-- **D118 Type-level effect rows over the capability model (realizes #35;
-  amends D4 and the no-subtyping stance of D75/D9 for the effect dimension).**
-  Every arrow carries an **effect row** — the host-capability interfaces that
-  applying it *uses* — so a function's reach is visible in its type. A bare arrow
-  is pure; `a -> b / { Console | 'e }` uses the console plus a forwarded tail.
-  - **Representation.** `Ty::Arrow` gains an `EffectRow` (sorted `InterfaceRef`
-    atoms + a `Closed`/`Open` tail, mirroring `RecordRow`); `Scheme` quantifies
-    effect-row variables; the solver carries a **third parallel union-find** for
-    effect rows alongside the type and record-row ones. Effects are **erased**
-    after the front end (Core/codegen/the daemon wire form are unchanged), so
-    only inference and rendering touch them.
-  - **Used, not held (D8-style precision).** An effect is incurred where a
-    capability *method is applied* (directly, or transitively through a function
-    or a captured closure), not where a capability value is held. So a pure
-    projector (`getConsole rt = rt.console`) and a closure *builder* are pure; the
-    effect rides the closure's own arrow, closing the laundering hole that the
-    value-flow capability model alone leaves. An interface method's declared
-    arrow effect is its incurred effect; the host capabilities self-label
-    (`Console.writeLine : String -> Unit / { Console }`).
-    Local function shorthand (`let log message = …`) uses the same isolated
-    latent-effect inference as `fun message -> …`: creation is pure, and the
-    body's effect rides the saturating arrow. A parameterless local value binding
-    still evaluates eagerly and contributes its effects to the enclosing body.
-    Both spellings lower to a closure with its full function type. The local
-    shorthand's binder carries that type; the right-hand side gives the lifted
-    body's result type. A closure environment records captured local IDs, so
-    the creator needs the correct binding type even for a capture-only use.
-  - **Forcing top-level values.** A private nullary definition keeps its
-    initializer's execution effect separately from the value type. Every read
-    incurs that effect (values are not memoized), including through nested data,
-    aliases, and captured closures. Recursive groups containing values solve a
-    monotone forcing-effect fixpoint before publishing diagnostics; ordinary
-    function groups keep the single inference pass. Exported value initializers
-    must be pure (`FAI5001` otherwise), preserving signature-only cross-file
-    inference; effectful exported work is an explicit Unit-taking function.
-    Private runtime builders retain initializer effects, including transitive
-    scheduler requirements, so the scheduler starts before their work executes.
-  - **Inferred, coupled, required on public.** A body's latent effect is the
-    union of what it applies; it lands on the function's saturating arrow (so
-    higher-order functions are effect-polymorphic — `List.map : ('a -> 'b / 'e)
-    -> List 'a -> List 'b / 'e`). Required on every signatured binding: the
-    declared effect must equal the inferred one, reported as **`FAI5001`** (a
-    capability used but undeclared, or declared but unused). The whole standard
-    library, samples, and test corpus carry accurate effects; the std combinators
-    forward `'e`, so mapping/folding a capability-using closure reflects it.
-  - **Deep subsumption at typed boundaries (sound, not complete).** At a
-    function *application* each argument is related to its parameter by a directional
-    `subsume_types` (`sub ⊆ sup`) rather than unified. It walks both types in
-    lockstep — **unifying** the non-effect structure — and relates effect rows by
-    `⊆` with **variance**: covariant under arrow results, tuple elements, record
-    fields, list elements (`List` is immutable), and an interface's effect argument;
-    **contravariant** under arrow parameters (the relation flips). A general
-    type-constructor (ADT) argument and a leaf are invariant (unified), their
-    variance not being tracked. So a less-effectful function is accepted where a
-    more-effectful one is expected at *any* depth (a maker returning a pure function
-    where one returning a `{ Console }` function is expected), and several arguments
-    flowing into one shared effect variable *union* their effects — point-free
-    composition (`consoleFn >> clockFn : … / { Console, Clock }`), including the
-    tuple/list cases. User-defined operator application takes the **same path** as
-    function application. A residual open tail left by subsuming a concrete effect
-    into a variable that appears only *covariantly* in a definition's type is
-    **closed to pure** at finalization (variables in a parameter position stay
-    polymorphic), so `let f = inc >> inc` is pure while `let g = List.map` stays
-    effect-polymorphic. Outside arguments and signature checking, effect unification
-    stays strict: differently-effecting `if`/`match` branches do not silently unify
-    (no laundering — joining them is separate, deferred work), and passing an
-    effectful function where a pure one is required is still a type mismatch.
-    Signature checking uses deep directional subsumption and checks that each
-    quantified effect tail remains arbitrary and distinct (**`FAI3004`** for
-    hidden latent effects or an erased/specialized effect variable). Only the
-    specific outer effect row already reported as `FAI5001` is skipped during
-    structural checking; nested arrows are still checked. Result residuals are
-    defaulted after connection to the signature, preserving explicitly quantified
-    result effects. Concrete call-argument residuals close after all supplied
-    arguments contribute, before union with the enclosing body's effects; an
-    origin marker keeps caller-owned variables and future-argument effects open.
-    Interface instance methods are checked by
-    subsumption against the declared method effect (see *Effect-parameterized
-    interfaces* below), not leniently.
-    The HTTP receive-step helpers explicitly forward their transport effect,
-    and recursive stream helpers can declare their effect-polymorphic signatures
-    to guide the conservative single-tail union solver.
-  - **Surface & tooling.** Syntax mirrors the record row — `/ { A, B | 'e }`,
-    lone-`'e` sugar, bare = pure — bound to the innermost arrow; `fai fmt` sorts
-    the atoms and drops `/ {}`. Interface effect arguments and `fai query caps`
-    re-derivation are wired through the same machinery.
-  - **Effect-parameterized interfaces.** An interface parameter used after `/` in a
-    method is an *effect* parameter (`interface Logger 'e = log : String -> Unit /
-    'e`); its kind is inferred from use across the methods (type position → a type
-    parameter, an effect-row tail → an effect parameter, *both* → the ill-kinded
-    **FAI3019**, unused → a type parameter as before). The effect argument is
-    written with effect-row braces in argument position — `Logger { Console }`,
-    `Logger 'e`, `Logger {}` — told apart from a record by its upper-case leading
-    atom, and carried as an erased **`EffectArg`** child of the interface
-    application (the spine keeps type and effect arguments in declaration order; a
-    type supplied for an effect parameter, or vice versa, is **FAI3020**). An
-    instance shares its parameters across methods by kind, and each method body's
-    effect is checked against the declared method effect by **subsumption**
-    (`body ⊆ declared`): performing fewer is fine (the declared effect is an upper
-    bound), performing more than a *concrete* declared effect is **FAI5001** (this
-    closes the dictionary-laundering hole the old lenient check left open), and an
-    effect *parameter* grows to admit the body's effect — so a console-backed
-    instance is `Logger { Console }`, **forwarding** the effect rather than masking
-    it. At dispatch the value's effect argument is unified into the method's effect
-    parameter, so calling the method incurs it. Effects are erased before codegen,
-    so a parameterized interface compiles to the same dictionary as any other.
-    An entry without explicit parameters evaluates its initializer at dictionary
-    construction. The method check relates the full stored type by deep
-    subsumption, so function aliases, partial applications and returned callbacks
-    preserve the same effects as explicit lambdas. In particular a scoped HTTP
-    body reader can use `Concurrency` to enter its read gate as well as the
-    underlying `Net` and `Tls` operations. The public response effect is unchanged.
-  - **Future work.** Subsumption is applied at *argument* positions only; *joining*
-    differently-effecting `if`/`match` branches to their union (a least-upper-bound
-    at merge points) is a separate, deferred feature (#107), as is subsumption
-    through a general ADT's argument (which would need variance inference, #108).
-    Deep subsumption through arrows (with variance), tuples, records, lists, and
-     interface effect arguments, and effect-parameterized interfaces, are done — see
-     above.
-  - **Extended to user data types (see D144).** An effect parameter may now also
-    ride a user `type`/alias parameter, not just an interface's, so a plain data
-    type can carry an effectful suspension in its type (the basis for the lazy
-    `Stream`).
+- **D118 Type-level effects.** Each function arrow records the capabilities it uses. A
+  bare arrow is pure. Constructing a callback leaves its effects latent until
+  application, including when it captures a capability. Calling an interface method
+  incurs its declared effects. Eager private initializers also have a forcing effect;
+  exported initializers must be pure. Check every exported signature, preserving
+  distinct quantified effect tails. At application, combine contributors to a shared
+  effect bound and relate callback effects with variance: argument positions reverse
+  the relation; results, tuple fields, record fields and list elements preserve it.
+  Ordinary branch joins retain strict unification. Keep the special covariant bound
+  for lists of test suites. Erase effect rows before emission.
 
 - **D119 Array-backed sequence type (`Array 'a`; closes the linked-`List`
   representation gap).** A contiguous, growable sequence alongside the linked
@@ -3217,12 +1709,11 @@ Editor integration:
     for in-place mutation and Elm uses an RRB tree (no uniqueness to exploit), Fai's
     Perceus reference counting gives **in-place update when unique** inside a pure
     interface — contiguous *and* mutable-when-unique.
-  - **Representation.** A built-in `Con` (recognized globally by `con_or_unit` like
-    `List`, no import; `Array` is a reserved module name). The runtime object is a
+  - **Representation.** A built-in type like `List`, available without an import;
+    `Array` is a reserved module name. The runtime object is a
     header + `length` + inline element slots; **capacity is derived from the
     allocation size** (not stored), so a unique array grows into its spare capacity.
-    **Always boxed** (even empty allocates a header — simpler/faster dup/drop than a
-    `Nil`-style immediate; `is_always_boxed_ty` includes it). Only slots
+    Even an empty array has a header. Only slots
     `0..length` are live; the child scan, equality, and ordering touch only those.
     Capacity is invisible to semantics (equal elements ⇒ equal regardless of
     capacity). Equality is length + elementwise; ordering is **lexicographic,
@@ -3306,366 +1797,30 @@ Editor integration:
     container is immaterial (the cost is the string / `Dict` / `Set`). A bare
     `List`-vs-`Vec` mismatch is still avoided.
 
-- **D119 Unboxed monomorphic `Int` (untagged `i64`; the `Int` peer of D113).** A
-  value whose static type is exactly `Int` is carried as a **raw, untagged
-  `i64`** in registers and locals — not the 63-bit low-bit-tagged immediate — so
-  the hot integer primitives compile to **bare** native ops (`iadd`/`isub`/`imul`/
-  shifts/bitwise/`icmp`) with no immediate guard, no 63-bit fit check, and no
-  boxing, and a value beyond the immediate range flows untagged rather than
-  heap-boxing every step. This removes both costs the tagged representation paid in
-  integer-heavy loops: the per-op guard tax (`fib`/`collatz`/`ackermann`) and the
-  64-bit per-step boxing (`prng_xorshift`). A raw `Int` is tagged (or boxed on
-  >63-bit overflow) only where it crosses a *uniform slot* — a data/record/tuple
-  field, a closure environment, an `apply_n`/first-class argument or result, or a
-  generic (type-variable) position — and untagged/unboxed when read back out, the
-    same boundary rule as D113.
-    On x86-64 System V and AArch64, a tuple result with an Int first field and
-    uniformly represented state second field may instead return two native words.
-    The first is a raw integer; the second transfers one owned reference. Tuple
-    parameters and first-class boundaries stay boxed, with wrappers reassembling
-    the fields. Scalar numeric and unknown type-variable second fields stay boxed.
-    Split-result locals retain individual types, unused state is released, and
-    tuple-component bounds facts survive both split returns and split calls.
-  - **Representation is a side-set, not the Cranelift type.** D113 distinguishes a
-    boxed `Float` (an `i64` pointer) from an unboxed one by the Cranelift value
-    type (`F64` vs `I64`). A raw `Int` and a tagged immediate are **both `I64`**, so
-    raw-ness cannot live in the type: codegen tracks it explicitly (a set of the
-    Cranelift values known to be raw, the analogue of the free `is_f64` test) and,
-    per local, a `every observation is Int` classification (the analogue of the
-    unboxed-float local rule). Representation **follows the value, not the node's
-    static type** at branch/loop merges (a desugared `match` types its arms
-    `Error`), and `define_var` is the single coercion point reconciling a value
-    with its target local's representation.
-    Branch and loop merges also reconcile the raw-integer marker, not just the
-    machine type: a tagged result entering a raw merge is untagged/unboxed, and a
-    raw integer entering a uniform merge is tagged/boxed. Runtime-returned
-    integers may remain uniform until a consumer requires a raw value, avoiding
-    an unnecessary unbox/rebox when they flow straight into another uniform slot.
-    A bounded straight-line region can share one explicit boxed peer across
-    repeated uniform uses of the same Int while keeping arithmetic raw. Duplicate
-    pure Int expressions are coalesced first, and ordinary ownership insertion
-    balances the peer's references. Branch-only uses, closures and row-offset
-    references remain conservative; the explicit marker survives worker transport.
-    Representation-preserving alias coalescing also covers generic values and
-    array/string/byte buffers after borrow signatures are fixed. Distinct generic
-    variable identities share the uniform representation, while concrete scalar,
-    niche and conflicting type observations keep their conversion bindings.
-    Structural hash results remain raw across native fast/fallback merges. Runtime
-    hashing guarantees a nonnegative 62-bit immediate, so its result is untagged
-    directly rather than checked for a possible heap box. Uniform result positions
-    retain the ordinary tag conversion, and operand ownership is unchanged.
-    After ownership insertion, an Int projection with a straight-line set of
-    uniform consumers can retain its word. The boxed marker acquires its reference
-    before the parent release and preserves niche-payload and row-offset reads.
-    Numeric consumers keep the ordinary raw-scalar projection path.
-    Integer operands with proven tagged-range bounds can cross a uniform slot
-    without an overflow branch. The range proof uses existing constraints and
-    the array allocation ceiling; unknown and wrapping values retain ordinary
-    boxing. Shadow execution validates each omitted range check.
-    A pair of self-loop back-edges can select bounded, total raw-Int arguments
-    without branching. The condition still runs once and all state is rebound
-    simultaneously. Other carried values must be the same evaluated local in
-    both arms; conditional ownership operations, effects and traps prevent the
-    rewrite. The ordinary loop evidence and release points are preserved.
-    Consecutive distinct uniform-field projections ending at their owner's drop
-    or reset may transfer the fields when the cell is uniquely owned. The field
-    slots are cleared before the ordinary owner release, preserving each child
-    reference. In concurrent execution, complete in-order extraction of a compact
-    cell of up to eight uniform fields combines with the adjacent drop
-    or reset. After loading all fields, one runtime operation transfers their
-    ownership and frees the sole local parent or retains its empty reuse token.
-    Shared and multiply owned parents acquire children before release; fields
-    of permanent data need no count changes. Each loaded word becomes owned
-    before a raw Int local can consume its full-width box. A group consisting
-    only of raw Int reads and immediate values uses borrowing reads and one
-    parent release, avoiding separate drops for the boxes. No thread-local
-    pointer crosses a suspension. Borrowed owners, raw Float slots, niche
-    conversions and uncertain layouts retain ordinary projections. Alternative branches may
-    transfer the same field only when every read belongs to a valid death-point
-    group. A repeated or earlier read outside such a group keeps that field's
-    ordinary projection at all sites. Release points are unchanged.
-    Uniform descendants of borrowed parameters may remain loans until a consuming
-    use acquires a reference. The caller retains the original owner throughout the
-    call; scalar/niche conversions and uncertain physical layouts stay owned.
-    Known borrowing call arguments preserve field loans only if no argument
-    consumes their owner. Wrapper-free Option construction does not require a
-    reusable cell. The ownership verifier tracks extra references acquired from
-    a loan separately from the lifetime supplied by its original owner.
-  - **Calling convention — register ABI only.** `Int` parameters and results are
-    untagged only on the **register (direct-call) ABI**, where a direct caller
-    receives them raw and skips the round-trip. Uniform (row-polymorphic / nullary)
-    entries are reached only through `apply_n`, which boxes everything, so they keep
-    ints **tagged** — a tagged immediate is already a valid uniform word (unlike a
-    `Float`, which must unbox on both ABIs), so unboxing them would be a pure
-    wrapper round-trip with no direct-call beneficiary. The first-class form keeps
-    the uniform representation, bridged by the same wrapper as D113 (which now also
-    untags incoming int arguments and re-tags/boxes a raw int result). Because the
-    Cranelift parameter type is `i64` either way, raw-ness is **conventional**, so
-    it is part of the object-cache key (the fingerprint records the int ABI, just as
-    a monomorphic-`Float` callee is distinguished from a generic one instantiated at
-    `Float`). Offset-evidence parameters stay tagged immediates.
-  - **Reference counting & safety.** A raw `Int` carries no reference count, so a
-    raw-int local's `Dup`/`Drop` are **no-ops** — gated on the raw classification,
-    **not** the `Int` type, because a tagged int local genuinely may be a heap box.
-    This is safety-critical: a raw int with an even value (low bit clear) would pass
-    a tag-check as "boxed" and dereference the integer as a cell. `fai-rc` stays
-    representation-agnostic (it inserts the dup/drop; codegen discards them),
-    mirroring `Float`.
-  - **Wrapping/fault semantics preserved.** Native `iadd`/`imul`/shifts wrap like
-    the runtime's `wrapping_*` (Cranelift masks a dynamic shift modulo 64). Raw
-    division/remainder, whose operands are now full 64-bit, add a `b == -1` branch
-    yielding `0 - a` / `0` to match `wrapping_div`/`wrapping_rem` and dodge
-    Cranelift `sdiv`/`srem`'s `i64::MIN / -1` hardware trap (the tagged path never
-    saw `i64::MIN`), and a zero divisor still routes to the located runtime fault.
-  - **Mutual recursion stays tagged.** The combined loop of a mutual-recursion
-    group shares padded uniform slots, so it **erases `Int`** (as it already erased
-    `Float`) to keep ints tagged; its integer arithmetic takes the tagged guarded
-    path with the runtime fallback retained — the surviving use of that path.
-    Each branch moves its used parameters from the shared slots into fresh
-    locals. Only these locals carry the member's type and shape evidence.
-    Reference counts on the incoming slots always handle uniform words,
-    including immediate padding supplied to a narrower member.
-    A member's wrapper honors its inferred borrowing signature and acquires
-    an owner for each borrowed value it forwards to the combined loop. Its
-    native scalar parameters carry no counts, even with erased local types.
-  - **Boundary-box release at borrowed scalar arguments (a fix spanning D113).** A
-    scalar (raw `Int` or unboxed `Float`) boxed at a direct-call boundary for a
-    **borrowed** parameter is a caller-owned temporary the callee inspects but does
-    not consume; it is not a named local whose drop would free it (and a raw scalar
-    local's drop is a no-op), so the caller now releases it after the call, using
-    the callee's borrow signature. This also fixes a latent `Float` leak from D113.
-  - **Scope.** Only a *scalar* `Int` is unboxed; an `Int` nested in a
-    record/tuple/list/ADT stays a tagged/boxed field (the `Int` peer of the
-    scalarization deferred for `Float`).
+- **D119 Raw Int representation.** Use untagged 64-bit integers in typed scalar
+  locals, parameters and results. At generic calls, closure environments and data
+  slots, encode a fitting immediate or box the entire word. Never assume the tagged
+  range for an arbitrary Int.
 
-- **D120 Reset before a `let`-bound recursion, so "recurse-then-rebalance" rebuilds
-  in place (resolves the D116 reuse gap).** The reuse pass (D77) recycled a matched
-  cell only when a construction sat on a single straight-line path after the cell's
-  death, so it reset the cell **before** the recursion only for a constructor that
-  *embeds* the recursion (`Dict.map`). A balanced-tree `insert`/`remove` instead
-  binds the recursion in a `let` and reconstructs in a *following branch* (`let l2 =
-  insert … l` then `if … then balance l2 … else DictNode … l2 …`), so the reset was
-  pushed past the recursion into the branches; the recursed-into child stayed
-  shared, the recursion path-copied, and a unique build cost O(n log n)
-  allocations.
-  - **Fix.** The reuse pass now recognizes a construction reachable through the
-    body's straight-line bindings **and** `if` branches (`reaches_construction`,
-    generalizing the former straight-line predicate), resets the dead cell at its
-    death point — *before* the `let`-bound recursion — and threads the reuse token
-    to the construction on each path (`thread_or_free`). The matched children were
-    duplicated when projected (`fai_data_field`), so resetting the cell early only
-    releases the cell's own references: the recursion's copy of the child becomes
-    uniquely owned and is rebuilt in place, cascading down the search path. A
-    uniquely-owned `Dict`/`Set` build is now O(n) (a build-linearity allocation test
-    guards it; the per-element cost is flat where it previously rose ~log n).
-  - **Freeing an unconsumed token.** Resetting before a *branch* means a branch that
-    builds nothing into the token (a rebalance that tail-calls `balance`) must still
-    consume it exactly once. A new Core node `FreeReuse { token, body }` (lowered to
-    the runtime `fai_free_reuse`, a guarded `free_obj` that no-ops the null token)
-    reclaims such a token; `thread_or_free` emits it on every non-constructing leaf.
-    The soundness interpreter treats it as consuming the token, so an `if` whose one
-    arm reuses and whose other frees leaves a consistent reference state. It is
-    **transparent to the tail-call transform** (handled like `Reset`/`Dup`/`Drop`),
-    so a token-free wrapping a tail self-call does not defeat flattening.
-  - **`Set.insert`'s equal branch rebuilds the node.** Returning the matched value
-    unchanged (`else s`) forces it to be shared (duplicated) on every insert, so its
-    reset yields a null token and the path cannot be recycled. `Set.insert` now
-    rebuilds an identical node (`SetNode n l y r`, mirroring `Dict.insert`'s equal
-    branch), keeping the matched node uniquely owned. The equal branch is off the
-    hot build path (distinct keys never take it), so this only changes a
-    duplicate-key insert on a shared set (one extra copy, already the shared case).
-  - **Blast radius.** Generalizing the predicate/threader (rather than adding a
-    narrow special case) also moves the reset earlier for any function with a
-    top-level `if` reaching a construction (e.g. list `filter`'s
-    `if p then x :: rest else rest`); the emitted IR changes but the allocation
-    counts do not (the existing reuse differentials are unchanged).
-- **D121 Intrinsic inliner: a saturated call to a primitive re-export wrapper
-  becomes the primitive (removes the per-`Prim.*` indirection of D74).** Each
-  standard-library re-export is a one-line eta-expansion of an intrinsic
-  (`let toString n = Prim.intToString n`, `let push x xs = Prim.arrayPush xs x`),
-  so a use site was two calls deep (caller → wrapper → runtime primitive). A new
-  `fai-core` pass removes the wrapper hop:
-  - **Recognizer (`prim_wrapper`, a per-definition query).** Reports a definition
-    that is exactly `fun p0 … pk -> Prim.op <a permutation of p0 … pk>`: a single
-    function (no lifted lambdas), no captures, a body that is one primitive whose
-    operands are a *bijection* of the parameters, with `op.arity()` equal to the
-    parameter count. This is shape-based, so a user one-liner that eta-expands an
-    operator (which lowers to a primitive, e.g. `let add a b = a + b`) is
-    recognized too; it excludes nullary constant wrappers (`Array.empty`, a
-    literal operand), nested bodies (`Array.isEmpty`), and row-polymorphic
-    definitions (leading offset-evidence parameters are not operands). The result
-    is a tiny value, so editing a wrapper's body ripples to its callers only when
-    the recognized primitive or permutation actually changes (salsa early cutoff).
-  - **Inliner (`core_inlined`, a per-definition query).** Rewrites every
-    *saturated* `App` of a recognized wrapper to the primitive. An identity
-    permutation splices the arguments straight into the operands; a non-identity
-    one (`Array.push`/`unsafeGet`/`unsafeSet`) binds the arguments to fresh locals
-    in source order and references them through the permutation, so evaluation
-    (hence trap) order is preserved. A wrapper used first-class (not in a saturated
-    call) keeps its `Global` reference and stays compiled; one reached only through
-    now-inlined calls is dead-code-eliminated.
-  - **Runs before reference counting.** Reference counting balances the resulting
-    primitive directly: a borrowing primitive (`stringLength`, `arrayGet`) borrows
-    its operand exactly as the wrapper's borrow signature did, so an owned argument
-    is still dropped at the call site (a codegen-only rewrite would have leaked it).
-    Inlining is correctness-neutral and always on; the raw `core` query is
-    unchanged for inspection. Purity/totality reasoning still reads `core` — a
-    wrapper call and its primitive are equally pure, and the tail-call transform
-    already judges a primitive's reorder safety, so the decision is unaffected.
-  - **Codegen.** A primitive that yields a scalar `Float` through the uniform
-    runtime ABI (`arrayGet` of an `Array Float` element) now unboxes its boxed
-    result to the `f64` an unboxed-`Float` context expects, mirroring the result
-    coercion a direct call already applied to a generic callee's boxed `Float`.
-    (Before inlining, such a primitive only ever appeared at a generic `'a` result
-    type inside the wrapper, so no coercion was needed.)
+- **D120 Release before recursion.** When a cell dies before a recursive call, release
+  its fields at that point. Thread any reset storage through later branches, including
+  branches that discard it. This gives a unique tree's recursive call ownership of the
+  child it updates.
 
-- **General helper inlining (`helper_inlined`, layered on `core_inlined`).** A
-  second `fai-core` pass folds **small, non-recursive, intra-file helpers** into
-  their callers before reference counting, so factored code (smart constructors,
-  a shared `balance`) still gets Perceus reuse — a construction that lived inside a
-  *called* helper can now recycle the caller's freed cell. `rc`, `borrow_signature`,
-  the mutual-recursion combined loop, and reachability read `helper_inlined` (which
-  itself reads `core_inlined`), so it is the back end's view of Core.
-  - **Eligibility (`inline_summary`).** A callee is inlined when it is
-    **non-recursive** (excluded via `fai_resolve::recursive_defs`, a full intra-file
-    reference-graph SCC analysis — *not* the inference `module_sccs`, which cuts
-    signatured edges and so would miss a signatured self-recursion), a single
-    function with no captures (so no lifted lambda to renumber), non-row-polymorphic
-    (no offset evidence), with ≥1 parameter, and whose prim-folded body is at most a
-    node budget (currently 64 — admits `bin`/`singleton`, excludes the larger
-    `balance`). Inlining is **transitive** (a caller splices the callee's own
-    `helper_inlined` body, already folded) and cycle-free precisely because the
-    eligible-callee graph over non-recursive nodes is a DAG; the recursion check is
-    done **before** reading `helper_inlined`, so a self-call resolves to "not
-    inlinable" without forming a query cycle.
-  - **Substitution.** A saturated (or over-applied) direct call binds **every**
-    argument to a fresh local and remaps the callee's locals to fresh slots; binding
-    (not splicing) routes each argument through code generation's single
-    representation-coercion point (`define_var`), so a raw scalar flowing into a
-    generic position is tagged exactly as the call boundary would have, and the
-    callee body's own types are kept verbatim (no instantiation needed under the
-    uniform representation). An over-application applies the surplus arguments to the
-    inlined result.
-  - **Intra-file only.** Only same-file callees are inlined, which keeps the
-    cross-module firewall intact (a body edit never crosses a module boundary, and a
-    caller's object never depends on another module's body) and keeps an opaque
-    type transparent at the splice site. Cross-module general inlining is future work.
-  - **Incrementality.** `inline_summary` returns a tiny value (the arity, or
-    "not inlinable"), so a callee body edit ripples to its callers only when its
-    *eligibility* changes (early cutoff) — for the common non-helper callee it stays
-    "not inlinable" and the caller is cut off. An eligible helper's body edit ripples
-    only to its same-file callers, never across modules.
-  - **The standard library is written with helpers.** `Dict`/`Set` `insert`/`remove`
-    rebuild through the `bin` smart constructor (and `singleton` on the empty branch,
-    and an all-`bin` `balance`) rather than hand-inlined `DictNode`/`SetNode`; the
-    inliner folds `bin` back in, so the non-rotating spine still recycles a unique
-    tree's cells in place. The rotating `balance` stays a shared call (over budget),
-    so rebalancing allocates fresh — the cost model the reuse differential pins.
+- **D121 Inlining before ownership insertion.** Resolve primitive wrappers by identity
+  and preserve ordered argument bindings. Bounded same-file helper inlining can expose
+  construction and reuse opportunities. An ineligible helper exposes only its
+  eligibility result to callers. Keep cyclic and escaping functions behind safe call
+  boundaries.
 
-- **D122 A dead value's drop is emitted before its continuation (codegen
-  ordering; restores in-place mutation through a recursive destructure).** Code
-  generation lowered a non-tail `Drop { local, body }` (D101 governs *what* the
-  drop emits; this is *when*) by emitting `body` first and the release after it.
-  Reference counting only ever drops a value that is **dead in `body`** — the
-  abstract soundness interpreter (D76) enforces exactly this, and the tail path
-  and `Reset` already release before their continuation — so the late release was
-  sound but kept the value alive across the continuation needlessly. Where the
-  value is a **matched cell** whose boxed field was projected out and is mutated
-  in the continuation, that defeats in-place update: the cell still references the
-  field, so the field is shared (`rc > 1`) during the recursion. The headline
-  victim was an `Array` threaded through a tuple-returning recursive sort
-  (`match partition … with | (p, a2) -> … qsort … a2`): the result tuple was
-  dropped only *after* the recursive sort, so the array was copied once per
-  recursion frame — O(n) full-buffer copies, i.e. O(n²) work, making the
-  contiguous `Array` sorts slower than the linked-`List` sorts they replaced.
-  - **Fix.** Emit the release **before** `body` (`drop_local` then the
-    continuation), matching the tail path (`expr_tail`), `Reset` (which already
-    calls `fai_drop_reuse` before its body), and the soundness interpreter's
-    consume-then-body model. The matched cell is freed at its death point, so a
-    field projected from it (duplicated when projected) becomes uniquely owned for
-    the recursion and is mutated in place. `Array.sort` and a hand-written
-    in-place quicksort now copy the buffer **zero** times on a uniquely-owned
-    array (an allocation-/copy-count test guards it via a debug-only array-copy
-    counter that, unlike the allocation count, makes a per-element copy visible —
-    each copy is one allocation but O(length) work).
-  - **Soundness.** Purely a code-generation reordering of the existing `Drop`
-    node; the reference-counted IR (and so the object-cache fingerprint) is
-    unchanged. Releasing a dead value earlier is unobservable in a pure
-    reference-counted language (no finalizers; free order is invisible) and can
-    only improve allocator reuse. The cache key carries an `early-drop` token in
-    its codegen-config stamp so a cache warmed before this change cannot serve a
-    stale drop-after object (the fingerprint alone would not distinguish them).
-  - **Blast radius.** Global (every non-tail drop releases earlier), but the
-    existing reuse differentials and allocation-independence tests are unchanged
-    (they share genuinely, so the timing does not make a value unique), and the
-    codegen IR tests assert only instruction *presence*, not order. New coverage:
-    the array copy-count tests, a random-input sort property test (both
-    `Array.sort` and a hand-written quicksort: exactly sorted vs a Rust oracle,
-     leak-free, zero copies), and a generated-tree destructure-and-recurse property
-     test (folds exercise the drop path, maps the reset path) asserting result and
-     leak-freedom.
+- **D122 Release placement.** Release a dead parent before the continuation that
+  updates one of its projected fields. A live reference held by the parent would force
+  a copy. Keep observable cleanup order, including resource-bearing fields.
 
-- **D123 Inter-procedural reuse-token passing (forwarding a freed cell into an
-  accepting callee).** Reuse (D77) is intra-function: a freed cell can only be
-  recycled by a construction in the same body, so a rebuild that happens in a
-  *called* function (a non-inlined helper) cannot reuse the caller's freed cell.
-  The headline victim was the weight-balanced `Dict`/`Set` rebalancer: `insert`/
-  `remove` free the matched search-path node, but the rotation branch calls the
-  large, non-inlined `balance`, so on a rotation the node was freed and `balance`
-  allocated fresh — a rotation-heavy unique build cost ~3 cells per entry instead
-  of one. Reuse tokens are already plain `i64` values with a runtime null/wrong-
-  size fallback, so a token can cross a call boundary.
-  - **Two sides.** *Source:* a freed reuse token the intra-function pass could not
-    home locally (it would `FreeReuse` it) is **forwarded** into a saturated direct
-    call on its path whose callee accepts a token, recorded in the call's reuse
-    list (`App.reuse`). *Sink:* a function that can consume incoming tokens gets a
-    **token-taking specialized entry** (`{base}__reuse`) whose leading parameters
-    are reuse tokens, threaded into its leftover sinks (a construction its own
-    resets did not fill, or another forwardable call). Both reuse the intra-
-    function first-sink-per-path threading, generalized so a *sink* is a
-    construction **or** a forwardable call.
-  - **Reuse signature (the seam, modeled on borrow inference D79/D100).**
-    `reuse_signature(def)` is the size-classed (field-count) token slots a
-    function accepts: the sinks reachable by threading, **net of the function's own
-    dying cells**, per-class max across paths. It is inter-procedural via
-    forward-through (a forward sink contributes the callee's full capacity), so it
-    is a monotone salsa fixpoint — acyclic call graphs resolve as ordinary
-    dependencies, a mutual-builder cycle resolves through cycle recovery (start
-    empty, grow to the least fixpoint, capped). Early cutoff on the small signature
-    bounds a callee edit's ripple to callers that forward to it; the entry **arity**
-    needed to test saturation is read from the callee's *borrow signature* (also a
-    firewall-stable small value), never its full lowering, so a body edit that
-    leaves the arity unchanged does not ripple.
-  - **Calling convention & ABI.** `App.reuse` is a `Vec<Option<LocalId>>`, one
-    entry per callee slot — a forwarded token (`Some`) or a null-token pad
-    (`None`) — so the slot count travels in the IR (and the cache fingerprint),
-    needing no extra cross-crate plumbing. A forwarded call passes one leading
-    `i64` register per slot (the token, or the null token `0`) ahead of the value
-    arguments, to `{base}__reuse`. Tokens are raw `i64`s, never reference-counted.
-    The specialized entry is emitted as a **separate object**, so the per-
-    definition primary object stays a pure function of the definition (the cache
-    firewall); the driver links it only for definitions a reachable caller actually
-    forwards to (AOT, JIT, and the daemon-run wire bundle alike), so an
-    accepting-but-never-forwarded-to definition costs no extra code generation.
-  - **Soundness.** The reference-count oracle (D76) models the new edges: a
-    forwarded token is consumed by the call (exactly like a `MakeData` reuse
-    token), and a specialized entry's leading token parameters are linear (born at
-    entry, consumed once per path). The runtime null/wrong-size check (D77) makes
-    any pairing correct, so the analysis is a pure performance choice. A self-tail-
-    call is **never** a forward target — the tail-call transform (D99) owns per-
-    iteration loop reuse via its destination hole, keeping the two token mechanisms
-    disjoint.
-  - **Result.** A rotation-heavy unique `Dict`/`Set` build now allocates exactly
-    one cell per entry (every rebuilt path, including the `balance` rotations,
-    recycled in place); a unique `remove` recycles its rebalanced path. Guarded by
-    allocation differentials and a reuse-signature firewall guard (a
-    signature-preserving callee edit re-runs only the callee; a signature-changing
-    edit recompiles the callee and the one forwarding caller — both independent of
-    workspace size). Forwarding currently fires where the freed token reaches a
-    *tail* accepting call (the `insert`/`remove` → `balance` shape); extending it to
-    the bulk operations (`union`/`intersection`/`difference` → `join`/`split`,
-    whose freed operand is plain-dropped rather than freed-for-reuse) is noted as
-    future work, as is class-precise multi-slot caller marshalling.
+- **D123 Interprocedural reuse tokens.** A direct call can take compatible storage
+  from its caller. Preserve the declared size, caller ownership and fallback when the
+  runtime cannot reuse it. Verify every transfer and account for the convention in
+  emitted code.
 
 - **D123 Specialize structural `=`/`compare` for known-immediate operands
   (extends D108).** Polymorphic structural comparison — `=`/`<>` and `< <= > >=`/
@@ -3682,17 +1837,9 @@ Editor integration:
     statically known: a **type variable**, or a discriminated union / `List` /
     empty record (whose nullary constructors are immediates). The always-boxed
     types (`String`, tuples, non-empty records, arrays, interfaces, functions)
-    keep the direct structural call (the guard would always miss). The fallback
-    honours the borrow decision reference counting made for the operand type — the
-    *owned* `fai_compare`/`fai_equal` for a type variable (`is_boxed_rc` is false),
-    the *borrowed* variant for a reference-counted union/`List` — so the emitted
-    (non-)consumption agrees with the runtime variant; the immediate fast arm drops
-    nothing (immediates), sound in both modes. Purely a code-generation lowering of
-    the unchanged `Prim::Eq`/`Prim::Compare` node, so reference counting and the
-    object-cache fingerprint are untouched; the codegen-config stamp gains a
-    `poly-cmp-inlined` token so a cache warmed before the change cannot serve a
-    pre-inlining object. The fallback remains exactly the prior behavior, so the
-    fast path is a pure optimization.
+    use the known layout or a structural call. The fallback respects the
+    ownership of each operand. Borrowed comparisons keep the caller's owners,
+    including for polymorphic arguments. Immediates need no release.
   - **`compare` is a primitive wrapper.** `Prelude.compare` was ordinary Fai
     (`if a < b … else if a > b …`, two structural comparisons). It is now the
     one-line wrapper `let compare a b = Prim.compare a b` over a new prelude-private
@@ -3719,104 +1866,10 @@ Editor integration:
     its `apply_n`. Inlining those needs specialization at a concrete instantiation
     (opt-in monomorphization), noted as future work.
 
-- **D124 In-place amortized `String` append, with `++` chains left-reassociated
-  (closes the concatenation half of #101).** `String` was an immutable contiguous
-  byte buffer whose concatenation always allocated a fresh buffer and copied *both*
-  operands, so building a string by repeated `++` was O(n²) copying. Two changes
-  make incremental construction amortized O(total length), with no surface, type,
-  or representation change (the on-disk string layout is unchanged).
-  - **`fai_string_concat` appends in place into a unique left operand.** It now
-    **owns both** operands (the `Array.push` model — `Prim::StrConcat` dropped from
-    the inspect-only borrow set, so reference counting consumes both and an operand
-    reused after the concat is duplicated first). Capacity is derived from the
-    `size` header (`string_cap = size − STRING_BYTES_OFFSET`), exactly as `Array`
-    derives element capacity, so no field is added and the codegen static-literal
-    emission is untouched. When the left operand is uniquely owned (`rc == 1`) it
-    appends `b`'s bytes into the spare capacity and bumps the length. Otherwise, a
-    fitting unique inline right buffer can absorb the prefix with an overlap-safe
-    byte shift. If neither buffer fits, a unique left grows into a **doubled**
-    buffer; a shared left forks a fresh **tight** buffer (a counted uniqueness-loss
-    copy). Right-buffer reuse preserves shared operands and borrowing slice bases.
-    Collection joins first check the complete output size and then copy parts and
-    separators directly into one Fai buffer. Both list and array inputs remain
-    borrowed; the two passes use constant auxiliary storage and support slice views.
-    Equality against a short String literal uses a byte-length check before
-    any payload reads. Up to 16 bytes fit in two native-width unaligned reads
-    covering the start and end; their ranges may overlap. A view resolves to
-    the retained base and byte offset. Either operand order, `<>` and pattern
-    matching keep the ordinary UTF-8 byte equality and borrowing contract.
-    Character-indexed slicing resolves an ASCII prefix by its byte count after a
-    wide-byte ASCII check. For a non-ASCII prefix, the remaining scalar index
-    gives a conservative byte distance. Round down to a UTF-8 boundary and
-    count complete scalars in bulk, leaving a short scalar walk at the end.
-    Negative and oversized indices remain clamped without narrowing a full-width Int.
-    A second immutable descriptor of the same String kind records proven ASCII
-    contents without adding per-object fields. Constructors and completed joins
-    establish it, concatenation propagates it in constant work, and a Unicode
-    append clears it, including inline native appends. Views inherit only their
-    retained base's evidence. Known-ASCII lengths and boundary lookup use byte
-    counts directly; unknown descriptors retain the existing scalar scans.
-    Direct `Bytes.slice`, `String.take`, `String.drop` and `String.substring`
-    calls accept raw integer bounds. A substring looks up the second boundary
-    relative to the first, with the absolute end clamped after saturated
-    addition so a negative start still counts toward the requested length.
-    The consumed substring/take/drop index operands are released after decoding,
-    including boxed full-width counts and shared start/length boxes.
-    Concatenating the empty string returns the other operand without copying. Leaf
-    constructors (`make_string`, `Int.toString`, …) allocate tight: only the
-    unique-but-full grow path over-allocates, so a one-shot `a ++ b` wastes nothing
-    while a builder amortizes. A new `string_copies()` debug counter (the peer of
-    `array_copies()`) records uniqueness-loss forks; a unique builder forks zero
-    times.
-    A bounded scalar-only loop of short literal appends can check its incoming
-    unique, nonempty inline String once. Every carried String derives from that
-    owner, so successful growth preserves the proof and each fast iteration only
-    checks capacity. If every transition appends a nonempty literal, an initially
-    empty, shared or sliced value can re-enter the guard after ordinary startup.
-    At most two appends establish the unique buffer; all carried scalar state is
-    rebound simultaneously. Uncertain loops keep their ordinary path. This changes
-    no owner lifetime or allocation-retention policy.
-  - **`++` chains are left-reassociated before reference counting.** `++` is
-    right-associative, so a source chain `a ++ b ++ c` is a right-leaning tree of
-    `StrConcat` nodes (after the prim/helper inliners), whose left operand at each
-    step is a fresh small piece — the in-place append never fires, and a long chain
-    re-copies the growing suffix (O(n²)). A `fai-core` transform
-    (`reassociate_concat`) rewrites a maximal `StrConcat` tree to **left-nested**
-    form so the growing prefix is the unique left accumulator. It runs in
-    `rc_lowered` (so it also normalizes synthesized harnesses), reads the
-    pre-reference-counting body, and is **behavior-preserving**: concatenation is
-    pure and associative, and code generation evaluates a primitive's operands left
-    to right, so flattening the tree to its ordered leaves and rebuilding it
-    left-nested keeps operand evaluation (hence effect) order. Borrow signatures and
-    purity read the un-reassociated inlined body (the rewrite changes neither), so
-    only reference counting and codegen observe it.
-    When an appended leaf is the resolved `Int.toString` primitive, the same
-    pass combines the prefix, the integer and an optional following literal.
-    The runtime formats up to 20 ASCII bytes in stack storage, checks the total
-    size and appends directly with the usual uniqueness and growth rules.
-    The shared decimal renderer divides the unsigned magnitude into two-digit
-    groups. A compile-time table supplies ASCII digit pairs in byte order;
-    only the leading group can use a single digit.
-    A computed suffix stays after the append. An independently bound decimal
-    string keeps its original lifetime and can be shared.
-    A single immediately borrowed decimal string can occupy a 96-byte native
-    frame slot, reused across disjoint reads. The compiler reserves twenty
-    bytes for the signed integer and permits at most 44 literal bytes around
-    it. Only scalar readers and encoders that copy their inputs are eligible.
-    The final drop must follow the reader within a bounded straight-line
-    sequence. A substring, split, user callback, alias or other potential
-    escape keeps its original allocation.
-  - **Proven structurally, not by the named bellwethers.** The acceptance signal is
-    a deterministic gate — a `string_build` registry algorithm (a recursive
-    literal-append builder) whose allocations stay sub-linear (only the O(log n)
-    doublings) and whose `string_copies()` is zero — plus a folded `++` property and
-    a first-class `List.foldl (++)` build that likewise never forks. The issue's two
-    named cases stay roughly flat in this change: `json_serialize` is dominated by
-    `String.join` and the recursive re-copy of subtree strings (already single-pass;
-    not a `++` chain or a single accumulator), and `word_count` by `split`'s
-    per-piece allocation and list/closure overhead — both addressed elsewhere
-    (borrowing slice views for `split`; the array-backed sequence work). The win
-    here is structural: any heavy `++`/accumulator builder is now O(n).
+- **D124 String construction.** Append in place when the selected inline buffer is
+  uniquely owned and fits. Grow geometrically or copy if necessary. Evaluate
+  concatenation operands in order, preserving effects and aliasing. Check allocation
+  sizes before growth.
 
 - **D125 Borrowing `String` slice views, large-piece-only (closes the slicing half
   of #101).** Substring/`split` previously materialized an owned copy per piece. A
@@ -3892,10 +1945,8 @@ Editor integration:
   Option types; first-class, captured and data-slot values retain their ordinary
   boundary conversions.
 
-  The scheme is carried on the IR's data nodes (`MakeData`/`DataTag`/`DataField`
-  gain a `niche` field), so it **survives the object cache's wire form** and is
-  part of the content-addressed fingerprint (a niche and a standard def must not
-  share an object). It is **erased where the value crosses a uniform slot** — a
+  The IR carries the chosen representation into the instruction batch and
+  object fingerprint. Distinct representations cannot share an object. It is **erased where the value crosses a uniform slot** — a
   generic position, a closure environment, an `apply_n`/first-class argument or
   result — via runtime conversions (`fai_niche_{a,b}_to_std` /
   `fai_std_to_niche_{a,b}`); the first-class wrapper bridges the ABI. *Within* a
@@ -3937,298 +1988,22 @@ Editor integration:
     evaluator threading `Option Int` through binds), `OptionPath` (association-list
     next-pointer walks), and `OptionTreeFind` (binary-search-tree lookups) — bench
     the Scheme-B path against Rust.
-- **D127 Stack-allocate non-escaping closures (closure escape analysis, the
-  `MakeClosure` facet of #103).** Every `fun … ->` previously heap-allocated a
-  reference-counted cell, even a non-capturing one and even a lambda that is merely
-  handed to `List.map`/`foldl` and dropped at the end of the call. A `MakeClosure`
-  now carries a **`ClosureAlloc`** (`Static` / `Stack` / `Heap`) choosing its cell.
-  - **`Static` (no captures).** A non-capturing lambda has no per-activation
-    environment, so it references one immortal static closure (D51) — no allocation,
-    set at lowering, always sound (it captures nothing and is never freed).
-  - **`Stack` (captures, non-escaping).** A capturing lambda that provably does not
-    outlive its creating frame is built in a stack cell, laid out exactly like a
-    heap closure but tagged **`KIND_STACK_CLOSURE`**: `apply_n`, `dup`, and the env
-    child-scan are unchanged, but when its reference count reaches zero the runtime
-    releases its captures yet does **not** free the cell (the frame reclaims the slot
-    on return). Reference counting is therefore *identical* to the heap case — only
-    the cell's storage and the elided free differ — so the single new soundness
-    obligation is that the closure never escapes the frame. **Partial applications
-    get the same treatment:** an under-application of a known function that does not
-    escape carries `Stack` on its `App` node and builds its cell — the target's
-    static closure plus the stored arguments — in a stack slot tagged
-    **`KIND_STACK_PAP`** (the `KIND_PAP` peer), again released-not-freed at death.
-  - **`Heap` (may escape).** The conservative default. For an under-applied
-    known function in scheduled code, the emitter can store its partial
-    application in static data when one to eight evaluated uniform slots are
-    all tagged constants or permanent data. The target relocation keeps the
-    uniform closure. The usual `KIND_PAP` application path handles extension,
-    saturation and excess arguments. Dynamic captures and larger prefixes
-    continue to use the heap.
-  - **Escape analysis** (`fai-rc/escape.rs`) establishes non-escape. A value escapes
-    when it is returned, stored in a constructor/record or a storing primitive,
-    captured into another closure, or passed to a callee parameter that itself
-    escapes. An under-application retains its callee in a partial application,
-    so non-escape requires a runtime-arity proof of saturation. The internal
-    per-parameter **escape profile** distinguishes unconditional retention from
-    applying a parameter to at least `n` arguments: a known callback of arity
-    at most `n` can still stack-allocate in `List.map`/`foldl`, while an unknown or
-    under-applied callback stays on the heap. The public **`escape_signature`**
-    is the conservative boolean projection. Profiles use an inter-procedural monotone fixpoint —
-    optimistic (nothing escapes), a self-call uses the in-progress signature, a
-    cross-function call reads the callee's signature, mutual recursion a salsa cycle
-    — mirroring `borrow_signature`; a row-polymorphic definition (only ever called
-    curried) is conservatively all-escape. A context-aware marking pass then restamps
-    each non-escaping capturing `MakeClosure` `Stack`, deciding an inline closure by
-    the position it occupies and a `let`-bound one by whether its local reaches an
-    escaping sink. Let-bound partial applications are tracked roots; conditional
-    aliases merge both branches' origins, including nested-let results. Unknown
-    (first-class) callees' arguments, primitive operands, and captures
-    are conservatively escaping.
-  - **Direct-calling a known closure.** A saturated application of a local bound to
-    a `MakeClosure` (a `let f = fun … -> …` applied in scope, which the inliner keeps
-    when `f` is used more than once) is code-generated as a **direct call** to the
-    lifted function — its environment read from the closure cell, its arguments in
-    the uniform slot array — then the closure dropped, exactly the machine call
-    `apply_n` makes for a saturated closure, minus the dispatch (descriptor/arity
-    checks and the indirect code pointer). Reference counting is unchanged (the
-    closure is still *consumed* at the call, the drop replacing `apply_n`'s), so this
-    needed no borrow analysis; it works uniformly for a static, stack, or heap
-    closure local.
-  - **Validated** by `closure_allocations()`/`pap_allocations()` debug counters (the
-    peers of `string_copies()`/`string_views()`: a non-capturing or non-escaping
-    lambda — or partial application — built per loop iteration adds zero heap cells,
-    an escaping one adds one each), by the runtime leak check (a stack cell's
-    children are released and the cell is never freed), and by the closure-heavy
-    algorithm benches running correctly. A closure *returned from a CAF* (e.g.
-    `FoldPipeline`'s `transform`) escapes its definition, so escape analysis cannot
-    confine it directly; that case is instead reduced away before reference counting
-    by the simplify pass (see D132).
+- **D127 Closure placement.** A capture-free function can share permanent storage. A
+  captured environment can stay in a frame only if its lifetime is proven to end
+  there. Carry heap owners across escaping closures, tail transfers and suspension.
+  Test both first-class and fully applied calls.
 
-- **D128 Deforest `List`/`Array` combinator pipelines (a Core-level fusion pass):**
-  a pipeline of directly-nested standard combinators — a producer, transformers,
-  then a consumer (`Array.sum (Array.map f (Array.range 0 n))`) — builds one
-  intermediate sequence per stage only to walk it once. A new pass (`fai-core`'s
-  `fuse_def`) recognizes such a chain and rewrites it to a single synthesized loop
-  that materializes no intermediate, eliminating the buffers/spines between stages.
-  - **Where/how it recognizes.** Run just before reference counting (the
-    `reassociate_concat` slot), on the `helper_inlined` body, where a recursive
-    combinator call is still a `Call` to its resolved std symbol. Recognition is by
-    **resolved `DefId`** (a `fusion_defs` resolver reads only module headers), never
-    by reading a combinator's body — so editing a combinator's body never changes
-    what fuses (the cross-module firewall; guarded by a `perf_guards` test).
-  - **Menu.** Producers `range`/`Array.init`/`Array.repeat` and a syntactic
-    list/array literal; transformers `map`/`filter`; consumers
-    `foldl`/`foldr`/`sum`/`length`/`all`/`any`/`find`/`member` and a terminal
-    `map`/`filter` builder — for both `List` and `Array`, and over any
-    `List`/`Array`-typed *value* source (a Local, a call result, or a fusion
-    barrier's output like `reverse`).
-    Array ranges use the library's wrapping `hi - lo` count and `lo + index`
-    elements; list ranges compare endpoints directly. Reverse list-range loops
-    carry an exclusive upper cursor, and reverse indexed producers handle
-    nonpositive counts before computing their final index, so `i64::MIN` cannot
-    wrap the loop back into a nonempty range.
-  - **What it emits.** One synthesized self-tail-recursive top-level loop (a
-    `fuse#…` name, sharing no name with a source binding) — a numeric index loop for
-    a range/`init`/`repeat`, an indexed loop for an `Array` value, a spine walk for a
-    `List` value, a `foldr` driving downward, a `List` builder via
-    tail-recursion-modulo-cons. The loop is emitted exactly like the
-    mutual-recursion combined loop: the consuming definition's `fuse_def` result
-    carries both the rewritten body and the loops; the driver reference-counts them
-    in memory (`rc_owned`) and code-generates them at assembly across every path
-    (AOT, JIT, run-bundle, `jit_compile`, the contract harness). The loop takes the
-    **raw-scalar register ABI** (untagged `Int` index/accumulator), so a pure
-    arithmetic pipeline (`map_sum`) becomes a register loop. A **small literal** is
-    instead **unrolled** to straight-line code under a node budget (no loop, the
-    literal's cells gone), falling back to walking it as a value source when over
-    budget. A **literal element lambda is inlined** into the loop (lifting its
-    captures to loop parameters), so `map_sum` has no per-element dispatch; a
-    non-literal element function (e.g. `FoldPipeline`'s composed `transform`) is
-    passed and applied via `apply_n` (the residual dispatch is #94/#103, not this
-    pass). `find` builds a niche-correct `Option`. Dead lifted lambdas left after
-    inlining are pruned (renumbering `FnId`s).
-  - **Behavior-preserving.** Only directly-nested applications fuse, so every
-    intermediate is an unnamed temporary consumed exactly once (a shared/`let`-bound
-    value is the loop's *source*, never fused away — `map_sum_shared`); and a stage
-    fuses only when its element function is **pure and provably total**. The shared
-    Core reorder-safety analysis excludes effects, potentially trapping primitives,
-    unknown calls, and recursion. A named function's arity-aware boolean query
-    inspects its body and provides early cutoff when an edit preserves totality;
-    pure effect rows alone do not establish termination or absence of traps.
-    Unsafe literal elements, fold initializers, member targets, and producer
-    arguments retain eager evaluation. Ordinary finite-allocation resource
-    exhaustion is outside the totality classification.
-  - **Strict literal folds.** A small directly consumed List literal can unroll
-    even when its callback is effectful or not proven total. Callback and initial
-    accumulator evaluation precede the producer prefix and every strict element
-    initializer; only then do calls run in fold order. A bounded non-recursive
-    same-file producer can expose its literal through a separate eligibility
-    query, preserving early cutoff for rejected bodies. Shared sources, dynamic
-    tails and resource-bearing or unknown element types stay materialized.
-    Resource-bearing producer arguments retain their original call boundary.
-  - **Single-operation Array lowering** shares the typed loop generator without
-    relaxing cross-stage safety. Standalone `range`/`repeat`/`init` build their
-    arrays directly; individual maps, folds, filters, and searches walk an already
-    evaluated array. Operand bindings preserve callback construction, initial
-    accumulator, and source order even when they have effects or trap. Literal
-    callbacks with the supported capture shape inline; other callbacks, including
-    nested lifted closures, retain a first-class argument and its original function
-    identities. Exactly saturated, small, non-recursive same-file helpers inline
-    under the ordinary helper budget, exposing element updates to reuse analysis;
-    other known direct globals remain direct calls. The loop retains scalar
-    accumulator types and the library's capacity/count/wraparound rules.
-  - **Repeated independent numeric maps.** A counted tail loop carrying one
-    array solely through a small, capture-free, total numeric callback can run
-    its iterations per element instead. The non-wrapping unit-step counter and
-    invariant bound preserve the exact number of transitions. Float states up to
-    four components run in pairs to retain independent instruction streams; an
-    odd element uses the single-state worker. The original no-iteration branch
-    returns its input, and ordinary array ownership copies a shared input once.
-    Scalar replacement keeps the states in registers. Generated functions expose
-    their explicit ABI to ownership lowering as well as native emission. Effects,
-    traps, resources and cross-element dependencies remain conservative barriers.
-  - **Exposed intrinsic calls.** Fusion reruns the existing intrinsic-wrapper
-    recognizer on generated loops and rewritten continuations before ownership
-    insertion. Exactly saturated calls become primitives with the same operand
-    order; partial and first-class uses retain the uniform value boundary. Source
-    wrapper summaries keep their existing early-cutoff behavior.
-  - **Materialized concatenation.** `List.concat` traverses chunks directly in
-    one constructor-tail loop, without first reversing the outer list. Unique
-    prefix cells are reused, shared prefixes are copied, and the final chunk is
-    transferred intact. `concatMap` still evaluates every producer before this
-    flattening starts; its materialized results and their order are preserved.
-  - **Staged concatenation folds.** A fold can walk a materialized list of chunks
-    instead of copying `List.concat`'s flattened spine, including a single-use
-    concatenation binding. `concatMap` retains a strict map stage: every producer
-    callback completes before the fold begins, so no totality assumption or
-    producer/consumer reordering is needed. Shared/escaping flat lists keep their
-    construction. The loop consumes chunk spines through ordinary Perceus rules.
-  - **Prefix reversal.** The standard `append (reverse (take n xs)) (drop n xs)`
-    idiom becomes one ownership-aware traversal when the repeated count/list are
-    identical already-evaluated operands. The runtime reverses unique tail edges
-    in place, copies shared cells, and fills the first reversed cell's empty tail
-    with the untouched suffix. All elements and aliases are preserved; negative
-    counts leave the list unchanged and oversized counts reverse the whole list.
-  - **Owned same-type maps.** A direct `Array.map` with unchanged element type
-    owns its materialized source buffer, copying it once when shared. Internal
-    unique/take/put operations move each element into the callback and restore its
-    result, leaving a drop-safe hole while the callback runs. This lets a unique
-    record remain unique inside the callback. Captured aliases keep the original
-    array alive and trigger the copy; generic float slots retain their self-tag
-    and re-box only at generic boundaries. Other map shapes keep the regular
-    builder/fusion paths. The operations are compiler-internal, never source names.
-    Bounded owned Float-record map continuations can be versioned after one
-    unique/raw-layout header check. The common path carries exact scalar metadata
-    through projections and reset, while boxed/shared inputs keep the generic
-    branch. Duplicates and calls invalidate uniqueness, and fixed-shape reset
-    tokens carry their exact allocation size to avoid redundant size decoding.
-    Bounded record/tuple and cons resets inline their unique-owner path, including
-    scalar-aware child release; rebuilding into a correctly sized token writes the
-    header and fields directly. Missing/wrong-sized tokens, shared or unknown
-    cells, and concurrent execution retain runtime handling. Descendant release
-    remains iterative, and immortal/shared child counts retain their protocol.
-    Fresh non-niche data constructions of up to eight fields use the same exposed
-    pool heads as array allocation, writing the header and fields inline on a hit.
-    Empty pools, wider shapes and concurrent code retain runtime construction.
-    For concurrent construction of compact cells with up to four uniform fields,
-    generated code passes a precomputed initial header and the owned slot words
-    in registers after evaluating the fields in source order. A reuse entry also
-    receives the token. Windows x64 has four argument registers, so only three
-    fresh fields or two with a token fit. The six arguments of four-field reuse
-    fit on x86-64 System V and AArch64. The runtime checks the original physical
-    allocation size before reuse and otherwise allocates on the current worker.
-    Calls exceeding the register budget, larger shapes, scalar bitmaps and
-    extended headers retain the general field-array ABI.
-    Tail loops cache the pool base; a non-looping branch fetches it at allocation
-    so recursive leaf calls do not pay a lookup. Debug counters remain balanced.
-    Native SSA values known to be permanent String literals or capture-free
-    closures need no ownership operations, including under concurrency. Unknown
-    merges and loop-carried values keep their ordinary reference-count behavior.
-    Read-only Array length/get/peek can inline during concurrent execution:
-    immutable slots require no pool pointer or uniqueness test, while owned boxed
-    results retain concurrency-aware reference acquisition. Mutation stays runtime.
-    A missing reuse token takes the same inline small-data allocation path; a
-    wrong-sized token retains runtime handling. Pool lookup stays lazy for a
-    function that otherwise only reuses cells, avoiding overhead on successful
-    unique reconstruction.
-  - **Carve-outs.** `foldr` over a non-reversible `List` value is left unfused (a
-    single tail loop is impossible without a reverse pass or unsafe deep recursion,
-    which std itself avoids); a pipeline inside a **mutual-recursion group member**
-    is not fused (the combined loop is built from the pre-fusion body); fusion is
-    skipped entirely inside the standard library (so the combinators stay tested by
-    their own contracts). Deferred (per #116): `zip`/`concat`/`concatMap`,
-    `take`/`drop`/`takeWhile`/`dropWhile`, the `toList`/`fromList` bridge, and
-    fusing across an effectful stage.
-  - **Rationale (over alternatives).** A bounded, symbol-keyed Core rewrite wins the
-    target shapes now, fits the salsa firewall, and has a direct precedent
-    (`reassociate_concat` + the mutual-recursion machinery). foldr/build and stream
-    fusion both rely on inlining/eliding per-element step closures, which the
-    uniform-boxed, `apply_n`-dispatched runtime does not yet do (#94/#103), so they
-    would pessimize. The synthesized-loop form (over rewriting to existing
-    combinators + a composed closure) has the higher performance ceiling — a fully
-    inlined literal-lambda pipeline reaches a zero-allocation, zero-dispatch register
-    loop — at the cost of threading synthetic definitions through the driver, as the
-    mutual-recursion combined loops already do.
-  - **Validated** by allocation tests (`map_sum` over a range allocates the same as
-    a pure-arithmetic baseline — zero buffers; a `List` pipeline's allocation count
-    is independent of `n`), IR-shape unit tests (which chains fuse, which are barred
-    — the effect barrier, the shared-source materialization), AOT/JIT e2e tests
-    across the menu, the `algorithms` oracle suite (`MapSum`/`MapSumShared`/
-    `FoldPipeline`/`SpectralNorm`), and the firewall/edit-churn `perf_guards` test.
-    The deforestation half of #85 (the array-backed representation half was #111).
-- **D129 Inline `Array` element access (get/set/length/push):** every `Array`
-  element operation used to compile to an out-of-line runtime call, so a hot index
-  loop over an `Array Int`/`Array Float` paid a call + index-unbox + dup/drop per
-  touch where Rust emits one load/store. Codegen now compiles `Prim.array{Length,
-  Get,Set,Push}` **inline** when the array operand is a statically recognized
-  `App(Con::Array, elem)` (`array_prim` in `fai-codegen`'s `emit`, after the
-  int/float inliners), returning `None` to keep the runtime call only for an
-  unrecognized (bare `Ty::Error`) operand.
-  - **Representations.** `length` is a field load yielding a raw `Int`. `unsafeGet`
-    is an inline unsigned bounds check + a slot load: an `Int` element read to a raw
-    `i64` and a `Float` to an unboxed `f64` (both borrow the array — no dup/drop),
-    any other element (a concrete boxed type, a **type variable**, or an erased
-    `App(Con::Array, Error)`) the slot word with an inline tag-checked dup, so the
-    returned reference outlives the borrowed array. `unsafeSet`/`push` inline the
-    unique-owner (`rc == 1`) fast path — an in-place slot store (set releasing the
-    overwritten element via a uniform-representation drop; push bumping the length,
-    capacity derived as `(size − ELEMS) / 8`) — and fall back to the runtime
-    `fai_array_set`/`fai_array_push` for the shared-copy / grow case (set's fallback
-    also serves the out-of-bounds abort).
-  - **Generic too (not just monomorphic).** Inlining keys off the operand being an
-    array, not a concrete element, so the generic std combinators (compiled once at a
-    type variable — `Array.foldl`/`map`/`sort`/`swap`) inline as well; an immediate
-    element behind the type variable skips its tag-checked dup/drop at runtime. This
-    is what speeds up the std `Array.sort` (the `MergeSort` workload), which never
-    sees a concrete element. The `unsafeGet` wrapper is intrinsic-inlined to
-    `Prim.arrayGet` carrying the call-site operand's concrete type, so a direct
-    `Array.unsafeGet i (xs : Array Int)` reaches codegen at `Int`.
-  - **Out-of-bounds still aborts (a located fault, "like `/`").** The inline get's
-    bounds check, on failure, calls a new `fai_array_index_panic` runtime symbol
-    (`fai_panic("array index out of bounds")`) on a cold branch, preserving the
-     documented abort. The bounds check was kept unconditionally (`unsafeGet`/`get`
-     lower to the same `Prim`, so it can't be selectively skipped at the primitive),
-     so the safe `get`/`set` paid a redundant second check — since elided by the
-     difference-bound bounds-check elimination (D131).
-  - **rc helpers.** The local-keyed inline reference-count emitters were refactored
-    to value-keyed cores (`emit_rc_incr_value`/`emit_rc_dec_then_value`/
-    `emit_inline_drop_value`) so an array element (a value with no backing local) can
-    be dup'd/dropped inline; `uniform_drop_class` is `drop_class` except a slot
-    `Float` is the boxed leaf it is in a slot, not the unboxed scalar a `Float` local
-    is.
-  - **Cache.** A codegen-only change does not move the rc'd-IR fingerprint, so the
-    `CODEGEN_CONFIG` stamp gains an `array-access-inlined` token to invalidate stale
-    cached objects.
-  - **Standing notes.** `Array Float` now stores raw, inline `f64`s (D133), so a
-    concrete Float-array write loop is allocation-free too — `unsafeSet`/`push` store
-    the raw bits in place, no per-element box. The redundant safe-path bounds check is
-    since elided by bounds-check elimination (D131). `withCapacity`/`split`/`join`
-    stay runtime calls (their cost is the irreducible allocation/string work).
-  - **Validated** by codegen IR-shape tests (the inline bounds/unique checks and slot
-    load/store, not a runtime call), `arrays` e2e tests (`Int`/`Float`/boxed/generic
-    correctness + leak-free, in-place preserved), the array generate-and-run oracle
-    proptest, and a `native` subprocess test asserting an out-of-bounds `unsafeGet`
-    aborts with the located message. Issue #138 (under #136); complements #112
-    (`Array Float` storage) and #120 (aggregate SROA).
+- **D128 Sequence fusion.** Use resolved standard-library identities to recognize
+  nested strict pipelines. A transform may cross stages only when purity and totality
+  make the reordering unobservable. Preserve strict input evaluation, short-circuit
+  consumers, resource lifetimes and retained intermediates. Generated loops
+  participate in ownership, calling-convention, bounds and invalidation checks. Test
+  against identical sources compiled with fusion disabled.
+
+- **D129 Array element access.** Compile typed reads and writes to bounded slot
+  operations. A write requires unique ownership and a valid layout. Shared buffers
+  copy, Float buffers use raw slots, and a generic access respects the runtime
+  descriptor. Keep bounds failures and growth checks observable.
 
 - **D129 Hash-based associative containers (`HashDict`/`HashSet`) over a structural
   hash primitive, open-addressed and `Array`-backed.** std's only map/set was the
@@ -4307,280 +2082,19 @@ Editor integration:
   `std/collections/HashSet.fai`, and the `Prelude` re-exports. The hash-container half of the
   associative-container cluster (#137).
 
-- **D130 Inline the structural hash (`Prim.hash`) for immediate/`Int`/`Float`
-  operands.** The hash containers (D129) compute a bucket on every
-  `insert`/`get`/`member`/probe via `indexFor cap key = Int.and (Prim.hash key)
-  (cap - 1)`, but `Prim.hash` always lowered to an out-of-line
-  `fai_hash`/`fai_hash_borrowed` call — one call per operation whose body is just a
-  splitmix64 finalizer. Codegen now compiles `Prim.hash` of an immediate-shaped
-  operand **inline** (`inline_hash` in `fai-codegen`'s `emit`, the peer of
-  `inline_compare`/`inline_eq`), mirroring their operand ladder: a `Bool`/`Char`/
-  `Unit` untags its payload and mixes it bare; an `Int` mixes a raw operand
-  directly and guards a tagged immediate over the `fai_hash` fallback (a boxed,
-  overflowed `Int` hashes its full 64-bit value out of line); a scalar `Float`
-  reinterprets its bits and mixes them (matching the runtime's boxed-`Float` hash);
-  a possibly-immediate operand (a type variable, nullary-bearing union, `List`,
-  empty record — the generic container's key) guards the immediate fast path over
-  the structural call, honouring the same borrow decision reference counting made;
-  and an always-boxed operand (`String`, record, tuple, `Array`, interface) keeps
-  the out-of-line call.
-  - **Bit-identity is the contract.** The inline finalizer (`mix64`/
-    `hash_payload_raw`) is emitted instruction-for-instruction equal to the
-    runtime's `mix64` — the splitmix64 avalanche (logical shifts, wrapping
-    multiplies) masked to 62 bits, then tagged — so the inline and out-of-line
-    paths agree (a key hashed inline at insert finds the same bucket as one hashed
-    out of line elsewhere). The result is a non-negative immediate `Int`.
-  - **Niche carve-out (the correctness pitfall).** A niche `Option` operand is
-    *never* hashed on its wrapper-free encoding: a niche `Some x` is the bare
-    payload, but a key stored in a uniform `Array` slot is standardized (hashed as
-    `tag + field`), so hashing the bare payload would land in a different bucket and
-    never be found. The inline path converts an owned standard temporary and hashes
-    that (consuming it), exactly as `inline_compare` does. Through the generic
-    containers the key is a type variable (standardized at the boundary), so this
-    branch is defensive parity rather than a path the containers reach.
-  - **Cache.** A codegen-only change leaves the rc'd-IR fingerprint untouched, so
-    the `CODEGEN_CONFIG` stamp gains a `hash-inlined` token to invalidate stale
-    cached objects.
-  - **Float in scope (unlike the issue's initial sketch).** A scalar `Float`
-    operand inlines too (no box + call), since the bit-reinterpret machinery
-    already exists for `=`/`compare`.
-  - **Validated** by JIT bit-identity tests (an immediate/boxed `Int`'s inline hash
-    equals the runtime `fai_hash` of the same value, bit for bit, including
-    negatives), a `Float` agreement test (inline equals the boxed out-of-line
-    path), a niche carve-out pin (a niche `Some "…"` hashes as its standard form,
-    matching a laundered copy), codegen IR-shape tests (the inline finalizer for
-    `Int`/`Float`, the runtime call kept for a `String`), and `HashDict`/`HashSet`
-    round-trips over niche `Option String` keys alongside the existing
-    Fai-vs-Rust scale suite. Issue #173 (under #136); complements #138 (inline
-    `Array` access), the sibling per-operation call in the same loop.
+- **D130 Structural hashing.** Specialize known immediate and numeric representations
+  without changing the logical hash. Equal values must hash equally across compact and
+  extended cells, views, boxed and unboxed slots and mixed representations.
 
-- **D131 Bounds-check elimination for inlined `Array` access (a difference-bound
-  analysis eliding a provably-redundant inline check).** The inline `Array`
-  get/set (D124/#138) kept an *unconditional* unsigned bounds check on every
-  access, so the safe `get`/`set` (which already guard `i >= 0 && i < length`) paid
-  a second check and an `i`-from-`0 .. length` loop re-checked every iteration. A
-  small **difference-bound fact engine** (`fai-core/src/bounds.rs`) now proves an
-  index within `0 .. len`, and code generation drops the redundant check (the set
-  keeps its `rc == 1` uniqueness branch).
-  - **The domain.** A weighted graph of difference constraints `a <= b + c` over
-    terms `{0, an int local, len(an array local)}`; an inequality is entailed when
-    the shortest path's weight allows it (`i >= 0` is `0 -> i <= 0`, `i < len(a)`
-    is `i -> len(a) <= -1`). Transfer functions interpret `+`/`-` (literal and
-    var), `&` masks (`0 <= x & m <= m` for `m >= 0`, the hash-bucket idiom), `%`
-    non-negativity, and the `Array` length-producing primitives; an `if` refines
-    each branch with its dominating guard (including a disequality-from-zero bump,
-    so `cap != 0` with `cap >= 0` gives `cap >= 1`). Reference-count wrappers are
-    peeled. Since integers wrap, an arithmetic difference relation is admitted
-    only when operand intervals prove it cannot overflow. Those intervals use
-    the existing graph and architectural limits (a valid array's eight-byte slots
-    fit within a signed-size allocation), computed in wider arithmetic. Guard
-    offsets, negation, and constant folding handle the complete `i64` range;
-    unrepresentable facts are discarded. A cost cap bails to no-facts on a
-    pathological definition. Sort bounds should come from the actual array length,
-    including when a negative requested size creates an empty array.
-    A successful checked get/peek/set contributes its index postcondition only
-    after evaluation. This can justify later same-array accesses and caller facts,
-    while the initial required check remains. Proven unique, in-bounds writes
-    emit their store directly rather than retaining an always-taken guard and
-    unreachable shared-copy fallback.
-  - **Interprocedural, file-local.** A loop index passed a literal `0` start is
-    non-negative only because of its caller, so entry facts are inferred caller-
-    directed. A `private` definition's whole caller set is in its own file
-    (cross-file references can only name `public` members), so `entry_bounds` is a
-    **file-local** greatest fixpoint (`fai-rc/src/bounds_sig.rs`): the meet over
-    every in-file call site of the facts provable for the arguments, with a
-    self-call (loop back-edge) made to preserve each candidate and an
-    upward-creeping bound **widened** away to converge. A `public` or
-    first-class-used definition gets no entry facts (its callers are unknown). This
-    caller graph includes synthesized sequence loops with their actual parameter
-    layouts, bodies and result facts. Calls and first-class references moved into
-    those loops must constrain private helpers just like source-level callers. This
-    analysis keeps contract-referenced helpers conservative because their generated
-    harness inputs are independent of ordinary callers. Resolution retains these
-    contract dependency roots even when a value body also references the same helper.
-    It keeps `object_code` a pure per-definition unit (facts depend only on the
-    definition's own module), so the cross-module codegen firewall holds. So the
-    hot index loops and the `HashDict`/`HashSet` bucket probes (`h & (cap - 1)`
-    with `cap == length slots`) elide. The recursive in-place sorts need the
-    relational extension layered on top (see D134).
-  - **Cache & wire.** A codegen-only change leaves the rc'd-IR fingerprint
-    untouched, so the `CODEGEN_CONFIG` stamp gains a `bounds-check-elim` token and
-    the on-disk key mixes in the definition's entry facts and its callees' result
-    facts; the wire bundle carries both so a daemon worker elides identically.
-    Generated fusion loops use their owning file's inferred facts when emitting
-    AOT objects, and both run and contract bundles retain those same facts.
-    Synthetic wrappers and combined functions with different parameter layouts
-    retain conservative metadata. Bounds propagation does not change ownership
-    signatures or release points.
-  - **Validated** by codegen IR-shape tests (the redundant `ult` gone for the safe
-    `get`/`set`, a `0 .. length` loop, and a masked bucket index; kept for an
-    unguarded or partially guarded access), a **shadow-check** soundness net (a
-    test mode retains an elided check but routes its failure to a distinct abort,
-    so a generate-and-run proptest over random array pipelines and quicksort turns
-    any over-elision into a loud failure), the array/`HashDict`/`HashSet`/algorithm
-    oracle suites, and a perf guard pinning the cross-module firewall. Issue #175
-    (under #136); follows #138 (inline `Array` access).
+- **D131 Bounds checks.** Prove each elided access against the corresponding buffer
+  length and the actual code path. Track signed lower and upper bounds, checked
+  accesses and arithmetic that cannot wrap. A fact for one array cannot justify a read
+  of an unrelated buffer. Exercise shadow checks against the ordinary implementation.
 
-- **D132 Confine composed/partially-applied/CAF closures by local reduction (the
-  simplify pass).** A point-free value built from `>>`/`|>`/`identity`/`const` and
-  partial application — especially one bound at a top-level value (a *constant
-  applicative form*, e.g. `let transform = (fun x -> x + 1) >> shift 3`) — otherwise
-  compiles to reference-counted heap closures called through the first-class
-  `apply_n` path. Worse, a CAF is **not memoized** (every reference re-forces its
-  static closure), so one referenced in a loop body is *rebuilt* per iteration: the
-  `fold_pipeline` workload allocated two `>>` closures and one `shift` partial
-  application per element. Escape analysis (D127) cannot help — the closure escapes
-  its CAF's definition. A new Core pass (`fai-core/src/simplify.rs`, the
-  `simplified` query) contracts these redexes before reference counting, so escape
-  analysis and fusion then see ordinary direct code.
-  - **Placement.** Layered `core_inlined → simplified → helper_inlined → fuse_def →
-    rc`: the small same-file helpers a reduced composition leaves (e.g. a
-    now-saturated `shift` call) are folded by helper inlining, and a pipeline whose
-    element function is thereby reduced to arithmetic is then deforested into a
-    register loop by fusion (D128). So `fold_pipeline`'s `transform x` becomes
-    `((x + 1) * 2) + 3`, the fold becomes a raw-`i64` loop, and `transform` is
-    dead-code-eliminated.
-  - **Behavior-preserving rewrites**, to a fixpoint within each definition
-    (a defensive step cap keeps the query total): **CAF inlining** (a
-    saturated-or-over application of a same-file, non-recursive, nullary, small value
-    binding splices that binding's body in head position, relocating its lifted
-    lambdas into the caller with freshened local *and* function ids);
-    **combinator reduction** by the resolved `Prelude` identities (`(f >> g) x →
-    g (f x)`, `x |> f → f x`, `identity x → x`,
-    `const a b → (let saved = a in let _ = b in saved)`);
-    **application flattening** (`App(App(h, xs), ys) → App(h, xs ++ ys)`, collapsing a
-    curried partial application into a saturated direct call); and **beta reduction**
-    of an applied literal lambda (binding arguments to fresh locals, mapping captures
-    to the supplied locals).
-  - **Behavior-preserving.** Recognition is by **resolved identity** (a
-    `combinator_defs` resolver reads only `Prelude`'s module header, never a body),
-    so editing `>>`'s body never changes what reduces and a user-shadowed operator
-    (a different id) is left alone — the cross-module firewall. The reordered
-    operands of `>>`/`|>` must be **pure and total** (the shared reorder-safety
-    check), so an unsafe composition stays a closure; `const` first saves
-    its retained operand and then evaluates the discarded operand, preserving
-    left-to-right effects and trap ordering before any surplus arguments. CAF inlining
-    is **intra-file** (a body edit never crosses a module boundary). Combinator
-    reduction is skipped inside the standard library, so its operators stay exercised by
-    their own contracts. Reference counting re-runs afterward, so it re-derives all
-    dup/drop on the reduced body.
-  - **Validated** by per-rule Core tests, an IR assertion that the `fold_pipeline`
-    shape reduces to pure arithmetic, the `closure_allocations()`/`pap_allocations()`
-    counters showing **zero** per-element heap closure/partial-application cells, an
-    end-to-end allocation-scaling test (the composed-CAF fold's total is independent
-    of `n`), an event-log guard (a CAF body edit re-simplifies its caller but does
-    not re-run recognition), and rc-soundness property tests over random `>>` chains.
-    Closes the `fold_pipeline` Fai-vs-Rust gap (#130, carved from #103).
-  - **Literal values also expand in value position**, including within std.
-    A separate `constant_value_eligible` query admits monomorphic, nonrecursive
-    literal/constructor trees up to the CAF size budget, including total scalar
-    arithmetic and capture-free dictionary methods. It rejects unknown calls,
-    trapping operations, effectful initializers, and generic representations.
-    Eligible values retain exact types/bits and fresh local/function identities;
-    the ordinary scalar-replacement and RC passes handle their use sites. An
-    ineligible initializer's body edit cuts off at the eligibility result, while
-    an eligible constant edit invalidates its same-file users. This removes
-    repeated `apply_n` and Float boxes for literal globals such as time steps and
-    exposes literal bucket divisors to native constant arithmetic.
-  - **Known interface choices.** A bounded same-file factory summary exposes
-    concrete interface constructions to projection reduction. The field index
-    comes from the resolved interface layout, including the logical arrow type
-    of an erased method slot. Projections and calls distribute through finite
-    choices with fresh local identities, retaining receiver/argument order and
-    branch-local captures. Non-escaping local aliases can lose their dictionary
-    cell; escaping or unknown values keep it. Continuation duplication is capped
-    per site and per definition, and captured resources keep a use at their
-    original lifetime boundary. Generic interfaces and cross-file factories are
-    conservative fallbacks. This changes local code shape, not the uniform ABI.
-  - **Saturated immortal closures** use a guarded uniform-entry indirect call.
-    Runtime kind, immortal state and arity are checked after evaluating operands;
-    capturing, partial and over-applied cases keep `apply_n`. This retains
-    the boxed calling convention and generic code sharing while avoiding the
-    dispatcher for common noncapturing callbacks.
-    A bounded loop may cache this guarded entry for one callback parameter proven
-    unchanged at every back-edge and used at one application arity. A nonnull
-    cached entry also proves callback duplication is a no-op. Concurrent loops
-    use this same plan with an atomic header read; other dynamic concurrent
-    applications keep the runtime path. Capturing, partial,
-    over-applied or changing callbacks retain ordinary dispatch; argument and
-    result conversions keep the same uniform ABI and effect order.
-    A noncapturing, single-operation Int callback may keep once-used arguments
-    tagged at that boundary. Checked addition/subtraction on the tags produce the
-    tagged result directly, with the existing wrapping runtime operation handling
-    boxed inputs or an out-of-immediate result. Direct scalar entries stay raw.
-    An exact capture-free two-argument Int subtraction lambda is represented by
-    a canonical immortal runtime closure with the same uniform ABI. Invariant
-    callback evidence can identify it once and select inline tagged subtraction
-    instead of an indirect call and argument spill. Full-width operands retain
-    the ordinary consuming subtraction fallback; reversed, capturing and
-    effectful functions keep their normal entries.
-    A single-use `<= 0` predicate of the canonical subtraction can compare two
-    immediate operands directly: their mathematical difference fits signed 64
-    bits. Redundant argument duplicates are omitted only on that immediate path.
-    Full-width operands still use exact wrapping subtraction and normal owned
-    argument release. Other callbacks preserve their call and result conversion;
-    a reused comparator result retains the ordinary value-producing path.
-    Bounded local constructor/match reduction removes resource-free intermediate
-    cells used only through their fields and tags. Field initializers stay strict
-    and in source order. Small continuations may move into a bounded set of known
-    constructor branches, freshening every copied binder. Generic/mismatched
-    representation views, escaped cells and resource-bearing fields keep their
-    ordinary allocation and ownership boundaries.
-    A later ownership-level pass can remove a private fixed-shape container even
-    when its fields own resources: field owners and projection acquisitions stay
-    explicit, and the original parent release becomes reverse-order field drops.
-    Same-tag, same-field-type constructor branches merge components through one
-    continuation. Generated field owners are not candidates for data-cell reset.
-    This local representation does not widen native Result return eligibility.
-    Local reuse selection uses known field counts in a bounded search, retaining
-    runtime storage-layout checks and avoiding new token retention across calls.
-    Immediate destructuring of an optional tuple can expose one bounded layer
-    of a small monomorphic same-file recursive helper. Inputs are resource-free
-    and the body is effect-free. Separate expansion and continuation-copy budgets
-    cap code growth; the residual recursive calls retain their shared entry.
-    Ordinary tuples and other results retain their existing reuse/bounds boundary.
-    A native tail loop can maintain an affine equality bound instead of repeating
-    a subtraction: `(x - fixed) = counter` compares `x` with `fixed + counter`,
-    and `(fixed - x) = counter` compares with `fixed - counter`. The fixed input
-    and constant counter step must hold on every back-edge. Auxiliary values use
-    wrapping arithmetic, so the equality is exact for all signed Int values.
-    Facts are scoped to the loop, comparisons retain their order, and differing
-    steps, invariants or representations keep the original computation.
-    A raw positive-power-of-two remainder retains its dividend's SSA provenance
-    for a following equality with zero. Divisibility uses a low-bit mask for
-    positive and negative dividends alike, while nonzero comparisons and other
-    uses retain the signed remainder. Divisor-zero faults keep their normal path.
-    Exact scalar fixed-point detection also accepts descending unit counters and
-    literal terminal bounds. The strict nonterminal comparison proves that a
-    unit step cannot wrap before reaching the bound. Already-finished inputs keep
-    their original counter; a shortcut still executes the original terminal
-    branch at the exact bound. Effects and counter-dependent transitions remain
-    barriers, and signed-zero cycles are not treated as fixed points.
-    Small raw-Int value alternatives may use a native select when both arms are
-    proven total and allocation-free. The condition is evaluated once, and the
-    combined work is bounded. Calls, data projections, potential traps, unknown
-    representations and larger bodies keep ordinary conditional evaluation.
-    Current nonnegative bounds also allow raw power-of-two division/remainder to
-    omit signed rounding bias. A possibly wrapping expression cannot inherit its
-    operand's nonnegative bound, and unknown/negative inputs retain truncation
-    toward zero. The ordinary branch, loop and call-fact scope rules apply.
-    Raw Int multiplication by literal 3, 5 or 9 lowers through a shift and add,
-    exposing native scaled-add instructions. Both operands are evaluated before
-    rewriting the arithmetic; the low 64-bit result equals wrapping multiplication
-    for every input. Float and uniform multiplication retain their own paths.
-    Native Float ordering against a literal uses signed bit order for a
-    nonnegative constant and reversed unsigned order for a negative constant.
-    This preserves totalOrder, including NaN signs/payloads and signed zeros.
-    Literal multiplication by 2.0 is exact doubling by addition, with a single
-    evaluation of the operand and identical IEEE-754 exceptional values.
-    Bounded scalar-only counted loops may advance directly to their invariant
-    terminal bound after every changing Float parameter is bitwise unchanged by
-    a transition. The unit increment is guarded below that bound and cannot wrap.
-    All other carried state is invariant; transitions and internal branches must
-    ignore the counter, and calls, allocation, effects or counter-dependent traps
-    reject the proof. The original terminal branch runs normally, including its
-    final counter value. This is exact fixed-point detection, not approximate
-    numerical convergence; signed zeros and NaN payloads are compared as bits.
+- **D132 Composed and partially applied functions.** Reduce known compositions and
+  saturated applications before ownership insertion, preserving strict operand order.
+  Inlining a top-level initializer must preserve every observable evaluation. Retain
+  first-class dispatch for escaping, effectful and uncertain cases.
 
 - **D133 Unboxed `Array Float` (raw inline `f64` slots, self-tagged, no
   monomorphization).** An `Array Float` used to store each element as a pointer to a
@@ -4604,10 +2118,7 @@ Editor integration:
     variable) builds a correctly-tagged raw float array with no evidence plumbing. An
     empty `Array Float` stays plain-tagged, which is harmless: no walker's element
     loop runs over it.
-  - **Concrete access is the win; generic access is the ceiling.** Codegen reads the
-    element representation from a wire-preserved standalone type — the get's *result*
-    type and the set/push *value* type, never the operand's `App` element (the object
-    cache projects an `App`'s argument away). A statically-`Float` `unsafeGet` reads
+  - **Element access.** A statically-`Float` `unsafeGet` reads
     the slot word *as* the `f64` bits (no box deref); `unsafeSet`/`push` store the raw
     bits in place (push self-tags the buffer), the hot path allocation-free (the cold
     shared/uniqueness-loss fallback re-boxes for the runtime). A **generic
@@ -4628,341 +2139,41 @@ Editor integration:
     the hash arm compare/hash by `f64` bits (`total_cmp`, like a boxed `Float` and a
     scalar float field). Arrays are excluded from the reset-reuse token mechanism and
     the pool always rewrites the descriptor, so no stale tag survives recycling.
-  - **Cache.** A representation change to the emitted loads/stores may leave the
-    rc'd-IR fingerprint untouched, so the `CODEGEN_CONFIG` stamp gains an
-    `array-float-unboxed` token to invalidate stale boxed-element objects.
-  - **Validated** by runtime unit tests (raw-slot get/set/push/drop/equal/compare/
-    hash, the empty-array edge), codegen IR-shape tests (a float get is a slot load +
-    bit-reinterpret with no box deref; float set/push store raw bits), `arrays` e2e
-    tests (a concrete build/read allocates independently of length; the keystone
-    generic-build-then-concrete-read consistency; structural eq/ordering and
-    `Dict`/`HashDict` keys; leak-free), a float generate-and-run oracle proptest, and
-    the `SpectralNorm` + new `FloatMatrixMultiply` algorithm benches. Issue #112
-    (under #136); follows D113 (#72, unboxed scalar `Float`) and D129 (#138, inline
-    `Array` access); recommended after #86 (record/tuple float scalarization).
+  - **Verification.** The [array layout tests](../compiler/tests/ArrayLayoutTests.fai)
+    check generated instructions. The native runtime tests cover array operations
+    and the [ownership suite](../compiler/perceus/README.md) checks allocations.
+    `SpectralNorm` and `FloatMatrixMultiply` exercise concrete Float loops.
 
-- **D134 Relational bounds-check elimination for the recursive in-place sorts
-  (result facts + coinductive length preservation).** D131 elides an access proven
-  from a definition's own *entry* facts, but the recursive sorts — the hand-written
-  `quicksort` and the std `Array.sort`'s median-of-three quicksort — index by
-  parameters bounded only *relationally*: `hi <= len(a)` must thread through the
-  recursion (needing the partition pivot's bound and that the threaded array keeps
-  its length), and the length relation holds *through* the recursion, so it must be
-  assumed to be proved. Three pieces close this, all behind the same `result_facts`
-  query (wired but empty at D131) and a no-monomorphization, file-local design.
-  - **Coinductive length preservation (`length_preservation`, `fai-rc/src/length.rs`).**
-    A callee-directed **greatest fixpoint** (the peer of `borrow_signature`: a salsa
-    cycle, started optimistic and demoted) over `(result-component, parameter)` pairs
-    deciding `len(result.component) == len(param k)`. It runs on the fused,
-    pre-tail-flattening body (self-recursion still an `App`), with `arraySet` the only
-    length-preserving primitive, preservation through a call read from the callee's own
-    signature, and a self-call using the in-progress assumption. It is the **sole
-    source** of result length *equalities* (so `partition` returns a same-length array,
-    `qsort` preserves its argument's length).
-  - **Coupled entry↔result fixpoint (`module_bounds_facts`, `fai-rc/src/bounds_sig.rs`).**
-    Entry facts and the numeric result facts (length *inequalities* like
-    `Array.init`'s `len >= n`, and integer bounds like a pivot in `[0, hi)`) are
-    mutually recursive, so one file-local fixpoint computes both: an outer loop grows
-    the result facts monotonically (read off each definition's return paths) while an
-    inner two-phase entry-fact fixpoint runs with the current result facts applied —
-    **phase 1** propagates a fact across the call graph external-only (so a fact that
-    arrives only once a *caller's* facts are known is seeded), **phase 2** is the
-    coinductive narrowing (assume a fact to prove it preserved by the self-recurrence;
-    widen from the second round to drop a genuine creeper). `entry_bounds`/
-    `result_facts` are thin projections; `result_facts` merges the length equalities
-    in. The coupling is internal to one query, so entry/result form no salsa cycle
-    between themselves; the only (defensive) salsa cycle is the cross-file one a cyclic
-    module-call graph would create.
-  - **Engine extensions (`fai-core/src/bounds.rs`).** Two additions let the
-    `hi - lo <= 1` base-case guard establish `lo <= hi - 2`: a **literal-constant
-    guard** (a comparison against a non-zero literal becomes a `Zero`-relative edge
-    offset) and **two-variable subtraction** (a `d = a - b` binding is recorded in a
-    side-table and, when a guard bounds `d` against a constant, emitted as the implied
-    difference edge). The core graph stays a two-term difference-constraint system, so
-    the shortest-path soundness argument is unchanged.
-  - **What elides.** `quicksort`'s `partition` (the `j`/`hi-1` scan, with `swap`
-    inlined into it) and `checksum`; the std sort's `partitionRangeOrd` scan. The
-    median-of-three `pivotToEnd`'s `mid = lo + (hi-lo)/2` access keeps its check — that
-    midpoint needs integer-division and two-variable-addition reasoning beyond a
-    difference-bound domain — but it is O(log n) (the median selection), not the
-    O(n log n) scan, so the dominant cost is elided.
-  - **Cache & wire.** The `CODEGEN_CONFIG` stamp gains a `result-bounds` token (the
-    relational extension changes emitted code for the same reference-counted IR); the
-    object-cache key already mixes in a definition's entry facts and its callees'
-    result facts, and the wire bundle already ships both, so daemon and cached builds
-    elide identically. Entry facts now carry a bounded cross-file dependency on a
-    callee's result facts (e.g. `gen` → `Array.init`), which follows the call graph
-    and is early-cutoff, so the cross-module firewall for independent modules holds.
-  - **Validated** by engine unit tests (the literal-constant and two-variable-guard
-    cases), `fai-rc` fact tests (length preservation of `swap`/`partition`/`qsort`;
-    the coupled `qsort` `hi <= len(a)`, `partition` pivot, `Array.init` `len >= n`,
-    `checksum` `n <= len(a)`; a no-drift convergence test), codegen IR-shape proofs
-    (no per-element `ult` in `partition`/`checksum` and the median-of-three partition
-    scan; an unprovable access still checks), the **shadow-check** soundness proptest
-    extended to `Array.sort` (every elided check re-verified at run time over random
-    arrays), and the array/algorithm oracle suites plus the firewall perf-guard.
-    Issue #182 (under #136); follows D131 (#181, difference-bound BCE).
+- **D134 Relational bounds.** Track index relationships across branch joins, calls and
+  generated loops. Preserve only facts justified at every relevant entry. Decline the
+  optimization when an indirect caller, a changed buffer or a wrapping operation
+  invalidates the proof.
 
-- **D135 Scalar replacement of fixed-shape float aggregates (SROA + multi-value
-  returns; the register/return half of #86, complementing D113's in-cell `Float`
-  slots).** A **fixed-shape float aggregate** (FFA) — a tuple of all-`Float`, or a
-  *closed* record of all-`Float`, with 1..=8 fields — that does not escape is held
-  as its scalar `f64` **components in registers** rather than a heap cell, and
-  crosses a direct call boundary in registers: an FFA **parameter** occupies N
-  consecutive `f64` registers (arguments past the argument registers spill to the
-  stack, so a parameter is register-eligible up to all 8 fields on every target),
-  and an FFA **result** is returned via a Cranelift multi-result signature **when
-  it fits the target's float return-register budget** — a wider result is returned
-  as the boxed scalar-slot cell instead, because a multi-value return must fit
-  entirely in registers (unlike arguments, returns cannot spill). The cap is the
-  host's default float return-register count — **AArch64 eight, x86-64 System V two,
-  Windows x64 one** — a compile-time constant, since the compiler only ever targets
-  the host (the JIT and the AOT object path both build for the host triple, which
-  the object cache key already includes). So `Vec2`/`Mat2` vector-matrix algebra,
-  `(Float, Float)`-returning helpers, and intermediate aggregates in numeric
-  pipelines compute allocation-free, where D113 only unboxed a *scalar* `Float` and
-  #114 (the in-cell slot layout) only stopped per-field boxing of a *heap-resident*
-  aggregate.
-  - **Private wide returns.** An x86-64 direct entry that already takes a spread
-    aggregate parameter may return up to eight Float components through
-    Cranelift's private `Tail` convention. The choice is signature-derived;
-    scalar-only and uniform entries keep the default budget, preserving existing
-    tail-loop eligibility. Native and first-class boundaries retain their C ABI
-    wrappers. This removes the result box from three-component vector helpers
-    without monomorphizing generic code or exposing a representation change.
-  - **Type-directed, not escape analysis.** The representation is the exact analog
-    of the scalar-`Float` rule (D113): an FFA is carried as its components and
-    **materialized into the in-cell `f64`-slot layout on demand** wherever it
-    crosses a *boxed boundary* — a field of a non-FFA cell, a closure capture, a
-    uniform/`apply_n`/generic argument, a uniform-ABI return, a `=`/`compare`/`hash`
-    operand. An FFA arriving **boxed** (a generic call result, a CAF, a boxed
-    parameter/capture, a field of a larger cell) is exploded with field loads only
-    where a spread boundary needs its components, and otherwise left boxed (the
-    descriptor-aware reader handles its slots). No global escape pass is needed;
-    soundness is the same "boxed where it crosses a uniform slot" boundary as D113,
-    so the no-monomorphization ceiling holds (a generic/row-polymorphic/opaque
-    position keeps the boxed cell — a tuple/record with a non-`Float` field, an open
-    row, or a type variable is never an FFA).
-    A generic producer may store a Float field boxed where a concrete producer
-    stores raw bits. Projections, boxed-to-spread conversion, and first-class
-    wrappers consult the actual descriptor unless local construction proves the
-    layout. Field drops likewise distinguish raw slots from owned boxes, and
-    structural comparison reads each operand's bitmap independently; hashing
-    agrees across both layouts. Generic or opaque fields that may represent a
-    Float use descriptor-aware comparison rather than uniform-slot inlining.
-  - **ABI is signature-derived (the firewall).** A new `Repr::Spread(components)`
-    extends the per-slot ABI representation (the groundwork #114 laid). A shared
-    `definition_abi` query in `fai-core` derives each definition's calling convention from its
-    *signature* (the SROA pass, reference counting, and code generation all consult
-    it directly), so a caller's compiled object
-    depends on a callee's signature, not its body. Spread is **register-ABI only**:
-    a uniform entry (row-polymorphic / nullary, reached via `apply_n`) keeps the
-    boxed cell, bridged by the first-class wrapper, which explodes boxed arguments
-    and reassembles the spread result.
-  - **SROA pass (`fai-rc`, on the A-normal-form body before reference counting).**
-    Two new Core nodes — `Spread { components }` (the exploded components as a
-    multi-value unit: a spread result tail, or a spread call argument) and
-    `LetMany { locals, value, body }` (binding a spread-returning call's result
-    components). The pass replaces an FFA construction with its component atoms, a
-    projection with the component, a spread-returning call with a `LetMany`, and a
-    spread-result tail with a `Spread`; it reassembles a cell at most **once per
-    straight-line scope** (cache-one). A spread parameter's aggregate slot is a
-    **borrowed anchor** that carries no runtime value (reference counting must not
-    duplicate or drop it); its components are bound directly from the incoming
-    registers, recorded in `LoweredDef::entry_spread_params`.
-    Conditional values bound by a `let`, including nested short-circuit Boolean
-    expressions, rewrite component projections in each branch too; no branch may
-    retain a reference to an aggregate anchor whose cell was eliminated.
-  - **Code generation.** Multi-value entry/return signatures (each parameter group
-    keyed on the runtime arity, a spread expanded to its `f64` registers); the
-    body's tail returns its components directly (an `if` returns from each branch,
-    so no N-value merge is needed); spread call arguments are marshalled to
-    registers; the first-class wrapper bridges `apply_n` ⇄ the spread entry. A
-    `spread-aggregate` `CODEGEN_CONFIG` token retires stale cached objects.
-  - **Loop-carried components.** A register entry that returns a spread aggregate
-    can loop an exactly returned self-call by simultaneously rebinding the scalar
-    parameters and aggregate component locals. The public/direct/first-class ABI
-    is unchanged. Post-call work and caller-owned conversion temporaries retain
-    ordinary calls; non-tail recursion does too. Closure allocation treats
-    self-call arguments as escaping the current iteration. A locally created
-    closure or partial application passed that way must survive reuse of the
-    same stack slot. The interprocedural escape profile remains unchanged:
-    a caller's frame outlives the whole loop. A frame-local callback used in
-    a terminating branch or consumed before a back-edge therefore cannot
-    disable loop lowering for the rest of the function.
-    These loops preserve argument/effect order and avoid both recursive frames
-    and aggregate cells. Broader boxed-result and nested-aggregate loop shapes
-    remain deferred. Structural `=`/`compare`/`hash` on an FFA **reassembles**
-    then calls the runtime (an inline component-wise compare is a follow-up).
-    Nested FFAs (a record of records, e.g. a `Body` of two `Vec2`s) are not
-    flattened. Per-#16, these are representation ceilings, not correctness gaps.
-  - **Validated** by e2e allocation tests (a non-escaping `Vec2`/`Mat2`/`(Float,
-    Float)` program allocates exactly as many cells as the equivalent scalar
-    baseline — zero aggregate cells — on a target whose return-register budget fits
-    the result, and is checked for correctness/leak-freedom where a narrower-budget
-    target returns it boxed; an escaping aggregate still boxes; first-class spread
-    closures via the wrapper are leak-free; a unit test pins the boxed-return
-    reassembly directly, since it is reached only when the budget is below the
-    result's width), the `algorithms` oracle suite (the `Array`-resident
-    `NBody`/`Particles` float-record programs and the new register-resident `VecMat`
-    vector/matrix benchmark run correctly on every target — a wide return boxes
-    rather than overrunning the return registers), and the full
-    backend-incremental/cache round-trip (the new IR nodes and ABI survive the wire
-    form and the firewall). Issue #120 (the SROA + multi-value track of #86); D114
-    delivered the in-cell-slot half and laid the `Repr`/`FnAbi` groundwork.
+- **D135 Float aggregate scalar replacement.** Keep bounded fixed-shape Float products
+  in component registers when the representation and call boundary allow it. Follow
+  the target's return-register budget and retain ordinary boxed values across uniform
+  boundaries. Rebind all components together on an eligible tail edge. Compare
+  allocation behavior with the `no-spread` control.
 
-- **D136 Hoist a generic array's element-access self-tag out of the per-touch path
-  (fixes a generic-traversal regression from D133).** Storing `Array Float`
-  elements unboxed (D133) made every *generic* (type-variable element) array
-  `get`/`set` branch on the array's runtime float self-tag — a descriptor load +
-  compare deciding raw-`f64`-slot vs boxed word (`array_load_elem_generic`/
-  `array_set_store_generic`). The standard `Array.sort`/`reverse`/… are compiled
-  once at `Array 'a` (no monomorphization), so they paid that self-tag load on
-  **every element touch** in their O(n log n) hot loops — where a *monomorphic*
-  `Array Int` access (a hand-written quicksort) reads the slot directly with no
-  self-tag. Measured on the `MergeSort` workload: the per-touch self-tag was the
-  **whole** of a ~36% slowdown (≈866µs vs a ≈639µs floor with the self-tag
-  removed), while the monomorphic quicksort was unaffected — the two diverged
-  exactly along the generic-vs-monomorphic line.
-  - **The tag is loop-invariant** within any body that re-tags no buffer: a
-    descriptor word is rewritten **only** by a float `push`'s self-stamp, so a body
-    that performs no `Array` allocation or `push` never changes one. Code generation
-    therefore precomputes a generic array's `array_is_float` **once** — in the entry
-    block (which dominates the whole body) for each generic array parameter, and at
-    a `Join` (tail-loop) header for each loop-carried generic array parameter — and
-    a generic element access reuses it instead of reloading the descriptor. The
-    cache is keyed by the array's **pointer value**, not its local, so it hits
-    through reference-counting aliases (a borrowed read keeps the parameter's own
-    value, and an in-place `set` returns it unchanged) and is correct for any number
-    of distinct arrays (each keyed by its own value); a value that misses (a freshly
-    duplicated/copied array) falls back to the inline load. Dominance is automatic
-    (the value is a parameter or loop block-parameter, computed where it dominates
-    its uses), and the per-iteration loop value is one SSA block parameter, so the
-    header computes it once for the whole loop.
-  - **Soundness** rests only on "no buffer is re-tagged in this body": gated on the
-    body containing no `Array` allocation/`push` (the existing `body_uses_array_alloc`
-    predicate, the sole stamp sites). A body that *may* stamp keeps the conservative
-    per-access load. The reused tag is the exact `array_is_float` of that value, so
-    reuse is a pure common-subexpression — no representation assumption beyond tag
-    stability.
-  - **The float re-box arm is marked `cold`.** A generic array is far more often a
-    boxed-element one than an (unboxed) float one, and the float arm holds an
-    allocating `fai_box_float` call; laying it out of line keeps the call's clobbers
-    off the hot boxed/immediate read path. This helps only *with* the hoist (once
-    the per-access descriptor load is gone), the two together recovering the gap to
-    ≈694µs (~77% of the regression).
-  - **Residual (accepted ceiling).** The hoist removes the per-access *load*, but a
-    generic access still *branches* on the (now loop-invariant) tag, and a
-    duplicated/copied array value re-loads it; closing the last gap to the floor
-    would need whole-loop specialization on the tag (two loop bodies), deferred as
-    not worth the code-size/risk. A concrete (monomorphic) element never had a
-    self-tag and is untouched.
-  - **Cache.** A `array-tag-hoisted` `CODEGEN_CONFIG` token retires stale cached
-    objects (the reference-counted IR fingerprint is unchanged — this is purely
-    emitted-code).
-  - **Validated** by codegen IR-shape tests (a generic two-read function emits
-    exactly one self-tag `symbol_value`, with the re-box arm `cold`; a monomorphic
-    `Array Int` emits none), the existing `arrays` e2e suite (generic/`Float`/boxed
-    correctness + leak-free, in-place preserved, the constant-buffer-copy sort guard,
-    the option-`Float`-not-mistaken-for-a-float-array guard), and the random sort /
-    pipeline proptests and their bounds-check shadow checks. Issue #144 (under #136);
-    follows D133 (`Array Float` unboxed) and D128 (inline array access).
+- **D136 Reuse generic array layout tests.** A generic read or write must
+  distinguish raw Float slots from uniform words. Multiple reads of one
+  unchanged buffer can share the descriptor test. Keep each array's layout
+  evidence separate and require a dominating definition at every use.
+  A multi-array copy or merge loop may reuse its entry predicates when
+  every back-edge preserves those layouts. Growth or a replacement buffer
+  requires new evidence. Generic Float reads still box the result at the
+  uniform boundary. The [layout cases](../compiler/tests/ArrayLayoutTests.fai)
+  check both sharing and invalidation.
 
-- **D137 Generic foreign calls + a `foreign` declaration (extensible host side).**
-  The host capabilities were a closed set: each of the seven host primitives
-  (`Console`/`Clock`/`Random`/`FileSystem`/`Env`) was a dedicated `Prim` variant
-  threaded through five synchronized tables (the resolver intrinsic allow-list, the
-  type schemes, the `Prim` enum + `from_builtin`/`runtime_symbol`/`arity`, the JIT
-  symbol registry, and the runtime implementations), so a new host meant editing
-  the compiler. Since a capability already compiled as a generic out-of-line
-  runtime call (the `Prim`-enum membership bought it nothing), the host side is now
-  extensible too — the type side already was (effect rows track interface
-  references, not a fixed enum).
-  - **One generic Core node.** A new `ExprKind::Foreign { symbol, args }` names its
-    native runtime symbol directly (an interned `Symbol`, which
-    `Prim::runtime_symbol -> &'static str` cannot carry). It consumes its operands
-    and returns an owned result like a primitive, but is a **host-effect barrier**
-    (never reordered ahead of recursion, never fused across, never borrows). It
-    serializes by symbol *name* across the run-worker wire and is part of the
-    object-cache fingerprint; codegen routes it through the existing out-of-line
-    path (the runtime-import cache rekeyed to an owned `String`). The seven host
-    `Prim` variants are removed.
-  - **A `foreign` declaration.** `foreign "native_symbol" name : Type` binds `name`
-    to a native function with no Fai body. It is modeled as a definition whose
-    synthesized entry is the un-wrapped eta-expansion `fn(p…) = Foreign{symbol, [p…]}`
-    (arity = the type's arrow count), so a saturated call folds to a bare `Foreign`
-    via the prim/foreign-wrapper inliner and a first-class reference compiles the
-    entry closure — no new resolution, calling-convention, or codegen path. Its
-    `DefInfo` points its `signature` and `binding` at the one foreign item, so the
-    written type *is* its declared scheme. Rules: a `foreign` is **always
-    module-private** (`public foreign` is **FAI2019** — a raw native function is
-    exposed only through a capability interface), and its signature **must name a
-    capability in its effect row** (**FAI5002**), closing the pure-laundering hole.
-  - **Dogfood.** The seven hosts are now ordinary `foreign` declarations in
-    `std/core/Prelude.fai`; the Rust name tables are deleted, leaving only the
-    symbol→pointer registry (JIT) and the linked archive (AOT). `Prim.*` is no
-    longer the path for host effects.
-  - **Contract purity (amends D14).** The contract-purity check (`FAI6004`) is
-    redefined off effect rows: an interface is a *capability* iff it declares an
-    **effect-carrying method**, so a user-declared capability is rejected in a
-    contract for free (the hardcoded host-name list is gone), while a plain pure
-    interface stays usable.
-  - **Extensible `Runtime` bundle (amends D53).** The default capability instances
-    (`stdConsole`/…) and `defaultRuntime` are now `public`, so a program can compose
-    them with its own (foreign-backed) capabilities into an extended record. The
-    runtime root prefers a zero-arity `runtime` builder in the **entry file**,
-    falling back to `defaultRuntime`. Before emission, the driver validates the
-    builder's zero runtime arity and checks its value against `main`'s argument,
-    with a `Unit` result; an invalid launcher is the located `FAI0007`. A
-    row-polymorphic `main` uses a synthetic one-argument adapter supplying its
-    closed offset evidence, derived by the same row matching as ordinary calls.
-    AOT, JIT, and run bundles share the validation/elaboration. The instantiated
-    main effect and the runtime initializer's actual effect choose scheduler
-    mode, and both initialization and main then run inside the root task.
-  - **Forward-target lambda linkage fix.** A definition that emits a separate
-    token-taking reuse object *and* has a lifted lambda the reuse body reconstructs
-    (a capturing capability-instance method built by a runtime builder is the
-    natural trigger) now **exports** its `{base}__fn{i}` lambda symbols, which the
-    reuse object imports — previously they were object-local, so the cross-object
-    reference failed to link. The cache's codegen tag is bumped
-    (`reuse-lambda-export`) so a warm cache cannot serve a pre-fix object.
-  - **Marshalled user-FFI ABI.** A user (non-std) `foreign` uses a **marshalled**
-    native ABI, not the raw Fai value ABI the built-in hosts use: each operand and
-    the result are converted between the Fai value and a plain native type
-    (`Int`/`Bool` ↔ `int64_t`, `Float` ↔ `double`, `String` argument ↔ a borrowed
-    `(ptr, len)` pair, `String` result ↔ a `const char*` returned with its length
-    through a trailing `int64_t* out_len` and copied into a fresh Fai `String` —
-    input buffers remain alive until that copy finishes, so a result may borrow
-    an input; other returned buffers remain foreign-owned; `Unit` is the empty
-    value). Retained first-class entries carry the fully expanded declared
-    argument/result types, including signature aliases, and partial applications
-    use the same marshalling as direct calls. The driver and lowering share the
-    declared source arity. A `marshalled` flag on `K::Foreign` (set at lowering from
-    the declaration's origin) selects the ABI, carried in the wire form and the
-    cache fingerprint; codegen emits the conversion glue (the `fai_marshal_*`
-    runtime helpers). A foreign signature outside the marshallable subset is
-    **FAI5003** (a type-level check, surfaced by `fai check`).
-  - **Native linking.** A program's native dependencies are declared in a
-    `fai.toml` (`[native]`: `library-dirs`/`libraries`/`objects`) at the workspace
-    root — the first project-config file (breaks the single-`Main.fai` assumption,
-    so `docs/CLI.md` documents it). **AOT** (`fai build`) threads the `-L`/`-l`
-    flags and object files into the system linker. **JIT** (`fai run`) ships the
-    resolved shared-library paths in the run bundle and the isolated worker
-    `dlopen`s them (via `libloading`), installing a JIT symbol resolver that owns
-    the handles for the run; objects are AOT-only. Contracts cannot call a foreign
-    (its capability effect makes the contract impure), so the test worker loads
-    nothing.
-  - Issue #132. Builds on the type-level effect rows (D115).
-
-Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
-
-- Child registration links a task to its parent before scheduling it.
-  Each pruning pass retains live weak links and allows another batch of new
-  children proportional to that live set. This bounds the total registration
-  scan work linearly and keeps stale links bounded at fixed concurrency.
-  Cancellation still collects all live children in order under the parent
-  lock and acts on them after unlocking. A new child also checks for
-  cancellation after registering to cover either ordering of the race.
+- **D137 Foreign declarations.** A private `foreign` declaration supplies a native
+  symbol and explicit signature with a nonempty capability effect. Reject public or
+  internal declarations, missing effects and unsupported ABI types. User calls marshal
+  Int and Bool as 64-bit integers, Float as double and Unit as the empty value. Borrow
+  UTF-8 arguments as pointer and byte count. Copy a returned pointer and its
+  out-length into a Fai String before releasing arguments, including when the result
+  aliases an input. First-class and partial calls preserve that ABI. Only
+  authenticated standard sources use the raw host ABI. See [native inputs](CLI.md) for
+  library and object selection.
 
 - **D138 Biased reference counting (the foundation for sharing across tasks).**
   Perceus counts (D2) are non-atomic, which is unsound once a value is reachable
@@ -5145,12 +2356,9 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
     publication of new children and avoids any worker-local allocation state.
     `main` runs as the scheduler's **root task**
     (`fai_run_main_concurrent`, which `block_on`s it) so `scope`/`spawn`/`await` run
-    inside a task. The flag rides the code-generation config — part of the
-    `object_code` query key, the on-disk cache fingerprint, and the run-bundle wire
-    form — so a single-threaded program keeps the fully inlined fast paths byte for
-    byte (the common case pays nothing) and the two modes cache separately. Making
-    the *inlined* reference counting itself branch per-object (so a concurrent
-    program keeps inline RC rather than calling out) is a future refinement.
+    inside a task. The Fai compiler selects the execution mode for both native
+    objects and worker images, including the effects of the runtime initializer.
+    Emitted operations participate in native cache identity.
 
 - **D140 A blocking-work thread pool keeps blocking host calls off the workers.**
   A host operation that blocks the OS thread (file I/O; later, DNS resolution) must
@@ -5284,39 +2492,12 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
   cancellation primitive in the runtime (a nursery cancel plus a cancel check at the
   park points), noted as future work.
 
-- **D144 Effect-kinded parameters on user data types (extends D118).** A `type`/alias
-  parameter used only in effect position (an arrow's `/ 'e` tail, or the effect slot
-  of another type/interface it is applied to) is now an **effect** parameter — the
-  same rule interfaces already used (D118), generalized from `interface` to `type`.
-  This lets a plain data type *store an effectful suspension in its type* — the basis
-  for the lazy `Stream` (D145), and for any deferred-effect value (a thunk, a parser
-  combinator) that previously had to be smuggled through an interface existential.
-  Without it the effect annotation inside a constructor field decoupled from the type
-  parameter and **laundered to pure** (the field's `/ 'e` and the type's `'e` were
-  unrelated variables), which is unsound; this closes that gap.
-  - **Kind inference is a per-file monotone fixpoint.** Classifying a parameter as
-    type- vs effect-kinded must handle recursion: in `type Stream 'a 'e = MkStream
-    (Unit -> Step 'a 'e / 'e)` the recursive `Stream 'a 'e` makes `'e` *look*
-    type-used, but the `/ 'e` tail is an unambiguous effect anchor. So every type in
-    a file is classified together by a fixpoint that routes a recursive reference's
-    arguments by the referenced type's *current* kinds, and **defers** an immediate
-    variable in a not-yet-settled slot rather than counting it as a type use. This
-    classifies **mutually-recursive** types that both thread an effect (`Stream`
-    references `Step` and vice versa) correctly. A cross-file type cycle breaks
-    conservatively (every parameter a type).
-  - **Reuses the rest of the machinery.** The constructor scheme seeds an effect
-    parameter as an effect-row variable shared with its fields' arrows (so projecting
-    a field yields the scrutinee's effect, not a fresh one), and a use lowers the
-    effect argument to the same `Ty::EffectArg` interfaces produce. Unification, deep
-    subsumption (covariant under an effect argument), instantiation, pattern
-    projection, generalization, and the whole back end (effects are erased, D118) are
-    unchanged — they were already generic over `Ty::EffectArg`. An **alias** that
-    threads an effect parameter (the `Prelude` re-export `type Stream 'a 'e =
-    Stream.Stream 'a 'e`) substitutes effect rows in expansion, not just types.
-  - **Diagnostics.** A parameter used as *both* a type and an effect is `FAI3019`
-    (generalized from interfaces); a wrong-kind argument is `FAI3020`. The change is
-    purely additive — a parameter flips to effect-kinded only when used *solely* in
-    effect position, so no existing type is reclassified.
+- **D144 Effect-kinded data parameters.** Infer parameter kinds across mutually
+  recursive declarations and transparent aliases. A parameter used for an effect row
+  cannot also be a value type. Preserve an effect parameter when projecting or
+  forwarding an effectful suspension. Expansion, instantiation and subsumption use the
+  same effect identities as interface parameters. The types protect lazy Stream
+  consumers from hidden effects; no additional field is required at runtime.
 
 - **D145 A lazy `Stream` and progressive file/stdio I/O.** A `Stream 'a 'e` is the
   composable abstraction for streaming data — generated sequences and progressive
@@ -5463,80 +2644,13 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
     origin is loader metadata independent of the subfolder, so users still reach everything qualified
     (`Instant.now`) with no import.
 
-- **D147 An `internal` visibility tier (same-origin visibility).** Visibility gains a
-  middle tier between `public` and module-private: `public > internal > private`.
-  `internal` exports a binding/type/interface across files **only within the same
-  *origin***, where an origin is today the standard library vs. user code (explicit
-  source metadata assigned by the loader) and becomes a package id when
-  a Fai package system lands. The motivating problem is standard-library API hygiene:
-  cooperating std modules could previously share a helper only by marking it `public`,
-  which leaked it into the user-facing API (e.g. the `datetime` modules' raw
-  `fromEpochDayAndNanoOfDay`/`fromNanoOfDay` constructors). `internal` lets std share
-  such seams among its modules while hiding them from user programs.
-  - **Same-origin rule, reused machinery.** A cross-file reference to an `internal`
-    member is allowed iff `origin(referrer) == origin(definer)`. The value
-    gate is in `walk_cross_file` (the referrer's origin is the resolver's existing
-    `is_std` flag); cross-file *type*/*interface* resolution gates the same way in
-    `fai-types`'s `lower.rs` (`lookup_type`/`lookup_interface`). A cross-origin
-    `internal` reference is **`FAI2020`** (one code for value/constructor/type/
-    interface, with an origin-accurate message). In user code there is a single
-    origin, so `internal` is currently observably identical to `public` — a legal,
-    forward-compatible no-op that gains teeth when packages arrive.
-  - **Purely name-level; orthogonal to `opaque`.** Because resolution hides an
-    `internal` *name* cross-origin, and the leak rule forbids a public surface from
-    naming an `internal` type, cross-origin code can never name, hold, or infer a value
-    of an `internal` type — so there is **no new types-layer (`FAI3xxx`) enforcement**,
-    unlike `opaque` (which hides a *representation* and needs `FAI3018`). The two axes
-    compose: `internal opaque type` is allowed and reuses the existing
-    visibility-independent opaque machinery (the constructor/representation hiding,
-    `FAI2018`/`FAI3018`); the cross-file gate checks **origin before opacity** (a
-    cross-origin sibling sees `FAI2020`, a same-origin sibling sees the opaque
-    `FAI2018`). `internal` is rejected on `foreign` (always module-private, **`FAI2019`**
-    generalized) and on nested modules (which carry no visibility marker, like the
-    absence of `public module`).
-  - **Required signature + visibility monotonicity.** An `internal` binding requires an
-    explicit signature, like `public` (**`FAI3003`**, generalized; its quick-fix moves
-    the keyword to a new signature line). The leak check (**`FAI2015`**, generalized from
-    "private type in a public signature") now enforces the full ordering: an exported
-    surface may not name a type of lower rank — a `public` surface naming an `internal`
-    or `private` type, or an `internal` surface naming a `private` type — and it resolves
-    *cross-module* type references (a public std surface naming a same-origin `internal`
-    type from another std file still leaks), flagging only types that are nameable here
-    (a cross-origin type is the unresolved/`FAI2020` case, not a leak).
-    The same reach check includes interfaces and named effect atoms, traverses
-    declarations with their true nested-module scope, and resolves qualified
-    same-file names locally. Effect-row diagnostics underline the individual
-    atom, including whitespace-separated qualified names. Opaque representations
-    remain hidden surfaces and may refer to private implementation types.
-  - **Firewall kept public-only; tooling gets its own.** `module_interface` (the
-    cross-module incremental firewall) stays **public-only**, so all existing
-    early-cutoff guarantees and perf guards are untouched; `internal` value resolution
-    rides the body-independent `module_defs`/`type_decls` queries it already used, so an
-    `internal` edit invalidates dependents exactly like a `public` one and never a
-    cross-origin importer. A new `module_internal_interface` query (the `Internal`-tier
-    peer) feeds **origin-aware tooling** only: cross-module completion, the
-    qualify-an-unbound-name code action, and `fai query api` offer/list `internal`
-    members when the request shares the target's origin (for `fai query`, that means a
-    user module's own `internal` members, never a std module's).
-  - **Codegen/RC treat `internal` like `public` (conservatively).** `internal` is *not*
-    a whole-module-private optimization assumption: borrow-signature entry-fact
-    eligibility stays `private`-only (an `internal` member is callable from sibling
-    same-origin modules, so its call sites are not all known here). The `jit_compile`
-    image makes the entry file's exported API fetchable by name with `!= Private` (the
-    entry file is one origin, so its `internal` bindings are as fetchable as `public`
-    ones); the minimal AOT path stays main-only.
-  - **Standard-library cleanup.** The first user is `LocalDateTime`: a zoneless local
-    date-time has no meaningful public "epoch day", so its raw epoch-day/
-    nanosecond-of-day storage bridge (`fromEpochDayAndNanoOfDay` and the `epochDay`/
-    `nanoOfDay` accessors) — previously `public` only so the sibling date/time modules
-    could convert representations — is now `internal`, and a clean `public epoch`
-    replaces the idiom of `fromEpochDayAndNanoOfDay 0 0` (which a sample had reached
-    for). `Instant` (epoch-relative) and `LocalTime` (nanosecond-of-day is a first-class
-    concept) keep their decompositions public. A sweep of the other multi-module
-    clusters (`Stream`/`Io`, `Concurrency`/`Async`, `Net`, `Dict`/`Set`/`HashDict`/
-    `HashSet`) found no further leaks: they already encapsulate via opaque handle types
-    and capabilities and use each other's intended public APIs. `samples/Visibility.fai`
-    demonstrates the three tiers.
+- **D147 Internal visibility.** An `internal` binding, type or interface is visible
+  across files of one package origin, including that package's tests and executables.
+  Legacy directory sessions share a user origin. Embedded modules retain their own
+  trusted origin. Apply visibility to values, constructors, types and effects,
+  including qualified names. A public signature cannot expose an internal or private
+  name, and an internal signature cannot expose a private one. Check visibility before
+  opacity; `internal opaque type` can keep its representation private to one file.
 
 - **D148 Timers, cancellation, TLS, and an HTTP stack.** Added in dependency order
   on the existing scheduler/reactor and `Net`:
@@ -5915,12 +3029,6 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
     Content-Length is removed before HTTP framing. `setHeader` replaces all
     same-name fields case-insensitively; `addHeader` appends, preserving duplicates
     such as Set-Cookie through routing and response construction.
-  - **A codegen fix surfaced by this work:** a definition that both has a string
-    literal and a token-taking reuse entry emitted its entry body twice in the single
-    in-process JIT module (the primary and the reuse entry shared a `{base}__fn0__strN`
-    local-data prefix), panicking with a `DuplicateDefinition`; the reuse entry now
-    names its local data under a distinct `{base}__reuse` prefix (AOT was already fine
-    — separate objects, local symbols).
 
 - **D149 Native JSON library.** `packages/json` is an ordinary Fai source library.
   Its tree preserves object order, duplicate members and validated number text;
@@ -5935,8 +3043,7 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
   to 256. Rendering preserves member order and numeric spellings and normalizes
   string escapes. The library is pure and uses public Fai primitives.
   Its Fai contracts travel with the package and run directly with `fai test`.
-  Compiler-only differential checks drive a Fai-built native executable through
-  stdin, avoiding compile-time embedding of library sources in the Rust test suite.
+  The package tests include differential checks through a Fai-built executable.
   Typed codecs are explicit, composable Fai values. `JsonDecode` validates unique
   object names once at its entry boundary, including unused subtrees, and reports
   structured field/index paths. Missing fields and null are separate combinators;
@@ -5951,16 +3058,15 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
   and forwards body/handler effects. Transport and encoding failures remain
   framework `Fail` values. The lower-level reader exposes structured errors for
   applications with a different response policy. The packages share a source
-  workspace and each owns its Fai contracts; compiler integration fixtures load
-  their sources at runtime rather than embedding them in Rust artifacts.
+  workspace and each owns its contracts and integration fixtures.
 
 - **D150 Portable compiler bundles and executable identity.** Compiler builds use
   cached, optimized `ci` or `package-dev` bundles with assertions and runtime leak
   checking. A declared source manifest is hashed identically by the build script
   and Python bootstrap, including newly added compiler files and optional Cargo
   configuration but excluding package sources. The bundle key also includes host,
-  target and build settings. `fai build-info` exposes the complete tool identity
-  separately from the narrower native object-cache identity. Daemon protocol 4
+  target and build settings. The installed compiler's `fai build-info` reports
+  the same installation identity in `toolBuildId` and `backendBuildId`. Daemon protocol 7
   requires this complete identity, and endpoints include its prefix, so two builds
   of one package version cannot share a stale query database. Non-system native
   dependency libraries are embedded with the runtime and extracted at link time;
@@ -6314,8 +3420,7 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
   it. When several files change, remove all replaced bindings before adding
   new ones so a single revision can exchange module names. Rename
   is speculative: recheck edited snapshots and compare bindings in source
-  order before returning changes. The historical `fai-ide` crate stays outside
-  the installed graph. CLI and LSP coordinates retain their respective units.
+  order before returning changes. CLI and LSP coordinates retain their respective units.
 
 - **D178 Installed command reports.** The Fai tools format command results
   from the revision that ran. The native host resolves byte and line
@@ -6334,6 +3439,12 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
   selection's inputs together before publishing edits. Vendor publication
   uses the same presence and absence checks. Personal metadata is outside
   the read set when `--no-local` is selected.
+
+- **D180 Compiler source boundary.** The active workspace contains the
+  self-hosted compiler, native services and independent measurement tools.
+  Build from the verified published producer. The public archive preserves
+  the former compiler, comparison workflows and release sources for recovery.
+  Release and package identities stay with the original repository.
 
 To change a locked decision: update this log **and** the table in `AGENTS.md`,
 and note the migration in the affected decisions.
