@@ -814,6 +814,14 @@ Evaluate predicates against the target descriptor. v1 compilation is host-only;
 metadata resolution can prepare other known targets without their linker/SDK.
 Inactive aliases and source roots do not enter that target's environment.
 
+Metadata commands and `lock-targets` use canonical target names in reports,
+lock graphs and vendor coverage. For example, `x86_64-linux-gnu` selects
+`x86_64-unknown-linux-gnu`, and `arm64-apple-darwin` selects
+`aarch64-apple-darwin`. Both spellings reuse the same locked graph.
+Apple deployment versions expand to `major.minor.patch` with omitted
+components set to zero. Platform predicates use `macos` for unversioned
+Darwin and for `macosx` deployment targets, and `env = ""` for an unspecified ABI.
+
 `supported-platforms` supplies explicit eligibility for platform-limited packages.
 Bulk matrix preparation reports unsupported root/platform pairs as not applicable;
 an explicitly requested unsupported pair is an error. Unsupported dependency

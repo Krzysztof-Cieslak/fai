@@ -1,0 +1,87 @@
+module PlatformTests
+
+let canonical input expected =
+  Expect.ok identity (fun target ->
+    Expect.equal identity expected target.name) (PackageTarget.parse input)
+
+let rejected input expected =
+  match PackageTarget.parse input with
+  | Ok target -> Expect.fail ("accepted " ++ target.name)
+  | Err reason -> Expect.equal identity expected reason
+
+let selector name os arch env =
+  match (PackageTarget.parse name, PackageTarget.predicate (Some os) (Some arch) (Some env)) with
+  | (Ok target, Ok predicate) ->
+    Expect.isTrue "active selector" (PackageTarget.matches target predicate)
+  | (Err reason, _) | (_, Err reason) -> Expect.fail reason
+
+let invalidOs text =
+  Expect.isTrue "out of range deployment target" (PackageTarget.predicate (Some text) None None = Err "unknown platform operating system")
+
+let deployment (a, b, c) =
+  let digits = List.map Int.toString [Int.and a 65535, Int.and b 255, Int.and c 255]
+  let input = String.join "." (List.map (fun part -> "00" ++ part) digits)
+  canonical ("arm64-apple-ios" ++ input ++ "-sim") ("aarch64-apple-ios" ++ String.join "." digits ++ "-sim")
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "package targets" [
+  Test.property "padded deployment versions keep their numerical value" (Test.tuple3 Test.int Test.int Test.int) deployment,
+  Test.test "Linux with an omitted vendor uses the canonical lock key" (fun _ ->
+    canonical "x86_64-linux-gnu" "x86_64-unknown-linux-gnu"),
+  Test.test "bare architectures include the inferred binary format" (fun _ ->
+    canonical "x86_64" "x86_64-unknown-unknown-elf"),
+  Test.test "Apple silicon accepts the architecture alias" (fun _ ->
+    canonical "arm64-apple-darwin" "aarch64-apple-darwin"),
+  Test.test "Darwin predicate uses the macOS selector" (fun _ ->
+    selector "aarch64-apple-darwin" "macos" "arm64" ""),
+  Test.test "Apple deployment versions have three decimal components" (fun _ ->
+    canonical "arm64-apple-macosx010.7" "aarch64-apple-macosx10.7.0"),
+  Test.test "versioned selectors use the canonical components" (fun _ ->
+    selector "aarch64-apple-ios13.2-sim" "ios013.2.0" "aarch64" "sim"),
+  Test.test "maximum deployment version" (fun _ ->
+    canonical "aarch64-apple-ios65535.255.255" "aarch64-apple-ios65535.255.255"),
+  Test.test "deployment versions reject overflowing major components" (fun _ ->
+    invalidOs "darwin18446744073709551616"),
+  Test.test "deployment versions reject overflowing minor components" (fun _ ->
+    invalidOs "macosx10.256"),
+  Test.test "deployment versions reject overflowing patch components" (fun _ ->
+    invalidOs "tvos16.3.256"),
+  Test.test "deployment versions reject a fourth component" (fun _ -> invalidOs "ios12.1.0.0"),
+  Test.test "deployment versions reject a missing component" (fun _ -> invalidOs "ios12..0"),
+  Test.test "explicit default COFF is elided" (fun _ ->
+    canonical "x86_64-pc-windows-msvc-coff" "x86_64-pc-windows-msvc"),
+  Test.test "an unknown environment and binary format yield a stable lock key" (fun _ ->
+    canonical "x86_64-unknown-linux-unknown-unknown" "x86_64-unknown-linux"),
+  Test.test "an explicit unknown binary format follows a concrete ABI" (fun _ ->
+    canonical "x86_64-unknown-linux-gnu-unknown" "x86_64-unknown-linux-gnu-unknown"),
+  Test.test "explicit nondefault binary format is retained" (fun _ ->
+    canonical "aarch64-apple-darwin-elf" "aarch64-apple-darwin-elf"),
+  Test.test "WASI omits the unknown vendor" (fun _ ->
+    canonical "wasm32-unknown-wasip1" "wasm32-wasip1"),
+  Test.test "Android omits the unknown vendor" (fun _ ->
+    canonical "aarch64-unknown-linux-android" "aarch64-linux-android"),
+  Test.test "ARM embedded names omit the vendor" (fun _ ->
+    canonical "armv8r-unknown-none-eabihf" "armv8r-none-eabihf"),
+  Test.test "RISC-V names retain the object format for bare metal" (fun _ ->
+    canonical "riscv32ima-none-elf" "riscv32ima-unknown-none-elf"),
+  Test.test "a custom vendor may include dots and digits" (fun _ ->
+    canonical "x86_64-platform.1-linux-gnu" "x86_64-platform.1-linux-gnu"),
+  Test.test "Nintendo 3DS carries the Horizon and newlib selectors" (fun _ ->
+    selector "armv6k-nintendo-3ds" "horizon" "armv6k" "newlib"),
+  Test.test "ESP-IDF carries the implicit environment" (fun _ ->
+    selector "riscv32imc-esp-espidf" "espidf" "riscv32imc" "newlib"),
+  Test.test "the architecture must be recognized" (fun _ ->
+    rejected "bad-pc-linux" "Unrecognized architecture: bad"),
+  Test.test "a vendor cannot begin with a digit" (fun _ ->
+    rejected "x86_64-4test-linux" "Unrecognized vendor: 4test"),
+  Test.test "an architecture cannot be a custom vendor" (fun _ ->
+    rejected "x86_64-i686-linux" "Unrecognized vendor: i686"),
+  Test.test "a missing operating system is diagnosed precisely" (fun _ ->
+    rejected "x86_64-pc--gnu" "Unrecognized operating system: "),
+  Test.test "an unknown environment is diagnosed precisely" (fun _ ->
+    rejected "x86_64-linux-invalid" "Unrecognized environment: invalid"),
+  Test.test "an unknown binary format is diagnosed precisely" (fun _ ->
+    rejected "x86_64-linux-gnu-invalid" "Unrecognized binary format: invalid"),
+  Test.test "a trailing field is rejected after a binary format" (fun _ ->
+    rejected "x86_64-linux-gnu-elf-extra" "Unrecognized field: extra")
+]

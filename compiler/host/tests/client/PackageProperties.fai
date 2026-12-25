@@ -1,0 +1,115 @@
+module PackageProperties
+
+let unicode = Test.list Test.char
+
+let string chars = String.join "" (List.map Char.toString chars)
+
+let manifest local text =
+  let bytes = Bytes.fromString text
+  let boundary index =
+    index >= 0 && index <= Bytes.length bytes && (index = Bytes.length bytes || Int.and (Bytes.unsafeGet index bytes) 192 <> 128)
+  let valid site =
+    let start = EditorJson.number "byteStart" site
+    let end = EditorJson.number "byteEnd" site
+    site <> Issues.unknown && start <= end && boundary start && boundary end
+  let located issue =
+    let notes = ToolData.list (ToolData.get "secondary" issue)
+    valid (ToolData.get "primary" issue) && List.all (fun note ->
+      valid (ToolData.get "span" note)) notes
+  match Manifest.parse local Path.empty text with
+  | Ok _ -> Test.pass
+  | Err issues ->
+    Expect.isTrue "diagnostics must point into the input" (not (List.isEmpty issues) && List.all located issues)
+
+let base = "manifest-version=1\n[package]\nname='app'\nversion='1.0.0'\n"
+
+let fingerprint source =
+  match Manifest.parse false Path.empty source with
+  | Ok ({ package = Some pkg | _ } as entry) ->
+    Some (PackageModel.metadata pkg entry.binaries entry.common)
+  | _ -> None
+
+let comment chars =
+  let encoded = LockFile.quote (string chars)
+  let original = fingerprint base
+  Expect.isTrue "metadata fingerprint" (Option.isSome original && fingerprint ("# " ++ encoded ++ "\n" ++ base) = original)
+
+let path text =
+  match PackageNames.path text with
+  | Err _ -> Test.pass
+  | Ok name ->
+    Expect.isTrue "relative, contained and stable" (String.take 1 name <> "/" && not (List.member ".." (String.split "/" name)) && PackageNames.path name = Ok name)
+
+let paths chars =
+  let text = string chars
+  Expect.all [path text, path ("src/..//" ++ text ++ "/./lib")]
+
+let repository chars =
+  let text = string chars
+  let verify name = Expect.ok identity (Expect.equal identity name) (PackageNames.repository name)
+  let valid = "https://git.example/" ++ Url.encodeComponent text ++ ".git"
+  let arbitrary =
+    match PackageNames.repository text with
+    | Err _ -> Test.pass
+    | Ok name -> verify name
+  Expect.all [arbitrary, Expect.ok identity verify (PackageNames.repository valid)]
+
+let requirement parsed =
+  let canonical = SemverRange.toString parsed
+  Expect.ok identity (fun value ->
+    Expect.equal identity canonical (SemverRange.toString value)) (PackageModel.range canonical)
+
+let version (a, b, c) = String.join "." (List.map Int.toString [a, b, c])
+
+let components (a, b, c) = (Int.and a 7, Int.and b 7, Int.and c 7)
+
+let roundTrip (parts, text) =
+  let exact = version (components parts)
+  let prerelease = exact ++ "-rc.1"
+  let valid input = Expect.ok identity requirement (PackageModel.range input)
+  let arbitrary =
+    match PackageModel.range text with
+    | Err _ -> Test.pass
+    | Ok parsed -> requirement parsed
+  Expect.all [
+    arbitrary,
+    valid exact,
+    valid (">=" ++ prerelease ++ ", <" ++ exact ++ " || =" ++ exact)
+  ]
+
+let caret (left, right) =
+  let lower = components left
+  let candidate = components right
+  let (a, b, c) = lower
+  let upper = if a > 0 then (a + 1, 0, 0) else if b > 0 then (0, b + 1, 0) else (0, 0, c + 1)
+  let expected = candidate >= lower && candidate < upper
+  match (PackageModel.range ("^" ++ version lower), PackageModel.version (version candidate)) with
+  | (Ok range, Ok value) ->
+    Expect.isTrue "caret interval" (SemverRange.matches range value = expected)
+  | (Err why, _) | (_, Err why) -> Expect.fail why
+
+let alternatives (left, right) =
+  let lower = components left
+  let (a, _, _) = lower
+  let text =
+    "^" ++ version (a + 2, 0, 0) ++ " || <" ++ version (a + 1, 0, 0) ++ ", >=" ++ version lower
+  match (PackageModel.range text, PackageModel.version (version (components right))) with
+  | (Err why, _) | (_, Err why) -> Expect.fail why
+  | (Ok range, Ok value) ->
+    let same parsed =
+      Expect.isTrue "range membership" (SemverRange.matches range value = SemverRange.matches parsed value)
+    Expect.ok identity same (PackageModel.range (SemverRange.toString range))
+
+let triple = Test.tuple3 Test.int Test.int Test.int
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "package metadata" [
+  Test.property "project errors use UTF-8 byte boundaries" unicode (string >> manifest false),
+  Test.property "personal configuration errors use UTF-8 byte boundaries" unicode (string >> manifest true),
+  Test.property "comments preserve lockfile fingerprints" unicode comment,
+  Test.property "package paths normalize idempotently" unicode paths,
+  Test.property "Git repository identities are stable" unicode repository,
+  Test.property "valid version requirements round trip" (Test.tuple2 triple Test.string) roundTrip,
+  Test.property "caret ranges match the stable numeric interval" (Test.tuple2 triple triple) caret,
+  Test.property "canonical alternatives preserve version selection" (Test.tuple2 triple triple) alternatives
+]

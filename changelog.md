@@ -56,6 +56,11 @@
 
 ### Changed
 
+- The Fai package manager preserves canonical target names across metadata
+  commands, platform predicates, lockfiles and vendor snapshots. Abbreviated
+  Linux targets and Apple architecture aliases reuse existing graphs.
+  Manifest syntax diagnostics retain the full range of unexpected Unicode
+  characters, including in unsaved editor documents.
 - The Cargo workspace now contains only `fai-runtime` and `fai-clif-adapter`.
   `check-graph` rejects targets outside their owning crate. Use
   `python3 scripts/benchmark.py SUITE` for the former Cargo benchmarks.
@@ -75,8 +80,8 @@
   installation. The [Rust compiler archive](https://github.com/Krzysztof-Cieslak/fai-old)
   preserves the previous implementation. Use `python3 scripts/compiler.py
   fetch-producer` followed by `python3 scripts/compiler.py ensure --profile ci`
-  for a complete development kit. Cargo builds the native services and
-  benchmarks; the optional Rust compiler and its worker entry points are gone.
+  for a complete development kit. Cargo builds the runtime and Cranelift
+  adapter; the optional Rust compiler and its worker entry points are gone.
 - The `test_loop` benchmark uses an installed `FAI_BENCH_COMPILER`, exercises
   a package with a shared module and rejects failed or empty test selections.
   Native list emission tests now exercise the compiler directly from Fai source.
