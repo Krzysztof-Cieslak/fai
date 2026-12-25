@@ -558,6 +558,12 @@ decision numbers. The compiler in this repository is maintained in Fai.
   typed failure and partial output; cleanup failures remain separate. A small
   effect-carrying record supplies test doubles without invoking native effects.
 
+- Programs that act as launchers opt into `SystemHost.System`. Forwarding
+  transfers the terminal and process arguments; detached children have no
+  inherited standard streams. Setting the normal exit code preserves ordinary
+  cleanup and leak checks. File locks are shared handles, and file digests
+  use bounded memory. Version selection and inventory policy belong in Fai.
+
 - Native process execution is an explicit `ProcessHost.Process` capability.
   Command construction is pure; execution owns scoped process groups/Jobs and
   bounded byte pipes. Native supervisors multiplex cancellable I/O independently

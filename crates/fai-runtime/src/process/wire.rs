@@ -115,25 +115,119 @@ fn options(value: Value) -> Result<Options, Error> {
     })
 }
 
+fn command(v: Value) -> Spec {
+    Spec {
+        arguments: list(field(v, 0)).into_iter().map(text).collect(),
+        directory: text(field(v, 1)),
+        edits: list(field(v, 2))
+            .into_iter()
+            .map(|e| (text(field(e, 0)), optional(field(e, 1)).map(text)))
+            .collect(),
+        executable: text(field(v, 3)),
+        inherit: crate::unbox_int(field(v, 4)) != 0,
+        stderr: crate::unbox_int(field(v, 5)),
+        stdin: crate::unbox_int(field(v, 6)),
+        stdout: crate::unbox_int(field(v, 7)),
+    }
+}
+
+#[cfg(windows)]
+fn private_stdio() {
+    use windows_sys::Win32::Foundation::{
+        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: these constants are the documented standard handle selectors.
+        let handle = unsafe { GetStdHandle(id) };
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            // SAFETY: borrow a standard handle and clear only inheritance. Rust's
+            // Command duplicates the requested standard streams for the child.
+            unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+        }
+    }
+}
+
+fn dispatch(raw: Value, detached: bool) -> Value {
+    let spec = command(raw);
+    crate::fai_drop(raw);
+    let mode = if detached { 2 } else { 1 };
+    if !spec.validate() || [spec.stdin, spec.stdout, spec.stderr] != [mode; 3] {
+        return crate::err_result("invalid process or standard stream mode");
+    }
+    let answer = spec.command().and_then(|mut child| {
+        #[cfg(windows)]
+        private_stdio();
+        if detached {
+            use std::process::Stdio;
+            child.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                use windows_sys::Win32::System::Threading::{
+                    CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
+                };
+                child.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                // SAFETY: the closure calls only the async-signal-safe setsid
+                // between fork and exec, with no allocation or inherited locks.
+                unsafe {
+                    child.pre_exec(|| {
+                        if libc::setsid() < 0 {
+                            Err(std::io::Error::last_os_error())
+                        } else {
+                            Ok(())
+                        }
+                    });
+                }
+            }
+            let mut process = child.spawn()?;
+            let pid = process.id();
+            // A parent which outlives the detached process must still reap it.
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _ = process.wait();
+            });
+            Ok(i64::from(pid))
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                Err(child.exec())
+            }
+            #[cfg(windows)]
+            {
+                Ok(i64::from(child.status()?.code().unwrap_or(1)))
+            }
+        }
+    });
+    match answer {
+        Ok(n) => crate::ok_result(integer(n)),
+        Err(error) => crate::err_result(&error.to_string()),
+    }
+}
+
+/// Hand a program the caller's terminal and arguments. Unix replaces the
+/// current process; Windows waits for the child and returns its exit code.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_system_forward(spec: Value) -> Value {
+    dispatch(spec, false)
+}
+
+/// Start an independent process with disconnected standard streams.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_system_detach(spec: Value) -> Value {
+    dispatch(spec, true)
+}
+
 /// Start one command or a connected pipeline in a single supervised scope.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_process_start(specs: Value, config: Value) -> Value {
-    let commands = list(specs)
-        .into_iter()
-        .map(|v| Spec {
-            arguments: list(field(v, 0)).into_iter().map(text).collect(),
-            directory: text(field(v, 1)),
-            edits: list(field(v, 2))
-                .into_iter()
-                .map(|e| (text(field(e, 0)), optional(field(e, 1)).map(text)))
-                .collect(),
-            executable: text(field(v, 3)),
-            inherit: crate::unbox_int(field(v, 4)) != 0,
-            stderr: crate::unbox_int(field(v, 5)),
-            stdin: crate::unbox_int(field(v, 6)),
-            stdout: crate::unbox_int(field(v, 7)),
-        })
-        .collect();
+    let commands = list(specs).into_iter().map(command).collect();
     let config_result = options(config);
     crate::fai_drop(specs);
     crate::fai_drop(config);

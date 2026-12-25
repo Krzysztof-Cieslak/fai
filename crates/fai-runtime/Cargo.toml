@@ -17,6 +17,7 @@ license.workspace = true
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+target-lexicon.workspace = true
 crossbeam-deque.workspace = true
 # Cross-platform non-blocking I/O readiness for the network reactor (TCP/UDP).
 mio.workspace = true
@@ -45,7 +46,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_Memory", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Globalization"] }
+windows-sys = { workspace = true, features = ["Win32_System_Memory", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Globalization", "Win32_System_Console"] }
 
 [target.'cfg(not(windows))'.dependencies]
 corosensei.workspace = true

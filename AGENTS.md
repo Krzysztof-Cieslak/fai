@@ -1074,6 +1074,13 @@ occupies the general blocking pool. Closing expires aliases, stops the groups an
 reaps direct children. External programs execute with their OS permissions; the
 `ProcessHost.Process` effect represents that native authority.
 
+`SystemHost.native` supplies a separate `SystemHost.System` capability for
+process identity, normal exit status, terminal detection, forwarding, detached
+launch, file permissions, streaming file digests and advisory file locks.
+Forwarding replaces the Unix process or waits on Windows. Lock contention
+returns `Ok None`; explicit unlock expires all aliases and final drop releases
+an open lock.
+
 The optional `packages/process` package adds pure command/environment builders,
 concurrent finite-input capture, typed failures with partial output, explicit exit
 checking and an effect-carrying `Runner` record for scripted application tests.

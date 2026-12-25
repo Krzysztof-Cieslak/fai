@@ -1,0 +1,55 @@
+module SystemChecks
+
+public type App = { console : Console, env : Env, system : SystemHost.System }
+
+let runtime = { console = stdConsole, env = stdEnv, system = SystemHost.native }
+
+let command program mode = {
+  arguments = ["child"],
+  directory = "",
+  edits = [],
+  executable = program,
+  inherit = true,
+  stderrMode = mode,
+  stdinMode = mode,
+  stdoutMode = mode
+}
+
+checkLock : SystemHost.System -> Path -> Bool / { SystemHost.System }
+let checkLock system file =
+  match system.tryLock file false with
+  | Ok (Some lock) ->
+    let busy = system.tryLock file true = Ok None
+    let unlocked = system.unlock lock = Ok ()
+    let repeated = system.unlock lock = Ok ()
+    match system.tryLock file true with
+    | Ok (Some reader) -> busy && unlocked && repeated && system.unlock reader = Ok ()
+    | _ -> false
+  | _ -> false
+
+check : SystemHost.System -> Path -> Bool / { SystemHost.System }
+let check system file =
+  let program = system.executable ()
+  let terminal = system.stdoutIsTerminal ()
+  Result.isOk program && not terminal && system.pid () > 0 && system.host () <> "" && Result.isErr (system.setExitCode 256) && Result.isErr (system.setExitCode (-1)) && Result.isErr (system.setPermissions file 512) && system.setPermissions file 0o644 = Ok () && system.sha256File file = Ok (Crypto.sha256 (Bytes.fromString "λ")) && checkLock system file && Result.isErr (system.forward (command "unused" 0)) && Result.isErr (system.detach (command "unused" 1))
+
+status : SystemHost.System -> Int -> Unit / { SystemHost.System }
+let status system code =
+  let result = system.setExitCode code
+  ()
+
+public main : App -> Unit / { Console, Env, SystemHost.System }
+let main app =
+  match app.env.args () with
+  | ["child"] ->
+    let printed = app.console.writeLine "child"
+    status app.system 19
+  | ["forward", executable] ->
+    match app.system.forward (command executable 1) with
+    | Ok code -> status app.system code
+    | Err message -> app.console.writeError message
+  | [path] ->
+    match Path.fromString path with
+    | Ok file -> if check app.system file then app.console.writeLine "ok" else status app.system 1
+    | Err _ -> status app.system 2
+  | _ -> status app.system 3

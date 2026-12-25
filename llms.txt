@@ -914,6 +914,13 @@ separate decoder state for each pipe.
 `withPipelineOutput` streams tagged chunks. Only the first stage accepts preset
 stdin. `expectSuccess` checks every stage; `expectLastSuccess` checks the last.
 
+To write a launcher, add `system = SystemHost.native` to a custom runtime
+record and declare `{ SystemHost.System }` on calls. `setExitCode` chooses the
+normal exit code (0..255) while allowing cleanup. `forward` requires inherited
+stdio modes (1); it replaces the Unix process or waits on Windows. `detach`
+requires discarded stdio modes (2) and returns the new process ID. Give these
+operations only to code trusted to start independent programs.
+
 `ProcessHost.Process` is the native subprocess capability. Add
 `process = ProcessHost.native` to a custom runtime record. `start` takes a nonempty
 list of command descriptions and explicit buffer/deadline options; adjacent
@@ -1464,6 +1471,16 @@ and keyed, revisioned streams. Use `combine` to union differing command effects.
 value and focus commands. `Form.view` or individual `Form.field`s create the UI.
 `TuiMarkdown.append` incrementally updates a document; feed its indexed `source`
 to `Ui.transcript`, and reflow via `resize` when the viewport changes.
+
+`SystemHost.System` supplies `executable : Unit -> Result Path String`,
+`host : Unit -> String`, `pid : Unit -> Int`, `stdoutIsTerminal : Unit -> Bool`,
+`setExitCode : Int -> Result Unit String`, `forward` and `detach` (both
+`ProcessHost.Command -> Result Int String`), `sha256File : Path -> Result Bytes
+String`, `setPermissions : Path -> Int -> Result Unit String` (0..0o777; Windows
+uses the writable bits), `tryLock : Path -> Bool -> Result (Option
+SystemHost.Lock) String` (true for shared, false for exclusive, `Ok None` on
+contention) and `unlock : SystemHost.Lock -> Result Unit String`. Unlock is
+idempotent across aliases. Every operation carries `{ SystemHost.System }`.
 
 `ProcessHost.Process` supplies `start : List Command -> Options -> Result Session
 Error`, `next : Session -> Result (Option Chunk) Error`, `write : Session -> Bytes
