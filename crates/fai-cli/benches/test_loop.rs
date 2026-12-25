@@ -3,11 +3,8 @@
 //! client → warm daemon → build test plan → spawn worker subprocess(es) → JIT →
 //! run → stream results back.
 //!
-//! The in-process compile+run cost is benchmarked separately (and at larger
-//! sizes) in `fai-tests`' `contracts` bench; this one adds the daemon round trip
-//! and the worker subprocess + IPC that only the real binary exercises. Local
-//! profiling only (not a CI gate); the Benchmarks workflow runs it on Linux. Run
-//! with `cargo bench -p fai-cli --bench test_loop`.
+//! Set `FAI_BENCH_COMPILER` to the absolute `bin/fai` path of a complete
+//! installation and run `cargo bench -p fai-cli --bench test_loop`.
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -18,7 +15,21 @@ use divan::Bencher;
 use fai_corpus::{self as corpus, CorpusSpec};
 
 fn main() {
+    let output = Command::new(client()).arg("build-info").output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let info: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(info["selfHosted"].is_object(), "expected a self-hosted Fai installation");
     divan::main();
+}
+
+fn client() -> &'static PathBuf {
+    static CLIENT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        let path = std::env::var_os("FAI_BENCH_COMPILER")
+            .or_else(|| std::env::var_os("FAI_BOOTSTRAP_TEST_CLIENT"))
+            .expect("set FAI_BENCH_COMPILER to the installed bin/fai");
+        PathBuf::from(path).canonicalize().expect("installed compiler")
+    })
 }
 
 /// Workspace sizes (leaf modules) the warm benches sweep.
@@ -57,36 +68,48 @@ impl Workspace {
     /// Writes the generated corpus to a fresh workspace (no daemon yet).
     fn new(spec: &CorpusSpec) -> Self {
         let dir = unique("ws");
-        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        // A focused test still needs the other modules of the library,
+        // especially the shared Core dependency of each leaf.
+        std::fs::write(
+            dir.join("fai.toml"),
+            "manifest-version = 1\n[package]\nname = 'workload'\nversion = '1.0.0'\n",
+        )
+        .unwrap();
         for (path, source) in corpus::generate(spec) {
-            std::fs::write(dir.join(path), source).unwrap();
+            std::fs::write(src.join(path), source).unwrap();
         }
         Self { dir, runtime_dir: unique_socket_dir(), cache_dir: unique("cache") }
     }
 
     fn cmd(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_fai"));
+        let mut command = Command::new(client());
         command
+            .args(["--offline", "--no-local", "-C"])
+            .arg(&self.dir)
             .env("FAI_RUNTIME_DIR", &self.runtime_dir)
             .env("FAI_CACHE_DIR", &self.cache_dir)
             .env("FAI_DAEMON_IDLE_TIMEOUT", "120");
         command
     }
 
-    /// Runs `fai <args> -C <workspace>` and returns its output.
+    /// A failed command is never a timing sample.
     fn run(&self, args: &[&str]) -> Output {
-        self.cmd().args(args).arg("-C").arg(&self.dir).output().unwrap()
+        let result = self.cmd().args(args).output().unwrap();
+        assert!(result.status.success(), "{args:?}: {result:?}");
+        result
     }
 
     /// Overwrites a module's source on disk (the edit the daemon resyncs).
     fn write(&self, name: &str, source: &str) {
-        std::fs::write(self.dir.join(name), source).unwrap();
+        std::fs::write(self.dir.join("src").join(name), source).unwrap();
     }
 }
 
 impl Drop for Workspace {
     fn drop(&mut self) {
-        let _ = self.run(&["daemon", "stop"]);
+        let _ = self.cmd().args(["daemon", "stop"]).output();
         let _ = std::fs::remove_dir_all(&self.dir);
         let _ = std::fs::remove_dir_all(&self.cache_dir);
         let _ = std::fs::remove_dir_all(&self.runtime_dir);
@@ -97,7 +120,9 @@ impl Drop for Workspace {
 fn warmed(spec: &CorpusSpec) -> Workspace {
     let ws = Workspace::new(spec);
     let _ = ws.run(&["check"]); // auto-spawns the daemon and warms the front end
-    let _ = ws.run(&["test", "--count", "16", "--seed", "0"]);
+    let output = ws.run(&["--message-format=json", "test", "--count", "16", "--seed", "0"]);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["passed"], spec.modules * spec.contracts_per_module);
     ws
 }
 
@@ -119,19 +144,24 @@ fn cold_test(bencher: Bencher, modules: usize) {
 }
 
 /// Warm, focused: edit the middle module's public body, then re-run only that
-/// module's contracts through the warm daemon (`fai test M{n/2}.fai`).
+/// module's contracts through the warm daemon (`fai test src/M{n/2}.fai`).
 #[divan::bench(args = SIZES)]
 fn warm_edit_test_one_module(bencher: Bencher, modules: usize) {
     let spec = CorpusSpec::with_modules_and_contracts(modules);
     let ws = warmed(&spec);
     let target = format!("M{}.fai", modules / 2);
+    let selection = format!("src/{target}");
+    let probe =
+        ws.run(&["--message-format=json", "test", &selection, "--count", "16", "--seed", "0"]);
+    let report: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    assert_eq!(report["passed"], spec.contracts_per_module);
     let edits = edits(&spec, modules);
     let next = Cell::new(0usize);
     bencher.bench_local(|| {
         let edited = &edits[next.get() % edits.len()];
         next.set(next.get() + 1);
         ws.write(&target, edited);
-        divan::black_box(ws.run(&["test", &target, "--count", "16", "--seed", "0"]))
+        divan::black_box(ws.run(&["test", &selection, "--count", "16", "--seed", "0"]))
     });
 }
 
