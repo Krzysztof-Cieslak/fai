@@ -63,6 +63,17 @@ def main():
         invoke("build", "Main.fai", "--out", str(binary), "--no-daemon")
         result = subprocess.run([str(binary), str(root), str(native_error)], env=environment, capture_output=True, timeout=30)
         assert result.returncode == 0 and result.stdout == b"filesystem checks passed\n", result
+        shutil.copy2(Path(__file__).parent / "fixtures" / "SystemChecks.fai", root / "Main.fai")
+        source = root / "file with spaces"
+        source.write_bytes("λ".encode())
+        assert invoke("run", "Main.fai", "--no-daemon", "--", str(source)) == b"ok\n"
+        system = root / "system.exe"
+        invoke("build", "Main.fai", "--out", str(system), "--no-daemon")
+        result = subprocess.run([system, source], env=environment, capture_output=True, timeout=30)
+        assert result.returncode == 0 and result.stdout == b"ok\n", result
+        assert source.read_bytes() == "λ".encode()
+        forwarded = subprocess.run([system, "forward", system], env=environment, capture_output=True, timeout=30)
+        assert forwarded.returncode == 19 and forwarded.stdout == b"child\n", forwarded
     print("Filesystem native paths, scopes, cancellation and relocated JIT/AOT passed")
 
 

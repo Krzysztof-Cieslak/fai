@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- Native programs can opt into `SystemHost.System` for process identity,
+  normal exit status, forwarding, detached launch, nonblocking advisory
+  locks, file permissions and streaming file digests.
+
 ### Changed
 
 - Updated the development, testing and benchmark guides for the self-hosted

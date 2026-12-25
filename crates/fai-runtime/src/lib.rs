@@ -5948,6 +5948,7 @@ pub fn run_entry_cancellable(
 /// leaks — the shared tail of [`run_entry`]/[`run_entry_concurrent`].
 fn finish_run(result: Value) -> i32 {
     fai_drop(result);
+    let exit_code = io::take_exit_code();
     // Optional process diagnostics. The benchmark harness measures the
     // child's RSS externally while it is paused at the observation points.
     if std::env::var_os("FAI_REPORT_RSS").is_some()
@@ -5960,7 +5961,7 @@ fn finish_run(result: Value) -> i32 {
         eprintln!("fai: memory leak detected: {live} live object(s) at exit");
         return 70;
     }
-    0
+    exit_code
 }
 
 /// C entry shim called from generated `main`: runs the entry closure against the
@@ -6257,7 +6258,7 @@ mod process;
 mod terminal;
 pub use process::{
     fai_process_close, fai_process_end_input, fai_process_next, fai_process_start,
-    fai_process_status, fai_process_stop, fai_process_write,
+    fai_process_status, fai_process_stop, fai_process_write, fai_system_detach, fai_system_forward,
 };
 pub use scheduler::fai_cleanup;
 pub use terminal::{
@@ -6308,7 +6309,9 @@ pub use io::{
     fai_file_write_bytes, fai_file_write_chunk, fai_fs_close_directory, fai_fs_location,
     fai_fs_metadata, fai_fs_mutate, fai_fs_next_directory, fai_fs_open_directory, fai_fs_same_file,
     fai_fs_temp_close, fai_fs_temp_create, fai_fs_temp_path, fai_fs_temp_persist,
-    fai_fs_temp_writer,
+    fai_fs_temp_writer, fai_system_executable, fai_system_exit_code, fai_system_host,
+    fai_system_permissions, fai_system_pid, fai_system_sha256_file, fai_system_terminal,
+    fai_system_try_lock, fai_system_unlock,
 };
 
 // The TLS engine's C-ABI entry points (the `Tls` capability), re-exported at the

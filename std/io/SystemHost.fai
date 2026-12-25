@@ -1,0 +1,59 @@
+module SystemHost
+
+/// An open advisory lock. Explicit release expires every alias.
+public opaque type Lock =
+  | FileLock Int
+
+/// Process and file primitives for native applications. Supply this
+/// capability explicitly to the code that needs it.
+public interface System =
+  detach : ProcessHost.Command -> Result Int String / { System }
+  executable : Unit -> Result Path String / { System }
+  forward : ProcessHost.Command -> Result Int String / { System }
+  host : Unit -> String / { System }
+  pid : Unit -> Int / { System }
+  setExitCode : Int -> Result Unit String / { System }
+  setPermissions : Path -> Int -> Result Unit String / { System }
+  sha256File : Path -> Result Bytes String / { System }
+  stdoutIsTerminal : Unit -> Bool / { System }
+  tryLock : Path -> Bool -> Result (Option Lock) String / { System }
+  unlock : Lock -> Result Unit String / { System }
+
+foreign "fai_system_executable" executableRaw : Unit -> Result Path String / { System }
+
+foreign "fai_system_host" hostRaw : Unit -> String / { System }
+
+foreign "fai_system_pid" pidRaw : Unit -> Int / { System }
+
+foreign "fai_system_terminal" terminalRaw : Unit -> Bool / { System }
+
+foreign "fai_system_exit_code" statusRaw : Int -> Result Unit String / { System }
+
+foreign "fai_system_try_lock" lockRaw : Path -> Bool -> Result (Option Lock) String / { System }
+
+foreign "fai_system_unlock" unlockRaw : Lock -> Result Unit String / { System }
+
+foreign "fai_system_sha256_file" digestRaw : Path -> Result Bytes String / { System }
+
+foreign "fai_system_permissions" permissionsRaw : Path -> Int -> Result Unit String / { System }
+
+foreign "fai_system_forward" forwardRaw : ProcessHost.Command -> Result Int String / { System }
+
+foreign "fai_system_detach" detachRaw : ProcessHost.Command -> Result Int String / { System }
+
+/// Process forwarding inherits all three streams. Detached children discard
+/// them. A busy lock returns Ok None; true requests shared access.
+public native : System
+let native = { System with
+  detach = detachRaw,
+  executable = executableRaw,
+  forward = forwardRaw,
+  host = hostRaw,
+  pid = pidRaw,
+  setExitCode = statusRaw,
+  setPermissions = permissionsRaw,
+  sha256File = digestRaw,
+  stdoutIsTerminal = terminalRaw,
+  tryLock = lockRaw,
+  unlock = unlockRaw
+}

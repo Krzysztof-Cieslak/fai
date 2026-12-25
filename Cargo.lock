@@ -1010,6 +1010,7 @@ dependencies = [
  "serde_json",
  "stringprep",
  "subtle",
+ "target-lexicon",
  "tempfile",
  "unicode-segmentation",
  "unicode-width",
