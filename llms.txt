@@ -1201,6 +1201,8 @@ with `takeOutgoing`, send it over `Net`, then retry only the remaining plaintext
 before retrying an unconsumed suffix. Feed empty bytes only to report TCP EOF.
 `readPlaintext` returns `Result (Option Bytes) String`; `None` means pending,
 `Some Bytes.empty` means authenticated TLS EOF, and truncation returns `Err`.
+One network read can finish several records. Drain `readPlaintext` until it
+reports pending before reading more ciphertext.
 
 HTTP/1.1 requests reuse a connection unless either peer sends `Connection: close`.
 Pipelined requests run sequentially, with fully read, independent request bodies.
@@ -2158,7 +2160,9 @@ Deferred: IANA time zones / `ZonedDateTime` with DST rules (this is offset-only)
   `feedIncoming` returns `Result Int String` progress; an empty feed signals TCP
   EOF. `readPlaintext` returns `Result (Option Bytes) String`: None is pending,
   Some(empty) is clean close-notify, and an unclean EOF is an error after queued
-  plaintext. A nonpositive read limit returns None without consuming input.
+  plaintext. A bounded receive can queue an additional 16 KiB of plaintext
+  when records cross socket reads. A nonpositive read limit returns None
+  without consuming input.
   Usually you don't call it directly — `Http` drives it for you.
 - **`Http`** — HTTP/1.1 over `Net`, with HTTPS over `Tls` (so every entry point is
   `/ { Net, Tls }`; the URL scheme picks plain-vs-TLS at runtime). `Request 'e`/

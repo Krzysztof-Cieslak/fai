@@ -14,6 +14,7 @@
 //! and record layer, certificate parsing, and chain/hostname verification all live
 //! inside rustls (audited), never reimplemented in Fai.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex, Once};
@@ -30,6 +31,11 @@ const STATE_HANDSHAKING: i64 = 1;
 const STATE_WANTS_WRITE: i64 = 2;
 const STATE_WANTS_READ: i64 = 4;
 
+// A single transport read can complete a partial record as well as the
+// following records. Their combined plaintext can exceed rustls's watermark
+// before it has accepted the entire read.
+const INPUT_WINDOW: usize = 16_384;
+
 /// The rustls connection owned by a `Tls` handle cell. Behind a `Mutex` so a handle
 /// shared across tasks/workers (biased reference counting) is safe to step.
 struct TlsObject {
@@ -39,6 +45,16 @@ struct TlsObject {
 struct TlsState {
     connection: Connection,
     input_closed: bool,
+    // The oldest plaintext, drained before the engine's own receive queue.
+    prefix: VecDeque<u8>,
+}
+
+impl TlsObject {
+    fn new(connection: Connection) -> Self {
+        Self {
+            conn: Mutex::new(TlsState { connection, input_closed: false, prefix: VecDeque::new() }),
+        }
+    }
 }
 
 /// Installs the `ring` crypto provider as the process default once, so the rustls
@@ -76,9 +92,7 @@ fn new_client(hostname: &str, extra_roots_pem: Option<&[u8]>) -> Result<TlsObjec
         .map_err(|e| format!("invalid server name: {e}"))?;
     let conn = ClientConnection::new(Arc::new(config), server_name)
         .map_err(|e| format!("starting the TLS client: {e}"))?;
-    Ok(TlsObject {
-        conn: Mutex::new(TlsState { connection: Connection::Client(conn), input_closed: false }),
-    })
+    Ok(TlsObject::new(Connection::Client(conn)))
 }
 
 /// Builds a server TLS session presenting `cert_pem` (a certificate chain) with
@@ -102,9 +116,7 @@ fn new_server(cert_pem: &[u8], key_pem: &[u8]) -> Result<TlsObject, String> {
         .map_err(|e| format!("building the TLS server config: {e}"))?;
     let conn = ServerConnection::new(Arc::new(config))
         .map_err(|e| format!("starting the TLS server: {e}"))?;
-    Ok(TlsObject {
-        conn: Mutex::new(TlsState { connection: Connection::Server(conn), input_closed: false }),
-    })
+    Ok(TlsObject::new(Connection::Server(conn)))
 }
 
 /// Feeds ciphertext (read from the socket) into the session and advances the state
@@ -119,14 +131,30 @@ fn feed_incoming(obj: &TlsObject, data: &[u8]) -> Result<usize, String> {
     if state.input_closed {
         return Err("TLS ciphertext received after transport EOF".into());
     }
-    let conn = &mut state.connection;
+    let TlsState { connection: conn, prefix, .. } = &mut *state;
+    if !prefix.is_empty() {
+        return Ok(0);
+    }
     let mut cursor = data;
     while !cursor.is_empty() {
         let n = match conn.read_tls(&mut cursor) {
             Ok(n) => n,
-            // A byte slice cannot fail at I/O. rustls documents Other here as
-            // its receive-buffer backpressure signal; preserve prior progress.
-            Err(e) if e.kind() == std::io::ErrorKind::Other => break,
+            // A byte slice cannot fail at I/O. rustls documents Other here
+            // as backpressure. Make room once for the rest of a bounded
+            // read, never for an oversized batch or an already full session.
+            Err(e) if e.kind() == std::io::ErrorKind::Other => {
+                if data.len() > INPUT_WINDOW || cursor.len() == data.len() || !prefix.is_empty() {
+                    break;
+                }
+                let mut plain = vec![0; INPUT_WINDOW];
+                let n = conn.reader().read(&mut plain).map_err(|e| format!("TLS read: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                plain.truncate(n);
+                *prefix = plain.into();
+                continue;
+            }
             Err(e) => return Err(format!("TLS read_tls: {e}")),
         };
         if n == 0 {
@@ -155,6 +183,14 @@ fn read_plaintext(obj: &TlsObject, cap: usize) -> Result<Option<Vec<u8>>, String
         return Ok(None);
     }
     let mut state = obj.conn.lock().expect("tls lock");
+    if !state.prefix.is_empty() {
+        let bytes = if cap >= state.prefix.len() {
+            Vec::from(std::mem::take(&mut state.prefix))
+        } else {
+            state.prefix.drain(..cap).collect()
+        };
+        return Ok(Some(bytes));
+    }
     if state.input_closed {
         match state.connection.read_tls(&mut &[][..]) {
             Ok(_) => {}
@@ -194,7 +230,7 @@ fn state(obj: &TlsObject) -> i64 {
     if conn.wants_write() {
         flags |= STATE_WANTS_WRITE;
     }
-    if !state.input_closed && conn.wants_read() {
+    if !state.input_closed && state.prefix.is_empty() && conn.wants_read() {
         flags |= STATE_WANTS_READ;
     }
     flags
@@ -475,6 +511,73 @@ mod tests {
         assert_eq!(&got, b"hello tls", "the server decrypted the client's data");
     }
 
+    fn split_download(client: &TlsObject, server: &TlsObject) -> Vec<u8> {
+        // End one socket read inside a large record. The next read completes
+        // it and a small record, then starts a third record. The first two
+        // records together exceed the TLS engine's plaintext watermark.
+        let first = vec![1; 16_384];
+        let second = vec![2; 512];
+        let third = vec![3; 12_000];
+        let mut wire = Vec::new();
+        for part in [&first, &second, &third] {
+            assert_eq!(write_plaintext(server, part).unwrap(), part.len());
+            wire.extend(take_outgoing(server).unwrap());
+        }
+        let (prefix, tail) = wire.split_at(15_500);
+        assert!(tail.len() <= 16_384);
+        assert_eq!(feed_incoming(client, prefix).unwrap(), prefix.len());
+        assert_eq!(read_plaintext(client, 4096).unwrap(), None);
+        assert_eq!(feed_incoming(client, tail).unwrap(), tail.len());
+        [first, second, third].concat()
+    }
+
+    #[test]
+    fn bounded_download_accepts_coalesced_records_after_a_split_record() {
+        let (client, server) = connected_pair();
+        let expected = split_download(&client, &server);
+        let mut delivered = Vec::new();
+        while let Some(chunk) = read_plaintext(&client, 417).unwrap() {
+            assert!(!chunk.is_empty() && chunk.len() <= 417);
+            delivered.extend(chunk);
+        }
+        assert_eq!(delivered, expected);
+    }
+
+    #[test]
+    fn coalesced_plaintext_preserves_backpressure_until_drained() {
+        let (client, server) = connected_pair();
+        let expected = split_download(&client, &server);
+        assert_eq!(state(&client) & STATE_WANTS_READ, 0);
+        assert_eq!(read_plaintext(&client, 0).unwrap(), None);
+        assert_eq!(write_plaintext(&server, b"next").unwrap(), 4);
+        let next = take_outgoing(&server).unwrap();
+        assert_eq!(feed_incoming(&client, &next).unwrap(), 0);
+        let mut plain = Vec::new();
+        while let Some(chunk) = read_plaintext(&client, 65_536).unwrap() {
+            assert!(!chunk.is_empty());
+            plain.extend(chunk);
+        }
+        assert_eq!(plain, expected);
+        assert_ne!(state(&client) & STATE_WANTS_READ, 0);
+        assert_eq!(feed_incoming(&client, &next).unwrap(), next.len());
+        assert_eq!(read_plaintext(&client, 12).unwrap(), Some(b"next".to_vec()));
+    }
+
+    #[test]
+    fn transport_eof_after_coalesced_input_reports_truncation_after_all_plaintext() {
+        let (client, server) = connected_pair();
+        let expected = split_download(&client, &server);
+        feed_incoming(&client, &[]).unwrap();
+        let mut plain = Vec::new();
+        while plain.len() < expected.len() {
+            let chunk = read_plaintext(&client, 4000).unwrap().expect("buffered plaintext");
+            assert!(!chunk.is_empty());
+            plain.extend(chunk);
+        }
+        assert_eq!(plain, expected);
+        assert!(read_plaintext(&client, 4000).unwrap_err().contains("close_notify"));
+    }
+
     fn transfer(client: &TlsObject, server: &TlsObject, data: &[u8]) -> Vec<u8> {
         let mut offset = 0;
         let mut received = Vec::new();
@@ -668,6 +771,42 @@ mod tests {
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(32))]
+            #[test]
+            fn drained_sessions_accept_bounded_reads_across_record_boundaries(
+                split in 1usize..=INPUT_WINDOW,
+                middle in 1usize..=4096,
+                batch in 256usize..=INPUT_WINDOW,
+                cap in 1usize..=2 * INPUT_WINDOW,
+            ) {
+                let (client, server) = connected_pair();
+                let mut cipher = Vec::new();
+                let mut expected = Vec::new();
+                for record in [vec![17; INPUT_WINDOW], vec![19; middle], vec![23; INPUT_WINDOW]] {
+                    prop_assert_eq!(write_plaintext(&server, &record).unwrap(), record.len());
+                    cipher.extend(take_outgoing(&server).unwrap());
+                    expected.extend(record);
+                }
+                server.conn.lock().unwrap().connection.send_close_notify();
+                cipher.extend(take_outgoing(&server).unwrap());
+                let (first, rest) = cipher.split_at(split);
+                let mut received = Vec::new();
+                let mut closed = false;
+                for chunk in std::iter::once(first).chain(rest.chunks(batch)) {
+                    prop_assert!(!closed);
+                    prop_assert_eq!(feed_incoming(&client, chunk).unwrap(), chunk.len());
+                    while let Some(bytes) = read_plaintext(&client, cap).unwrap() {
+                        if bytes.is_empty() {
+                            closed = true;
+                            break;
+                        }
+                        prop_assert!(bytes.len() <= cap);
+                        received.extend(bytes);
+                    }
+                }
+                prop_assert!(closed);
+                prop_assert_eq!(received, expected);
+            }
+
             #[test]
             fn bounded_writes_roundtrip_arbitrary_bytes(
                 data in proptest::collection::vec(any::<u8>(), 0..131_073),

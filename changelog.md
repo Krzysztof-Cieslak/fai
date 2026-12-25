@@ -56,6 +56,9 @@
 
 ### Changed
 
+- Large HTTPS downloads, including `fai toolchain install`, now handle a
+  socket read that completes multiple TLS records across the receiver's
+  plaintext buffer limit. Buffered bytes retain their order and EOF checks.
 - Host and benchmark tests run `fai fmt --check` on the assembled Fai
   programs, including the generated diagnostic catalogue and benchmark assets.
   The CLI reference documents concurrent workspace snapshots, MessagePack

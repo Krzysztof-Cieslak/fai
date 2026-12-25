@@ -2714,7 +2714,11 @@ server:
     buffer (`Result Int String`), including zero when it is full. Callers drain
     outgoing ciphertext before retrying the remainder. Incoming ciphertext also
     reports its consumed prefix as `Result Int String`, preserving progress under
-    receive backpressure. An empty feed marks transport EOF. Plaintext reads use
+    receive backpressure. A bounded read can complete a prior partial record
+    and one or more following records. If rustls fills its plaintext queue
+    partway through a read of at most 16 KiB, the session can set aside one
+    16 KiB prefix to make room. Reads drain this prefix first. Larger batches
+    retain their consumed counts. An empty feed marks transport EOF. Plaintext reads use
     `Result (Option Bytes) String`: None is pending, Some(empty) is authenticated
     close-notify, and truncation is an error after buffered bytes are drained.
     HTTP returns on close-notify without waiting for TCP EOF and never accepts

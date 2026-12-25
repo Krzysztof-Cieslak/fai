@@ -55,6 +55,8 @@ module HttpDemo
 // remaining bytes after `takeOutgoing`, rather than assuming every write is full.
 // Likewise, feedIncoming reports ciphertext progress. readPlaintext distinguishes
 // pending (None), clean TLS EOF (Some empty bytes), and truncation (Err).
+// One socket read can complete several records. Drain all available plaintext
+// before requesting the next ciphertext chunk.
 example: Url.decodeComponent "café%20😀" = "café 😀"
 example: Url.encodeComponent "café +雪" = "caf%C3%A9%20%2B%E9%9B%AA"
 example: Int.fromString (Url.decodeComponent "%2D42") = Some (0 - 42)
