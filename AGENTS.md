@@ -1586,8 +1586,8 @@ or restore the stack with `gh stack rebase --abort`.
 
 Watch CI in the background. Before merging, require **all four checks in §12 to
 pass on the exact current head of every PR being merged**; preserve strict branch
-protection. Also verify the highest PR in the proposed group. Intermediate
-layers can have four green checks with Linux-only coverage. If the verifier
+protection. Also verify the highest PR in the proposed group. Lower layers
+can have four green checks with deferred platform coverage. If the verifier
 requests a rerun, run **all jobs** using the printed `gh run rerun RUN_ID`
 command, wait for success and repeat verification before merging. Recheck
 after a push, rebase or change to the group.
@@ -2074,12 +2074,13 @@ point, while required CI runs the same VS Code checks automatically. Run affecte
 property tests locally when changing their implementation or invariants.
 
 Native PR stacks targeting `main` run lint and the affected Linux suites on
-each layer. On confirmed intermediate layers, the two protected platform
-jobs validate selection on Ubuntu and the separate package workflow uses
-Linux. The lowest unmerged PR and the top run all selected platforms.
+each layer. Only the top normally runs macOS compiler checks. The lowest
+unmerged PR also runs Windows checks. Deferred protected jobs validate the
+selection on Ubuntu. Intermediate layers use Linux alone for packages.
 The top and full reruns of higher PRs include the changes since `main` as
-well as the immediate layer. The changelog check always covers the layer.
-Push and release checks keep their ordinary coverage.
+well as the immediate layer. Rerun all jobs to qualify a lower PR as a merge
+point. The changelog check always covers the layer. Standalone PRs, pushes
+and release checks keep their ordinary coverage.
 
 Changes confined to `editors/vscode/` run Node-based type checking, grammar tests
 against `samples/`, and VSIX packaging under the required `fmt + clippy` check,

@@ -21,6 +21,7 @@ class StackSelection(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.event = self.root / "event.json"
+        self.action = "opened"
         self.env = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": str(self.event),
                     "GITHUB_REPOSITORY": "owner/repo", "GITHUB_RUN_ATTEMPT": "1", "CHANGE_BASE": "b" * 40}
         self.pr = {
@@ -36,8 +37,14 @@ class StackSelection(unittest.TestCase):
         self.resolve = self.enterContext(patch.object(ci_stack.subprocess, "check_output", return_value="a" * 40))
 
     def select(self):
-        self.event.write_text(json.dumps({"pull_request": self.pr}))
+        self.event.write_text(json.dumps({"action": self.action, "pull_request": self.pr}))
         return ci_stack.select(self.root, self.env)
+
+    def target_main(self, position=1, size=3):
+        self.pr["base"].update(ref="main", sha="a" * 40)
+        self.env["CHANGE_BASE"] = self.pr["base"]["sha"]
+        self.pr["stack"].update(position=position, size=size)
+        self.live.update(copy.deepcopy(self.pr))
 
     def cumulative(self):
         selected = self.select()
@@ -47,14 +54,106 @@ class StackSelection(unittest.TestCase):
         self.assertEqual(ci_stack.select(self.root, {"GITHUB_EVENT_NAME": "push"}), ci_stack.Selection())
         self.lookup.assert_not_called()
 
-    def test_direct_pull_request_uses_its_actual_base(self):
+    def test_unlinked_pull_request_into_main_keeps_all_platforms(self):
+        self.target_main()
         del self.pr["stack"]
-        self.pr["base"]["ref"] = "main"
+        del self.live["stack"]
+        self.assertEqual(self.select(), ci_stack.Selection())
+        self.delay.assert_called_once_with(15)
+
+    def test_standalone_updates_do_not_wait_for_a_stack(self):
+        self.target_main()
+        self.action = "synchronize"
+        self.pr["stack"] = self.live["stack"] = None
+        self.assertEqual(self.select(), ci_stack.Selection())
+        self.delay.assert_not_called()
+
+    def test_first_of_two_defers_only_macos(self):
+        self.target_main(size=2)
+        selected = self.select()
+        self.assertEqual((selected.coverage, selected.stack_base), ("bottom", ""))
+        self.assertIn("macOS", selected.reason)
+        self.lookup.assert_called_once_with("owner/repo", 7)
+        self.delay.assert_not_called()
+
+    def test_lowest_unmerged_can_have_position_greater_than_one(self):
+        self.target_main(position=2)
+        self.assertEqual(self.select().coverage, "bottom")
+
+    def test_only_remaining_layer_is_the_tip(self):
+        self.target_main(position=3)
         self.assertEqual(self.select(), ci_stack.Selection())
         self.lookup.assert_not_called()
 
-    def test_lowest_unmerged_can_have_position_greater_than_one(self):
-        self.pr["base"]["ref"] = "main"
+    def test_single_layer_stack_keeps_all_platforms(self):
+        self.target_main(size=1)
+        self.assertEqual(self.select(), ci_stack.Selection())
+        self.lookup.assert_not_called()
+
+    def test_new_bottom_can_be_linked_after_the_opened_event(self):
+        self.target_main()
+        self.pr.pop("stack")
+        self.live["stack"]["base"].pop("sha")
+        self.lookup.side_effect = [self.pr, self.live]
+        self.assertEqual(self.select().coverage, "bottom")
+        self.delay.assert_called_once_with(15)
+        self.assertEqual(self.lookup.call_count, 2)
+
+    def test_bottom_rerun_qualifies_a_partial_merge_into_main(self):
+        self.target_main()
+        self.env["GITHUB_RUN_ATTEMPT"] = "2"
+        self.assertEqual(self.select(), ci_stack.Selection())
+        self.lookup.assert_not_called()
+
+    def test_bottom_with_a_different_live_head_keeps_macos(self):
+        self.target_main()
+        self.live["head"]["sha"] = "d" * 40
+        self.assertEqual(self.select(), ci_stack.Selection())
+
+    def test_bottom_with_a_mismatched_event_trunk_keeps_macos(self):
+        self.target_main()
+        self.pr["stack"]["base"]["sha"] = "d" * 40
+        self.assertEqual(self.select(), ci_stack.Selection())
+
+    def test_bottom_with_a_moved_live_trunk_keeps_macos(self):
+        self.target_main()
+        self.live["stack"]["base"]["sha"] = "d" * 40
+        self.assertEqual(self.select(), ci_stack.Selection())
+
+    def test_bottom_that_becomes_the_tip_keeps_macos(self):
+        self.target_main()
+        self.live["stack"]["size"] = 1
+        self.assertEqual(self.select(), ci_stack.Selection())
+
+    def test_bottom_with_no_live_confirmation_keeps_macos(self):
+        self.target_main()
+        self.lookup.side_effect = subprocess.TimeoutExpired("gh", 10)
+        self.assertEqual(self.select(), ci_stack.Selection())
+
+    def test_unknown_attempt_cannot_defer_macos_at_the_bottom(self):
+        self.target_main()
+        del self.env["GITHUB_RUN_ATTEMPT"]
+        self.assertEqual(self.select(), ci_stack.Selection())
+        self.lookup.assert_not_called()
+
+    def test_malformed_stack_base_keeps_the_trunk_comparison(self):
+        self.pr["stack"]["base"] = "main"
+        self.cumulative()
+        self.lookup.assert_not_called()
+
+    def test_first_position_above_main_cannot_authorize_deferral(self):
+        self.pr["stack"]["position"] = self.live["stack"]["position"] = 1
+        self.cumulative()
+
+    def test_bottom_of_a_fork_keeps_standard_checks(self):
+        self.target_main()
+        self.pr["head"]["repo"]["full_name"] = "other/repo"
+        self.assertEqual(self.select(), ci_stack.Selection())
+        self.lookup.assert_not_called()
+
+    def test_divergent_bottom_keeps_all_platforms(self):
+        self.target_main()
+        self.ancestry.return_value = False
         self.assertEqual(self.select(), ci_stack.Selection())
         self.lookup.assert_not_called()
 
@@ -207,6 +306,22 @@ class StackDiff(unittest.TestCase):
         self.assertEqual(ci.scope(self.root, self.base)["mode"], "docs")
         self.assertEqual(ci.scope(self.root, self.lower, stack_base=self.base)["mode"], "compiler")
 
+    def test_late_linked_bottom_uses_its_direct_base_and_real_ancestry(self):
+        repo = {"full_name": "owner/repo"}
+        pr = {"number": 14, "state": "open",
+              "base": {"ref": "main", "repo": repo, "sha": self.base},
+              "head": {"ref": "lower", "repo": repo, "sha": self.lower}}
+        live = {**pr, "stack": {"number": 16, "position": 1, "size": 2,
+                                "base": {"ref": "main", "sha": self.base}}}
+        event = self.root / "event.json"
+        event.write_text(json.dumps({"action": "opened", "pull_request": pr}))
+        env = {"CHANGE_BASE": self.base, "GITHUB_EVENT_NAME": "pull_request", "GITHUB_REPOSITORY": "owner/repo",
+               "GITHUB_EVENT_PATH": str(event), "GITHUB_RUN_ATTEMPT": "1"}
+        with patch.object(ci_stack, "current_pr", return_value=live):
+            decision = ci_stack.select(self.root, env)
+        self.assertEqual((decision.coverage, decision.stack_base), ("bottom", ""))
+        self.assertEqual(ci.scope(self.root, self.base, stack_base=decision.stack_base)["mode"], "compiler")
+
     def test_output_pins_the_same_cumulative_base_for_both_workflows(self):
         (self.root / "README.md").write_text("guide")
         current = self.commit()
@@ -245,6 +360,42 @@ class PlatformGate(unittest.TestCase):
     def test_a_middle_linux_job_keeps_compiler_and_native_checks(self):
         self.assertEqual(self.require("ubuntu-latest"), {"deferred": False, "compiler": True, "prepare": True})
 
+    def test_bottom_macos_validates_on_linux_without_preparing_a_compiler(self):
+        work = self.require("macos-latest", CI_COVERAGE="bottom", CI_PR_BASE="main")
+        self.assertEqual(work, {"deferred": True, "compiler": False, "prepare": False})
+
+    def test_bottom_macos_requires_the_linux_wrapper(self):
+        with self.assertRaisesRegex(ValueError, "expected Linux"):
+            self.require("macos-latest", CI_COVERAGE="bottom", CI_PR_BASE="main", RUNNER_OS="macOS")
+
+    def test_bottom_windows_still_uses_the_windows_host(self):
+        work = self.require("windows-latest", CI_COVERAGE="bottom", CI_PR_BASE="main", RUNNER_OS="Windows")
+        self.assertEqual(work, {"deferred": False, "compiler": True, "prepare": True})
+
+    def test_bottom_windows_cannot_substitute_linux_for_native_work(self):
+        with self.assertRaisesRegex(ValueError, "expected Windows"):
+            self.require("windows-latest", CI_COVERAGE="bottom", CI_PR_BASE="main")
+
+    def test_bottom_linux_keeps_the_selected_suites(self):
+        work = self.require("ubuntu-latest", CI_COVERAGE="bottom", CI_PR_BASE="main")
+        self.assertEqual(work, {"deferred": False, "compiler": True, "prepare": True})
+
+    def test_bottom_cannot_claim_a_different_target_branch(self):
+        with self.assertRaisesRegex(ValueError, "main"):
+            self.require("macos-latest", CI_COVERAGE="bottom")
+
+    def test_push_cannot_defer_macos_with_bottom_coverage(self):
+        with self.assertRaisesRegex(ValueError, "pull request"):
+            self.require("macos-latest", CI_COVERAGE="bottom", CI_PR_BASE="main", GITHUB_EVENT_NAME="push")
+
+    def test_bottom_cannot_claim_a_cumulative_diff(self):
+        with self.assertRaisesRegex(ValueError, "inconsistent stack base"):
+            self.require("macos-latest", CI_COVERAGE="bottom", CI_PR_BASE="main", CI_STACK_BASE="a" * 40)
+
+    def test_cumulative_macos_runs_native_tests(self):
+        work = self.require("macos-latest", CI_COVERAGE="cumulative", CI_STACK_BASE="a" * 40, RUNNER_OS="macOS")
+        self.assertEqual(work, {"deferred": False, "compiler": True, "prepare": True})
+
     def test_branch_protection_can_target_main_while_the_layer_targets_its_predecessor(self):
         self.assertTrue(self.require("macos-latest", GITHUB_BASE_REF="main")["deferred"])
 
@@ -276,6 +427,18 @@ class PlatformGate(unittest.TestCase):
         work = self.require("macos-latest", CI_COVERAGE="standard", GITHUB_BASE_REF="main", RUNNER_OS="macOS")
         self.assertEqual(work, {"deferred": False, "compiler": True, "prepare": True})
 
+    def test_the_bottom_keeps_release_tooling_on_windows(self):
+        work = self.require("windows-latest", CI_COVERAGE="bottom", CI_PR_BASE="main",
+                            CI_MODE="tooling", CI_COMPILER="false", CI_REPORTING="false",
+                            CI_VSCODE="false", CI_TOOLING='["release"]', RUNNER_OS="Windows")
+        self.assertEqual(work, {"deferred": False, "compiler": False, "prepare": True})
+
+    def test_the_bottom_skips_release_preparation_for_macos(self):
+        work = self.require("macos-latest", CI_COVERAGE="bottom", CI_PR_BASE="main",
+                            CI_MODE="tooling", CI_COMPILER="false", CI_REPORTING="false",
+                            CI_VSCODE="false", CI_TOOLING='["release"]')
+        self.assertEqual(work, {"deferred": True, "compiler": False, "prepare": False})
+
     def test_a_tip_cannot_substitute_linux_for_a_required_macos_runner(self):
         with self.assertRaisesRegex(ValueError, "expected macOS"):
             self.require("macos-latest", CI_COVERAGE="cumulative", CI_STACK_BASE="a" * 40)
@@ -303,7 +466,7 @@ class PlatformGate(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pull request"):
             self.require("windows-latest", GITHUB_EVENT_NAME="push")
 
-    def test_lowest_unmerged_cannot_defer_platforms(self):
+    def test_lowest_unmerged_cannot_claim_middle_coverage(self):
         with self.assertRaisesRegex(ValueError, "above the trunk"):
             self.require("windows-latest", CI_PR_BASE="main")
 
@@ -343,11 +506,18 @@ class MergePoint(unittest.TestCase):
     def test_exact_cumulative_run_can_terminate_a_partial_merge(self):
         self.assertIn(f"#15 at {'c' * 40} passed cumulative coverage", ci_stack.merge_point(15))
 
-    def test_the_lowest_layer_uses_standard_coverage(self):
+    def test_standard_coverage_can_end_a_merge_at_the_lowest_layer(self):
         self.pr["base"]["ref"] = "main"
         for job in self.jobs[:3]:
             job["steps"][0]["name"] = "Validate standard coverage"
         self.assertIn("passed standard coverage", ci_stack.merge_point(15))
+
+    def test_the_bottom_with_deferred_macos_cannot_end_a_merge(self):
+        self.pr["base"]["ref"] = "main"
+        for job in self.jobs[:3]:
+            job["steps"][0]["name"] = "Validate bottom coverage"
+        with self.assertRaisesRegex(ValueError, "needs standard coverage.*gh run rerun 99"):
+            ci_stack.merge_point(15)
 
     def test_four_green_jobs_with_an_intermediate_decision_need_a_full_rerun(self):
         self.jobs[1]["steps"][0]["name"] = "Validate middle coverage"

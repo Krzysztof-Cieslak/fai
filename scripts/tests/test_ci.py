@@ -213,10 +213,11 @@ class WorkflowTests(unittest.TestCase):
         for workflow in (self.ci, self.packages):
             self.assertIn("CHANGE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}", workflow)
 
-    def test_intermediate_wrappers_validate_coverage_without_repeating_linux_suites(self):
+    def test_deferred_wrappers_validate_coverage_without_repeating_linux_suites(self):
         jobs = self.ci.split("\n  test:\n", 1)[1].split("\n  shared-rc-miri:", 1)[0]
-        runner = jobs.split("runs-on:", 1)[1].split("\n", 1)[0]
+        runner = jobs.split("runs-on:", 1)[1].split("env: *selection", 1)[0]
         self.assertIn("needs.changes.outputs.coverage == 'middle'", runner)
+        self.assertIn("(needs.changes.outputs.coverage == 'bottom' && matrix.os == 'macos-latest')", runner)
         self.assertIn("&& 'ubuntu-latest' || matrix.os", runner)
         self.assertIn("name: Validate ${{ needs.changes.outputs.coverage }} coverage", jobs)
         self.assertIn("run: python scripts/ci.py require --platform ${{ matrix.os }}", jobs)

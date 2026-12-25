@@ -162,9 +162,9 @@ def main():
                 for field, selected in work.items():
                     print(f"{field}={json.dumps(selected)}", file=stream)
             if work["deferred"]:
-                summary(f"### Intermediate stack PR: {args.platform} deferred\n\n"
-                        "This Ubuntu job validated the selection. Linux runs the affected suites. "
-                        "Rerun all jobs for cumulative coverage before merging through this PR.")
+                summary(f"### CI: {os.environ['CI_COVERAGE']} stack layer, {args.platform} deferred\n\n"
+                        "This Ubuntu job validated the selection. The stack tip runs the selected platform checks. "
+                        "Rerun all jobs before merging through this PR.")
                 return
         summary(f"### CI: {os.environ['CI_MODE']} ({os.environ['CI_COVERAGE']})\n\n"
                 f"Compiler and native checks: {os.environ['CI_COMPILER']}\n\n"
