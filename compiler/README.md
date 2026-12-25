@@ -187,22 +187,19 @@ retains trivia. File-relative spans are half-open UTF-8 byte ranges. Typed
 node IDs index per-file arrays built from reversed lists. `Pretty` measures
 groups in Unicode scalars and delays line suffixes until punctuation is final.
 
-## Native object experiment
+## Native emission
 
-`KernelQueries` reads a test-only postorder projection of typed Rust Core for a
-single `List Int -> List Int` function. `ListLoop` checks the exact list
-decision, projections, pure arithmetic and recursive tail before producing
-an ownership program. `ListVerify` checks each transfer, and `ListWire` lets
-the reference interpreter check the same actions. `ListEmit` uses a
-destination-passing loop and the SDK runtime for boxed integers, projections,
-reset and reuse. `Machine` and `MachineJson` describe the
-[private Cranelift protocol](../bootstrap/PROTOCOL.md).
+`NativeBatch` verifies ownership before emitting each definition. The
+[list tests](tests/NativeListTests.fai) lower recursive functions from Fai
+source, compare generated objects across edits and reject invalid ownership
+transfers and recursive destinations. `Machine` and `MachineJson` describe
+the [private Cranelift protocol](../bootstrap/PROTOCOL.md). `ObjectStore`
+keys an object by its instruction batch and tool identity and verifies the
+object when reading it back.
 
-The harness supplies a trusted adapter path and a digest of the compiler,
-adapter and SDK. `ObjectStore` combines that identity with the full batch
-and stores a verified object using an atomic temporary-file replacement.
-`list-kernel` is for this bounded compiler experiment only; arbitrary Fai
-sources cannot yet be compiled by this path.
+The private executable is named `fai-boot` in the package and installed as
+`libexec/fai-compiler`. Its `program` mode provides the full language.
+The following narrower modes are useful for testing individual passes.
 
 ## Scalar compiler
 
@@ -213,7 +210,6 @@ recursion, `Int`, `Bool`, `Unit`, `if`, unary negation, `not`, arithmetic,
 comparison and short-circuit operators. `Runtime` makes the default console
 available for `writeLine` of a literal or `Int.toString` expression. Unsupported
 syntax produces a located diagnostic. No user file receives intrinsic access.
-The Rust compiler remains the reference for the full language.
 
 `ScalarQueries` embeds `SyntaxQueries` in the same database. Positions live
 in each file's site table; a definition uses root-relative node IDs. Explicit
@@ -255,8 +251,8 @@ and persistent objects are owned by the harness.
 Use `fai-boot functional check FILE...` or substitute `functional` for
 `scalar` in the build and session commands above. The checks report the
 inferred types of local binders as well as definition signatures. The
-`functional audit MODE FILE...` command exposes ownership operations to
-the Rust test oracle. Modes are `default`, `no-inline`, `no-constructors`,
+`functional audit MODE FILE...` command reports ownership operations for
+independent inspection. Modes are `default`, `no-inline`, `no-constructors`,
 `no-loops`, `no-borrow`, `no-tokens`, `no-stack` and `no-reuse`.
 
 `FunctionalFile` gives expression and pattern slots stable identities within
@@ -526,21 +522,13 @@ In a directory workspace, a selected executable checks all declarations in
 each file reached by `main` or its runtime. An independent program's
 diagnostics remain available to a workspace check without blocking this build.
 
-Open records receive leading integer offsets. The experimental backend
-can also abstract the offsets of certain local lambdas, aliases and partial
-applications. It evaluates an already supplied argument once and stores it
-for later instantiations. Rust keeps local row variables monomorphic. The
-`RowClosures` check records this distinction explicitly and uses fixed native
-answers for multiple record layouts. For single-use generalized locals the
-reference check compares the concrete use and pins the generalized binder.
-This extension is private to the experimental compiler.
-Computed local data and destructuring bindings stay monomorphic. A later
-constraint on the stored value can establish an earlier projection's layout
-even when the two uses are in different match arms.
-The [historical type comparison](https://github.com/Krzysztof-Cieslak/fai/blob/0075b33b5725de679e6591b7d5aba711d0ebabf8/bootstrap/README.md#comparing-the-compilers-own-types)
-checked every compiler definition and local binding, including repeated names
-and pattern aliases. It recorded where generalization changed a local
-environment or private scheme.
+Open records receive leading integer offsets. The compiler can abstract
+the offsets of certain local lambdas, aliases and partial applications. It
+evaluates an already supplied argument once and stores it for later uses.
+The `RowClosures` fixture exercises multiple record layouts. Computed local
+data and destructuring bindings stay monomorphic. A later constraint on the
+stored value can establish an earlier projection's layout even when the two
+uses are in different match arms.
 
 Direct options use the payload as the `Some` value. `None` is an immediate
 when every payload is a pointer; otherwise it is a distinct immortal sentinel.
@@ -566,7 +554,7 @@ uniform state followed by a raw integer. A first-class return rebuilds the
 boxed pair in source order. Branch joins and compatible recursive transfers
 keep both lanes together. `no-spread` disables this representation and Float
 aggregate spreading. `no-scalar-replacement` additionally disables separate
-Result tags and payloads, matching the Rust allocation control. A `List.map`
+Result tags and payloads. A `List.map`
 directly over `List.range` can build the
 output spine without the input spine, evaluating each bound once. A length
 consumer can count matches without an intermediate filtered spine when the
@@ -641,7 +629,7 @@ they grant no permission to mutate data or use non-atomic counts.
 `inspect-image FILE [DEPENDENCY...]` includes the ordinary launcher, the
 first file's exported functions and all definitions they reference in the
 same source group. This lets a test worker call an exported closure with
-the same allocation measurement window as the Rust test.
+an explicit allocation measurement window.
 
 `run` and `test` use [isolated native workers](../bootstrap/PROTOCOL.md#jit-worker).
 Compiler queries and objects stay warm across requests, while worker

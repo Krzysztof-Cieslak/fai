@@ -1,9 +1,0 @@
-module AllocationFree
-
-let loop remaining x =
-  if remaining = 0 then x else loop (remaining - 1) (x * 3 + remaining)
-
-public main : Runtime -> Unit
-let main rt =
-  let _ = loop 2000000 0xFFFF_FFFF_FFFF_FFFF
-  ()
