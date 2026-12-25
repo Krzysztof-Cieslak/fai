@@ -172,6 +172,26 @@ class Project:
         }, issue
         assert not (folder / "fai.local.lock").exists()
 
+    def dependency_edits(self):
+        folder = self.root / "edits"
+        manifest = folder / "fai.toml"
+        for name in ("old", "new", "sibling"):
+            write(folder / name / "fai.toml", package(name))
+        write(manifest, package("edits", extra="[metadata]\nlabel='keep λ'\n"
+                                               "[dependencies.lib]\npath='old'\nversion='^1.0.0'\n"))
+        self.run(folder, "add", "--as", "lib", "--path", "new")
+        result = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        assert result["metadata"] == {"label": "keep λ"}
+        assert result["dependencies"] == {"lib": {"path": "new"}}
+        self.run(folder, "resolve", "--frozen")
+        source = ("dependencies = { lib.path='old', other={path='sibling'}, lib.version='^1.0.0' }\n"
+                  + package("edits"))
+        write(manifest, source)
+        self.run(folder, "remove", "lib")
+        assert tomllib.loads(manifest.read_text())["dependencies"] == {"other": {"path": "sibling"}}
+        self.run(folder, "resolve", "--frozen")
+        print("Subtable replacement and interleaved dotted dependency removal passed", flush=True)
+
     def matrix(self):
         root = self.root / "matrix"
         targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin",
@@ -259,6 +279,7 @@ def main():
             project.targets()
             project.platform_selection()
             project.locations()
+            project.dependency_edits()
             project.matrix()
         if args.only != "local":
             project.git_sources()

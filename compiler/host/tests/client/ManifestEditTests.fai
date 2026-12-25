@@ -1,0 +1,105 @@
+module ManifestEditTests
+
+let prelude = "manifest-version=1\n# retain λ🌍\n"
+
+let package = "[package]\nname='app'\nversion='1.0.0'\n"
+
+let addition dev =
+  let source = ToolWire.tagged "Path" (ToolWire.tagged "path" (Json.String "new"))
+  ToolWire.tagged "Add" (ToolWire.object [
+    ("dependency", source),
+    ("development", Json.Boolean dev)
+  ])
+
+let removal = ToolWire.tagged "Remove" (ToolWire.object [])
+
+let edit command alias text =
+  match ProjectFile.parse Path.empty (prelude ++ text) with
+  | Err reason -> Err reason
+  | Ok doc ->
+    Result.mapError (ToolWire.array identity >> Json.toString) (ManifestEdit.change doc command alias None)
+
+let check command alias text expected =
+  let read value =
+    ProjectFile.parse Path.empty value |> Result.map (fun doc -> ProjectToml.value doc.data)
+  let verify changed =
+    match (read changed, read (prelude ++ expected)) with
+    | (Ok value, Ok wanted) ->
+      Expect.isTrue changed (value = wanted && String.take (String.length prelude) changed = prelude)
+    | (Err reason, _) | (_, Err reason) -> Expect.fail reason
+  Expect.ok identity verify (edit command alias text)
+
+let replace = check (addition false) "lib"
+
+let remove = check removal "lib"
+
+let add = check (addition false) "another"
+
+let header = "[dependencies.lib]\npath='old'\nversion='^1.0.0'\n"
+
+let updated = "[dependencies]\nlib = { path = 'new' }\n"
+
+let interleaved = "dependencies={lib.path='old', other={path='kept'}, lib.version='^1.0.0'}\n"
+
+let quoted _ =
+  let other = "[metadata]\nkey = 'unchanged'\n"
+  let table = "[ 'dependencies' . 'lib' ] # library\npath='old'\n"
+  replace (package ++ "[dependencies]\n" ++ other ++ table) (package ++ updated ++ other)
+
+let development _ =
+  let start = package ++ "[dependencies]\nextra = { path='kept' }\n"
+  check (addition true) "lib" (start ++ "[dev-dependencies.lib]\npath='old'") (start ++ "[dev-dependencies]\nlib={path='new'}")
+
+let dotted _ =
+  let source =
+    "dependencies.lib.path='old'\ndependencies.x.path='kept'\ndependencies.lib.version='^1.0.0'\n"
+  replace (source ++ package) (package ++ updated ++ "x.path='kept'\n")
+
+let trailingComma _ =
+  let source = "dependencies={\r\n  lib={path='old'}, # entry\r\n}\r\n"
+  add (source ++ package) (package ++ "[dependencies]\nlib={path='old'}\nanother={path='new'}")
+
+let preserved _ =
+  let source =
+    "dependencies={ 'lib'={path='old'}, # preserved, with a comma\r\n  'x' = {path='λ'} }\r\n"
+  let verify changed =
+    Expect.isTrue changed (String.contains changed "# preserved, with a comma\r\n  'x' = {path='λ'} }\r\n")
+  Expect.ok identity verify (edit removal "lib" (source ++ package))
+
+let removeOne (size, position, trailing) =
+  let count = 1 + Int.and 15 size
+  let selected = (Int.and 255 position) % count
+  let alias index = "lib" ++ Int.toString index
+  let path index = alias index ++ ".path='λ, #" ++ Int.toString index ++ "'"
+  let version index = alias index ++ ".version='^1.0.0'"
+  let table indices comma =
+    let parts = List.append (List.map path indices) (List.map version (List.reverse indices))
+    "dependencies={" ++ String.join ", # next\r\n " parts ++ comma ++ "}\n" ++ package
+  let indices = List.range 0 count
+  let input = table indices (if trailing then "," else "")
+  let expected = table (List.filter (fun index -> index <> selected) indices) ""
+  check removal (alias selected) input expected
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "manifest dependency edits" [
+  Test.property "removing an inline alias preserves all other fields" (Test.tuple3 Test.int Test.int Test.bool) removeOne,
+  Test.test "replace a subtable after the package section" (fun _ ->
+    replace (package ++ header) (package ++ updated)),
+  Test.test "replace a quoted subtable without inserting a field in adjacent metadata" quoted,
+  Test.test "replace a development dependency without changing the production section" development,
+  Test.test "replace a dotted dependency at the document root" (fun _ ->
+    replace ("dependencies.lib.path='old'\n" ++ package) (package ++ updated)),
+  Test.test "replace separated dotted keys without deleting a sibling" dotted,
+  Test.test "replace separated dotted keys inside an inline table" (fun _ ->
+    replace (interleaved ++ package) (package ++ updated ++ "other={path='kept'}\n")),
+  Test.test "remove separated dotted keys inside an inline table" (fun _ ->
+    remove (interleaved ++ package) ("dependencies={other={path='kept'}}\n" ++ package)),
+  Test.test "remove a sibling next to a dotted key" (fun _ ->
+    check removal "other" (interleaved ++ package) ("dependencies={lib={path='old', version='^1.0.0'}}\n" ++ package)),
+  Test.test "append to a table with a trailing comma and a line comment" trailingComma,
+  Test.test "remove the only inline entry with a trailing comma" (fun _ ->
+    remove ("dependencies={lib={path='old'},}\n" ++ package) ("dependencies={}\n" ++ package)),
+  Test.test "retain comments, whitespace and quoted keys outside an inline removal" preserved,
+  Test.test "a missing alias cannot remove a different dependency" (fun _ ->
+    Expect.isTrue "no such dependency" (Result.isErr (edit removal "missing" (package ++ header))))
+]
