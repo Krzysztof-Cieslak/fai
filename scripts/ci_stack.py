@@ -19,13 +19,14 @@ def commit(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None and value != "0" * 40
 
 
-def middle(stack):
+def below_tip(stack, base_ref, revision):
     if not isinstance(stack, dict) or not isinstance(stack.get("base"), dict):
         return False
     return (all(type(stack.get(k)) is int and stack[k] > 0 for k in ("number", "position", "size"))
             and stack["base"].get("ref") == "main"
-            and (stack["base"].get("sha") is None or commit(stack["base"]["sha"]))
-            and 1 < stack["position"] < stack["size"])
+            and stack["base"].get("sha") in (None, revision)
+            and (base_ref == "main" or stack["position"] > 1)
+            and stack["position"] < stack["size"])
 
 
 def api(path):
@@ -43,20 +44,19 @@ def same_revision(event, live):
             and all(event[side]["repo"]["full_name"] == live[side]["repo"]["full_name"] for side in ("head", "base")))
 
 
-def confirmed_middle(pr, repository, revision):
+def confirmed_layer(pr, repository, revision, *, wait_for_link):
     """A new stack's PRs can be opened before gh stack submit links them."""
+    base_ref = pr["base"]["ref"]
     original = pr.get("stack")
-    if original is not None and not middle(original):
+    if original is not None and not below_tip(original, base_ref, revision):
         return None
     live = current_pr(repository, pr["number"])
-    if original is None and same_revision(pr, live) and live.get("stack") is None:
+    if wait_for_link and original is None and same_revision(pr, live) and live.get("stack") is None:
         time.sleep(15)
         live = current_pr(repository, pr["number"])
-    if not same_revision(pr, live) or not middle(live.get("stack")):
+    if not same_revision(pr, live) or not below_tip(live.get("stack"), base_ref, revision):
         return None
     stack = live["stack"]
-    if stack["base"].get("sha") not in (None, revision):
-        return None
     if original and any(stack[k] != original[k] for k in ("number", "position", "size")):
         return None
     return stack
@@ -70,11 +70,11 @@ def ancestor(root, earlier, later):
 def select(root, env):
     if env.get("GITHUB_EVENT_NAME") != "pull_request":
         return Selection()
-    pr = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_bytes())["pull_request"]
+    event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_bytes())
+    pr = event["pull_request"]
     base, head = pr["base"], pr["head"]
     repository = env["GITHUB_REPOSITORY"]
-    if (base["ref"] == "main" or not head.get("repo")
-            or any(side["repo"]["full_name"] != repository for side in (base, head))):
+    if any(not side.get("repo") or side["repo"].get("full_name") != repository for side in (base, head)):
         return Selection()
 
     # Only native stacks targeting main can defer a platform. Include the
@@ -84,8 +84,13 @@ def select(root, env):
     trunk = original.get("base") if isinstance(original, dict) else None
     if isinstance(trunk, dict) and trunk.get("ref") not in (None, "main"):
         return Selection()
+    # After a partial merge the lowest remaining PR targets main directly
+    # even when its original stack position is greater than one.
+    direct = base["ref"] == "main"
     revision = trunk.get("sha") if isinstance(trunk, dict) and trunk.get("ref") == "main" else None
-    if not commit(revision):
+    if direct:
+        revision = base["sha"]
+    elif not commit(revision):
         # The REST representation can omit the base SHA. The selector uses
         # a full checkout; pin this revision once for both workflows.
         try:
@@ -96,27 +101,38 @@ def select(root, env):
             return Selection("cumulative", "0" * 40, "No stack base available; select all checks.")
 
     if env.get("GITHUB_RUN_ATTEMPT") != "1":
+        if direct:
+            return Selection()
         return Selection("cumulative", revision, "Full workflow rerun: check the entire prefix on all platforms.")
     if (type(pr.get("number")) is int and pr["number"] > 0 and commit(base["sha"]) and commit(head["sha"])
-            and env.get("CHANGE_BASE") == base["sha"] and ancestor(root, revision, base["sha"])
+            and env.get("CHANGE_BASE") == base["sha"] and (direct or ancestor(root, revision, base["sha"]))
             and ancestor(root, base["sha"], head["sha"]) and ancestor(root, head["sha"], "HEAD")):
         try:
-            stack = confirmed_middle(pr, repository, revision)
+            # Give gh stack submit time to link a new bottom, without
+            # adding a delay to subsequent pushes on standalone PRs.
+            wait_for_link = not direct or event.get("action") == "opened"
+            stack = confirmed_layer(pr, repository, revision, wait_for_link=wait_for_link)
         except (KeyError, OSError, subprocess.SubprocessError, TypeError, ValueError):
             stack = None
         if stack:
-            return Selection("middle", "", f"Stack #{stack['number']}, PR {stack['position']} of {stack['size']}: "
-                             "Linux only. Rerun all jobs before merging through this PR.")
+            hosts = "Linux and Windows; macOS deferred" if direct else "Linux only"
+            return Selection("bottom" if direct else "middle", "",
+                             f"Stack #{stack['number']}, PR {stack['position']} of {stack['size']}: "
+                             f"{hosts}. Rerun all jobs before merging through this PR.")
+    if direct:
+        return Selection()
     return Selection("cumulative", revision, "Stack tip or unconfirmed position: check the layer and the entire prefix.")
 
 
 def validate(env):
     coverage = env.get("CI_COVERAGE")
     base = env.get("CI_STACK_BASE", "")
-    if coverage not in ("standard", "middle", "cumulative"):
+    if coverage not in ("standard", "bottom", "middle", "cumulative"):
         raise ValueError("missing or unknown platform coverage")
-    if coverage != "standard" and (env.get("GITHUB_EVENT_NAME") != "pull_request"
-                                   or env.get("CI_PR_BASE") in (None, "", "main")):
+    if coverage == "bottom" and (env.get("GITHUB_EVENT_NAME") != "pull_request" or env.get("CI_PR_BASE") != "main"):
+        raise ValueError("bottom coverage requires a pull request targeting main")
+    if coverage in ("middle", "cumulative") and (env.get("GITHUB_EVENT_NAME") != "pull_request"
+                                                 or env.get("CI_PR_BASE") in (None, "", "main")):
         raise ValueError("stack coverage requires a pull request above the trunk")
     if coverage == "cumulative":
         fallback = base == "0" * 40 and env["CI_COMPILER"] == "true" and env["PACKAGE_SCOPE"] == "all"
@@ -127,9 +143,11 @@ def validate(env):
 
 
 def platform(env, runner):
-    """The two protected platform jobs still validate the decision on Linux."""
+    """Deferred platform jobs still validate the decision on Linux."""
     hosts = {"ubuntu-latest": "Linux", "macos-latest": "macOS", "windows-latest": "Windows"}
-    deferred = env["CI_COVERAGE"] == "middle" and runner != "ubuntu-latest"
+    coverage = env["CI_COVERAGE"]
+    deferred = ((coverage == "middle" and runner != "ubuntu-latest")
+                or (coverage == "bottom" and runner == "macos-latest"))
     lightweight = env["CI_MODE"] in ("docs", "packages", "vscode")
     expected = "Linux" if deferred or lightweight else hosts[runner]
     if env.get("RUNNER_OS") != expected:

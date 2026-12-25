@@ -170,7 +170,12 @@ jobs:
             profile: cross-os
             report: windows-latest
             rust-report: windows-latest
-    runs-on: ${{ (needs.changes.result != 'success' || needs.changes.outputs.coverage == 'middle' || needs.changes.outputs.mode == 'packages' || needs.changes.outputs.mode == 'vscode' || needs.changes.outputs.mode == 'docs') && 'ubuntu-latest' || matrix.os }}
+    runs-on: >-
+      ${{ (needs.changes.result != 'success' ||
+           needs.changes.outputs.coverage == 'middle' ||
+           (needs.changes.outputs.coverage == 'bottom' && matrix.os == 'macos-latest') ||
+           needs.changes.outputs.mode == 'packages' ||
+           needs.changes.outputs.mode == 'vscode' || needs.changes.outputs.mode == 'docs') && 'ubuntu-latest' || matrix.os }}
     env: *selection
     steps:
       - uses: actions/checkout@v4

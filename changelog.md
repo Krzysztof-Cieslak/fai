@@ -10,6 +10,12 @@
   call analysis. New type declarations also preserve unrelated signatures,
   inference results and layout decisions.
 
+### CI
+
+- In confirmed PR stacks targeting `main`, automatic macOS compiler checks
+  run only on the top PR. The lowest unmerged PR retains Windows checks.
+  Rerun all jobs before merging through a lower PR.
+
 ## [0.3.0] - 2026-12-25
 
 ### Highlights
