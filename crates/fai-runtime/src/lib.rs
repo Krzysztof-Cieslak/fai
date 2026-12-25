@@ -60,7 +60,9 @@ pub const ALLOCATION_STATS_ENABLED: bool =
     cfg!(any(debug_assertions, feature = "allocation-stats"));
 
 mod benchmark_stats;
+mod layout;
 pub use benchmark_stats::{fai_benchmark_begin, fai_benchmark_end};
+pub use layout::fai_runtime_layout_v1;
 
 // ---------------------------------------------------------------------------
 // The SDK exports these offsets to the compiler for static data and field access.

@@ -11,6 +11,13 @@ locked decisions.
 - The language by example: the `samples/` directory.
 - **Remaining and proposed work lives in the issue tracker**, not here.
 
+Runtime layout evidence comes from the exact static archive being exported.
+The first compiler generation builds a Fai probe against that archive.
+Its versioned raw-word interface exposes layout constants and the actual
+assertion and allocation-counter flags. The probe retains ordered linker
+arguments and selects import libraries by search order. Raw Cargo inputs
+may be reused after a Fai edit; SDK manifests cover the current sources.
+
 The public client is built by the current Fai compiler against the complete
 SDK. It authenticates the installed tools and the standard sources before
 starting a workspace. The daemon leases one retained worker per configuration

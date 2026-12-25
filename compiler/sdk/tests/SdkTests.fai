@@ -1,0 +1,88 @@
+module SdkTests
+
+let flags names expected =
+  Expect.ok identity (Expect.equal (String.join ",") expected) (SdkInputs.libraries names)
+
+let invalid name = Expect.isTrue "invalid native library" (Result.isErr (SdkInputs.library name))
+
+let inputs = [("b.fai", Bytes.fromString "two"), ("a.fai", Bytes.fromString "one")]
+
+let settings = [("PROFILE", "ci"), ("TARGET", "native")]
+
+let fingerprint = SdkInputs.fingerprint
+
+let both = fingerprint inputs settings "rustc"
+
+let source value =
+  let (digest, _) = value
+  digest
+
+let tool value =
+  let (_, digest) = value
+  digest
+
+let changed settings compiler =
+  let actual = fingerprint inputs settings compiler
+  Expect.isTrue "only build identity changes" (source actual = source both && tool actual <> tool both)
+
+select : Test.Context -> Test.Check / { FileSystem }
+let select ctx =
+  let fs = ctx.runtime.fs
+  let first = Host.child ctx.tempRoot "first"
+  let second = Host.child ctx.tempRoot "second"
+  let write folder =
+    let file = Host.child folder "windows.lib"
+    Host.file (fs.createDirectory folder) |> Host.bind (fun _ ->
+      Host.file (fs.writeFile file "library"))
+  let prepared = Host.each write [first, second]
+  match prepared with
+  | Err reason -> Expect.fail reason
+  | Ok _ -> Expect.all [
+    Expect.isTrue "first match" (SdkExport.select fs [
+      first,
+      second
+    ] "windows.lib" = Ok [("windows.lib", Host.child first "windows.lib")]),
+    Expect.isTrue "system import" (SdkExport.select fs [first, second] "kernel32.lib" = Ok [])
+  ]
+
+tests : Test.Suite Test.Context { FileSystem }
+let tests = Test.describe "runtime SDK" [
+  Test.test "compact mark uses the unsigned decimal spelling" (fun _ ->
+    Expect.equal identity "9223372036854775808" (Json.toString (SdkLayout.unsigned (-9223372036854775808)))),
+  Test.test "unsigned maximum" (fun _ ->
+    Expect.equal identity "18446744073709551615" (Json.toString (SdkLayout.unsigned (-1)))),
+  Test.test "runtime library names follow the target ABI" (fun _ -> Expect.all [
+    Expect.equal identity "fai_runtime.lib" (SdkInputs.archive "aarch64-pc-windows-msvc"),
+    Expect.equal identity "libfai_runtime.a" (SdkInputs.archive "x86_64-apple-darwin")
+  ]),
+  Test.test "library names are unique with deterministic order" (fun _ -> flags [
+    "-lfoo",
+    "-l:libbar.a",
+    "-lfoo",
+    "windows.lib",
+    "-framework",
+    "CoreFoundation"
+  ] ["libbar.a", "libfoo.a", "windows.lib"]),
+  Test.test "native library directories preserve search order" select,
+  Test.test "non-library flags do not become SDK files" (fun _ -> flags [
+    "-L/path",
+    "-pthread",
+    "-Wl,-S"
+  ] []),
+  Test.test "absolute native path" (fun _ -> invalid "/lib/extra.lib"),
+  Test.test "backslash in library" (fun _ -> invalid "C:\\lib\\extra.lib"),
+  Test.test "parent in explicit filename" (fun _ -> invalid "-l:../other.a"),
+  Test.test "empty explicit filename" (fun _ -> invalid "-l:"),
+  Test.test "source order does not affect either identity" (fun _ ->
+    Expect.isTrue "same" (fingerprint (List.reverse inputs) settings "rustc" = both)),
+  Test.test "setting order does not affect either identity" (fun _ ->
+    Expect.isTrue "same" (fingerprint inputs (List.reverse settings) "rustc" = both)),
+  Test.test "changing the compiler changes the build" (fun _ -> changed settings "other"),
+  Test.test "changing build flags leaves source identity intact" (fun _ -> changed [] "rustc"),
+  Test.test "changing source bytes changes both identities" (fun _ ->
+    Expect.isTrue "new source" (source (fingerprint [] settings "rustc") <> source both && tool (fingerprint [] settings "rustc") <> tool both)),
+  Test.property "byte lengths distinguish file names from payloads" Test.string (fun contents ->
+    Expect.isTrue "distinct" (fingerprint [
+      ("a", Bytes.fromString ("b" ++ contents))
+    ] [] "compiler" <> fingerprint [("ab", Bytes.fromString contents)] [] "compiler"))
+]

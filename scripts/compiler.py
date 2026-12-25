@@ -52,8 +52,18 @@ def source_files(root=ROOT):
 
 
 def source_id(root=ROOT):
+    return fingerprint(root, source_files(root))
+
+
+def native_source_id(root=ROOT):
+    files = (path for path in source_files(root)
+             if path.relative_to(root).parts[0] not in ("compiler", "std", "docs"))
+    return fingerprint(root, files)
+
+
+def fingerprint(root, files):
     digest = hashlib.sha256(b"fai-tool-sources-v1\0")
-    for path in source_files(root):
+    for path in files:
         if path.is_symlink():
             raise BundleError("compiler source files must not be symlinks")
         name = path.relative_to(root).as_posix().encode("utf-8")
@@ -118,8 +128,8 @@ def identity(root=ROOT, environ=None, host_info=None, profile=PROFILE):
 
 
 def native_key(expected, root=ROOT):
-    """Identify the client, SDK exporter and adapter independently of the Fai sources."""
-    inputs = ["native-v1", source_id(root), expected["target"], expected["compatibility"],
+    """Key the adapter and runtime archive by their native inputs and build settings."""
+    inputs = ["native-v2", native_source_id(root), expected["target"], expected["compatibility"],
               expected["profile"], expected["environment"]]
     return hashlib.sha256(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 

@@ -4,6 +4,9 @@
 
 ### Added
 
+- Fai prepares the runtime SDK and checks its source and library identities.
+  A linked probe reads the archive's actual layout, assertions and allocation
+  counters. Builds can reuse the raw runtime and adapter after Fai edits.
 - The installed `fai` client, workspace daemon, language server transport,
   package manager and publication commands are now built from Fai sources.
   The compiler verifies the complete SDK, preserves the existing lock formats
