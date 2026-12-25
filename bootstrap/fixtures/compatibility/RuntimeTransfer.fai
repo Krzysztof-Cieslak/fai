@@ -116,6 +116,36 @@ let fields c scope extra =
 type Key =
   | Code String Int Float Bytes
 
+type Part =
+  | Empty
+  | Caption String
+  | Amount Float String
+  | Other String String String
+
+let caption part =
+  match part with
+  | Empty -> ""
+  | Caption s -> s
+  | Amount _ s -> s
+  | Other _ _ s -> s
+
+let genericFirst (x, _) = x
+
+let second (_, text) = String.trim text
+
+projections : Concurrency -> Nursery -> String -> Bool / { Concurrency }
+let projections c scope text =
+  let pair = (-0.0, " " ++ text ++ " ")
+  let item = Amount (-0.0) text
+  let view = { first = text, second = text ++ "!" }
+  let inspect row = if row.first = "" then row.first else row.second
+  let read _ = (caption item, second pair, inspect view, Float.toBits (genericFirst pair))
+  let task = c.spawn scope read
+  let here = read ()
+  let there = c.await task
+  let labels = List.map caption [Caption text, Other "x" "y" text, Empty]
+  here = (text, text, text ++ "!", 0x8000000000000000) && there = here && labels = [text, text, ""]
+
 let lookup key table n =
   if n <= 0 then
     true
@@ -164,7 +194,7 @@ let main rt =
       report "calls" (calls text),
       report "suspension" (suspended c scope text),
       report "buffers" (buffers c scope),
-      report "fields" (fields c scope text),
+      report "fields" (fields c scope text && projections c scope text),
       report "keys" (keys c scope text),
       report "tables" (tables c scope text)
     ])

@@ -142,13 +142,14 @@ let operation ctx state binding reuse =
     | Anf.Niche | Anf.PointerOption -> one (NativeOps.optionTag (rep base) (reg base) builder)
     | _ -> one (NativeOps.discriminant layout (reg base) builder)
   | Anf.Field base index width ->
+    let borrowed = Set.member binding.id ctx.fn.loans
     if rep binding.id = Anf.Real then
       one (NativeFields.floating (reg base) index builder)
-    else if Set.member binding.id ctx.fn.loans then
+    else if ctx.definition.native && NativeFields.direct ctx.binary ctx.compact ctx.fn.original base width binding.id then
+      one (NativeFields.project borrowed (reg base) index builder)
+    else if borrowed then
       let (slot, a) = NativeOps.constant (2 * index + 1) builder
       one (NativeOps.call "fai_data_peek" [reg base, slot] a)
-    else if NativeFields.direct ctx.binary ctx.fn.original base width binding.id then
-      one (NativeFields.acquire (reg base) index builder)
     else
       one (NativeOps.field (reg base) index builder)
   | Anf.FieldAt base index ->

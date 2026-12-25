@@ -64,14 +64,22 @@ let binary known binding =
   | Anf.Tag base (TagLayout.Bit _) -> Set.insert base known
   | _ -> known
 
-internal direct : Set Int -> Anf.Function -> Int -> Int -> Int -> Bool
-let direct binary fn owner width id =
-  width > 0 && width <= 8 && Set.member owner binary && Dict.member id fn.projections
+// Closed records and tuples have tag zero. For a small product even a
+// neighbouring raw Float fits the compact bitmap. The selected field still
+// needs separate evidence that it always stores a uniform word.
+let product fn owner width =
+  match Dict.get owner fn.counts with
+  | Some (ValueShape.Fixed fields) -> List.length fields = width
+  | _ -> false
 
-internal acquire : Int -> Int -> Flow.Builder -> NativeOps.Emission
-let acquire owner index builder =
+internal direct : Set Int -> Set Int -> Anf.Function -> Int -> Int -> Int -> Bool
+let direct binary compact fn owner width id =
+  width > 0 && width <= 8 && Dict.member id fn.projections && (Set.member owner binary || Set.member owner compact || product fn owner width)
+
+internal project : Bool -> Int -> Int -> Flow.Builder -> NativeOps.Emission
+let project borrowed owner index builder =
   let (word, next) = Flow.emit Machine.I64 (Machine.Load Machine.I64 owner (8 + 8 * index)) builder
-  NativeOps.call "fai_dup" [word] next
+  if borrowed then (word, next) else NativeOps.call "fai_dup" [word] next
 
 // A stand-alone row getter returns a uniform word. Its incoming evidence
 // selects the slot, but only the owner's current layout distinguishes a
