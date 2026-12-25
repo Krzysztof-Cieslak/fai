@@ -1,0 +1,50 @@
+module ConcurrencyBench
+
+let random n seed total =
+  if n <= 0 then
+    total
+  else
+    let a = Int.xor seed (Int.shiftRightLogical seed 12)
+    let b = Int.xor a (Int.shiftLeft a 25)
+    let next = Int.xor b (Int.shiftRightLogical b 27)
+    let bits = next * 0x2545f4914f6cdd1d
+    let draw = ((Int.shiftRightLogical bits 1 % 1000003) * 2 + Int.and bits 1) % 1000003
+    random (n - 1) next (total + draw)
+
+let cases draws = [
+  ("spawn_await", "spawn_await", None, 1249975000),
+  ("random_single_worker", "random_draws", Some 1, draws),
+  ("random_contended", "random_draws", Some 4, draws),
+  ("channel", "channel", None, 4999950000),
+  ("parallel_speedup_one_worker", "parallel", Some 1, 256000064000000),
+  ("parallel_speedup_all_workers", "parallel", None, 256000064000000),
+  ("tcp_echo", "tcp_echo", None, 0),
+  ("udp_echo", "udp_echo", None, 0)
+]
+
+internal names : Unit -> List String
+let names u = List.map (fun (name, _, _, _) -> name) (cases 0)
+
+let benchmark context directory options (name, file, workers, expected) =
+  let app = context.app
+  let executable = Host.child directory (Host.binary name)
+  let original = BenchHost.command Path.empty (HostFiles.spelling executable) []
+  let spec =
+    match workers with
+    | None -> original
+    | Some n -> { original with
+      edits = { name = "FAI_WORKERS", value = Some (Int.toString n) } :: original.edits
+    }
+  let source = BenchAssets.read ("concurrency/" ++ file ++ ".fai")
+  let title = ProcessBench.group app.console name
+  let build body = BenchHost.build context body executable
+  let verify = BenchAnswer.verify name (BenchAnswer.Integral expected)
+  source |> Host.bind build |> Host.bind (fun _ ->
+    ProcessBench.time app options "fai" (fun _ -> BenchHost.checked app spec) verify)
+
+internal run : BenchOptions.Options -> BenchHost.Context -> Result Unit String / { Clock, Concurrency, Console, FileSystem, ProcessHost.Process, SystemHost.System }
+let run options context =
+  let title = ProcessBench.header context.app.console "concurrency"
+  let all dir =
+    Host.each (benchmark context dir options) (cases (random 1000000 0x2545f4914f6cdd1d 0))
+  BenchHost.temporary context.app all

@@ -1,0 +1,1817 @@
+{
+  "peerNotes": {
+    "Fib": {
+      "ocaml": "Shared logical algorithm; native scalar/data layout, GC/allocation and legal compiler transformations remain visible.",
+      "rust": "Shared logical algorithm; native scalar/data layout, ownership, allocation and legal compiler transformations remain visible."
+    },
+    "DictHistogram": {
+      "ocaml": "Fai linear probing versus OCaml chained buckets; OCaml uses lookup then replacement for updates. Fai public folds currently materialize lists; OCaml iterates directly. Empty-start minimum capacity, growth and GC remain native.",
+      "rust": "Fai structural hash/linear probing/separate entries versus Rust seeded SwissTable/inline entries; both update through one entry lookup. Fai public folds currently materialize lists; Rust iterates directly. Empty-start minimum capacity and growth remain native."
+    },
+    "WordCount": {
+      "ocaml": "Word arrays and split arrays on both sides; OCaml uses a sized join buffer and a count/fill array split. Fai/Rust use their array-producing string operations. Scalar-length scanning and GC remain native.",
+      "rust": "Owned word arrays and split arrays on both sides; native decimal conversion, joining, split scanning/reservation and scalar-length implementations differ."
+    },
+    "SetDedup": {
+      "ocaml": "Fai linear probing versus OCaml chained buckets. All tables start empty without input-size reservation. Fai set folds currently materialize lists; traversal, native capacity/growth, optional-value layout and GC remain visible.",
+      "rust": "Fai structural hash/linear probing/separate entries versus Rust seeded SwissTable/inline entries. All tables start empty without input-size reservation. Fai set folds currently materialize lists; traversal, native capacity/growth and optional-value layout remain visible."
+    },
+    "ExprEval": {
+      "ocaml": "Shared linked logical structures and phase order; GC versus last-use reference counting, native ADT layout and buffer policies remain visible.",
+      "rust": "Shared linked logical structures and phase order; Rust monomorphic enums/Rc and Fai uniform cells differ in layout. Last-use ownership, compiler fusion/reuse and native buffer policies remain visible."
+    },
+    "GraphBFS": {
+      "ocaml": "Fai linear probing versus OCaml chained buckets. All tables start empty without input-size reservation. Native minimum capacity/growth, optional-value layout and GC remain visible.",
+      "rust": "Fai structural hash/linear probing/separate entries versus Rust seeded SwissTable/inline entries. All tables start empty without input-size reservation. Native minimum capacity/growth and optional-value layout remain visible."
+    },
+    "FibMemo": {
+      "ocaml": "Shared recurrence/order and empty-start memo; Fai HashDict differs from OCaml Hashtbl. OCaml uses boxed Int64 for required full-width wrapping; GC remains native.",
+      "rust": "Shared recurrence/order and empty-start memo; Fai HashDict state passing and native probing/layout differ from Rust HashMap with borrowed mutation."
+    },
+    "StringBuild": {
+      "ocaml": "Unreserved incremental builders; OCaml Buffer.contents freezes by copying. Native capacity growth, scalar counting and GC remain visible.",
+      "rust": "Unreserved incremental string builders; native capacity growth, ASCII evidence and Unicode-scalar counting differ."
+    },
+    "StringSlice": {
+      "ocaml": "Fai reference-counted views/copies and ASCII evidence versus copied OCaml substrings and scalar scans. Buffer.contents freezes by copying; GC remains native.",
+      "rust": "Fai reference-counted views/copies and ASCII evidence versus borrowed Rust str slices and scalar scans; the prefix array is retained through its consumer."
+    },
+    "MemoryHistogram": {
+      "ocaml": "Four empty-start update passes and endpoint reads; Fai performs one entry update, while OCaml Hashtbl uses lookup then replacement. Hashing, chained buckets, minimum capacity/growth and GC differ.",
+      "rust": "Four empty-start entry-update passes and endpoint reads; Fai structural hash/linear probing/separate entries differ from Rust seeded SwissTable/inline entries and its growth policy."
+    }
+  },
+  "workloads": [
+    {
+      "name": "Fib",
+      "family": "algorithm",
+      "source": "algorithms/Fib.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 28,
+      "large": 33,
+      "rust": "algorithms::fib",
+      "ocaml": "fib",
+      "support": [],
+      "version": "reviewed-source-v1",
+      "comparison": "matched-kernel",
+      "note": "Matching runtime inputs, logical data and arithmetic/evaluation order; normal compiler optimization is unrestricted.",
+      "peers": "Fib",
+      "validationInputs": [
+        2,
+        3
+      ],
+      "memory": {
+        "sizes": [
+          28,
+          33
+        ],
+        "unit": "recursion input",
+        "scale": "bounded stack"
+      }
+    },
+    {
+      "name": "Collatz",
+      "family": "algorithm",
+      "source": "algorithms/Collatz.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 4000,
+      "large": 60000,
+      "rust": "algorithms::collatz_sum",
+      "ocaml": "collatz_sum",
+      "support": [],
+      "version": "reviewed-source-v1",
+      "comparison": "matched-kernel",
+      "note": "Matching runtime inputs, logical data and arithmetic/evaluation order; normal compiler optimization is unrestricted.",
+      "peers": "Fib",
+      "validationInputs": [
+        2,
+        3
+      ],
+      "memory": {
+        "sizes": [
+          4000,
+          60000
+        ],
+        "unit": "starts",
+        "scale": "fixed state"
+      }
+    },
+    {
+      "name": "MapSum",
+      "family": "algorithm",
+      "source": "algorithms/MapSum.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 100000,
+      "large": 1500000,
+      "rust": "algorithms::map_sum",
+      "ocaml": "map_sum",
+      "support": [],
+      "version": "unrestricted-arithmetic-v2",
+      "comparison": "matched-kernel",
+      "note": "One arithmetic result over a runtime range; normal fusion and closed-form evaluation allowed. Allocation-free results have no memory-win ratio.",
+      "peers": "Fib",
+      "validationInputs": [
+        2,
+        3
+      ],
+      "memory": {
+        "sizes": [
+          100000,
+          1500000
+        ],
+        "unit": "range elements",
+        "scale": "fused state"
+      }
+    },
+    {
+      "name": "MergeSort",
+      "family": "algorithm",
+      "source": "algorithms/MergeSort.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 6000,
+      "large": 80000,
+      "rust": "algorithms::merge_sort_sum",
+      "ocaml": "merge_sort_sum",
+      "support": [
+        "sort_input",
+        "merge_buffers",
+        "merge_sort_values"
+      ],
+      "version": "stable-array-merges-v3",
+      "comparison": "matched-kernel",
+      "note": "Shared Fisher-Yates input and stable bottom-up merge sort with zero-initialized scratch, cached run heads, identical pass order and position-weighted checksum.",
+      "peers": "Fib",
+      "validationInputs": [
+        0,
+        1,
+        2,
+        3,
+        17,
+        31,
+        32,
+        33,
+        63,
+        64,
+        65,
+        257
+      ],
+      "memory": {
+        "sizes": [
+          4096,
+          65536,
+          1048576
+        ],
+        "unit": "elements",
+        "scale": "live data"
+      }
+    },
+    {
+      "name": "BinaryTrees",
+      "family": "algorithm",
+      "source": "algorithms/BinaryTrees.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 17,
+      "large": 21,
+      "rust": "algorithms::tree_count",
+      "ocaml": "tree_count",
+      "support": [
+        "tree"
+      ],
+      "version": "unallocated-leaves-v2",
+      "comparison": "matched-kernel",
+      "note": "Build and count the same full binary tree; empty children allocate no cells on every peer. Runtime headers and allocator policy remain observable.",
+      "peers": "Fib",
+      "validationInputs": [
+        2,
+        3
+      ],
+      "memory": {
+        "sizes": [
+          12,
+          17,
+          21
+        ],
+        "unit": "tree depth",
+        "scale": "live data"
+      }
+    },
+    {
+      "name": "Pi",
+      "family": "algorithm",
+      "source": "algorithms/Pi.fai",
+      "entry": "runF",
+      "floating": true,
+      "small": 45000,
+      "large": 800000,
+      "rust": "algorithms::pi",
+      "ocaml": "pi",
+      "support": [],
+      "version": "reviewed-source-v1",
+      "comparison": "matched-kernel",
+      "note": "Matching runtime inputs, logical data and arithmetic/evaluation order; normal compiler optimization is unrestricted.",
+      "peers": "Fib",
+      "validationInputs": [
+        2,
+        3
+      ],
+      "memory": {
+        "sizes": [
+          45000,
+          800000
+        ],
+        "unit": "terms",
+        "scale": "fixed state"
+      }
+    },
+    {
+      "name": "DictHistogram",
+      "family": "algorithm",
+      "source": "algorithms/DictHistogram.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 5000,
+      "large": 100000,
+      "rust": "algorithms::dict_histogram",
+      "ocaml": "dict_histogram",
+      "support": [],
+      "version": "empty-start-collections-v3",
+      "comparison": "application",
+      "note": "Empty-start standard collections with the same key/update workload. Native hashing, probing, layout, minimum capacity and growth policies differ; folds use each collection's public traversal API.",
+      "peers": "DictHistogram",
+      "validationInputs": [
+        0,
+        1,
+        5,
+        6,
+        7,
+        23,
+        24,
+        25,
+        95,
+        96,
+        97,
+        257
+      ],
+      "memory": {
+        "sizes": [
+          10000,
+          1000000
+        ],
+        "unit": "updates; 256 keys",
+        "scale": "fixed keys"
+      }
+    },
+    {
+      "name": "WordCount",
+      "family": "algorithm",
+      "source": "algorithms/WordCount.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 5000,
+      "large": 80000,
+      "rust": "algorithms::word_count",
+      "ocaml": "word_count",
+      "support": [
+        "unicode_length",
+        "array_string_lengths",
+        "join_words",
+        "split_words",
+        "word_text"
+      ],
+      "version": "equivalent-string-phases-v3",
+      "comparison": "matched-kernel",
+      "note": "Materialized input-word array, one joined string, then a materialized split array and whole-array scalar-length consumer. Completed input phases have no later uses; reclamation remains native.",
+      "peers": "WordCount",
+      "validationInputs": [
+        0,
+        1,
+        9,
+        10,
+        11,
+        99,
+        100,
+        101
+      ],
+      "memory": {
+        "sizes": [
+          5000,
+          80000,
+          500000
+        ],
+        "unit": "words",
+        "scale": "live data"
+      }
+    },
+    {
+      "name": "MapSumShared",
+      "family": "algorithm",
+      "source": "algorithms/MapSumShared.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 100000,
+      "large": 1500000,
+      "rust": "algorithms::map_sum_shared",
+      "ocaml": "map_sum_shared",
+      "support": [],
+      "version": "materialized-shared-source-v2",
+      "comparison": "matched-kernel",
+      "note": "One runtime-sized materialized integer array, traversed twice; no retained mapped intermediate.",
+      "peers": "Fib",
+      "validationInputs": [
+        2,
+        3
+      ],
+      "memory": {
+        "sizes": [
+          65536,
+          1048576,
+          8388608
+        ],
+        "unit": "elements",
+        "scale": "live data"
+      }
+    },
+    {
+      "name": "SetDedup",
+      "family": "algorithm",
+      "source": "algorithms/SetDedup.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 3000,
+      "large": 50000,
+      "rust": "algorithms::set_dedup",
+      "ocaml": "set_dedup",
+      "support": [],
+      "version": "empty-start-collections-v3",
+      "comparison": "application",
+      "note": "Empty-start standard collections with the same key/update workload. Native hashing, probing, layout, minimum capacity and growth policies differ; folds use each collection's public traversal API.",
+      "peers": "SetDedup",
+      "validationInputs": [
+        0,
+        1,
+        5,
+        6,
+        7,
+        23,
+        24,
+        25,
+        999,
+        1000,
+        1001
+      ],
+      "memory": {
+        "sizes": [
+          5000,
+          1000000
+        ],
+        "unit": "inserts; 1000 keys",
+        "scale": "fixed keys"
+      }
+    },
+    {
+      "name": "FoldPipeline",
+      "family": "algorithm",
+      "source": "algorithms/FoldPipeline.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 50000,
+      "large": 800000,
+      "rust": "algorithms::fold_pipeline",
+      "ocaml": "fold_pipeline",
+      "support": [],
+      "version": "unrestricted-arithmetic-v2",
+      "comparison": "matched-kernel",
+      "note": "One arithmetic result over a runtime range; normal fusion and closed-form evaluation allowed. Allocation-free results have no memory-win ratio.",
+      "peers": "Fib",
+      "validationInputs": [
+        2,
+        3
+      ],
+      "memory": {
+        "sizes": [
+          100000,
+          1500000
+        ],
+        "unit": "range elements",
+        "scale": "fused state"
+      }
+    },
+    {
+      "name": "InterfaceDispatch",
+      "family": "algorithm",
+      "source": "algorithms/InterfaceDispatch.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 20000,
+      "large": 400000,
+      "rust": "algorithms::interface_dispatch",
+      "ocaml": "interface_dispatch",
+      "support": [
+        "scorer"
+      ],
+      "version": "dictionary-choice-v3",
+      "comparison": "matched-kernel",
+      "note": "Select one of three immutable one-method dictionaries and invoke its score field. Known-choice devirtualization is allowed on every peer.",
+      "peers": "Fib",
+      "validationInputs": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        31,
+        32
+      ],
+      "memory": {
+        "sizes": [
+          20000,
+          400000
+        ],
+        "unit": "calls",
+        "scale": "fixed state"
+      }
+    },
+    {
+      "name": "Particles",
+      "family": "algorithm",
+      "source": "algorithms/Particles.fai",
+      "entry": "runF",
+      "floating": true,
+      "small": 5000,
+      "large": 100000,
+      "rust": "algorithms::particles",
+      "ocaml": "particles",
+      "support": [],
+      "version": "reviewed-source-v1",
+      "comparison": "matched-kernel",
+      "note": "Five bodies, runtime iteration count and matching arithmetic order; physical record layout and reclamation remain observable.",
+      "peers": "Fib",
+      "validationInputs": [
+        2,
+        3
+      ],
+      "memory": {
+        "sizes": [
+          1000,
+          100000
+        ],
+        "unit": "steps; 5 bodies",
+        "scale": "fixed state"
+      }
+    },
+    {
+      "name": "VecMat",
+      "family": "algorithm",
+      "source": "algorithms/VecMat.fai",
+      "entry": "runF",
+      "floating": true,
+      "small": 100000,
+      "large": 2000000,
+      "rust": "algorithms::vec_mat",
+      "ocaml": "vec_mat",
+      "support": [],
+      "version": "reviewed-source-v1",
+      "comparison": "matched-kernel",
+      "note": "Matching runtime inputs, logical data and arithmetic/evaluation order; normal compiler optimization is unrestricted.",
+      "peers": "Fib",
+      "validationInputs": [
+        2,
+        3
+      ],
+      "memory": {
+        "sizes": [
+          100000,
+          2000000
+        ],
+        "unit": "steps",
+        "scale": "fixed state"
+      }
+    },
+    {
+      "name": "NQueens",
+      "family": "algorithm",
+      "source": "algorithms/NQueens.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 8,
+      "large": 11,
+      "rust": "algorithms::nqueens",
+      "ocaml": "nqueens",
+      "support": [],
+      "version": "unallocated-empty-list-v2",
+      "comparison": "matched-kernel",
+      "note": "Backtracking with persistent linked placements and allocation-free empty lists.",
+      "peers": "Fib",
+      "validationInputs": [
+        2,
+        3
+      ],
+      "memory": {
+        "sizes": [
+          8,
+          11
+        ],
+        "unit": "board width",
+        "scale": "backtracking"
+      }
+    },
+    {
+      "name": "MatrixMultiply",
+      "family": "algorithm",
+      "source": "algorithms/MatrixMultiply.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 30,
+      "large": 90,
+      "rust": "algorithms::matrix_multiply",
+      "ocaml": "matrix_multiply",
+      "support": [],
+      "version": "reviewed-source-v1",
+      "comparison": "matched-kernel",
+      "note": "Matching runtime inputs, logical data and arithmetic/evaluation order; normal compiler optimization is unrestricted.",
+      "peers": "Fib",
+      "validationInputs": [
+        2,
+        3
+      ],
+      "memory": {
+        "sizes": [
+          32,
+          128,
+          512
+        ],
+        "unit": "matrix width",
+        "scale": "live data"
+      }
+    },
+    {
+      "name": "FloatMatrixMultiply",
+      "family": "algorithm",
+      "source": "algorithms/FloatMatrixMultiply.fai",
+      "entry": "run",
+      "floating": true,
+      "small": 30,
+      "large": 90,
+      "rust": "algorithms::float_matrix_multiply",
+      "ocaml": "float_matrix_multiply",
+      "support": [],
+      "version": "reviewed-source-v1",
+      "comparison": "matched-kernel",
+      "note": "Matching runtime inputs, logical data and arithmetic/evaluation order; normal compiler optimization is unrestricted.",
+      "peers": "Fib",
+      "validationInputs": [
+        2,
+        3
+      ],
+      "memory": {
+        "sizes": [
+          32,
+          128,
+          512
+        ],
+        "unit": "matrix width",
+        "scale": "live data"
+      }
+    },
+    {
+      "name": "Levenshtein",
+      "family": "algorithm",
+      "source": "algorithms/Levenshtein.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 40,
+      "large": 150,
+      "rust": "algorithms::levenshtein",
+      "ocaml": "levenshtein",
+      "support": [],
+      "version": "reviewed-source-v1",
+      "comparison": "matched-kernel",
+      "note": "Matching runtime inputs, logical data and arithmetic/evaluation order; normal compiler optimization is unrestricted.",
+      "peers": "Fib",
+      "validationInputs": [
+        2,
+        3
+      ],
+      "memory": {
+        "sizes": [
+          150,
+          1000
+        ],
+        "unit": "text width",
+        "scale": "quadratic work"
+      }
+    },
+    {
+      "name": "GameOfLife",
+      "family": "algorithm",
+      "source": "algorithms/GameOfLife.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 50,
+      "large": 200,
+      "rust": "algorithms::game_of_life",
+      "ocaml": "game_of_life",
+      "support": [],
+      "version": "empty-start-collections-v3",
+      "comparison": "application",
+      "note": "Empty-start standard collections with the same key/update workload. Native hashing, probing, layout, minimum capacity and growth policies differ; folds use each collection's public traversal API.",
+      "peers": "DictHistogram",
+      "validationInputs": [
+        0,
+        1,
+        2,
+        3,
+        5,
+        10
+      ],
+      "memory": {
+        "sizes": [
+          50,
+          200
+        ],
+        "unit": "generations",
+        "scale": "evolving state"
+      }
+    },
+    {
+      "name": "SpectralNorm",
+      "family": "algorithm",
+      "source": "algorithms/SpectralNorm.fai",
+      "entry": "runF",
+      "floating": true,
+      "small": 100,
+      "large": 1000,
+      "rust": "algorithms::spectral_norm",
+      "ocaml": "spectral_norm",
+      "support": [],
+      "version": "reviewed-source-v1",
+      "comparison": "matched-kernel",
+      "note": "Matching runtime inputs, logical data and arithmetic/evaluation order; normal compiler optimization is unrestricted.",
+      "peers": "Fib",
+      "validationInputs": [
+        2,
+        3
+      ],
+      "memory": {
+        "sizes": [
+          100,
+          1000
+        ],
+        "unit": "vector width",
+        "scale": "quadratic work"
+      }
+    },
+    {
+      "name": "Mandelbrot",
+      "family": "algorithm",
+      "source": "algorithms/Mandelbrot.fai",
+      "entry": "runF",
+      "floating": true,
+      "small": 60,
+      "large": 400,
+      "rust": "algorithms::mandelbrot",
+      "ocaml": "mandelbrot",
+      "support": [],
+      "version": "reviewed-source-v1",
+      "comparison": "matched-kernel",
+      "note": "Matching runtime inputs, logical data and arithmetic/evaluation order; normal compiler optimization is unrestricted.",
+      "peers": "Fib",
+      "validationInputs": [
+        2,
+        3
+      ],
+      "memory": {
+        "sizes": [
+          60,
+          400
+        ],
+        "unit": "grid width",
+        "scale": "fixed state"
+      }
+    },
+    {
+      "name": "Ackermann",
+      "family": "algorithm",
+      "source": "algorithms/Ackermann.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 6,
+      "large": 9,
+      "rust": "algorithms::ackermann",
+      "ocaml": "ackermann",
+      "support": [],
+      "version": "reviewed-source-v1",
+      "comparison": "matched-kernel",
+      "note": "Matching runtime inputs, logical data and arithmetic/evaluation order; normal compiler optimization is unrestricted.",
+      "peers": "Fib",
+      "validationInputs": [
+        2,
+        3
+      ],
+      "memory": {
+        "sizes": [
+          6,
+          9
+        ],
+        "unit": "recursion input",
+        "scale": "bounded stack"
+      }
+    },
+    {
+      "name": "PrngXorshift",
+      "family": "algorithm",
+      "source": "algorithms/PrngXorshift.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 50000,
+      "large": 1000000,
+      "rust": "algorithms::prng_xorshift",
+      "ocaml": "prng_xorshift",
+      "support": [],
+      "version": "reviewed-source-v1",
+      "comparison": "matched-kernel",
+      "note": "Matching runtime inputs, logical data and arithmetic/evaluation order; normal compiler optimization is unrestricted.",
+      "peers": "Fib",
+      "validationInputs": [
+        2,
+        3
+      ],
+      "memory": {
+        "sizes": [
+          50000,
+          1000000
+        ],
+        "unit": "steps",
+        "scale": "fixed state"
+      }
+    },
+    {
+      "name": "ExprEval",
+      "family": "algorithm",
+      "source": "algorithms/ExprEval.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 300,
+      "large": 4000,
+      "rust": "algorithms::expr_eval",
+      "ocaml": "expr_eval",
+      "support": [
+        "token",
+        "expr",
+        "eval_work"
+      ],
+      "version": "owned-linked-evaluator-v3",
+      "comparison": "matched-kernel",
+      "note": "Back-to-front linked tokens consumed by recursive descent, then left-first iterative AST evaluation with linked work/value stacks. No retained token root; native enum layout and reclamation remain observable.",
+      "peers": "ExprEval",
+      "validationInputs": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        31,
+        32,
+        127,
+        128,
+        1024
+      ],
+      "memory": {
+        "sizes": [
+          300,
+          4000,
+          16000
+        ],
+        "unit": "expression length",
+        "scale": "live data"
+      }
+    },
+    {
+      "name": "GraphBFS",
+      "family": "algorithm",
+      "source": "algorithms/GraphBFS.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 2000,
+      "large": 30000,
+      "rust": "algorithms::graph_bfs",
+      "ocaml": "graph_bfs",
+      "support": [
+        "graph_adjacency",
+        "graph_reachable"
+      ],
+      "version": "empty-start-collections-v3",
+      "comparison": "application",
+      "note": "Empty-start standard hash collections with linked three-edge adjacency and linked frontiers. All stream adjacency lookup/visitation and prepend newly seen nodes; native hash-table implementations differ.",
+      "peers": "GraphBFS",
+      "validationInputs": [
+        0,
+        1,
+        5,
+        6,
+        7,
+        23,
+        24,
+        25,
+        95,
+        96,
+        97,
+        257
+      ],
+      "memory": {
+        "sizes": [
+          2000,
+          30000,
+          120000
+        ],
+        "unit": "nodes",
+        "scale": "live data"
+      }
+    },
+    {
+      "name": "CoinChange",
+      "family": "algorithm",
+      "source": "algorithms/CoinChange.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 2000,
+      "large": 20000,
+      "rust": "algorithms::coin_change",
+      "ocaml": "coin_change",
+      "support": [],
+      "version": "reviewed-source-v1",
+      "comparison": "matched-kernel",
+      "note": "Matching runtime inputs, logical data and arithmetic/evaluation order; normal compiler optimization is unrestricted.",
+      "peers": "Fib",
+      "validationInputs": [
+        2,
+        3
+      ],
+      "memory": {
+        "sizes": [
+          4096,
+          65536,
+          1048576
+        ],
+        "unit": "table elements",
+        "scale": "live data"
+      }
+    },
+    {
+      "name": "FibMemo",
+      "family": "algorithm",
+      "source": "algorithms/FibMemo.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 500,
+      "large": 4000,
+      "rust": "algorithms::fib_memo",
+      "ocaml": "fib_memo",
+      "support": [],
+      "version": "empty-start-collections-v3",
+      "comparison": "application",
+      "note": "Empty-start standard collections with the same key/update workload. Native hashing, probing, layout, minimum capacity and growth policies differ; folds use each collection's public traversal API.",
+      "peers": "FibMemo",
+      "validationInputs": [
+        0,
+        1,
+        2,
+        3,
+        10,
+        93,
+        94
+      ],
+      "memory": {
+        "sizes": [
+          500,
+          4000
+        ],
+        "unit": "memo entries",
+        "scale": "recursive work"
+      }
+    },
+    {
+      "name": "QuickSort",
+      "family": "algorithm",
+      "source": "algorithms/QuickSort.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 2000,
+      "large": 20000,
+      "rust": "algorithms::quicksort_sum",
+      "ocaml": "quicksort_sum",
+      "support": [],
+      "version": "matched-lomuto-v3",
+      "comparison": "matched-kernel",
+      "note": "Identical scrambled inputs, Lomuto partition, smaller-side-first recursion and position-weighted checksum on all peers.",
+      "peers": "Fib",
+      "validationInputs": [
+        0,
+        1,
+        2,
+        3,
+        17,
+        31,
+        32,
+        33,
+        63,
+        64,
+        65,
+        257
+      ],
+      "memory": {
+        "sizes": [
+          4096,
+          65536,
+          1048576
+        ],
+        "unit": "elements",
+        "scale": "live data"
+      }
+    },
+    {
+      "name": "Sieve",
+      "family": "algorithm",
+      "source": "algorithms/Sieve.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 5000,
+      "large": 100000,
+      "rust": "algorithms::sieve",
+      "ocaml": "sieve",
+      "support": [],
+      "version": "reviewed-source-v1",
+      "comparison": "matched-kernel",
+      "note": "The same sieve over Boolean elements; byte versus word slots remain a representation difference.",
+      "peers": "Fib",
+      "validationInputs": [
+        2,
+        3
+      ],
+      "memory": {
+        "sizes": [
+          65536,
+          1048576,
+          16777216
+        ],
+        "unit": "Boolean slots",
+        "scale": "live data"
+      }
+    },
+    {
+      "name": "NBody",
+      "family": "algorithm",
+      "source": "algorithms/NBody.fai",
+      "entry": "runF",
+      "floating": true,
+      "small": 1000,
+      "large": 100000,
+      "rust": "algorithms::nbody",
+      "ocaml": "nbody",
+      "support": [],
+      "version": "reviewed-source-v1",
+      "comparison": "matched-kernel",
+      "note": "Five bodies, runtime iteration count and matching arithmetic order; physical record layout and reclamation remain observable.",
+      "peers": "Fib",
+      "validationInputs": [
+        2,
+        3
+      ],
+      "memory": {
+        "sizes": [
+          1000,
+          100000
+        ],
+        "unit": "steps; 5 bodies",
+        "scale": "fixed state"
+      }
+    },
+    {
+      "name": "Fannkuch",
+      "family": "algorithm",
+      "source": "algorithms/Fannkuch.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 7,
+      "large": 8,
+      "rust": "algorithms::fannkuch",
+      "ocaml": "fannkuch",
+      "support": [],
+      "version": "staged-permutations-v3",
+      "comparison": "matched-kernel",
+      "note": "Linked permutations and permutation collections. Construct producer groups left-to-right before flattening, then consume permutations through the same prefix-reversal idiom. Normal compiler fusion/reuse is allowed.",
+      "peers": "ExprEval",
+      "validationInputs": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "memory": {
+        "sizes": [
+          7,
+          8
+        ],
+        "unit": "permutation width",
+        "scale": "factorial data"
+      }
+    },
+    {
+      "name": "UnionFind",
+      "family": "algorithm",
+      "source": "algorithms/UnionFind.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 2000,
+      "large": 30000,
+      "rust": "algorithms::union_find",
+      "ocaml": "union_find",
+      "support": [],
+      "version": "empty-start-collections-v3",
+      "comparison": "application",
+      "note": "Empty-start standard collections with the same key/update workload. Native hashing, probing, layout, minimum capacity and growth policies differ; folds use each collection's public traversal API.",
+      "peers": "GraphBFS",
+      "validationInputs": [
+        0,
+        1,
+        5,
+        6,
+        7,
+        23,
+        24,
+        25,
+        95,
+        96,
+        97,
+        257
+      ],
+      "memory": {
+        "sizes": [
+          2000,
+          30000,
+          120000
+        ],
+        "unit": "nodes",
+        "scale": "live data"
+      }
+    },
+    {
+      "name": "JsonSerialize",
+      "family": "algorithm",
+      "source": "algorithms/JsonSerialize.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 2000,
+      "large": 30000,
+      "rust": "algorithms::json_serialize",
+      "ocaml": "json_serialize",
+      "support": [
+        "json",
+        "unicode_length",
+        "json_text"
+      ],
+      "version": "linked-json-phases-v3",
+      "comparison": "matched-kernel",
+      "note": "Build the same linked-child JSON tree with shared literal keys, then consume it into one unreserved output builder. Native ADT layout, reclamation and string freezing remain observable.",
+      "peers": "ExprEval",
+      "validationInputs": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        7,
+        8,
+        15,
+        16,
+        17,
+        63,
+        64,
+        65,
+        257
+      ],
+      "memory": {
+        "sizes": [
+          2000,
+          30000,
+          300000
+        ],
+        "unit": "tree input",
+        "scale": "live data"
+      }
+    },
+    {
+      "name": "StringBuild",
+      "family": "algorithm",
+      "source": "algorithms/StringBuild.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 20000,
+      "large": 1000000,
+      "rust": "algorithms::string_build",
+      "ocaml": "string_build",
+      "support": [
+        "unicode_length",
+        "string_build_text"
+      ],
+      "version": "equivalent-string-phases-v3",
+      "comparison": "matched-kernel",
+      "note": "Unreserved incremental appends of ab onto 0, then Unicode-scalar length. Native buffer growth, ASCII evidence and freezing/copying are implementation costs of the same string operations.",
+      "peers": "StringBuild",
+      "validationInputs": [
+        0,
+        1,
+        2,
+        3,
+        31,
+        32,
+        63,
+        64,
+        65,
+        257
+      ],
+      "memory": {
+        "sizes": [
+          65536,
+          1048576,
+          16777216
+        ],
+        "unit": "two-character appends",
+        "scale": "live data"
+      }
+    },
+    {
+      "name": "StringSlice",
+      "family": "algorithm",
+      "source": "algorithms/StringSlice.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 2000,
+      "large": 20000,
+      "rust": "algorithms::string_slice",
+      "ocaml": "string_slice",
+      "support": [
+        "unicode_length",
+        "array_string_lengths",
+        "slice_base",
+        "unicode_prefix"
+      ],
+      "version": "equivalent-string-phases-v3",
+      "comparison": "matched-kernel",
+      "note": "Incrementally construct the same base and retain an array of 200 half-length prefixes before a whole-array scalar-length consumer. Native views versus copies remain observable.",
+      "peers": "StringSlice",
+      "validationInputs": [
+        0,
+        1,
+        2,
+        3,
+        31,
+        32,
+        63,
+        64,
+        65,
+        257
+      ],
+      "memory": {
+        "sizes": [
+          2000,
+          20000,
+          100000
+        ],
+        "unit": "base characters",
+        "scale": "live data"
+      }
+    },
+    {
+      "name": "OptionEval",
+      "family": "algorithm",
+      "source": "algorithms/OptionEval.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 5000,
+      "large": 100000,
+      "rust": "algorithms::option_eval",
+      "ocaml": "option_eval",
+      "support": [],
+      "version": "reviewed-source-v1",
+      "comparison": "matched-kernel",
+      "note": "Matching runtime inputs, logical data and arithmetic/evaluation order; normal compiler optimization is unrestricted.",
+      "peers": "Fib",
+      "validationInputs": [
+        2,
+        3
+      ],
+      "memory": {
+        "sizes": [
+          5000,
+          100000
+        ],
+        "unit": "evaluations",
+        "scale": "fixed state"
+      }
+    },
+    {
+      "name": "IntEval",
+      "family": "algorithm",
+      "source": "algorithms/IntEval.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 5000,
+      "large": 100000,
+      "rust": "algorithms::int_eval",
+      "ocaml": "int_eval",
+      "support": [],
+      "version": "reviewed-source-v1",
+      "comparison": "matched-kernel",
+      "note": "Matching runtime inputs, logical data and arithmetic/evaluation order; normal compiler optimization is unrestricted.",
+      "peers": "Fib",
+      "validationInputs": [
+        2,
+        3
+      ],
+      "memory": {
+        "sizes": [
+          5000,
+          100000
+        ],
+        "unit": "evaluations",
+        "scale": "fixed state"
+      }
+    },
+    {
+      "name": "OptionPath",
+      "family": "algorithm",
+      "source": "algorithms/OptionPath.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 500,
+      "large": 4000,
+      "rust": "algorithms::option_path",
+      "ocaml": "option_path",
+      "support": [],
+      "version": "empty-start-collections-v3",
+      "comparison": "application",
+      "note": "Empty-start standard collections with the same key/update workload. Native hashing, probing, layout, minimum capacity and growth policies differ; folds use each collection's public traversal API.",
+      "peers": "GraphBFS",
+      "validationInputs": [
+        0,
+        1,
+        5,
+        6,
+        7,
+        23,
+        24,
+        25,
+        95,
+        96,
+        97,
+        257
+      ],
+      "memory": {
+        "sizes": [
+          500,
+          4000,
+          30000
+        ],
+        "unit": "lookups; 100 keys, fuel 100",
+        "scale": "fixed keys"
+      }
+    },
+    {
+      "name": "OptionTreeFind",
+      "family": "algorithm",
+      "source": "algorithms/OptionTreeFind.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 5000,
+      "large": 100000,
+      "rust": "algorithms::option_tree_find",
+      "ocaml": "option_tree_find",
+      "support": [
+        "lookup_tree",
+        "lookup_insert",
+        "lookup_build",
+        "lookup_find"
+      ],
+      "version": "binary-node-lookup-v3",
+      "comparison": "matched-kernel",
+      "note": "Four-field binary nodes, midpoint/left/right insertion order, 1000 fixed keys, and identical half-hit query sequence. Native node layout and reclamation remain observable.",
+      "peers": "Fib",
+      "validationInputs": [
+        0,
+        1,
+        999,
+        1000,
+        1001,
+        1999,
+        2000,
+        2001
+      ],
+      "memory": {
+        "sizes": [
+          5000,
+          100000
+        ],
+        "unit": "lookups; 1000 keys",
+        "scale": "fixed keys"
+      }
+    },
+    {
+      "name": "ListSort",
+      "family": "algorithm",
+      "source": "algorithms/ListSort.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 2000,
+      "large": 20000,
+      "rust": "algorithms::list_sort_sum",
+      "ocaml": "list_sort_sum",
+      "support": [
+        "sort_input",
+        "merge_buffers",
+        "linked_sort"
+      ],
+      "version": "stable-list-merges-v3",
+      "comparison": "matched-kernel",
+      "note": "Shared shuffled input materialized as a linked list. Adjacent-run stable merges: linked through 32 elements, then two copied buffers and a linked result; the same bounded subtraction comparator.",
+      "peers": "ExprEval",
+      "validationInputs": [
+        0,
+        1,
+        2,
+        3,
+        17,
+        31,
+        32,
+        33,
+        63,
+        64,
+        65,
+        257
+      ],
+      "memory": {
+        "sizes": [
+          4096,
+          65536,
+          1048576
+        ],
+        "unit": "elements",
+        "scale": "live data"
+      }
+    },
+    {
+      "name": "TailBuildAscii",
+      "family": "component",
+      "source": "components/strings.fai",
+      "entry": "buildAscii",
+      "floating": false,
+      "small": 2000,
+      "large": 20000,
+      "rust": "tail_components::build_ascii",
+      "ocaml": "(fun n -> length (ascii n))",
+      "support": [
+        "ascii",
+        "length"
+      ],
+      "version": "tail-components-v1",
+      "comparison": "matched-kernel",
+      "note": "Incrementally construct identical ASCII or UTF-8 input; count Unicode scalars and retain prefixes where specified. Runtime copying/view choices remain observable.",
+      "peers": "StringBuild",
+      "validationInputs": [
+        2,
+        3
+      ]
+    },
+    {
+      "name": "TailBuildUnicode",
+      "family": "component",
+      "source": "components/strings.fai",
+      "entry": "buildUnicode",
+      "floating": false,
+      "small": 2000,
+      "large": 20000,
+      "rust": "tail_components::build_unicode",
+      "ocaml": "(fun n -> length (unicode n))",
+      "support": [
+        "unicode",
+        "length"
+      ],
+      "version": "tail-components-v1",
+      "comparison": "matched-kernel",
+      "note": "Incrementally construct identical ASCII or UTF-8 input; count Unicode scalars and retain prefixes where specified. Runtime copying/view choices remain observable.",
+      "peers": "StringBuild",
+      "validationInputs": [
+        2,
+        3
+      ]
+    },
+    {
+      "name": "TailLengthAscii",
+      "family": "component",
+      "source": "components/strings.fai",
+      "entry": "lengthAscii",
+      "floating": false,
+      "small": 2000,
+      "large": 20000,
+      "rust": "tail_components::length_ascii",
+      "ocaml": "(fun n -> lengths (ascii n))",
+      "support": [
+        "ascii",
+        "length",
+        "lengths"
+      ],
+      "version": "tail-components-v1",
+      "comparison": "matched-kernel",
+      "note": "Incrementally construct identical ASCII or UTF-8 input; count Unicode scalars and retain prefixes where specified. Runtime copying/view choices remain observable.",
+      "peers": "StringBuild",
+      "validationInputs": [
+        2,
+        3
+      ]
+    },
+    {
+      "name": "TailLengthUnicode",
+      "family": "component",
+      "source": "components/strings.fai",
+      "entry": "lengthUnicode",
+      "floating": false,
+      "small": 2000,
+      "large": 20000,
+      "rust": "tail_components::length_unicode",
+      "ocaml": "(fun n -> lengths (unicode n))",
+      "support": [
+        "unicode",
+        "length",
+        "lengths"
+      ],
+      "version": "tail-components-v1",
+      "comparison": "matched-kernel",
+      "note": "Incrementally construct identical ASCII or UTF-8 input; count Unicode scalars and retain prefixes where specified. Runtime copying/view choices remain observable.",
+      "peers": "StringBuild",
+      "validationInputs": [
+        2,
+        3
+      ]
+    },
+    {
+      "name": "TailViewsAscii",
+      "family": "component",
+      "source": "components/strings.fai",
+      "entry": "viewsAscii",
+      "floating": false,
+      "small": 2000,
+      "large": 20000,
+      "rust": "tail_components::views_ascii",
+      "ocaml": "(fun n -> views (ascii n))",
+      "support": [
+        "ascii",
+        "length",
+        "prefix",
+        "views"
+      ],
+      "version": "tail-components-v1",
+      "comparison": "matched-kernel",
+      "note": "Incrementally construct identical ASCII or UTF-8 input; count Unicode scalars and retain prefixes where specified. Runtime copying/view choices remain observable.",
+      "peers": "StringSlice",
+      "validationInputs": [
+        2,
+        3
+      ]
+    },
+    {
+      "name": "TailViewsUnicode",
+      "family": "component",
+      "source": "components/strings.fai",
+      "entry": "viewsUnicode",
+      "floating": false,
+      "small": 2000,
+      "large": 20000,
+      "rust": "tail_components::views_unicode",
+      "ocaml": "(fun n -> views (unicode n))",
+      "support": [
+        "unicode",
+        "length",
+        "prefix",
+        "views"
+      ],
+      "version": "tail-components-v1",
+      "comparison": "matched-kernel",
+      "note": "Incrementally construct identical ASCII or UTF-8 input; count Unicode scalars and retain prefixes where specified. Runtime copying/view choices remain observable.",
+      "peers": "StringSlice",
+      "validationInputs": [
+        2,
+        3
+      ]
+    },
+    {
+      "name": "TailQuickSort",
+      "family": "component",
+      "source": "algorithms/QuickSort.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 2000,
+      "large": 20000,
+      "rust": "tail_components::quicksort",
+      "ocaml": "quicksort",
+      "support": [],
+      "version": "tail-components-v1",
+      "comparison": "matched-kernel",
+      "note": "Identical scrambled inputs, Lomuto partition, smaller-side-first recursion and position-weighted checksum.",
+      "peers": "Fib",
+      "validationInputs": [
+        2,
+        3
+      ]
+    },
+    {
+      "name": "MemoryArrayInt",
+      "family": "memory",
+      "source": "memory/array_int.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 16,
+      "large": 65536,
+      "rust": "memory_workloads::array_int",
+      "ocaml": "memory_array_int",
+      "support": [
+        "memory_sum_int"
+      ],
+      "version": "materialized-storage-v1",
+      "comparison": "matched-kernel",
+      "note": "One materialized numeric array, initialized in order and passed to a non-inlined whole-array sum/length consumer. No per-element optimizer barriers.",
+      "peers": "Fib",
+      "validationInputs": [],
+      "memory": {
+        "sizes": [
+          65536,
+          1048576,
+          8388608
+        ],
+        "unit": "elements",
+        "scale": "live data"
+      }
+    },
+    {
+      "name": "MemoryArrayFloat",
+      "family": "memory",
+      "source": "memory/array_float.fai",
+      "entry": "runF",
+      "floating": true,
+      "small": 16,
+      "large": 65536,
+      "rust": "memory_workloads::array_float",
+      "ocaml": "memory_array_float",
+      "support": [
+        "memory_sum_float"
+      ],
+      "version": "materialized-storage-v1",
+      "comparison": "matched-kernel",
+      "note": "One materialized numeric array, initialized in order and passed to a non-inlined whole-array sum/length consumer. No per-element optimizer barriers.",
+      "peers": "Fib",
+      "validationInputs": [],
+      "memory": {
+        "sizes": [
+          65536,
+          1048576,
+          8388608
+        ],
+        "unit": "elements",
+        "scale": "live data"
+      }
+    },
+    {
+      "name": "MemorySharedArrays",
+      "family": "memory",
+      "source": "memory/shared_arrays.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 16,
+      "large": 65536,
+      "rust": "memory_workloads::shared_arrays",
+      "ocaml": "memory_shared_arrays",
+      "support": [
+        "memory_sum_int"
+      ],
+      "version": "materialized-storage-v1",
+      "comparison": "matched-kernel",
+      "note": "Build one integer array, retain it while copying and incrementing another, then consume both. Both snapshots contribute to the checksum.",
+      "peers": "Fib",
+      "validationInputs": [],
+      "memory": {
+        "sizes": [
+          65536,
+          1048576,
+          8388608
+        ],
+        "unit": "elements",
+        "scale": "live data"
+      }
+    },
+    {
+      "name": "MemoryList",
+      "family": "memory",
+      "source": "memory/list.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 16,
+      "large": 4096,
+      "rust": "memory_workloads::list",
+      "ocaml": "memory_list",
+      "support": [
+        "memory_sum_list"
+      ],
+      "version": "materialized-storage-v1",
+      "comparison": "matched-kernel",
+      "note": "Materialized linked Int list with one value and one successor per cell; allocation-free nil and constant-stack construction, consumption and destruction.",
+      "peers": "Fib",
+      "validationInputs": [],
+      "memory": {
+        "sizes": [
+          4096,
+          65536,
+          1048576
+        ],
+        "unit": "cons cells",
+        "scale": "live data"
+      }
+    },
+    {
+      "name": "MemoryTree",
+      "family": "memory",
+      "source": "memory/tree.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 4,
+      "large": 12,
+      "rust": "memory_workloads::tree",
+      "ocaml": "memory_tree",
+      "support": [
+        "memory_tree_value",
+        "memory_tree_make",
+        "memory_tree_sum"
+      ],
+      "version": "materialized-storage-v1",
+      "comparison": "matched-kernel",
+      "note": "Complete binary tree of depth n, one Int and two children per node, allocation-free empty children; consume all values and node count.",
+      "peers": "Fib",
+      "validationInputs": [],
+      "memory": {
+        "sizes": [
+          12,
+          16,
+          20
+        ],
+        "unit": "tree depth",
+        "scale": "live data"
+      }
+    },
+    {
+      "name": "MemoryUtf8",
+      "family": "memory",
+      "source": "memory/utf8.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 16,
+      "large": 8192,
+      "rust": "memory_workloads::utf8",
+      "ocaml": "memory_utf8",
+      "support": [
+        "memory_utf8_length"
+      ],
+      "version": "string-builder-contract-v2",
+      "comparison": "matched-kernel",
+      "note": "Incrementally append identical nine-byte/four-scalar UTF-8 chunks and consume the final string, as in TailBuildUnicode. Native buffer growth and freezing/copying remain observable.",
+      "peers": "StringBuild",
+      "validationInputs": [],
+      "memory": {
+        "sizes": [
+          8192,
+          131072,
+          1048576
+        ],
+        "unit": "UTF-8 chunks",
+        "scale": "live data"
+      }
+    },
+    {
+      "name": "MemoryHistogram",
+      "family": "memory",
+      "source": "memory/histogram.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 16,
+      "large": 1024,
+      "rust": "memory_workloads::histogram",
+      "ocaml": "memory_histogram",
+      "support": [],
+      "version": "materialized-storage-v1",
+      "comparison": "application",
+      "note": "Distinct-key cardinality grows; four insertion/update passes and endpoint reads. Standard hash functions, layouts, growth and GC policies differ.",
+      "peers": "MemoryHistogram",
+      "validationInputs": [],
+      "memory": {
+        "sizes": [
+          1024,
+          16384,
+          262144
+        ],
+        "unit": "distinct keys",
+        "scale": "live data"
+      }
+    },
+    {
+      "name": "MemorySet",
+      "family": "memory",
+      "source": "memory/set.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 16,
+      "large": 1024,
+      "rust": "memory_workloads::set",
+      "ocaml": "memory_set",
+      "support": [],
+      "version": "materialized-storage-v1",
+      "comparison": "application",
+      "note": "Distinct-key cardinality grows; four insertion/update passes and endpoint reads. Standard hash functions, layouts, growth and GC policies differ.",
+      "peers": "GraphBFS",
+      "validationInputs": [],
+      "memory": {
+        "sizes": [
+          1024,
+          16384,
+          262144
+        ],
+        "unit": "distinct keys",
+        "scale": "live data"
+      }
+    },
+    {
+      "name": "MemoryGraph",
+      "family": "memory",
+      "source": "memory/graph.fai",
+      "entry": "run",
+      "floating": false,
+      "small": 16,
+      "large": 4096,
+      "rust": "memory_workloads::graph",
+      "ocaml": "memory_graph",
+      "support": [
+        "memory_graph_walk"
+      ],
+      "version": "materialized-storage-v1",
+      "comparison": "matched-kernel",
+      "note": "Materialized array-of-arrays adjacency with three ordered edges per node, a Boolean visited array and an array queue. Every node is reached by the ring edge.",
+      "peers": "Fib",
+      "validationInputs": [],
+      "memory": {
+        "sizes": [
+          4096,
+          65536,
+          262144
+        ],
+        "unit": "nodes",
+        "scale": "live data"
+      }
+    },
+    {
+      "name": "MemoryBodies",
+      "family": "memory",
+      "source": "memory/bodies.fai",
+      "entry": "runF",
+      "floating": true,
+      "small": 16,
+      "large": 1024,
+      "rust": "memory_workloads::bodies",
+      "ocaml": "memory_bodies",
+      "support": [
+        "memory_body",
+        "memory_body_sum"
+      ],
+      "version": "materialized-storage-v1",
+      "comparison": "matched-kernel",
+      "note": "An array of four-Float bodies, four pure map passes and a whole-array sum. Inline versus boxed record layout and reclamation remain observable.",
+      "peers": "Fib",
+      "validationInputs": [],
+      "memory": {
+        "sizes": [
+          1024,
+          16384,
+          262144
+        ],
+        "unit": "bodies; 4 maps",
+        "scale": "live data"
+      }
+    }
+  ]
+}

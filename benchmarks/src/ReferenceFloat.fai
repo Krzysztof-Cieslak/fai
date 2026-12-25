@@ -1,0 +1,123 @@
+module ReferenceFloat
+
+// Use independent scalar recurrences and a separate N-body representation
+// for the untimed expected answers.
+let pi n i total =
+  if i = n then
+    4.0 * total
+  else
+    let sign = if i % 2 = 0 then 1.0 else -1.0
+    pi n (i + 1) (total + sign / Int.toFloat (2 * i + 1))
+
+let oscillator n x v =
+  if n = 0 then
+    x
+  else
+    let nv = v - 0.01 * x
+    oscillator (n - 1) (x + 0.01 * nv) nv
+
+let vector n x y total =
+  if n = 0 then
+    total
+  else
+    let a = 0.1875 * x - 0.25 * y
+    let b = 0.25 * x + 0.1875 * y
+    vector (n - 1) a b (total + a + b)
+
+product : Int -> (Int -> Float) -> Int -> Float -> Float
+let product n f i total = if i >= n then total else product n f (i + 1) (total + f i)
+
+let apply n transpose input =
+  let row i =
+    let at j =
+      let s = i + j
+      let k = if transpose then j else i
+      Array.unsafeGet j input / Int.toFloat (s * (s + 1) / 2 + k + 1)
+    product n at 0 0.0
+  Array.init n row
+
+let iterate n remaining values =
+  let next = apply n true (apply n false values)
+  if remaining = 1 then
+    let dot a b = product n (fun i -> Array.unsafeGet i a * Array.unsafeGet i b) 0 0.0
+    Float.sqrt (dot next values / dot values values)
+  else
+    iterate n (remaining - 1) next
+
+let escape cx cy x y remaining =
+  let d = x * x + y * y
+  if d >= 16.0 then
+    4.0
+  else if remaining = 0 then
+    if d < 4.0 then d else 4.0
+  else
+    escape cx cy (x * x - y * y + cx) (2.0 * x * y + cy) (remaining - 1)
+
+let mandelbrot n =
+  let axis p = 2.5 * Int.toFloat p / Int.toFloat n
+  let row j = product n (fun i -> escape (axis i - 2.0) (axis j - 1.25) 0.0 0.0 50) 0 0.0
+  product n row 0 0.0
+
+type Body = { mass : Float, vx : Float, vy : Float, vz : Float, x : Float, y : Float, z : Float }
+
+let start i = {
+  mass = Int.toFloat (i + 1),
+  vx = 0.0,
+  vy = 0.0,
+  vz = 0.0,
+  x = Int.toFloat i,
+  y = Int.toFloat (i * i % 7),
+  z = Int.toFloat (i % 3)
+}
+
+accel : Body -> Body -> Float * Float * Float -> Float * Float * Float
+let accel me other (a, b, c) =
+  if me.mass = other.mass then
+    (a, b, c)
+  else
+    let dx = other.x - me.x
+    let dy = other.y - me.y
+    let dz = other.z - me.z
+    let d = dx * dx + dy * dy + dz * dz
+    let f = other.mass / (d * Float.sqrt d)
+    (a + f * dx, b + f * dy, c + f * dz)
+
+let move list me =
+  let add total body = accel me body total
+  let (a, b, c) = List.foldl add (0.0, 0.0, 0.0) list
+  let vx = me.vx + 0.01 * a
+  let vy = me.vy + 0.01 * b
+  let vz = me.vz + 0.01 * c
+  {
+    mass = me.mass,
+    vx = vx,
+    vy = vy,
+    vz = vz,
+    x = me.x + 0.01 * vx,
+    y = me.y + 0.01 * vy,
+    z = me.z + 0.01 * vz
+  }
+
+let bodies n values =
+  if n = 0 then
+    List.foldl (fun sum item -> sum + item.x + item.y + item.z) 0.0 values
+  else
+    bodies (n - 1) (List.map (move values) values)
+
+internal run : String -> Int -> Result Float String
+let run name n =
+  if n < 0 then
+    Err "negative workload size"
+  else
+    match name with
+    | "Pi" -> Ok (pi n 0 0.0)
+    | "Particles" -> Ok (oscillator n 35.0 0.0)
+    | "VecMat" -> Ok (vector n 1.0 1.0 0.0)
+    | "FloatMatrixMultiply" -> Ok (Int.toFloat (ReferenceInt.matrix n))
+    | "SpectralNorm" ->
+      if n = 0 then Err "empty spectral matrix" else Ok (iterate n 20 (Array.repeat n 1.0))
+    | "Mandelbrot" -> Ok (mandelbrot n)
+    | "NBody" -> Ok (bodies n (List.map start [0, 1, 2, 3, 4]))
+    | "MemoryArrayFloat" -> Ok (Int.toFloat (n * (n - 1) / 2) + 1.25 * Int.toFloat n)
+    | "MemoryBodies" -> Ok (Int.toFloat (n * (n - 1) / 2 + 3 * n))
+    | _ -> Err ("unknown floating workload: " ++ name)

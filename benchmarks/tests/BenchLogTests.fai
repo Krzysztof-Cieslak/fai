@@ -1,0 +1,95 @@
+module BenchLogTests
+
+let warm = "WARMSTAT2\tisolated-aot-v2\tv1\tapplication\tgroup\tFib\t28\trust\t2\t1\t3\t10,12\t1,2"
+
+let memory =
+  "MEMSTAT3\t{\"algorithm\":\"Fib\",\"side\":\"fai\",\"workloadVersion\":\"v1\",\"comparison\":\"application\",\"comparisonId\":\"id\",\"executableHash\":\"sha\",\"size\":28,\"iterations\":16,\"samplesKib\":[72],\"floorKib\":[49],\"instrumented\":false,\"methodology\":\"isolated-memory-v3\",\"reclamation\":{\"beforeKib\":[35],\"afterKib\":[71],\"floorBeforeKib\":[32],\"floorAfterKib\":[48]}}"
+
+let allocation =
+  "ALLOCSTAT\t{\"algorithm\":\"Fusion\",\"sourceHash\":\"s\",\"compilerId\":\"c\",\"executableHash\":\"b\",\"size\":2,\"iterations\":1,\"control\":\"enabled\",\"methodology\":\"allocation-ablation-v1\",\"counters\":{\"domain\":\"fai-object-storage-v1\",\"allocations\":2,\"allocatedBytes\":3,\"baselineLiveBytes\":1,\"peakLiveBytes\":2,\"finalLiveBytes\":1,\"peakBackingBytes\":2,\"arrayCopies\":0,\"stringCopies\":0}}"
+
+let rejected name body =
+  Test.test name (fun _ ->
+    Expect.isTrue "reject malformed evidence" (Result.isErr (BenchLog.parse true body)))
+
+let change name original before after = rejected name (BenchJson.replace before after original)
+
+let parse body = Result.withDefault BenchLog.empty (BenchLog.parse false body)
+
+let timing _ =
+  let source = String.join "\r\n" [
+    "unrelated text",
+    "algorithms_aot  fastest │ slowest │ median │ mean │ samples │ iters",
+    "├─ fib  │ │ │ │ │",
+    "│  ├─ rust  │ │ │ │ │",
+    "│  │  ╰─ φ  4 µs │ 6 µs │ 5 µs │ 5 µs │ 1,000 │ 1,000",
+    "│  ╰─ fai  9 ns │ 11 ns │ 10 ns │ 10 ns │ 5 │ 5"
+  ]
+  let row = {
+    benchmark = "fib",
+    group = "algorithms_aot",
+    label = "rust / φ",
+    mean = "5 µs",
+    median = "5 µs",
+    samples = "1,000"
+  }
+  let other = { row with label = "fai", mean = "10 ns", median = "10 ns", samples = "5" }
+  Expect.isTrue "tree depth" ((parse source).times = [row, other])
+
+let artifact path = ToolWire.object [
+  ("path", Json.String "a"),
+  ("storedPath", Json.String path),
+  ("bytes", ToolWire.number 0),
+  ("sha256", Json.String (Host.digest Bytes.empty)),
+  ("blake3", Json.String (BenchJson.hash "")),
+  ("gzip", Json.Boolean false)
+]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "benchmark records" [
+  Test.test "process timings preserve case paths and trim column whitespace" timing,
+  Test.test "warm rows preserve raw pairs" (fun _ ->
+    match (parse warm).warm with
+    | [row] -> Expect.isTrue "values" (row.samples = [10, 12] && row.floor = [1, 2] && row.pass = 1)
+    | _ -> Expect.fail "missing measurement"),
+  Test.test "incomplete console data preserves later measurements" (fun _ ->
+    Expect.isTrue "recovery" (List.length (parse ("MEMSTAT3\tbad\n" ++ memory)).footprints = 1)),
+  Test.test "historical records are available in console summaries" (fun _ ->
+    Expect.isTrue "legacy" (List.length (parse "MEMSTAT\tFib\tfai\t27").memory = 1)),
+  Test.test "allocation windows" (fun _ ->
+    Expect.isTrue "allocation" (List.length (parse allocation).allocations = 1)),
+  rejected "historical warm data cannot be published" "WARMSTAT\tFib\t28\tfai\t1\t1\t1\t100\t1",
+  rejected "historical RSS cannot be published" "MEMSTAT\tFib\tfai\t27",
+  change "zero duration" warm "10,12" "10,0",
+  change "overflowing duration" warm "10,12" "10,18446744073709551617",
+  change "worker without an identity" warm "group" "",
+  change "unknown side" warm "rust" "rustc",
+  change "pass outside range" warm "\t1\t3\t" "\t4\t3\t",
+  change "truncated floor" warm "\t1,2" "\t1",
+  change "unbounded batch" warm "\t2\t1\t" "\t1048577\t1\t",
+  change "instrumentation is a Boolean" memory "false" "0",
+  change "current cannot exceed peak" memory "[71]" "[73]",
+  change "missing current" memory "[71]" "[]",
+  change "unknown field" memory "\"size\":28" "\"size\":28,\"extra\":0",
+  change "duplicate field" memory "\"size\":28" "\"size\":28,\"size\":29",
+  change "fractional count" memory "\"size\":28" "\"size\":28.0",
+  change "allocation domain" allocation "fai-object-storage-v1" "system",
+  change "unknown optimization switch" allocation "enabled" "none",
+  change "missing allocation counter" allocation "\"arrayCopies\":0," "",
+  Test.test "fractions and alternate microsecond spellings" (fun _ ->
+    Expect.isTrue "duration" (List.map BenchLog.duration [
+      "1.5µs",
+      "1.5 μs",
+      "1.5 us"
+    ] = [Some 1500.0, Some 1500.0, Some 1500.0])),
+  Test.test "overflow after unit conversion" (fun _ ->
+    Expect.isTrue "no infinity" (BenchLog.duration "1e308 s" = None)),
+  Test.test "paths within the snapshot" (fun _ ->
+    Expect.isTrue "subdirectory" (Result.isOk (BenchFiles.entry (artifact "nested/a.gz")))),
+  Test.test "parent traversal" (fun _ ->
+    Expect.isTrue "parent" (Result.isErr (BenchFiles.entry (artifact "data/../a")))),
+  Test.test "Windows drive path" (fun _ ->
+    Expect.isTrue "drive" (Result.isErr (BenchFiles.entry (artifact "c:/a")))),
+  Test.test "invalid digest" (fun _ ->
+    Expect.isTrue "digest" (Result.isErr (BenchFiles.entry (ToolData.replace "sha256" (Json.String "01") (artifact "x")))))
+]

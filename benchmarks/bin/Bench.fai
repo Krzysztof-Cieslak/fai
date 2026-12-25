@@ -12,13 +12,121 @@ let loops context args =
     TestLoop.measureSuite context (Option.withDefault 0 (Int.fromString count)) (Some (Option.withDefault 0 (Int.fromString modules)))
   | _ -> Err "test_loop [--test | --samples COUNT [--modules COUNT]]"
 
+let answers item =
+  let sizes =
+    Set.toList (Set.fromList (List.concat [[item.small, item.large], item.sizes, item.validation]))
+  let entry size =
+    let result = BenchAnswer.evaluate item size
+    Result.map (fun answer -> (Int.toString size, Json.String (BenchAnswer.render answer))) result
+  Result.map (fun fields -> (item.name, ToolWire.object fields)) (Host.traverse entry sizes)
+
+let sources item =
+  let source form =
+    match (BenchProgram.fai item form, BenchProgram.ocaml item form) with
+    | (Ok fai, Ok ocaml) ->
+      Ok (ToolWire.object [
+        ("fai", Json.String fai),
+        ("rust", Json.String (BenchProgram.rust item form)),
+        ("ocaml", Json.String ocaml)
+      ])
+    | (Err reason, _) | (_, Err reason) -> Err reason
+  match (source BenchProgram.Once, source BenchProgram.Worker, source BenchProgram.Footprint) with
+  | (Ok once, Ok worker, Ok memory) ->
+    Ok (item.name, ToolWire.object [("once", once), ("worker", worker), ("memory", memory)])
+  | (Err reason, _, _) | (_, Err reason, _) | (_, _, Err reason) -> Err reason
+
+let query console registry args =
+  let all = List.append registry.memory registry.components
+  let data =
+    match args with
+    | ["catalog"] -> Ok (Workloads.catalog registry)
+    | ["allocation-programs"] ->
+      Result.map (ToolWire.array identity) (Host.traverse BenchProgram.allocation Workloads.allocations)
+    | ["programs"] -> Result.map ToolWire.object (Host.traverse sources all)
+    | ["answers"] -> Result.map ToolWire.object (Host.traverse answers all)
+    | _ -> Err "expected a benchmark suite or report command"
+  Result.map (ToolWire.send console) data
+
+let usage suite =
+  let flags =
+    match suite with
+    | "algorithms_mem" ->
+      "[--module NAME] [--size small|large|both|all] [--input N] [--repeats 1,16] [--samples 5]"
+    | "algorithms_aot_warm" ->
+      "[--samples N] [--passes N] [--module NAME] [--size small|large|both] [--components]"
+    | "algorithms_aot" | "algorithms_jit" ->
+      "[--module NAME] [--size small|large] [--sample-count N] [--min-time SECONDS] [--max-time SECONDS] [--sort name | --sortr name]"
+    | _ -> "[--samples N]"
+  suite ++ " " ++ flags ++ " [--list] [--test]"
+
+let choices suite items options =
+  let memory = suite = "algorithms_mem"
+  let suffix =
+    if memory then
+      " / repeats=[" ++ String.join ", " (List.map Int.toString options.repeats) ++ "]"
+    else
+      ""
+  let item entry =
+    List.map (fun size ->
+      entry.name ++ " / n=" ++ Int.toString size ++ suffix) (BenchOptions.sizes options memory entry)
+  match suite with
+  | "concurrency" -> ConcurrencyBench.names ()
+  | "sort_patterns" -> ComparisonControls.patterns
+  | "tree_lookup" -> ["build_lookup", "lookup_only"]
+  | _ -> List.concatMap item items
+
+measure : Host.App -> Path -> Workloads.Registry -> String -> List String -> Result Unit String / { Clock, Concurrency, Console, Env, FileSystem, ProcessHost.Process, SystemHost.System }
+let measure app root registry suite args =
+  match BenchOptions.select registry suite args with
+  | Err reason -> Err reason
+  | Ok (options, items) ->
+    if options.list then
+      Ok (app.console.writeLine (String.join "\n" (choices suite items options)))
+    else
+      match BenchHost.installed app with
+      | Err reason -> Err reason
+      | Ok compiler ->
+        let check = if options.test then Ok () else BenchHost.release compiler
+        let context = { app = app, compiler = compiler, root = root }
+        match check with
+        | Err reason -> Err reason
+        | Ok _ ->
+          match suite with
+          | "algorithms_aot_warm" -> BenchPeers.withSetup context (WarmBench.run options items)
+          | "algorithms_mem" -> BenchPeers.withSetup context (MemoryBench.run options items)
+          | "algorithms_aot" -> BenchPeers.withSetup context (ProcessBench.native options items)
+          | "algorithms_jit" -> ProcessBench.jit options items context
+          | "concurrency" -> ConcurrencyBench.run options context
+          | "sort_patterns" -> BenchPeers.withSetup context (ComparisonControls.sorting options)
+          | "tree_lookup" -> BenchPeers.withSetup context (ComparisonControls.tree options)
+          | _ -> Err "unknown benchmark suite"
+
 run : Host.App -> Result Unit String / { Clock, Concurrency, Console, Env, FileSystem, ProcessHost.Process, SystemHost.System }
 let run app =
-  match (app.system.arguments (), Host.file (app.fs.currentDirectory ()), BenchHost.installed app) with
-  | (Ok ("test_loop" :: args), Ok root, Ok compiler) ->
-    loops { app = app, compiler = compiler, root = root } args
-  | (Err reason, _, _) | (_, Err reason, _) | (_, _, Err reason) -> Err reason
-  | _ -> Err "expected benchmark suite"
+  match (app.system.arguments (), Host.file (app.fs.currentDirectory ()), Workloads.load ()) with
+  | (Err error, _, _) | (_, Err error, _) | (_, _, Err error) -> Err error
+  | (Ok ("test_loop" :: args), Ok root, Ok _) ->
+    BenchHost.installed app |> Host.bind (fun compiler ->
+      loops { app = app, compiler = compiler, root = root } args)
+  | (Ok ("fingerprint" :: file :: flags), Ok root, Ok _) ->
+    if flags = [] || flags = ["--gzip"] then
+      HostFiles.byName root file |> Host.bind (fun path ->
+        BenchFiles.fingerprint app.fs path (flags <> [])) |> Result.map (BenchFiles.describe >> ToolWire.send app.console)
+    else
+      Err "fingerprint FILE [--gzip]"
+  | (Ok (suite :: args), Ok root, Ok registry) ->
+    if BenchJson.prefix "algorithms_" suite || List.member suite [
+      "concurrency",
+      "sort_patterns",
+      "tree_lookup"
+    ] then
+      if args = ["--help"] || args = ["-h"] then
+        Ok (app.console.writeLine (usage suite))
+      else
+        measure app root registry suite args
+    else
+      query app.console registry (suite :: args)
+  | _ -> Err "expected a benchmark suite"
 
 public main : Host.App -> Unit / { Clock, Concurrency, Console, Env, FileSystem, ProcessHost.Process, SystemHost.System }
 let main app =

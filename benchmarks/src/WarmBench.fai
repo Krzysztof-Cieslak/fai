@@ -1,0 +1,246 @@
+module WarmBench
+
+// Calibrate one common batch size and keep all paired observations. Checks
+// run after the timed reply, including on warmup and floor requests.
+type Batch = {
+  count : Int,
+  expected : BenchAnswer.Value,
+  floor : BenchAnswer.Value,
+  floorRequest : String,
+  request : String
+}
+
+type Measurements = {
+  batch : Batch,
+  comparison : String,
+  item : Workloads.Case,
+  options : BenchOptions.Options,
+  size : Int,
+  workers : List BenchWorker.Worker
+}
+
+let number = ToolWire.number
+
+let json = Json.String
+
+let window = 32
+
+let sample = BenchWorker.sample
+
+let setName options = if options.components then Workloads.componentVersion else "algorithms"
+
+let batch value floor count = {
+  count = count,
+  expected = BenchAnswer.checksum value count,
+  floor = BenchAnswer.checksum floor count,
+  floorRequest = "floor " ++ Int.toString count,
+  request = "run " ++ Int.toString count
+}
+
+let triple current worker =
+  let one _ = sample worker current.request current.expected
+  match Host.traverse one [0, 1, 2] with
+  | Err error -> Err error
+  | Ok values -> Ok (Array.unsafeGet 1 (Array.fromList (List.sort values)))
+
+internal increase : Int -> List Int -> Bool
+let increase count medians =
+  count < BenchProgram.maximumBatch && List.any (fun n ->
+    n < 5000000) medians && List.all (fun n -> n < 100000000) medians
+
+let calibrate workers value floor count =
+  let current = batch value floor count
+  match Host.traverse (triple current) workers with
+  | Err reason -> Err reason
+  | Ok medians ->
+    if increase count medians then calibrate workers value floor (count * 2) else Ok current
+
+let pair current first worker =
+  let value _ = sample worker current.request current.expected
+  let floor _ = sample worker current.floorRequest current.floor
+  BenchWorker.pair first value floor
+
+let verifyWindow value worker =
+  let at i = Result.map (fun _ -> ()) (sample worker ("value " ++ Int.toString i) value)
+  Host.each at [0, window - 1]
+
+let csv values = String.join "," (List.map Int.toString (List.reverse values))
+
+emit : Console -> Measurements -> Int -> String * (List Int * List Int) -> Result Unit String / { Console }
+let emit console measurement pass (side, (values, floors)) =
+  let item = measurement.item
+  let line = String.join "\t" [
+    "WARMSTAT2",
+    Workloads.methodology,
+    item.version,
+    item.comparison,
+    measurement.comparison,
+    item.name,
+    Int.toString measurement.size,
+    side,
+    Int.toString measurement.batch.count,
+    Int.toString pass,
+    Int.toString measurement.options.passes,
+    csv values,
+    csv floors
+  ]
+  let written = console.writeLine line
+  Ok ()
+
+let round measurement pass index data =
+  let first = (pass + index) % 2 = 0
+  let rotated = BenchWorker.rotate (pass + index) measurement.workers
+  let order = if first then List.reverse rotated else rotated
+  let next table worker =
+    let key = worker.peer.side
+    let (values, floors) = Dict.getOr ([], []) key table
+    match pair measurement.batch first worker with
+    | Err error -> Err error
+    | Ok (value, floor) -> Ok (Dict.insert key (value :: values, floor :: floors) table)
+  List.foldl (fun result worker ->
+    result |> Host.bind (fun table -> next table worker)) (Ok data) order
+
+let takeSamples measurement pass i state =
+  if i = measurement.options.samples then
+    Ok state
+  else
+    match round measurement pass i state with
+    | Err reason -> Err reason
+    | Ok next -> takeSamples measurement pass (i + 1) next
+
+let observe console measurement pass =
+  let row samples worker =
+    let side = worker.peer.side
+    emit console measurement pass (side, Dict.getOr ([], []) side samples)
+  match takeSamples measurement pass 0 Dict.empty with
+  | Err reason -> Err reason
+  | Ok samples -> Host.each (row samples) measurement.workers
+
+measure : Host.App -> BenchOptions.Options -> Workloads.Case -> Int -> List BenchPeers.Peer -> BenchAnswer.Value -> List BenchWorker.Worker -> Result Unit String / { Clock, Concurrency, Console, ProcessHost.Process, SystemHost.System }
+let measure app options item size peers expected workers =
+  let floor = BenchAnswer.floor item size
+  let calibrateAll _ =
+    if options.test then Ok (batch expected floor 1) else calibrate workers expected floor 1
+  match Host.each (verifyWindow expected) workers |> Host.bind calibrateAll with
+  | Err reason -> Err reason
+  | Ok current ->
+    let warm worker =
+      let one _ = Result.map (fun _ -> ()) (pair current false worker)
+      Host.each one (if options.test then [0] else [0, 1])
+    let measurement = {
+      batch = current,
+      comparison = BenchPeers.warmComparison peers,
+      item = item,
+      options = options,
+      size = size,
+      workers = workers
+    }
+    match Host.each warm workers with
+    | Err error -> Err error
+    | Ok _ ->
+      if options.test then
+        Ok (app.console.writeLine ("validated " ++ item.name ++ " / n=" ++ Int.toString size))
+      else
+        let meta = ToolWire.object [
+          ("methodology", json Workloads.methodology),
+          ("algorithm", json item.name),
+          ("size", number size),
+          ("batch", number current.count),
+          ("inputWindow", number window),
+          ("targetBatchMs", number 5),
+          ("slowBatchMs", number 100),
+          ("debugAssertions", Json.Boolean false),
+          ("samplesPerPass", number options.samples),
+          ("passes", number options.passes),
+          ("scope", json "warm AOT batch round trip; floor measured without subtraction"),
+          ("workloadSet", json (setName options))
+        ]
+        let written = BenchPeers.record app.console "WARMMETA" meta
+        Host.each (observe app.console measurement) (List.range 1 (options.passes + 1))
+
+let configure sizes = String.join " " (List.map Int.toString sizes)
+
+let bench app options item peers size =
+  let config = configure (Array.toList (Array.repeat window size))
+  match BenchAnswer.evaluate item size with
+  | Err reason -> Err reason
+  | Ok value -> BenchWorker.withWorkers app peers config (measure app options item size peers value)
+
+let validateWorker expected worker =
+  let value (i, answer) =
+    match BenchWorker.request worker ("value " ++ Int.toString i) with
+    | Err reason -> Err reason
+    | Ok (line, _) -> Result.map (fun _ -> line) (BenchAnswer.verify worker.peer.side answer line)
+  let positions = List.zip (List.range 0 (List.length expected)) expected
+  match Host.traverse value positions with
+  | Err reason -> Err reason
+  | Ok answers ->
+    Ok (worker.peer.side, ToolWire.object [
+      ("executableHash", json worker.peer.hash),
+      ("answers", BenchJson.strings answers)
+    ])
+
+let validate app directory item peers =
+  let configuration = configure item.validation
+  let check expected peer =
+    BenchWorker.withWorker app peer [] configuration (validateWorker expected)
+  match Host.traverse (BenchAnswer.evaluate item) item.validation |> Host.bind (fun values ->
+    Host.traverse (check values) peers) with
+  | Err reason -> Err reason
+  | Ok entries ->
+    let report = ToolWire.object [
+      ("schemaVersion", number 1),
+      ("inputs", BenchJson.ints item.validation),
+      ("peers", ToolWire.object entries)
+    ]
+    BenchJson.save app.fs (Host.child directory "validation.json") report
+
+let algorithm setup options item =
+  let app = setup.context.app
+  let folder = Host.child setup.directory item.name
+  match BenchPeers.build setup item BenchProgram.Worker with
+  | Err reason -> Err reason
+  | Ok peers ->
+    let facts peer = [
+      (peer.side, json (HostFiles.spelling peer.executable)),
+      (peer.side ++ "Hash", json peer.hash)
+    ]
+    let optional =
+      if List.length peers = 2 then [("ocaml", Json.Null), ("ocamlHash", Json.Null)] else []
+    let data =
+      ToolWire.object (List.append [
+        ("algorithm", json item.name),
+        ("methodology", json Workloads.methodology),
+        ("workloadVersion", json item.version),
+        ("comparison", json item.comparison)
+      ] (List.append (List.concatMap facts peers) optional))
+    let written = BenchPeers.record app.console "AOTARTIFACT" data
+    validate app folder item peers |> Host.bind (fun _ ->
+      Host.each (bench app options item peers) (BenchOptions.sizes options false item))
+
+internal run : BenchOptions.Options -> List Workloads.Case -> BenchPeers.Setup -> Result Unit String / { Clock, Concurrency, Console, Env, FileSystem, ProcessHost.Process, SystemHost.System }
+let run options items setup =
+  let context = setup.context
+  let app = context.app
+  let env name = ToolWire.option json (app.env.get name)
+  let fields = ToolWire.object [
+    ("methodology", json Workloads.methodology),
+    ("gitRevision", env "GITHUB_SHA"),
+    ("hashAlgorithm", json "blake3"),
+    ("faiCompiler", context.compiler.info),
+    ("debugAssertions", ToolData.get "debugAssertions" context.compiler.info),
+    ("rustflags", env "RUSTFLAGS"),
+    ("encodedRustflags", env "CARGO_ENCODED_RUSTFLAGS"),
+    ("ocamlCompiler", env "FAI_BENCH_OCAMLOPT"),
+    ("inputWindow", number window),
+    ("samplesPerPass", number options.samples),
+    ("passes", number options.passes),
+    ("workloadSet", json (setName options))
+  ]
+  let copy source destination =
+    Host.file (app.fs.copy (Host.child setup.rust.directory source) (Host.child setup.directory destination) false)
+  let tail _ =
+    if options.components then copy "src/tail_components.rs" "rust-tail-components.rs" else Ok ()
+  BenchJson.save app.fs (Host.child setup.directory "metadata.json") fields |> Host.bind (fun _ ->
+    copy "src/benchmark_aot.rs" "rust-worker-support.rs") |> Host.bind tail |> Host.bind (fun _ ->
+    Host.each (algorithm setup options) items)

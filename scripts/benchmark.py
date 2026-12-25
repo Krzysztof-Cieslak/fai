@@ -2,6 +2,7 @@
 """Build and run the Fai benchmark programs with an explicitly selected installation."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
@@ -13,6 +14,30 @@ ROOT = Path(__file__).resolve().parents[1]
 SUFFIX = ".exe" if os.name == "nt" else ""
 
 
+def embed(root, src):
+    """Keep reports reproducible from the retained binary after its checkout is removed."""
+    def literal(text):
+        return json.dumps(text, ensure_ascii=False)
+
+    def contents(path):
+        return literal(path.read_bytes().decode("utf-8"))
+
+    home = root / "benchmarks"
+    sources = {file.relative_to(home / "fixtures").as_posix(): file
+               for file in (home / "fixtures").rglob("*") if file.is_file()}
+    sources.update({"algorithms/" + file.name: file for file in (root / "samples/algorithms").glob("*.fai")})
+    sources["workloads.json"] = home / "workloads.json"
+    sources["peers/rust.json"] = home / "peers/rust.json"
+    for name in ("Cargo.toml", "Cargo.lock"):
+        sources["peers/" + name] = home / "peers" / (name + ".in")
+    with (src / "BenchAssets.fai").open("w", encoding="utf-8", newline="\n") as module:
+        module.write("module BenchAssets\n\ninternal read : String -> Result String String\n"
+                     "let read name =\n  match name with\n")
+        for name, path in sorted(sources.items()):
+            module.write(f"  | {literal(name)} -> Ok {contents(path)}\n")
+        module.write('  | _ -> Err ("missing benchmark input " ++ name)\n')
+
+
 def stage(project, root=ROOT, *, tests=False):
     src = project / "src"
     src.mkdir(parents=True)
@@ -20,8 +45,10 @@ def stage(project, root=ROOT, *, tests=False):
         'manifest-version = 1\n[package]\nname = "benchmarks"\nversion = "0.1.0"\npublish = false\n',
         encoding="utf-8", newline="\n")
     shutil.copyfile(root / "benchmarks/bin/Bench.fai", src / "Main.fai")
+    embed(root, src)
     paths = [*sorted((root / "benchmarks/src").rglob("*.fai")),
              *sorted((root / "compiler/src/vendor/json").glob("*.fai")),
+             *sorted((root / "compiler/host/vendor/compression").glob("*.fai")),
              root / "compiler/src/tooling/ToolData.fai", root / "compiler/src/tooling/ToolWire.fai",
              root / "compiler/host/src/Host.fai", root / "compiler/host/src/HostProcess.fai",
              root / "compiler/host/client/HostFiles.fai"]

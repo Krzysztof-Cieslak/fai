@@ -1,0 +1,22 @@
+module Prog
+
+produce : { concurrency : Concurrency | _ } -> Channel Int -> Unit -> Unit / { Concurrency }
+let produce env ch u =
+  let sent = List.map (fun i -> env.concurrency.send ch i) (List.range 0 100000)
+  env.concurrency.close ch
+
+drain : { concurrency : Concurrency | _ } -> Channel Int -> Int -> Int / { Concurrency }
+let drain env ch acc =
+  match env.concurrency.recv ch with
+  | None -> acc
+  | Some n -> drain env ch (acc + n)
+
+body : { concurrency : Concurrency | _ } -> Nursery -> Int / { Concurrency }
+let body env nursery =
+  let ch = env.concurrency.channel 16
+  let producer = env.concurrency.spawn nursery (produce env ch)
+  drain env ch 0
+
+public main : Runtime -> Unit / { Concurrency, Console }
+let main runtime =
+  runtime.console.writeLine (Int.toString (runtime.concurrency.scope (body runtime)))

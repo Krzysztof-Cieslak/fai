@@ -1,0 +1,64 @@
+module BenchAnswer
+
+internal type Value =
+  | Integral Int
+  | Floating Float
+
+internal evaluate : Workloads.Case -> Int -> Result Value String
+let evaluate item n =
+  if item.floating then
+    Result.map Floating (ReferenceFloat.run item.name n)
+  else
+    Result.map Integral (ReferenceInt.run item.name n)
+
+internal floor : Workloads.Case -> Int -> Value
+let floor item n = if item.floating then Floating (Int.toFloat n) else Integral n
+
+internal modulus : Int
+let modulus = 1000000007
+
+internal reduce : Int -> Int
+let reduce n =
+  let residue = n % modulus
+  if residue < 0 then residue + modulus else residue
+
+repeated : Float -> Int -> Float -> Float
+let repeated value count sum = if count <= 0 then sum else repeated value (count - 1) (sum + value)
+
+internal checksum : Value -> Int -> Value
+let checksum value count =
+  match value with
+  | Integral n -> Integral ((reduce n * count) % modulus)
+  | Floating n -> Floating (repeated n count 0.0)
+
+internal render : Value -> String
+let render value =
+  match value with
+  | Integral n -> Int.toString n
+  | Floating n -> Float.toString n
+
+let finite value = Int.and (Float.toBits value) 0x7ff0000000000000 <> 0x7ff0000000000000
+
+let abs x = if x < 0.0 then 0.0 - x else x
+
+internal matches : Value -> String -> Bool
+let matches expected input =
+  let line = String.trim input
+  match expected with
+  | Integral n -> Int.toString n = line
+  | Floating n ->
+    match JsonNumber.fromString line with
+    | Err _ -> false
+    | Ok number ->
+      match JsonNumber.toFloat number with
+      | Err _ -> false
+      | Ok value ->
+        let scale = if abs n < 1.0 then 1.0 else abs n
+        finite value && finite n && abs (n - value) < 0.000001 * scale
+
+internal verify : String -> Value -> String -> Result Unit String
+let verify label expected input =
+  if matches expected input then
+    Ok ()
+  else
+    Err (label ++ ": expected " ++ render expected ++ ", received " ++ String.take 250 input)

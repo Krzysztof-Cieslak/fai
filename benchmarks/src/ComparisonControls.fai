@@ -1,0 +1,181 @@
+module ComparisonControls
+
+// Keep binary node lookup distinct from the library-map alternatives.
+// The full shape and the ordered answers are checked before timing either.
+let path = Host.child
+
+let spelling = HostFiles.spelling
+
+let decimal = Int.toString
+
+let buildControls setup tree =
+  let app = setup.context.app
+  let rust = path setup.temporary "rust-control"
+  let ml = path setup.temporary "ocaml-control"
+  let main = if tree then "tree-baseline.rs" else "algo-baseline.rs"
+  let source = path setup.temporary ("crates/fai-bench/src/bin/" ++ main)
+  match RustPeer.compile setup.context setup.rust source rust with
+  | Err reason -> Err reason
+  | Ok _ ->
+    match setup.ocaml with
+    | None -> Ok (rust, None)
+    | Some compiler ->
+      let key = if tree then "ocaml/tree_lookup.ml" else "ocaml/baseline.ml"
+      let make body = BenchPeers.buildOcaml setup compiler body ml
+      BenchAssets.read key |> Host.bind make |> Result.map (fun _ -> (rust, Some ml))
+
+let treePrefix _ =
+  match (BenchAssets.read "algorithms/OptionTreeFind.fai", BenchAssets.read "templates/tree.fai.in") with
+  | (Ok original, Ok extra) ->
+    match String.splitOnce "public main :" original with
+    | None -> Err "missing tree entry"
+    | Some (head, _) -> Ok (BenchJson.replace "\ntype Tree =" "\npublic type Tree =" head ++ extra)
+  | (Err error, _) | (_, Err error) -> Err error
+
+internal shape : Int -> Int -> List Int
+let shape lo hi =
+  if lo >= hi then
+    [-1]
+  else
+    let mid = (lo + hi) / 2
+    mid :: mid * 3 :: List.append (shape lo mid) (shape (mid + 1) hi)
+
+let probe n i total =
+  if i >= n then
+    total
+  else
+    let key = i % 2000
+    let value = if key >= 1000 then -1 else key * 3
+    probe n (i + 1) (total + (i + 1) * value)
+
+internal expected : Int -> Int
+let expected n = probe n 0 0
+
+let verifyShape setup prefix ocaml =
+  let describe key = if key < 0 || key >= 1000 then "none" else decimal (key * 3)
+  let summary = String.join "\n" [
+    "1000,10",
+    String.join "," (List.map decimal (shape 0 1000)),
+    String.join "," (List.map describe (List.range (-1) 2001))
+  ]
+  let compareText label wanted output =
+    BenchJson.require (String.trim output = wanted) (label ++ " tree shape or lookup mismatch")
+  let request directory =
+    BenchHost.request setup.context directory [
+      "run",
+      "Main.fai"
+    ] |> Host.bind (compareText "Fai" (summary ++ "\n" ++ decimal (expected 2002)))
+  let inspect source = BenchHost.source setup.context (prefix ++ source) request
+  match BenchAssets.read "templates/tree_describe.fai.in" |> Host.bind inspect with
+  | Err reason -> Err reason
+  | Ok _ ->
+    match ocaml with
+    | None -> Ok ()
+    | Some file ->
+      let cmd = BenchHost.command Path.empty (spelling file) ["describe", "1000"]
+      BenchHost.checked setup.context.app cmd |> Host.bind (compareText "OCaml" summary)
+
+let treeProgram prefix build =
+  let changes = [
+    ("HARNESS_QUERY", if build then "buildProbe n" else "probe tree n"),
+    ("HARNESS_TREE", if build then "Leaf" else "make 1000")
+  ]
+  BenchAssets.read "templates/tree_worker.fai.in" |> Result.map (fun suffix ->
+    prefix ++ BenchJson.substitute changes suffix)
+
+let control app options n (name, executable, args) =
+  let peer = { executable = executable, hash = "", instrumented = false, side = name }
+  let measure worker =
+    let run _ = Result.map (fun (line, _) -> line) (BenchWorker.request worker (decimal n))
+    ProcessBench.time app options name run (BenchAnswer.verify name (BenchAnswer.Integral (expected n)))
+  BenchWorker.withWorker app peer args "" measure
+
+let treeCase setup options prefix rust ocaml build =
+  let app = setup.context.app
+  let mode = if build then "build" else "lookup"
+  let binary = path setup.temporary ("tree-" ++ mode)
+  let peers = [
+    ("fai_binary", binary, []),
+    ("rust_binary", rust, ["binary", mode]),
+    ("rust_btree_map", rust, ["btree", mode])
+  ]
+  let extra =
+    match ocaml with
+    | None -> []
+    | Some file -> [("ocaml_binary", file, ["binary", mode]), ("ocaml_map", file, ["map", mode])]
+  let measured n =
+    let title =
+      ProcessBench.group app.console ((if build then
+        "build_lookup"
+      else
+        "lookup_only") ++ "/n=" ++ decimal n)
+    Host.each (control app options n) (List.append peers extra)
+  treeProgram prefix build |> Host.bind (fun body ->
+    BenchHost.build setup.context body binary) |> Host.bind (fun _ -> Host.each measured [
+    5000,
+    100000
+  ])
+
+internal tree : BenchOptions.Options -> BenchPeers.Setup -> Result Unit String / { Clock, Concurrency, Console, FileSystem, ProcessHost.Process, SystemHost.System }
+let tree options setup =
+  match (treePrefix (), buildControls setup true) with
+  | (Ok prefix, Ok (rust, ocaml)) ->
+    let title = ProcessBench.header setup.context.app.console "tree_lookup"
+    verifyShape setup prefix ocaml |> Host.bind (fun _ -> Host.each (treeCase setup options prefix rust ocaml) [
+      true,
+      false
+    ])
+  | (Err reason, _) | (_, Err reason) -> Err reason
+
+internal patterns : List String
+let patterns = [
+  "SortAscending",
+  "SortDescending",
+  "SortShuffled",
+  "SortEqual",
+  "SortFewKeys",
+  "SortRuns"
+]
+
+let sum n = n * (n - 1) / 2
+
+internal sorted : Int -> Int -> Int
+let sorted pattern size =
+  let add (start, total) key =
+    let length = size / 4 + (if key < size % 4 then 1 else 0)
+    (start + length, total + key * (sum (start + length) - sum start))
+  if pattern = 3 then
+    7 * sum size
+  else if pattern = 4 then
+    let (_, value) = List.foldl add (0, 0) [0, 1, 2, 3]
+    value
+  else
+    size * (size - 1) * (2 * size - 1) / 6
+
+let sortCase setup options rust ocaml source (i, label) n =
+  let app = setup.context.app
+  let binary = path setup.temporary (label ++ "-" ++ decimal n)
+  let program = BenchJson.replace "run 1 80000" ("run " ++ decimal i ++ " " ++ decimal n) source
+  let title = ProcessBench.group app.console (label ++ "/n=" ++ decimal n)
+  let answer = BenchAnswer.Integral (sorted i n)
+  let time name file args =
+    let command = BenchHost.command Path.empty (spelling file) args
+    ProcessBench.time app options name (fun _ ->
+      BenchHost.checked app command) (BenchAnswer.verify label answer)
+  let extra _ =
+    match ocaml with
+    | None -> Ok ()
+    | Some file -> time "ocaml" file [label, decimal n]
+  BenchHost.build setup.context program binary |> Host.bind (fun _ -> time "fai" binary []) |> Host.bind (fun _ -> time "rust" rust [
+    label,
+    decimal n
+  ]) |> Host.bind extra
+
+internal sorting : BenchOptions.Options -> BenchPeers.Setup -> Result Unit String / { Clock, Concurrency, Console, FileSystem, ProcessHost.Process, SystemHost.System }
+let sorting options setup =
+  match (BenchAssets.read "algorithms/SortPatterns.fai", buildControls setup false) with
+  | (Ok source, Ok (rust, ocaml)) ->
+    let title = ProcessBench.header setup.context.app.console "sort_patterns"
+    let run entry = Host.each (sortCase setup options rust ocaml source entry) [6000, 80000]
+    Host.each run (List.zip (List.range 0 6) patterns)
+  | (Err reason, _) | (_, Err reason) -> Err reason

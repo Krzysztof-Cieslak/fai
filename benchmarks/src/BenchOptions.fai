@@ -1,0 +1,173 @@
+module BenchOptions
+
+internal type Options = {
+  components : Bool,
+  inputs : Set Int,
+  list : Bool,
+  maximumNs : Int,
+  minimumNs : Int,
+  modules : Set String,
+  passes : Int,
+  repeats : List Int,
+  reverse : Bool,
+  samples : Int,
+  size : String,
+  test : Bool
+}
+
+let initial suite = {
+  components = false,
+  inputs = Set.empty,
+  list = false,
+  maximumNs = 120000000000,
+  minimumNs = 0,
+  modules = Set.empty,
+  passes = if suite = "algorithms_aot_warm" then 3 else 1,
+  repeats = [1, 16],
+  reverse = false,
+  samples = if suite = "algorithms_aot_warm" then
+    21
+  else if suite = "algorithms_aot" then 100 else 5,
+  size = if suite = "algorithms_mem" then
+    "all"
+  else if suite = "algorithms_jit" then
+    "small"
+  else if suite = "algorithms_aot" then "large" else "both",
+  test = false
+}
+
+let natural limit value =
+  match Int.fromString value with
+  | Some n ->
+    if n >= 0 && n <= limit && Int.toString n = value then
+      Ok n
+    else
+      Err ("invalid count: " ++ value)
+  | None -> Err ("expected an integer: " ++ value)
+
+let duration value =
+  match JsonNumber.fromString value with
+  | Ok n ->
+    match JsonNumber.toFloat n with
+    | Ok seconds ->
+      if seconds < 0.0 || seconds > 86400.0 then
+        Err "duration out of range"
+      else
+        Ok (Float.toInt (seconds * 1000000000.0))
+    | Err reason -> Err reason
+  | Err _ -> Err "expected a duration in seconds"
+
+let parseArgs suite args options =
+  match args with
+  | [] -> Ok options
+  | "--bench" :: rest -> parseArgs suite rest options
+  | "--test" :: rest -> parseArgs suite rest { options with test = true }
+  | "--list" :: rest -> parseArgs suite rest { options with list = true }
+  | "--components" :: rest -> parseArgs suite rest { options with components = true }
+  | "--module" :: name :: rest -> parseArgs suite rest { options with
+    modules = Set.insert name options.modules
+  }
+  | "--size" :: size :: rest -> parseArgs suite rest { options with size = size }
+  | "--min-time" :: value :: rest ->
+    match duration value with
+    | Err reason -> Err reason
+    | Ok ns -> parseArgs suite rest { options with minimumNs = ns }
+  | "--max-time" :: value :: rest ->
+    match duration value with
+    | Err reason -> Err reason
+    | Ok ns -> parseArgs suite rest { options with maximumNs = ns }
+  | "--input" :: size :: rest ->
+    match natural BenchProgram.maximumSize size with
+    | Err reason -> Err reason
+    | Ok n -> parseArgs suite rest { options with inputs = Set.insert n options.inputs }
+  | "--repeats" :: value :: rest ->
+    match Host.traverse (natural BenchProgram.maximumBatch) (String.split "," value) with
+    | Err reason -> Err reason
+    | Ok repeats -> parseArgs suite rest { options with repeats = repeats }
+  | ("--samples" | "--sample-count") :: value :: rest ->
+    match natural 1000000 value with
+    | Err reason -> Err reason
+    | Ok n ->
+      if n = 0 then
+        Err "expected a positive sample count"
+      else
+        parseArgs suite rest { options with samples = n }
+  | "--passes" :: value :: rest ->
+    match natural 1000 value with
+    | Err reason -> Err reason
+    | Ok n ->
+      if n = 0 then
+        Err "expected a positive pass count"
+      else
+        parseArgs suite rest { options with passes = n }
+  | "--sort" :: "name" :: rest -> parseArgs suite rest { options with reverse = false }
+  | "--sortr" :: "name" :: rest -> parseArgs suite rest { options with reverse = true }
+  | argument :: rest ->
+    if not (BenchJson.prefix "-" argument) && List.member suite [
+      "algorithms_jit",
+      "algorithms_aot"
+    ] then
+      parseArgs suite rest { options with modules = Set.insert argument options.modules }
+    else
+      Err ("unknown or incomplete " ++ suite ++ " option: " ++ argument)
+
+internal normalized : String -> String
+let normalized name = String.toLower (String.join "" (String.split "_" name))
+
+internal select : Workloads.Registry -> String -> List String -> Result (Options * List Workloads.Case) String
+let select registry suite args =
+  match parseArgs suite args (initial suite) with
+  | Err reason -> Err reason
+  | Ok raw ->
+    let memory = suite = "algorithms_mem"
+    let options = if raw.test then { raw with minimumNs = 0, passes = 1, samples = 1 } else raw
+    let all =
+      if memory then
+        registry.memory
+      else if options.components then registry.components else registry.algorithms
+    let names = Set.map normalized options.modules
+    let selected item = Set.isEmpty names || Set.member (normalized item.name) names
+    let cases = List.filter selected all
+    if options.maximumNs <= 0 || options.maximumNs < options.minimumNs then
+      Err "inconsistent timing bounds"
+    else if (not (Set.isEmpty names) && List.length cases <> Set.size names) || List.isEmpty cases then
+      Err "unknown workload"
+    else if not (List.member options.size [
+      "small",
+      "large",
+      "both"
+    ] || (memory && options.size = "all")) then
+      Err "invalid size selection"
+    else if not memory && not (Set.isEmpty options.inputs) then
+      Err "--input needs algorithms_mem"
+    else if not memory && List.member "--repeats" args then
+      Err "--repeats needs algorithms_mem"
+    else if suite <> "algorithms_aot_warm" && List.member "--passes" args then
+      Err "--passes needs algorithms_aot_warm"
+    else if not (BenchJson.prefix "algorithms_" suite) && (not (Set.isEmpty names) || List.member "--size" args) then
+      Err "this suite has fixed workloads and sizes"
+    else if List.member suite ["algorithms_aot", "algorithms_jit"] && options.size = "both" then
+      Err "choose one input size for a process timing run"
+    else if options.components && suite <> "algorithms_aot_warm" then
+      Err "--components needs algorithms_aot_warm"
+    else
+      let ordered =
+        if suite = "algorithms_aot" then
+          List.sortBy (fun a b -> compare (normalized a.name) (normalized b.name)) cases
+        else
+          cases
+      Ok (options, if options.reverse then List.reverse ordered else ordered)
+
+internal sizes : Options -> Bool -> Workloads.Case -> List Int
+let sizes options memory item =
+  let values = if memory then item.sizes else [item.small, item.large]
+  let first = Option.withDefault item.small (List.head values)
+  let last = Option.withDefault item.large (List.head (List.reverse values))
+  if not (Set.isEmpty options.inputs) then
+    Set.toList options.inputs
+  else
+    match options.size with
+    | "small" -> [first]
+    | "large" -> [last]
+    | "both" -> Set.toList (Set.fromList [first, last])
+    | _ -> if options.test then [item.small] else values

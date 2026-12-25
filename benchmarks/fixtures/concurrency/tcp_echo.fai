@@ -1,0 +1,47 @@
+module Prog
+
+echo : { net : Net | _ } -> Connection -> Unit / { Net }
+let echo env conn =
+  match env.net.recv conn 64 with
+  | Err e -> ()
+  | Ok data ->
+    if Bytes.length data = 0 then ()
+    else
+      match env.net.send conn data with
+      | Err e -> ()
+      | Ok u -> echo env conn
+
+serve : { net : Net | _ } -> Listener -> Unit / { Net }
+let serve env listener =
+  match env.net.accept listener with
+  | Err e -> ()
+  | Ok conn -> echo env conn
+
+pingpong : { net : Net | _ } -> Connection -> Int -> Int / { Net }
+let pingpong env conn n =
+  if n <= 0 then 0
+  else
+    match env.net.send conn (Bytes.fromString "x") with
+    | Err e -> 0 - 1
+    | Ok u ->
+      match env.net.recv conn 64 with
+      | Err e -> 0 - 2
+      | Ok r -> pingpong env conn (n - 1)
+
+session : { concurrency : Concurrency, net : Net | _ } -> Listener -> Int -> Nursery -> Int / { Concurrency, Net }
+let session env listener port nursery =
+  let server = env.concurrency.spawn nursery (fun u -> serve env listener)
+  match env.net.connect "127.0.0.1" port with
+  | Err e -> 0 - 3
+  | Ok conn ->
+    let result = pingpong env conn 5000
+    let closed = env.net.close conn
+    result
+
+public main : Runtime -> Unit / { Concurrency, Console, Net }
+let main runtime =
+  match runtime.net.listen 0 with
+  | Err e -> runtime.console.writeLine ("listen: " ++ e)
+  | Ok listener ->
+    let port = runtime.net.localPort listener
+    runtime.console.writeLine (Int.toString (runtime.concurrency.scope (session runtime listener port)))

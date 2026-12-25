@@ -1,0 +1,205 @@
+module BenchProgram
+
+internal type Entry =
+  | Once
+  | Worker
+  | Memory
+  | Footprint
+
+internal maximumBatch : Int
+let maximumBatch = 1048576
+
+internal maximumSize : Int
+let maximumSize = 2147483647
+
+internal maximumInputs : Int
+let maximumInputs = 64
+
+let templates form =
+  match form with
+  | Worker -> "worker"
+  | Memory -> "memory"
+  | Footprint -> "footprint"
+  | Once -> "once"
+
+let checksum =
+  "let remainder = value % 1000000007\n  let positive = if remainder < 0 then remainder + 1000000007 else remainder\n  (total + positive) % 1000000007"
+
+internal faiSource : String -> String -> Bool -> Entry -> Result String String
+let faiSource source name floating form =
+  let body =
+    match String.splitOnce "public main :" source with
+    | None -> source
+    | Some (head, _) -> head
+  let scalar = if floating then "Float" else "Int"
+  let render = scalar ++ ".toString"
+  let floor = if form = Worker then "value" else "size"
+  let fields = [
+    ("HARNESS_TYPE", scalar),
+    ("HARNESS_ENTRY", name),
+    ("HARNESS_RENDER", render),
+    ("HARNESS_ZERO", if floating then "0.0" else "0"),
+    ("HARNESS_FLOOR", if floating then "Int.toFloat " ++ floor else floor),
+    ("HARNESS_ADD", if floating then "total + value" else checksum),
+    ("HARNESS_MAX_INPUTS", Int.toString maximumInputs),
+    ("HARNESS_MAX_SIZE", Int.toString maximumSize),
+    ("HARNESS_MAX_BATCH", Int.toString maximumBatch)
+  ]
+  if String.contains body "benchmarkHarness" then
+    Err "reserved benchmark helper prefix"
+  else
+    let suffix =
+      match form with
+      | Once ->
+        Ok (String.join "" [
+          "\npublic main : Runtime -> Unit / { Console, Env }\nlet main runtime =\n",
+          "  match runtime.env.args () with\n  | [argument] ->\n    match Int.fromString argument with\n",
+          "    | Some size -> runtime.console.writeLine (",
+          render,
+          " (",
+          name,
+          " size))\n",
+          "    | None -> runtime.console.writeLine \"error: invalid size\"\n",
+          "  | _ -> runtime.console.writeLine \"error: expected one size\"\n"
+        ])
+      | _ ->
+        Result.map (BenchJson.substitute fields) (BenchAssets.read ("templates/" ++ templates form ++ ".fai.in"))
+    Result.map (fun main -> body ++ "\n" ++ main) suffix
+
+internal fai : Workloads.Case -> Entry -> Result String String
+let fai item form =
+  BenchAssets.read item.source |> Host.bind (fun source ->
+    faiSource source item.entry item.floating form)
+
+// The isolated reference peer has one direct entry, with no dispatcher or
+// dependency on the Fai runtime. Only this binding is generated at build time.
+internal rust : Workloads.Case -> Entry -> String
+let rust item form =
+  let kind = if item.floating then "Float" else "Int"
+  let call =
+    match form with
+    | Once -> "run_once(oracle)?;"
+    | Worker -> "serve(oracle, std::io::stdin().lock(), std::io::stdout().lock())?;"
+    | Memory -> "memory_process(oracle)?;"
+    | Footprint -> "footprint_process(oracle)?;"
+  String.join "" [
+    "use fai_bench_workloads::{algorithms::Oracle, benchmark_aot::*};\n",
+    "fn main() -> Result<(), Box<dyn std::error::Error>> {\nlet oracle = Oracle::",
+    kind,
+    "(fai_bench_workloads::",
+    item.rust,
+    ");\n",
+    call,
+    "\nOk(())\n}\n"
+  ]
+
+let starts = BenchJson.prefix
+
+let topLevel line = List.any (fun introducer ->
+  starts introducer line) ["let ", "let[", "type ", "module "]
+
+let declaration lines label =
+  let prefixes = [
+    "let ",
+    "let rec ",
+    "let[@inline never] ",
+    "let[@inline never] rec ",
+    "type ",
+    "module "
+  ]
+  let take line = List.any (fun prefix -> starts (prefix ++ label ++ " ") line) prefixes
+  match List.dropWhile (fun line -> not (take line)) lines with
+  | [] -> Err ("missing OCaml declaration: " ++ label)
+  | first :: rest ->
+    let body = first :: List.takeWhile (fun line -> not (topLevel line)) rest
+    Ok (String.join "\n" body ++ "\n")
+
+let declarations lines names =
+  Host.traverse (declaration lines) names |> Result.map (fun regions ->
+    String.join "" (List.map (fun body -> body ++ "\n") regions))
+
+let ocamlMain baseline item form =
+  let int64 = List.member item.name ["PrngXorshift", "FibMemo"]
+  let kind = if item.floating then "WFloat" else if int64 then "WInt64" else "WInt"
+  let format = if item.floating then "%.17g" else if int64 then "%Ld" else "%d"
+  let helpers = declarations baseline ["first_int", "peak_rss_kib"]
+  let assemble head tail =
+    match (head, tail) with
+    | (Ok prefix, Ok suffix) -> Ok (prefix ++ suffix)
+    | (Err reason, _) | (_, Err reason) -> Err reason
+  match form with
+  | Worker ->
+    let body =
+      BenchAssets.read "ocaml/worker.ml" |> Result.map (BenchJson.replace "workload \"HARNESS_MODULE\"" (kind ++ " " ++ item.ocaml))
+    assemble (declaration baseline "workload") body
+  | Once ->
+    let body = String.join "" [
+      "\nlet () =\n  if Array.length Sys.argv <> 2 then invalid_arg \"expected one workload size\";\n",
+      "  Printf.printf \"",
+      format,
+      "\\n\" (",
+      item.ocaml,
+      " (int_of_string Sys.argv.(1)));\n",
+      "  if Sys.getenv_opt \"FAI_REPORT_RSS\" <> None then\n",
+      "    match peak_rss_kib () with Some kib -> Printf.eprintf \"fai-peak-rss-kib: %d\\n\" kib | None -> ()\n"
+    ]
+    assemble helpers (Ok body)
+  | Memory | Footprint ->
+    let compute = item.ocaml ++ " size"
+    let value =
+      if int64 then "Int64.to_int (Int64.rem (" ++ compute ++ ") 1000000007L)" else compute
+    let substitutions = [
+      ("HARNESS_VALUE", value),
+      ("HARNESS_FLOOR", if item.floating then "float_of_int size" else "size"),
+      ("HARNESS_ZERO", if item.floating then "0.0" else "0"),
+      ("HARNESS_ADD", if item.floating then
+        "!total +. value"
+      else
+        "(!total + ((value mod 1000000007 + 1000000007) mod 1000000007)) mod 1000000007"),
+      ("HARNESS_FORMAT", if item.floating then "%.17g" else "%d")
+    ]
+    let source = BenchAssets.read ("ocaml/" ++ templates form ++ ".ml")
+    assemble helpers (Result.map (BenchJson.substitute substitutions) source)
+
+let lines source =
+  let all = String.split "\n" source
+  if HostFiles.suffix "\n" source then List.take (List.length all - 1) all else all
+
+internal ocaml : Workloads.Case -> Entry -> Result String String
+let ocaml item form =
+  let moduleName =
+    match item.family with
+    | "component" -> "tail_components"
+    | "memory" -> "memory_workloads"
+    | _ -> "baseline"
+  let names = if starts "(" item.ocaml then item.support else List.append item.support [item.ocaml]
+  let source =
+    BenchAssets.read ("ocaml/" ++ moduleName ++ ".ml") |> Host.bind (fun body ->
+      declarations (lines body) names)
+  let main =
+    BenchAssets.read "ocaml/baseline.ml" |> Host.bind (fun body -> ocamlMain (lines body) item form)
+  match (source, main) with
+  | (Ok body, Ok entry) -> Ok (body ++ entry)
+  | (Err reason, _) | (_, Err reason) -> Err reason
+
+internal allocation : Workloads.Allocation -> Result Json.Value String
+let allocation item =
+  let expected n =
+    match item.name with
+    | "UniqueList" -> 496 + 32 * n
+    | "SharedList" -> 992 + 32 * n
+    | "Fusion" -> n * (3 * n - 1) / 2
+    | _ -> 3 * n
+  let program = BenchAssets.read ("allocation/" ++ item.file ++ ".fai")
+  match program |> Host.bind (fun body -> faiSource body "run" false Memory) with
+  | Err reason -> Err reason
+  | Ok source ->
+    Ok (ToolWire.object [
+      ("name", Json.String item.name),
+      ("source", Json.String source),
+      ("control", Json.String item.control),
+      ("sourceHash", Json.String (BenchJson.hash source)),
+      ("inputs", BenchJson.ints item.inputs),
+      ("answers", ToolWire.array (fun n ->
+        ToolWire.number (BenchAnswer.reduce (expected n))) item.inputs)
+    ])
