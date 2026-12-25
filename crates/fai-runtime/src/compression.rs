@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-use miniz_oxide::deflate::core::{CompressorOxide, TDEFLFlush, TDEFLStatus, compress};
+use miniz_oxide::deflate::core::{CompressorOxide, TDEFLFlush, TDEFLStatus, compress_to_output};
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
 use serde::Serialize;
@@ -294,12 +294,9 @@ impl State {
                 if action == 1 && e.block.is_empty() {
                     return (consumed, output, FLUSHED);
                 }
-                match encode_block(&e.block, self.options.level, finish) {
-                    Ok(bytes) => e.pending = bytes,
-                    Err(()) => {
-                        let status = self.fail(13, "compression engine failed");
-                        return (consumed, output, status);
-                    }
+                if encode_block(&e.block, self.options.level, finish, &mut e.pending).is_err() {
+                    let status = self.fail(13, "compression engine failed");
+                    return (consumed, output, status);
                 }
                 e.block.clear();
                 e.cursor = 0;
@@ -587,24 +584,45 @@ fn header_byte(
     None
 }
 
-fn encode_block(input: &[u8], level: u8, finish: bool) -> Result<Vec<u8>, ()> {
-    let mut compressor = Box::<CompressorOxide>::default();
+thread_local! {
+    // Only a synchronous block encode holds this scratch space. No task
+    // suspends here, and an unwind drops the checked-out compressor.
+    static SCRATCH: std::cell::Cell<Option<Box<CompressorOxide>>> = const { std::cell::Cell::new(None) };
+}
+
+fn encode_block(input: &[u8], level: u8, finish: bool, pending: &mut Vec<u8>) -> Result<(), ()> {
+    debug_assert!(pending.is_empty());
+    let mut compressor = if let Some(mut spare) = SCRATCH.take() {
+        spare.reset();
+        spare
+    } else {
+        Box::<CompressorOxide>::default()
+    };
     compressor.set_format_and_level(miniz_oxide::DataFormat::Raw, level);
-    let mut bytes = vec![0; BLOCK * 2 + 1024];
-    let (status, consumed, written) = compress(
+    // The codec emits whole pieces into its own scratch space. Reuse the
+    // drained pending buffer, leaving room for the largest wrapper trailer.
+    let (status, consumed) = compress_to_output(
         &mut compressor,
         input,
-        &mut bytes,
         if finish { TDEFLFlush::Finish } else { TDEFLFlush::Full },
+        |piece| {
+            if piece.len() > BLOCK * 2 + 1024 - pending.len() {
+                return false;
+            }
+            pending.reserve(piece.len() + 8);
+            pending.extend_from_slice(piece);
+            true
+        },
     );
     if consumed != input.len()
         || (finish && status != TDEFLStatus::Done)
         || (!finish && status != TDEFLStatus::Okay)
     {
+        pending.clear();
         return Err(());
     }
-    bytes.truncate(written);
-    Ok(bytes)
+    SCRATCH.set(Some(compressor));
+    Ok(())
 }
 
 fn data(tag: i64, fields: &[Value]) -> Value {
@@ -829,6 +847,45 @@ mod tests {
             run(&mut state(true, 2, 100), &payload, 17).unwrap(),
             run(&mut state(true, 2, 65536), &payload, BLOCK).unwrap()
         );
+    }
+
+    fn fresh_block(input: &[u8], level: u8, finish: bool) -> Vec<u8> {
+        use miniz_oxide::deflate::core::compress;
+        let mut compressor = Box::<CompressorOxide>::default();
+        compressor.set_format_and_level(miniz_oxide::DataFormat::Raw, level);
+        let mut output = vec![0; BLOCK * 2 + 1024];
+        let flush = if finish { TDEFLFlush::Finish } else { TDEFLFlush::Full };
+        let (status, used, written) = compress(&mut compressor, input, &mut output, flush);
+        assert_eq!(status, if finish { TDEFLStatus::Done } else { TDEFLStatus::Okay });
+        assert_eq!(used, input.len());
+        output.truncate(written);
+        output
+    }
+
+    #[test]
+    fn short_gzip_snapshot_retains_only_small_buffers() {
+        let mut encoder = state(true, 2, 1);
+        let packed = run(&mut encoder, b"small response", 4).unwrap();
+        assert_eq!(run(&mut state(false, 2, 1), &packed, 3).unwrap(), b"small response");
+        let Codec::Encoder(e) = &encoder.codec else { unreachable!() };
+        assert!(e.pending.capacity() < 1024);
+    }
+
+    #[test]
+    fn a_full_uncompressed_block_preserves_flush_bytes() {
+        let input = vec![42; BLOCK];
+        let mut output = Vec::new();
+        encode_block(&input, 0, false, &mut output).unwrap();
+        assert_eq!(output, fresh_block(&input, 0, false));
+    }
+
+    #[test]
+    fn an_empty_final_block_has_no_preceding_history() {
+        let mut output = Vec::new();
+        encode_block(&[42; 8192], 9, false, &mut output).unwrap();
+        output.clear();
+        encode_block(&[], 1, true, &mut output).unwrap();
+        assert_eq!(output, fresh_block(&[], 1, true));
     }
     #[test]
     fn zlib_rs_reads_our_gzip() {
@@ -1065,6 +1122,19 @@ mod tests {
         use super::*;
         use proptest::prelude::*;
         proptest! {
+            #[test]
+            fn reused_compressor_matches_fresh_output(
+                first in prop::collection::vec(any::<u8>(), 0..2048),
+                second in prop::collection::vec(any::<u8>(), 1..4096),
+                old_level in 0u8..10, level in 0u8..10, finish in any::<bool>(),
+            ) {
+                let mut output = Vec::new();
+                encode_block(&first, old_level, true, &mut output).unwrap();
+                output.clear();
+                encode_block(&second, level, finish, &mut output).unwrap();
+                prop_assert_eq!(output, fresh_block(&second, level, finish));
+            }
+
             #[test]
             fn arbitrary_binary_round_trip(bytes in prop::collection::vec(any::<u8>(), 0..4096), split in 1usize..127, format in 0i64..3, level in 0u8..10) {
                 let mut encoder = state(true, format, 257);
