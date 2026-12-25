@@ -662,7 +662,7 @@ Every PR retains the four required checks. The CI summary and the
 | Coverage | When | What runs |
 |---|---|---|
 | `standard` | Standalone PR, sole remaining layer, full rerun into `main`, or uncertain position into `main` | The usual checks for the changed files on all applicable hosts |
-| `bottom` | Confirmed lowest unmerged PR targeting `main` with another layer above it | Selected Linux and Windows checks. The macOS compiler job validates the selection on Ubuntu. |
+| `bottom` | Confirmed lowest unmerged PR targeting `main` with another layer above it | Selected Linux and Windows checks for the compiler and packages. The protected macOS job validates the selection on Ubuntu. |
 | `middle` | Confirmed intermediate PR in a native stack targeting `main` | Lint and the full selected Linux suites. The macOS and Windows jobs validate the selection on Ubuntu. The package matrix selects Linux only. |
 | `cumulative` | Top PR, full rerun of a higher PR, or uncertain position above `main` | All applicable hosts for the union of the immediate diff and the diff from `main` |
 

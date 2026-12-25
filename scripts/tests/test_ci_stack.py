@@ -448,6 +448,18 @@ class PlatformGate(unittest.TestCase):
                             CI_COMPILER="false", CI_REPORTING="false", CI_VSCODE="false", CI_TOOLING="[]")
         self.assertEqual(work, {"deferred": False, "compiler": False, "prepare": False})
 
+    def test_package_bottom_leaves_windows_to_the_package_workflow(self):
+        work = self.require("windows-latest", CI_COVERAGE="bottom", CI_PR_BASE="main", CI_MODE="packages",
+                            PACKAGE_SCOPE="changed", CI_COMPILER="false", CI_REPORTING="false",
+                            CI_VSCODE="false", CI_TOOLING="[]")
+        self.assertEqual(work, {"deferred": False, "compiler": False, "prepare": False})
+
+    def test_package_bottom_macos_wrapper_is_deferred(self):
+        work = self.require("macos-latest", CI_COVERAGE="bottom", CI_PR_BASE="main", CI_MODE="packages",
+                            PACKAGE_SCOPE="all", CI_COMPILER="false", CI_REPORTING="false",
+                            CI_VSCODE="false", CI_TOOLING="[]")
+        self.assertEqual(work, {"deferred": True, "compiler": False, "prepare": False})
+
     def test_release_tooling_prepares_a_compiler_without_running_native_tests(self):
         work = self.require("windows-latest", CI_COVERAGE="standard", RUNNER_OS="Windows", CI_MODE="tooling",
                             CI_COMPILER="false", CI_REPORTING="false", CI_VSCODE="false", CI_TOOLING='["release"]')
