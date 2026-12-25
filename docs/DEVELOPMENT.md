@@ -394,6 +394,21 @@ Once a kit is available, compiler development needs no Rust tools. Use
 to build edited compiler sources and run a sample without replacing the
 working installation. See [the compiler development guide](../bootstrap/README.md).
 
+Use the same installed compiler, workspace and `--no-local` setting when
+alternating between an executable build and a focused test:
+
+```sh
+fai --no-local --frozen -C compiler build --bin fai-boot
+fai --no-local --frozen -C compiler test tests/LexTests.fai --match "empty input"
+```
+
+The first request for each source set warms its queries. Subsequent requests
+reuse that work and apply edits made while the other set was active. A new
+test file joins the existing test scope. Supplying its path limits discovery;
+`--match` alone still discovers the selected package's suites. The daemon
+retains compiler work across requests, and each selected case still runs in
+a fresh test worker.
+
 ### Diagnostic catalogue
 
 Edit [the catalogue](ERROR_CODES.md) together with the code that emits a

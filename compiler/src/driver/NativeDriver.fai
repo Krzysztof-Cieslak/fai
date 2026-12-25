@@ -50,6 +50,7 @@ type Run = {
 
 type SessionState = {
   db : Database,
+  history : ProjectInput.History,
   index : Option ProjectInspection.Cache,
   paths : Set String,
   request : Int,
@@ -247,6 +248,7 @@ let initial fs language selection sdk =
       library fs sdk modules [] (functionalDb language selection)
   Result.map (fun db -> {
     db = db,
+    history = ProjectInput.Initial,
     index = None,
     paths = Set.empty,
     request = 0,
@@ -322,7 +324,7 @@ let snapshot fs paths state =
     let db = Set.foldl remove initialDb removed
     match load fs paths db with
     | Err message -> Err message
-    | Ok next -> Ok { state with db = next, paths = current }
+    | Ok next -> Ok { state with db = next, history = ProjectInput.Initial, paths = current }
 
 directory : FileSystem -> String -> Result Unit String / { FileSystem }
 let directory fs name =
@@ -533,38 +535,41 @@ let project host tools state =
     else
       match ProjectInput.load host.fs tools.work state.paths db with
       | Err problem -> (state, SourceDriver.failure problem)
-      | Ok loaded -> applyProject host tools state keys loaded
+      | Ok loaded ->
+        let paths = List.append keys (Set.toList loaded.paths)
+        let (history, current) = ProjectInput.activate state.history db paths loaded
+        let staged = { state with
+          db = WithLibrary keys current,
+          history = history,
+          index = None,
+          paths = loaded.paths
+        }
+        if loaded.request.action = ProjectInput.Inspect then
+          inspection state staged keys (ProjectInspection.run paths loaded.request.arguments current state.index)
+        else
+          applyProject host tools staged keys paths { loaded with db = current }
   | _ -> (state, SourceDriver.failure "workspace requests require program mode")
 
 // Staged bytes, membership and the assembled view commit together.
 // A rejected registry or operation leaves the prior snapshot usable.
-inspection : SessionState -> List String -> Set String -> FunctionalBackend.Database * Option ProjectInspection.Cache * String -> SessionState * String
-let inspection state keys paths (db, index, reply) =
+inspection : SessionState -> SessionState -> List String -> FunctionalBackend.Database * Option ProjectInspection.Cache * String -> SessionState * String
+let inspection state staged keys (db, index, reply) =
   match index with
   | None -> (state, reply)
   | Some _ ->
-    ({ state with
-      db = WithLibrary keys db,
-      index = index,
-      paths = paths,
-      request = state.request + 1
-    }, reply)
+    ({ staged with db = WithLibrary keys db, index = index, request = state.request + 1 }, reply)
 
-applyProject : Host -> Tools -> SessionState -> List String -> ProjectInput.Loaded -> SessionState * String / { Clock, Console, FileSystem, ProcessHost.Process }
-let applyProject host tools state keys loaded =
+applyProject : Host -> Tools -> SessionState -> List String -> List String -> ProjectInput.Loaded -> SessionState * String / { Clock, Console, FileSystem, ProcessHost.Process }
+let applyProject host tools state keys paths loaded =
   let req = loaded.request
-  let paths = List.append keys (Set.toList loaded.paths)
-  let current = { state with db = WithLibrary keys loaded.db, index = None, paths = loaded.paths }
   let complete next message =
-    ({ current with db = WithLibrary keys next, request = state.request + 1 }, message)
+    ({ state with db = WithLibrary keys next, request = state.request + 1 }, message)
   let mode =
     match req.action with
     | ProjectInput.Build | ProjectInput.Image -> ScalarWorkspace.Executable req.entry
     | ProjectInput.Objects -> ScalarWorkspace.Objects
     | _ -> ScalarWorkspace.Check
-  if req.action = ProjectInput.Inspect then
-    inspection state keys loaded.paths (ProjectInspection.run paths req.arguments loaded.db state.index)
-  else if req.action = ProjectInput.Format then
+  if req.action = ProjectInput.Format then
     let (next, text) = ProjectReply.format req.selected loaded.db
     complete next text
   else
@@ -596,7 +601,7 @@ let applyProject host tools state keys loaded =
         render = ProjectReply.build compiled
       }
       let configured = { tools with flags = List.append req.flags tools.flags }
-      publish host configured mode output current
+      publish host configured mode output state
     | ProjectInput.Image ->
       complete compiled.db (ProjectReply.image host.fs selected req.arguments compiled)
     | ProjectInput.Tests ->
@@ -731,7 +736,7 @@ let revisit host tools state encoded changed =
       | Err reason -> rejected None state reason
       | Ok edited ->
         let (next, reply) =
-          inspection state keys state.paths (ProjectInspection.repeat cache encoded edited)
+          inspection state state keys (ProjectInspection.repeat cache encoded edited)
         (None, next, reply)
   | _ -> rejected None state "no navigation snapshot"
 
@@ -864,6 +869,7 @@ let run host language action =
       | Ok _ ->
         session host tools {
           db = db,
+          history = ProjectInput.Initial,
           index = None,
           paths = Set.empty,
           request = 0,

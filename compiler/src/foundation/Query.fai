@@ -90,6 +90,18 @@ let remove key db =
   else
     db
 
+// Resume an older snapshot against a complete, validated set of inputs.
+// The two histories can assign the same stamp to different edits. Compare
+// values, keep the resumed graph's stamps for unchanged inputs and notify
+// its own readers of every addition, change and removal.
+internal syncInputs : Database 'i 'q 'a 'v -> Database 'i 'q 'a 'v -> Database 'i 'q 'a 'v
+let syncInputs current previous =
+  let base =
+    if previous.clock < current.clock then { previous with clock = current.clock } else previous
+  let discard key _ db = if Dict.member key current.inputs then db else remove key db
+  let install key (_, value) db = set key value db
+  Dict.foldl install (Dict.foldl discard base previous.inputs) current.inputs
+
 // A missing input has stamp zero. Removing and re-adding an input gets a
 // fresh stamp even if the old memo table survived both edits.
 read : 'i -> Database 'i 'q 'a 'v -> Int * Option 'a

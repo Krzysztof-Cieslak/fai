@@ -19,6 +19,7 @@ def identity(label):
 
 MAIN = identity("Main.fai")
 PROVIDER = identity("Provider.fai")
+SUITE = identity("ProviderTests.fai")
 RESPONSE_LIMIT = 128 << 20
 PROGRAM = """module Main
 let projected = Provider.item
@@ -30,6 +31,13 @@ let main rt = rt.console.writeLine (Int.toString (Provider.add 40))
 def provider(offset=2, text=False, comment=""):
     value = 'public item : String\nlet item = "item"' if text else "public item : Int\nlet item = 1"
     return f"module Provider\n{comment}{value}\npublic add : Int -> Int\nlet add x = x + {offset}\n"
+
+
+def suite(expected):
+    return f"""module ProviderTests
+tests : Test.Suite Test.Context {{ }}
+let tests = Test.test "provider answer" (fun _ -> Expect.equal Int.toString {expected} (Provider.add 40))
+"""
 
 
 def document_stream(read, expected):
@@ -103,7 +111,7 @@ class Workspace:
         finally:
             self.replies.put(None)
 
-    def frame(self, deadline):
+    def frame(self, deadline, expected_error=None):
         remaining = deadline - time.monotonic()
         check(remaining > 0, "workspace reply deadline expired")
         try:
@@ -112,16 +120,20 @@ class Workspace:
             raise ValueError("workspace reply deadline expired") from error
         check(raw and len(raw) <= RESPONSE_LIMIT and raw.endswith(b"\n"), "incomplete or oversized workspace reply")
         result = json.loads(raw)
-        check(result.get("schemaVersion") == 1 and "error" not in result,
-              f"invalid workspace response: {str(result)[:400]}")
+        if expected_error is not None:
+            check(result == {"schemaVersion": 1, "error": expected_error},
+                  f"unexpected workspace failure: {str(result)[:400]}")
+        else:
+            check(result.get("schemaVersion") == 1 and "error" not in result,
+                  f"invalid workspace response: {str(result)[:400]}")
         return result
 
-    def exchange(self, command, *, stream=None):
+    def exchange(self, command, *, stream=None, expected_error=None):
         self.process.stdin.write((command + "\n").encode())
         self.process.stdin.flush()
         deadline = time.monotonic() + 300
         if stream is None:
-            return self.frame(deadline)
+            return self.frame(deadline, expected_error)
         return document_stream(lambda: self.frame(deadline), stream)
 
     def request(self, name, action, source, ok=True, *, streamed=False):
@@ -183,6 +195,62 @@ class Workspace:
                 "emitted": [item["name"] for item in result["objects"] if not item["hit"]],
                 "memory": sum(item["memory"] for item in result["objects"])}
 
+    def package(self, action, source, expected, *, passes=True):
+        """Stage changes relative to the last command, including across target switches."""
+        build = action == "build"
+        entry = MAIN if build else SUITE
+        role = "E" + identity("app") if build else "T"
+        files = {PROVIDER: source, entry: PROGRAM if build else suite(expected)}
+        frame = ["fai-workspace-1", action, entry if build else ""]
+        for key, text in files.items():
+            changed = self.contents.get(key) != text
+            if changed:
+                (self.work / f"{key}.fai").write_bytes(text.encode())
+            frame += ["source", key, "read" if changed else "keep", identity("package"),
+                      role if key == entry else "L", "selected" if key == entry else "dependency"]
+        (self.work / "request").write_bytes("\0".join([*frame, "end"]).encode())
+        result = self.exchange("request")
+        self.contents = files
+        if build:
+            check(result["ok"], f"package build failed: {result['diagnostics'][:3]}")
+            binary = rebuild.regular(Path(result["program"]))
+            answer = subprocess.run([binary], capture_output=True, check=True, timeout=60)
+            check(answer.stdout == f"{expected}\n".encode() and not answer.stderr, "stale package executable")
+            return result
+        case, = result["results"]
+        check(result["compilation"]["ok"] and result["ok"] == passes and case["path"] == SUITE
+              and case["name"] == "provider answer" and case["status"] == ("passed" if passes else "failed")
+              and case["code"] == ("" if passes else "FAI6009"), "stale or missing package test")
+        return result["compilation"]
+
+
+def transitions(active):
+    before, after = provider(), provider(3)
+    initial = active.package("build", before, 42)
+    tests = active.package("tests", before, 42)
+    # Even a previously compiled entry must supply bytes if it was absent
+    # from the last request. A rejected switch leaves that request intact.
+    stale = ["fai-workspace-1", "build", MAIN, "source", MAIN, "keep", identity("package"),
+             "E" + identity("app"), "selected", "end"]
+    (active.work / "request").write_bytes("\0".join(stale).encode())
+    active.exchange("request", expected_error="unknown retained source")
+    unchanged = active.package("tests", before, 42)
+    check(unchanged["revision"] == tests["revision"] and not unchanged["executions"],
+          "a rejected switch replaced the active test snapshot")
+    built = active.package("build", before, 42)
+    repeated = active.package("tests", before, 42)
+    for cold, warm in ((initial, built), (tests, repeated)):
+        check(warm["revision"] > cold["revision"] and warm["retained"] == cold["retained"]
+              and warm["executions"] == warm["edges"] == 0, "target switch discarded warm queries")
+    check(all(item["memory"] for item in built["objects"]), "target switch lost resident objects")
+    # The second command in each pair keeps the library bytes supplied to
+    # the first. Each target must still observe the intervening change.
+    active.package("build", after, 43)
+    active.package("tests", after, 42, passes=False)
+    active.package("tests", after, 43)
+    active.package("tests", before, 42)
+    active.package("build", before, 42)
+
 
 def standard_keys():
     return {"\0standard:" + path.stem for path in (compiler.ROOT / "std").rglob("*.fai")}
@@ -231,6 +299,8 @@ def qualify(cli, root, linker, kit):
         hits = restarted.build("cached", after, b"43\n")
         check(hits["objects"] == clean["objects"] and not hits["memory"] and not hits["emitted"],
               "replacement compiler failed to reuse the disk cache")
+    with Workspace(cli, root / "targets", root / "cache", linker, kit) as active:
+        transitions(active)
     observations["objects"] = len(cold["objects"])
     observations["changed"] = edited["emitted"]
     observations["warm"] = hot["memory"]

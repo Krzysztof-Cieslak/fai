@@ -179,6 +179,29 @@ let parse text =
 
 internal type Loaded = { db : FunctionalBackend.Database, paths : Set String, request : Request }
 
+// A workspace has two common source sets: with and without test sources.
+// A first switch shares the current immutable database. Later switches
+// restore the other set's queries after applying the complete new snapshot.
+// A test filter, filename or package selection never allocates another slot.
+internal type History =
+  | Initial
+  | Active Bool (Option FunctionalBackend.Database)
+
+internal activate : History -> FunctionalBackend.Database -> List String -> Loaded -> History * FunctionalBackend.Database
+let activate history previous paths loaded =
+  let tests = not (Set.isEmpty loaded.request.tests)
+  match history with
+  | Initial -> (Active tests None, loaded.db)
+  | Active current other ->
+    if tests = current then
+      (history, loaded.db)
+    else
+      let db =
+        match other with
+        | None -> loaded.db
+        | Some retained -> Query.syncInputs (FunctionalBackend.members paths loaded.db) retained
+      (Active tests (Some previous), db)
+
 readAll : FileSystem -> String -> List String -> FunctionalBackend.Database -> Result FunctionalBackend.Database String / { FileSystem }
 let readAll fs folder pending db =
   match pending with

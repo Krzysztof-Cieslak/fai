@@ -102,6 +102,14 @@ let snapshot _ =
   let (_, original) = Query.get Root db
   Expect.isTrue "isolated reads" (original.result = Ok 2 && changed.result = Ok 4 && original.trace.runs = [])
 
+let sync _ =
+  let (warm, _) = Query.get Root (start 0)
+  let (empty, missing) =
+    Query.get Root (Query.syncInputs (Query.create 0 compute (fun a b -> a = b)) warm)
+  let (restored, again) = Query.get Root (Query.syncInputs warm empty)
+  let (_, old) = Query.get Root empty
+  Expect.isTrue "restore all additions and removals under ordinary validation" (missing.result = Ok 1 && again.result = Ok 2 && old.result = missing.result && Query.revision restored > Query.revision empty && Query.revision empty > Query.revision warm)
+
 let cycle _ =
   let (db, answer) = Query.get Cycle (start 0)
   Expect.isTrue "cycle error" (answer.result = Err Cycle && Query.retained db = 0)
@@ -124,6 +132,7 @@ let tests = Test.describe "dependency tracking" [
   Test.test "removal and re-addition invalidate readers" membership,
   Test.test "evicted children are recomputed" eviction,
   Test.test "edits preserve the original snapshot" snapshot,
+  Test.test "restore a snapshot after removing every input" sync,
   Test.test "cyclic demand leaves no partial entry" cycle,
   Test.test "deep evaluation and validation use explicit frames" deep,
   Test.test "fixed input set stays bounded across revisions" (fun _ ->
