@@ -12,6 +12,14 @@ let max a b = if a > b then a else b
 
 let triangle n = n * (n - 1) / 2
 
+// Cancel the divisor before multiplying. The sorted permutation checksum
+// wraps at the final sum of squares, even when six times that sum overflows.
+internal sortChecksum : Int -> Int
+let sortChecksum n =
+  let pairs = triangle n
+  let factor = 2 * n - 1
+  if factor % 3 = 0 then pairs * (factor / 3) else (pairs / 3) * factor
+
 let fib n a b = if n <= 0 then a else fib (n - 1) b (a + b)
 
 let steps n count =
@@ -169,7 +177,7 @@ let run name n =
     | "Collatz" -> Ok (sum n (fun i -> steps (i + 1) 0))
     | "MapSum" -> Ok (n * (n - 1))
     | "MapSumShared" -> Ok (3 * triangle n)
-    | "ListSort" | "MergeSort" -> Ok (n * (n - 1) * (2 * n - 1) / 6)
+    | "ListSort" | "MergeSort" -> Ok (sortChecksum n)
     | "QuickSort" | "TailQuickSort" -> Ok (quick n)
     | "BinaryTrees" -> Ok (Int.shiftLeft 1 n - 1)
     | "DictHistogram" -> Ok ((n / 256) * triangle 256 + triangle (n % 256))

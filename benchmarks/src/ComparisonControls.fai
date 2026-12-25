@@ -150,7 +150,7 @@ let sorted pattern size =
     let (_, value) = List.foldl add (0, 0) [0, 1, 2, 3]
     value
   else
-    size * (size - 1) * (2 * size - 1) / 6
+    ReferenceInt.sortChecksum size
 
 let sortCase setup options rust ocaml source (i, label) n =
   let app = setup.context.app

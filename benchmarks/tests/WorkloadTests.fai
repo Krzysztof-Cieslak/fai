@@ -49,6 +49,11 @@ let registry _ =
       Expect.isTrue "bounded preflight windows" (List.all valid (List.append matrix.components matrix.algorithms))
     ]
 
+let nextChecksum seed =
+  let n = Int.and seed BenchProgram.maximumSize
+  let delta = ReferenceInt.sortChecksum (n + 1) - ReferenceInt.sortChecksum n
+  Expect.equal Int.toString (n * n) delta
+
 let integer n =
   Expect.isTrue "decimal round trip" (BenchAnswer.matches (BenchAnswer.Integral n) (Int.toString n))
 
@@ -65,6 +70,7 @@ let tests = Test.describe "reference answers and comparison inputs" [
   Test.test "negative inputs fail" (fun _ ->
     Expect.isTrue "negative" (Result.isErr (ReferenceFloat.run "Pi" (-1)))),
   Test.property "full width signed answers" Test.int integer,
+  Test.property "one more sorted value adds its square modulo 64 bits" Test.int nextChecksum,
   Test.test "a second line invalidates an answer" (fun _ ->
     Expect.isTrue "extra output" (not (BenchAnswer.matches (BenchAnswer.Integral 1) "1\n2\n"))),
   Test.test "an overflowing integer cannot masquerade as a small answer" (fun _ ->
@@ -97,11 +103,14 @@ let tests = Test.describe "reference answers and comparison inputs" [
   check "JsonSerialize" 257 "1326",
   check "Levenshtein" 3 "2",
   check "ListSort" 33 "11440",
+  check "ListSort" 4194304 "6148905895144194048",
   check "Mandelbrot" 3 "28.32115420126908",
   check "MapSum" 3 "6",
   check "MapSumShared" 3 "9",
   check "MatrixMultiply" 3 "81",
   check "MergeSort" 65 "89440",
+  check "MergeSort" 2097152 "3074455146595352576",
+  check "MergeSort" 2147483647 "5380300359484833791",
   check "NBody" 3 "23.00158134867521",
   check "NQueens" 8 "92",
   check "OptionEval" 3 "5",
