@@ -1,0 +1,147 @@
+module ByteScanTests
+
+let library = Library.key "Bytes"
+
+let declarations =
+  "module Bytes\npublic fromString : String -> Bytes\nlet fromString s = Prim.bytesFromString s\npublic length : Bytes -> Int\nlet length b = Prim.bytesLength b\npublic unsafeGet : Int -> Bytes -> Int\nlet unsafeGet i b = Prim.bytesGet b i"
+
+let program predicate step start success =
+  "module M\nlet scan bytes i =\n  if i = Bytes.length bytes then\n    i\n  else\n    let b = Bytes.unsafeGet i bytes\n    if " ++ predicate ++ " then i else scan bytes (" ++ step ++ ")\nlet f s =\n  let bytes = Bytes.fromString s\n  let n = scan bytes " ++ start ++ "\n  if n = Bytes.length bytes then " ++ success ++ " else n\n"
+
+let sample condition = program condition "i + 1" "0" "7"
+
+let empty =
+  FunctionalBackend.put library (Bytes.fromString declarations) (FunctionalBackend.empty 2048)
+
+let run text db =
+  let updated = FunctionalBackend.put "M" (Bytes.fromString text) db
+  FunctionalWorkspace.run ScalarWorkspace.Objects [library, "M"] updated
+
+let entry result = Dict.get "M.f" result.output.objects
+
+let table result =
+  match entry result with
+  | Some { data, functions = fn :: _ | _ } ->
+    let calls = ScalarCodeTests.calls fn
+    let classes = List.filter (fun item -> String.take 6 item.name = "class_") data
+    match classes with
+    | [item] -> if List.member "fai_string_bytes_all_table" calls then Some item.bytes else None
+    | _ -> None
+  | _ -> None
+
+let verify condition matches =
+  let result = run (sample condition) empty
+  match table result with
+  | None -> Expect.fail ("missing class for " ++ condition)
+  | Some data ->
+    let check b = Bytes.unsafeGet b data = (if matches b then 0 else 1)
+    let (_, answer) = Query.get (FunctionalBackend.OwnershipOf (Global.name "M" "f")) result.db
+    match answer.result with
+    | Ok (FunctionalBackend.Function def) ->
+      Expect.isTrue condition (List.isEmpty result.output.diagnostics && OwnershipVerify.check def = Ok () && Bytes.length data = 288 && List.all check (List.range 0 256))
+    | _ -> Expect.fail "missing ownership plan"
+
+let untouched text options =
+  let result = run text (FunctionalBackend.configure options empty)
+  Expect.isTrue text (List.isEmpty result.output.diagnostics && Option.isSome (entry result) && Option.isNone (table result))
+
+let original text = untouched text FunctionalOptimize.enabled
+
+let predicate body =
+  let scanner =
+    "module M\nlet count buf pos =\n  if pos = Bytes.length buf then pos else\n    let b = Bytes.unsafeGet pos buf\n    if b >= 128 then pos else count buf (pos + 1)\n"
+  let text = scanner ++ "let f s =\n  let bytes = Bytes.fromString s\n  " ++ body
+  let result = run text empty
+  match entry result with
+  | Some { functions = fn :: _ | _ } ->
+    let calls = ScalarCodeTests.calls fn
+    Expect.isTrue text (List.isEmpty result.output.diagnostics && table result = Some (NativeClasses.encode (-1, -1, 0, 0)) && calls = [
+      "fai_string_bytes_all_table"
+    ])
+  | _ -> Expect.fail text
+
+let edit _ =
+  let first = run (sample "b = 10") empty
+  let changed = run (sample "b = 13") first.db
+  let ordinary = run (sample "b + 1 = 11") changed.db
+  let restored = run (sample "b = 10") ordinary.db
+  Expect.isTrue "only a proven byte check uses the table" (Option.isSome (table first) && table first <> table changed && changed.output = (run (sample "b = 13") empty).output && Option.isNone (table ordinary) && ordinary.output = (run (sample "b + 1 = 11") empty).output && restored.output = first.output)
+
+let equivalent _ =
+  let first = run (sample "b = 10 || b = 11") empty
+  let text = sample "b >= 10 && b < 12"
+  let revision = run text first.db
+  let lowered = FunctionalBackend.Lower (Global.name "M" "f")
+  let computed = FunctionalBackend.BytePredicate (Global.name "M" "scan")
+  Expect.isTrue "the same mask stops invalidation at the scanner" (Option.isSome (table first) && table first = table revision && revision.output = (run text empty).output && List.member computed revision.trace.runs && not (List.member lowered revision.trace.runs))
+
+let rejected _ =
+  let first = run (sample "b + 1 = 11") empty
+  let text = sample "b + 2 = 11"
+  let revision = run text first.db
+  let lowered = FunctionalBackend.Lower (Global.name "M" "f")
+  Expect.isTrue "the caller of an ineligible scanner keeps its existing call" (Option.isNone (table first) && revision.output = (run text empty).output && not (List.member lowered revision.trace.runs))
+
+let computed _ =
+  let parts = String.split "Bytes.fromString s" (sample "b = 0")
+  original (String.join "Bytes.fromString (if 10 / 0 = 1 then \"\" else s)" parts)
+
+let repair _ =
+  let first = run (sample "b <= 127") empty
+  let invalid = sample "b <= true"
+  let broken = run invalid first.db
+  let changed = sample "b >= 128"
+  let fixed = run changed broken.db
+  Expect.isTrue "a type error cannot leave a stale byte class" (not (List.isEmpty broken.output.diagnostics) && broken.output = (run invalid empty).output && fixed.output = (run changed empty).output && Option.isSome (table fixed) && table fixed <> table first)
+
+let otherFile _ =
+  let helper =
+    "module Reader\npublic scan : Bytes -> Int -> Int\nlet scan bytes i =\n  if i = Bytes.length bytes then i else\n    let b = Bytes.unsafeGet i bytes\n    if b = 0 then i else scan bytes (i + 1)"
+  let check =
+    "module M\nlet f s =\n  let bytes = Bytes.fromString s\n  Reader.scan bytes 0 = Bytes.length bytes"
+  let db =
+    FunctionalBackend.put "M" (Bytes.fromString check) (FunctionalBackend.put "Reader" (Bytes.fromString helper) empty)
+  let result = FunctionalWorkspace.run ScalarWorkspace.Objects [library, "Reader", "M"] db
+  Expect.isTrue "a public scan keeps the ordinary cross-file call" (List.isEmpty result.output.diagnostics && Option.isSome (entry result) && Option.isNone (table result) && not (List.member (FunctionalBackend.BytePredicate (Global.name "Reader" "scan")) result.trace.runs))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "validation of a String through its UTF-8 bytes" [
+  Test.test "a whole-text predicate needs only the borrowed check" (fun _ ->
+    predicate "count bytes 0 = Bytes.length bytes"),
+  Test.test "a named result can feed the whole-text predicate" (fun _ ->
+    predicate "let n = count bytes 0\n  n = Bytes.length bytes"),
+  Test.test "independent branches need neither the buffer nor the exact offset" (fun _ ->
+    predicate "let n = count bytes 0\n  if n = Bytes.length bytes then true else false"),
+  Test.test "scan through a union of excluded bytes" (fun _ ->
+    verify "b = 34 || b = 92 || b < 32" (fun b -> b = 34 || b = 92 || b < 32)),
+  Test.test "intersect inclusive ranges across word boundaries" (fun _ ->
+    verify "(b >= 63 && b <= 128) || b > 191" (fun b -> (b >= 63 && b <= 128) || b > 191)),
+  Test.test "exclude everything except byte 255" (fun _ -> verify "b <> 255" (fun b -> b <> 255)),
+  Test.test "an out-of-range literal never matches" (fun _ ->
+    verify "b = 9223372036854775807" (fun _ -> false)),
+  Test.test "an empty accepted set still accepts the empty input" (fun _ ->
+    verify "b <= 255" (fun _ -> true)),
+  Test.test "a wrapped negative literal is below every byte" (fun _ ->
+    verify "b < 0xffffffffffffffff" (fun _ -> false)),
+  Test.test "preserve a non-unit step and its possible trap" (fun _ ->
+    original (program "b = 10" "i + 2" "0" "7")),
+  Test.test "an arbitrary starting offset still uses the checked scan" (fun _ ->
+    original (program "b = 10" "i + 1" "1" "7")),
+  Test.test "keep the exact end offset if returned" (fun _ ->
+    original (program "b = 10" "i + 1" "0" "n")),
+  Test.test "keep the buffer if a success closure captures it" (fun _ ->
+    original (program "b = 10" "i + 1" "0" "((fun _ -> Bytes.length bytes) ())")),
+  Test.test "a predicate can contain a short-circuited trap" (fun _ ->
+    original (sample "b = 0 || 10 / (b - 1) = 1")),
+  Test.test "a predicate that observes the cursor stays in the loop" (fun _ ->
+    original (sample "b = 34 || i = 5")),
+  Test.test "a computed source may trap before the scan" computed,
+  Test.test "the fusion control keeps the byte conversion" (fun _ -> untouched (sample "b = 32") { FunctionalOptimize.enabled with
+    fusion = false
+  }),
+  Test.test "editing the scan updates the caller and restores the original code" edit,
+  Test.test "equivalent predicates keep the caller's lowering" equivalent,
+  Test.test "two unsupported predicates keep the caller's lowering" rejected,
+  Test.test "repair a scanner after a type error" repair,
+  Test.test "a scan in another file stays behind its signature" otherFile
+]

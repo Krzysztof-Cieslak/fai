@@ -23,6 +23,7 @@ internal type Key =
   | Wrapper Global.Name
   | Helpers Global.Name
   | ElementTotal Global.Name
+  | BytePredicate Global.Name
   | Factory Global.Name
   | LiteralProducer Global.Name
   | OptionalProducer Global.Name
@@ -60,6 +61,7 @@ internal type Value =
   | Forward (Option NativeRule.Wrapper)
   | HelpersOf FunctionalOptimize.Helpers
   | Total Bool
+  | ByteMask (Option ByteScan.Mask)
   | Body Anf.Definition
   | Components (Dict Global.Name (List Global.Name))
   | Loans ScalarBorrow.Signatures
@@ -263,13 +265,27 @@ let elementTotal result =
   | FunctionalQueries.Checked typed -> Query.Done (Total (Pipeline.totalFunction typed))
   | _ -> Query.Done (Total false)
 
+let bytePredicate result =
+  match semantic result with
+  | FunctionalQueries.Checked typed -> Query.Done (ByteMask (ByteScan.summary typed))
+  | _ -> Query.Done (ByteMask None)
+
 let emitBody controls helpers typed factories literals scalar =
   let family = ScalarVariants.prepare typed scalar
-  let emit totals known =
-    match FunctionalLower.family controls helpers factories literals known totals family with
+  let emit totals known scan =
+    match FunctionalLower.family controls helpers factories literals known totals scan family with
     | Ok definition -> Query.Done (Body definition)
     | Err why -> rejected typed.body.id why
-  let finish totals = wrappers (NativeRule.requests controls family.caller) Dict.empty (emit totals)
+  let predicate totals known =
+    match ByteScan.candidate controls family.caller with
+    | None -> emit totals known None
+    | Some plan ->
+      Query.Demand (BytePredicate plan.scan) (fun result ->
+        match result with
+        | ByteMask (Some mask) -> emit totals known (Some (plan, mask))
+        | _ -> emit totals known None)
+  let finish totals =
+    wrappers (NativeRule.requests controls family.caller) Dict.empty (predicate totals)
   elementFacts (Set.toList (Pipeline.requests controls family.caller)) Set.empty finish
 
 wrappers : List Global.Name -> NativeRule.Wrappers -> (NativeRule.Wrappers -> Step) -> Step
@@ -811,6 +827,7 @@ let evaluate key =
   | Eligible id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) eligible
   | ElementTotal id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) elementTotal
   | Wrapper id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) wrapper
+  | BytePredicate id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) bytePredicate
   | Helpers id ->
     Query.Demand (Frontend (FunctionalQueries.Represented id)) (fun result ->
       Query.Demand Lowering (gatherHelpers id result))

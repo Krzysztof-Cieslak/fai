@@ -2998,6 +2998,15 @@ server:
     empty-input policy in Fai. Token text must be nonempty ASCII `tchar`;
     values accept HTAB, space, visible ASCII and non-ASCII UTF-8 bytes, while
     request targets exclude HTAB and space and must be nonempty.
+    For a bounded same-file scan over `Bytes.fromString`, a separate query
+    summarizes a total Boolean combination of byte comparisons as four mask
+    words. Starting at zero and advancing by one under the exact end test
+    proves every read in bounds. A whole-input predicate can use the same
+    borrowed String reader, including for a substring view. When the failure
+    branch needs the buffer or exact offset it performs the original scan;
+    a success branch that uses either value prevents the rewrite. The source
+    must already be a local. Dynamic tests, possible traps, other step sizes
+    and cross-file calls keep ordinary evaluation.
     Incoming names use the same token bit set in a bounded byte span. When
     a name is malformed, a scan to the first colon or line end distinguishes
     invalid tokens from missing colons without borrowing a later line's colon.
