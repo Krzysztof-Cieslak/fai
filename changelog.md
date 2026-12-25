@@ -4,6 +4,10 @@
 
 ### Changed
 
+- `scripts/performance.py run` now builds and verifies the self-hosted compiler
+  for a pinned `main` revision. New snapshots record the complete kits, separate
+  allocation runtime and named guard results. Use a snapshot's retained exporter
+  to render earlier measurements.
 - Performance measurements can pair the same release compiler with a separately
   verified, counter-enabled runtime. Ownership checks use the named Fai suites
   and independent runtime tests for allocator retention and task transfer.

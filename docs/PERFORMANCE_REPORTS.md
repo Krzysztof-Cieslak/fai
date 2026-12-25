@@ -13,17 +13,28 @@ The issue bodies contain one current snapshot. Previous snapshots live in
 versioned evidence archives linked from refresh comments. Concrete bugs and
 implementation proposals remain ordinary issues linked from the trackers.
 
-Here, **current** means the latest published measurement checkpoint, not the
-latest compiler release or `main` revision. Read each report's **Measured** date
+Here, **current** means the latest published measurement checkpoint.
+Read each report's **Measured** date
 and **Source** commit before citing its results. Later releases do not inherit
 those measurements; release-specific performance claims need a checkpoint of the
 corresponding source and build configuration.
 
 ## Run a fresh main checkpoint
 
+Use a clean `main` checkout on Linux x86-64 with the
+[compiler build prerequisites](DEVELOPMENT.md#building-the-self-hosted-compiler),
+`taskset` and OCaml 5.5.1 built with Flambda. For example:
+
 ```sh
-python scripts/performance.py run --ocaml /path/to/ocamlopt
+opam switch create fai-bench-5.5.1 ocaml-variants.5.5.1+options ocaml-option-flambda
+python3 scripts/compiler.py fetch-producer
+python3 scripts/performance.py run --ocaml "$(opam var --switch=fai-bench-5.5.1 bin)/ocamlopt"
 ```
+
+Alternatively dispatch the manual [Benchmarks workflow](../.github/workflows/bench.yml)
+on `main` with `comparison=true`. It requires the exact dispatch revision
+and uploads the checkpoint for review. It has read-only permissions and
+leaves issue bodies and releases untouched.
 
 The runner fetches `origin/main` once, resolves its immutable commit, and creates
 a detached measurement worktree. Compiler builds, fixtures and peers all come
@@ -38,12 +49,21 @@ The complete run includes:
 3. Independent memory-size curves and 1/16 complete invocations, using five fresh
    processes per side and mode. Each process is observed before the workload and
    after its result is consumed, with current and peak RSS kept distinct.
-4. Optimized `allocation-stats` source-identical controls.
-5. The `perceus_space` and `perceus_storage` guard targets.
+4. Optimized, source-identical allocation controls for unique and shared list
+   rebuilding, sequence fusion and Float aggregate spreading.
+5. The full [Fai ownership suite](../compiler/perceus/README.md) and native
+   [storage tests](../crates/fai-runtime/tests/storage_retention.rs).
 
-Builds and measurements run serially. Uninstrumented timing/footprint binaries,
-instrumented allocation binaries and assertion-enabled guards have separate
-identities. Executables are copied into the snapshot and losslessly compressed
+Builds and measurements run serially. `scripts/performance_build.py` builds a
+counter-free, self-hosted release compiler from the pinned producer and checks
+generation 3 against generation 2. The [benchmark harness](../crates/fai-bench/)
+calls its `bin/fai` to build the Fai peers before sampling. Allocation experiments
+use the same compiler and adapter, with a separate `allocation-stats` runtime
+archive. Their SDK must have identical standard sources, ABI and ordered linker
+flags. This private SDK never enters a release or the installation cache.
+The assertion-enabled `ci` kit builds and tests the ownership programs.
+The three build receipts and their exact tools remain under `tools/`.
+Measured executables are copied into the snapshot and losslessly compressed
 after use. Identical compressed images share disk storage through hard links when
 available. The runner removes only its own disposable build directory and can
 release duplicate Cargo images after retaining the executable copies.
@@ -78,12 +98,18 @@ reuses `bench-summary` parsing and comparison eligibility. It verifies:
 - Untimed boundary-input answers, tied to the exact warm-worker executable hashes.
 - Instrumentation boundaries, allocation accounting domains, and final live
   storage matching the retained harness baseline.
-- Successful execution of both memory-guard targets.
+- Complete Fai test events matched to their declaration sites and unfiltered
+  native storage test results.
 
-Snapshot schema 2 includes the versioned memory input catalog and requires
+Snapshot schema 3 ties every Fai peer to the complete self-hosted kit, checks
+the allocation runtime identity and control instructions, and records the Fai
+compiler identity in exported report data. It retains the versioned memory input
+catalog and requires
 `MEMSTAT3` observations (`isolated-memory-v3`) with paired before/after current
-RSS as well as peaks. Older snapshots retain their own renderer and source
-identity; their peak-only observations do not acquire inferred after-RSS values.
+RSS as well as peaks. Render an older completed snapshot with its retained
+validator. To resume a partial historical run, use its original source revision.
+The [archive](https://github.com/Krzysztof-Cieslak/fai-old) retains the earlier
+tools, compiler sources and build instructions.
 
 After validation, `performance-report export SNAPSHOT OUTPUT` writes versioned
 `report-data.json` and normalized `results.json`. The standalone Python package

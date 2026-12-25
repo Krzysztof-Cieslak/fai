@@ -21,6 +21,7 @@ CONFIG = ROOT / "scripts/performance-trackers.json"
 ENVIRONMENT = ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "OCAMLPARAM", "OCAMLRUNPARAM",
                "GLIBC_TUNABLES", "MALLOC_ARENA_MAX", "FAI_WORKERS", "RUSTC", "RUSTC_WRAPPER", "RUSTUP_TOOLCHAIN")
 ROLES = ("perceus", "memory", "runtime")
+SCHEMA = 3
 
 
 def utc():
@@ -78,12 +79,16 @@ def environment(manifest, source):
         else:
             env[key] = value
     for key in list(env):
-        if key.startswith("DIVAN_") or key in {"FAI_REPORT_RSS", "FAI_REPORT_ALLOCATIONS"}:
+        if key.startswith(("DIVAN_", "FAI_BENCH_")) or key in {
+            "FAI_REPORT_RSS", "FAI_REPORT_ALLOCATIONS", "FAI_TOOLCHAIN", "FAI_TOOLCHAIN_DISPATCHED",
+            "FAI_TOOLCHAIN_PROBE", "FAI_BOOTSTRAP_TEST_CLIENT",
+        }:
             env.pop(key)
     env.update(CARGO_INCREMENTAL="0", CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0",
                CARGO_BUILD_JOBS=env.get("CARGO_BUILD_JOBS", "1"),
                GITHUB_SHA=manifest["measuredRevision"], GITHUB_REPOSITORY=manifest["repository"],
-               FAI_BENCH_OCAMLOPT=manifest["toolchains"]["ocamlExecutable"])
+               FAI_BENCH_OCAMLOPT=manifest["toolchains"]["ocamlExecutable"],
+               CARGO_TARGET_DIR=str(source.parent / "build"), FAI_CACHE_DIR=str(source.parent / "build/fai-cache"))
     if output(["git", "rev-parse", "HEAD"], source) != manifest["measuredRevision"]:
         raise ValueError("measurement worktree moved from the pinned revision")
     if output(["git", "status", "--porcelain", "--untracked-files=no"], source):
@@ -177,9 +182,28 @@ def host_observation(cpu):
     return observation
 
 
+def tool_command(run, *args):
+    return [sys.executable, "-B", "scripts/performance_build.py", str(run / "tools"), *map(str, args)]
+
+
+def prepare_tools(run, state, role, env):
+    """Revalidate a resumed compiler before reusing any of its measurements."""
+    command = tool_command(run, "prepare", role)
+    subprocess.run(command, cwd=run / "source", env=env, check=True)
+    receipt = run / "tools" / role / "build.json"
+    identity = digest(receipt)
+    if state.setdefault("toolReceipts", {}).setdefault(role, identity) != identity:
+        raise ValueError(f"compiler inputs changed since the {role} build")
+    if role == "timing":
+        env.update(FAI_BENCH_COMPILER=str(receipt.parent / "kit/bin/fai"),
+                   FAI_BENCH_BUILD_ID=read_json(receipt)["compiler"]["toolBuildId"])
+    return command
+
+
 def build(run, manifest, state, role, env):
+    prepare = prepare_tools(run, state, role, env)
     known = state["binaries"].get(role)
-    if known:
+    if known is not None:
         for item in known.values():
             path = run / item["path"]
             if not path.exists() and item["path"] in state["compressed"]:
@@ -193,15 +217,18 @@ def build(run, manifest, state, role, env):
     target = run / "build"
     prefix = ["cargo"]
     if role == "timing":
-        commands = [prefix + ["bench", "-p", "fai-tests", "--bench", "algorithms_aot_warm", "--bench", "algorithms_aot", "--bench", "algorithms_mem", "--no-run", "--locked", "--message-format=json", "--target-dir", str(target)],
+        commands = [prefix + ["bench", "-p", "fai-bench", "--bench", "algorithms_aot_warm", "--bench", "algorithms_aot", "--bench", "algorithms_mem", "--no-run", "--locked", "--message-format=json", "--target-dir", str(target)],
                     prefix + ["build", "--release", "-p", "fai-bench", "--bin", "performance-report", "--locked", "--message-format=json", "--target-dir", str(target)]]
         wanted = {"algorithms_aot_warm", "algorithms_aot", "algorithms_mem", "performance-report"}
     elif role == "allocation":
-        commands = [prefix + ["bench", "-p", "fai-tests", "--features", "allocation-stats", "--bench", "allocation_design", "--no-run", "--locked", "--message-format=json", "--target-dir", str(target)]]
-        wanted = {"allocation_design"}
+        # The release compiler runs the private optimization controls against
+        # a second SDK, identified independently of the uninstrumented one.
+        commands = []
+        wanted = set()
     else:
-        commands = [prefix + ["test", "-p", "fai-tests", "--test", "perceus_space", "--test", "perceus_storage", "--no-run", "--locked", "--message-format=json", "--target-dir", str(target)]]
-        wanted = {"perceus_space", "perceus_storage"}
+        commands = [prefix + ["test", "-p", "fai-runtime", "--profile", "ci", "--test", "storage_retention",
+                             "--no-run", "--locked", "--message-format=json", "--target-dir", str(target)]]
+        wanted = {"storage_retention"}
     binaries = {}
     for index, command in enumerate(commands):
         log = run / "build-records" / f"{role}-{index}.jsonl"
@@ -218,7 +245,7 @@ def build(run, manifest, state, role, env):
             if row.get("reason") != "compiler-artifact" or not row.get("executable") or row["target"]["name"] not in wanted:
                 continue
             profile = row["profile"]
-            if profile["debug_assertions"] != (role == "guards") or (role != "guards" and profile["opt_level"] != "3"):
+            if profile["debug_assertions"] != (role == "guards") or profile["opt_level"] != ("1" if role == "guards" else "3"):
                 raise ValueError("unexpected benchmark build profile")
             name = row["target"]["name"]
             destination = run / "bin" / role / name
@@ -230,8 +257,8 @@ def build(run, manifest, state, role, env):
     if set(binaries) != wanted:
         raise ValueError(f"missing built executables: {wanted - binaries.keys()}")
     manifest["builds"] = [item for item in manifest["builds"] if item["name"] != role]
-    manifest["builds"].append({"name": role, "revision": manifest["measuredRevision"], "commands": commands,
-                               "optimization": "0" if role == "guards" else "3", "debugAssertions": role == "guards", "instrumented": role != "timing"})
+    manifest["builds"].append({"name": role, "revision": manifest["measuredRevision"], "commands": [prepare, *commands],
+                               "optimization": "1" if role == "guards" else "3", "debugAssertions": role == "guards", "instrumented": role != "timing"})
     state["binaries"][role] = {name: {"path": str(path.relative_to(run)), "sha256": digest(path)} for name, path in binaries.items()}
     write_json(run / "state.json", state)
     write_json(run / "snapshot.json", manifest)
@@ -263,7 +290,12 @@ def step(run, manifest, state, name, command, role, env):
         result = subprocess.run(measured, cwd=run / "source", env=local, stdout=out, stderr=err)
     write_json(directory / "host.json", {"before": before, "after": host_observation(manifest["machine"]["benchmarkCpu"])})
     passed = None
-    if role == "guards" and result.returncode == 0:
+    if name == "perceus_space" and result.returncode == 0:
+        report = read_json(stdout)
+        if not report["ok"] or not report["total"] or report["passed"] != report["total"]:
+            raise ValueError("incomplete named Fai ownership suite")
+        passed = report["passed"]
+    elif role == "guards" and result.returncode == 0:
         matches = re.findall(r"test result: ok\. (\d+) passed; 0 failed;", stdout.read_text())
         if len(matches) != 1 or int(matches[0]) == 0:
             raise ValueError(f"guard did not execute tests: {name}")
@@ -284,7 +316,7 @@ def step(run, manifest, state, name, command, role, env):
 def index_artifacts(run, manifest, state):
     renderer = run / "bin/performance-report"
     paths = []
-    for folder in ["raw", "artifacts", "bin", "build-records", "attempts"]:
+    for folder in ["raw", "artifacts", "bin", "build-records", "attempts", "tools"]:
         paths.extend(path for path in (run / folder).rglob("*") if path.is_file())
     paths.extend(run / name for name in ["catalog.json", "source.tar.gz"])
     inverse = {stored: logical for logical, stored in state["compressed"].items()}
@@ -366,12 +398,12 @@ def render(run, evidence=""):
 
 
 def release_timing_cache(run, state, env):
-    """Retained bin/ images embed their runtime; Cargo's copies are disposable."""
+    """The verified kit and harness binaries are independent of the Cargo target directory."""
     if state.get("timingCacheReleased") or not (run / "build/release").exists():
         return
     if shutil.disk_usage(run).free >= 2_000_000_000:
         return
-    command = ["cargo", "clean", "--profile", "release", "-p", "fai-tests", "-p", "fai-driver", "--target-dir", str(run / "build")]
+    command = ["cargo", "clean", "--profile", "release", "-p", "fai-bench", "-p", "fai-driver", "--target-dir", str(run / "build")]
     output = subprocess.run(command, cwd=run / "source", env=env, check=True, capture_output=True, text=True)
     write_json(run / "build-records/timing-cache-release.json", {
         "command": command, "stdout": output.stdout, "stderr": output.stderr, "finishedAt": utc()})
@@ -384,6 +416,8 @@ def execute(run):
     if manifest["status"] == "complete":
         render(run)
         return
+    if manifest["schemaVersion"] != SCHEMA:
+        raise ValueError("resume an older measurement with its original source revision")
     state = read_json(run / "state.json")
     if host() != {key: manifest["machine"][key] for key in host()}:
         raise ValueError("resumption needs the recorded host configuration")
@@ -408,13 +442,17 @@ def execute(run):
         release_timing_cache(run, state, env)
         step(run, manifest, state, "memory", [normal["algorithms_mem"], "--size", "all", "--samples", str(settings["memorySamples"]), "--repeats", ",".join(map(str, settings["memoryRepeats"]))], "timing", env)
         release_timing_cache(run, state, env)
-        instrumented = build(run, manifest, state, "allocation", env)
-        step(run, manifest, state, "allocations", [instrumented["allocation_design"]], "allocation", env)
+        build(run, manifest, state, "allocation", env)
+        step(run, manifest, state, "allocations",
+             tool_command(run, "allocations", normal["performance-report"]), "allocation", env)
         if (run / "build/release").exists():
             shutil.rmtree(run / "build/release")
         guards = build(run, manifest, state, "guards", env)
-        for name in ["perceus_space", "perceus_storage"]:
-            step(run, manifest, state, name, [guards[name], "--test-threads=1"], "guards", env)
+        step(run, manifest, state, "perceus_space", tool_command(run, "guards"), "guards", env)
+        step(run, manifest, state, "perceus_storage", [guards["storage_retention"], "--test-threads=1"], "guards", env)
+        environment(manifest, run / "source")
+        for role in ("timing", "allocation", "guards"):
+            prepare_tools(run, state, role, env)
         compress_artifacts(run, run / "bin", state)
         index_artifacts(run, manifest, state)
         manifest.update(status="complete", completedAt=utc())
@@ -442,6 +480,10 @@ def start(args):
         raise ValueError("selected OCaml must match the configured version with Flambda enabled")
     subprocess.run(["git", "fetch", "--no-tags", args.remote, "main"], cwd=ROOT, check=True)
     revision = output(["git", "rev-parse", "FETCH_HEAD"])
+    if args.expected_revision and args.expected_revision != revision:
+        raise ValueError("main changed since this checkpoint was requested")
+    if output(["git", "rev-parse", "HEAD"]) != revision or output(["git", "status", "--porcelain", "--untracked-files=no"]):
+        raise ValueError("start the checkpoint from a clean checkout of the fetched main revision")
     run_id = utc().replace(":", "").replace("-", "") + "-" + revision[:12]
     run = (args.output or ROOT / "target/performance" / run_id).resolve()
     run.mkdir(parents=True, exist_ok=False)
@@ -455,7 +497,7 @@ def start(args):
         raise ValueError("benchmark CPU is outside the allowed affinity")
     machine["benchmarkCpu"] = str(cpu)
     env = {key: os.environ.get(key) for key in ENVIRONMENT}
-    manifest = {"schemaVersion": 2, "runId": run_id, "status": "incomplete", "repository": config["repository"],
+    manifest = {"schemaVersion": SCHEMA, "runId": run_id, "status": "incomplete", "repository": config["repository"],
                 "measuredRevision": revision, "reporterRevision": revision, "startedAt": utc(), "completedAt": "",
                 "methodology": "", "machine": machine, "environment": env,
                 "toolchains": {"rustVersion": rust.splitlines()[0], "rustDetails": rust, "ocamlVersion": version[1], "ocamlConfiguration": ocaml, "ocamlExecutable": str(Path(compiler).resolve())},
@@ -472,6 +514,7 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run", help="fetch and pin main, then measure a complete checkpoint")
     run.add_argument("--remote", default="origin")
+    run.add_argument("--expected-revision", help="require this exact main commit")
     run.add_argument("--output", type=Path)
     run.add_argument("--ocaml")
     run.add_argument("--cpu", type=int)

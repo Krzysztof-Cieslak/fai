@@ -1,5 +1,7 @@
 //! Snapshot integrity, coverage and measurement-domain validation.
 
+mod installation;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, Read};
 use std::path::{Component, Path};
@@ -147,18 +149,6 @@ fn strict_report(text: &str) -> Result<Report, Error> {
     Ok(Report::parse(text))
 }
 
-fn compiler_id(info: &serde_json::Value) -> Result<&str, Error> {
-    require(info["debugAssertions"] == false, "benchmark compiler has debug assertions")?;
-    require(
-        info["sourceId"].as_str().is_some_and(|value| hex(value, &[64])),
-        "invalid compiler source identity",
-    )?;
-    info["toolBuildId"]
-        .as_str()
-        .filter(|s| hex(s, &[64]))
-        .ok_or_else(|| Error("invalid compiler build identity".into()))
-}
-
 fn validate_rust_peer(
     manifest: &Manifest,
     algorithm: &algorithms::Algorithm,
@@ -229,8 +219,9 @@ fn validate_warm(
     step: &Step,
     report: &Report,
     files: &Files<'_>,
+    compiler: &serde_json::Value,
     components: bool,
-) -> Result<String, Error> {
+) -> Result<(), Error> {
     let algorithms = if components { tail_components::COMPONENTS } else { algorithms::ALGORITHMS };
     let metadata = files.json(&format!("{}/metadata.json", step.artifacts))?;
     require(
@@ -242,7 +233,7 @@ fn validate_warm(
             && metadata["samplesPerPass"] == manifest.settings.warm_samples,
         "warm build metadata does not match the snapshot",
     )?;
-    let compiler = compiler_id(&metadata["faiCompiler"])?;
+    require(metadata["faiCompiler"] == *compiler, "mixed warm compiler builds")?;
     let mut expected = BTreeSet::new();
     let mut identities = BTreeMap::new();
     for algorithm in algorithms {
@@ -344,7 +335,7 @@ fn validate_warm(
         super::super::warm::summarize(&report.warm).iter().all(|case| case.complete),
         "incompatible warm pass batches",
     )?;
-    Ok(compiler.to_owned())
+    Ok(())
 }
 
 fn validate_memory(
@@ -352,7 +343,7 @@ fn validate_memory(
     step: &Step,
     report: &Report,
     files: &Files<'_>,
-    compiler: &str,
+    compiler: &serde_json::Value,
 ) -> Result<(), Error> {
     let mut expected = BTreeSet::new();
     let mut identities = BTreeMap::new();
@@ -378,7 +369,7 @@ fn validate_memory(
                     == serde_json::json!({"unit": profile.unit, "scale": profile.scale, "sizes": profile.sizes}),
             "memory profile mismatch",
         )?;
-        require(compiler_id(&info["faiCompiler"])? == compiler, "mixed memory compiler builds")?;
+        require(info["faiCompiler"] == *compiler, "mixed memory compiler builds")?;
         identities.insert(name, files.peers(&step.artifacts, name, "memory")?);
         for &size in profile.sizes {
             for repeat in &manifest.settings.memory_repeats {
@@ -428,15 +419,15 @@ fn validate_allocations(
     step: &Step,
     report: &Report,
     files: &Files<'_>,
-    source: &serde_json::Value,
+    timing: &serde_json::Value,
 ) -> Result<(), Error> {
     let metadata = files.json(&format!("{}/compiler-info.json", step.artifacts))?;
     require(metadata["allocationStats"] == true, "allocation accounting is not enabled")?;
     require(
-        metadata["compiler"]["sourceId"] == *source,
-        "timing and allocation compilers have different sources",
+        metadata["compiler"] == *timing,
+        "timing and allocation compilers have different sources or builds",
     )?;
-    let compiler = compiler_id(&metadata["compiler"])?;
+    let compiler = installation::allocation_id(files, &metadata)?;
     let mut expected = BTreeSet::new();
     for case in allocation_design::CASES {
         files.source(
@@ -448,6 +439,20 @@ fn validate_allocations(
                 benchmark_aot::Entry::Memory,
             ),
         )?;
+        for (label, mode) in [("enabled", "default"), (case.control_name, case.control_name)] {
+            let root = format!("{}/{}", step.artifacts, case.name);
+            let ir = files.json(&format!("{root}/{label}.ir"))?;
+            let entry = format!("Allocation{}.main", case.name);
+            require(
+                ir["mode"] == mode
+                    && ir["compilerId"] == compiler
+                    && ir["sourceHash"] == files.artifact(&format!("{root}/workload.fai"))?.blake3
+                    && ir["executableHash"] == files.artifact(&format!("{root}/{label}"))?.blake3
+                    && ir["batches"][&entry]["functions"].as_array().is_some_and(|f| !f.is_empty())
+                    && ir["functions"][&entry]["hash"].as_str().is_some_and(|s| hex(s, &[64])),
+                "missing or mismatched allocation instructions",
+            )?;
+        }
         for &input in case.inputs {
             for control in ["enabled", case.control_name] {
                 expected.insert((case.name.to_owned(), input, control.to_owned()));
@@ -526,7 +531,7 @@ fn validate_aot(
     step: &Step,
     report: &Report,
     files: &Files<'_>,
-    compiler: &str,
+    compiler: &serde_json::Value,
 ) -> Result<(), Error> {
     let names: BTreeMap<_, _> =
         algorithms::ALGORITHMS.iter().map(|a| (normalized(a.module), a)).collect();
@@ -567,10 +572,7 @@ fn validate_aot(
             .artifact(&format!("{}/{}/{}-once", step.artifacts, algorithm.module, row.case))?;
         require(info["executableHash"] == artifact.blake3, "end-to-end executable mismatch")?;
         if row.case == "fai" {
-            require(
-                compiler_id(&info["details"]["compiler"])? == compiler,
-                "mixed end-to-end compiler builds",
-            )?;
+            require(info["details"]["compiler"] == *compiler, "mixed end-to-end compiler builds")?;
             files.source(
                 &format!("{}/{}/workload.fai", step.artifacts, algorithm.module),
                 &benchmark_aot::fai_program(algorithm, benchmark_aot::Entry::Once),
@@ -682,9 +684,10 @@ pub(super) fn load(directory: &Path) -> Result<Snapshot, Error> {
                 && build.instrumented == (name != "timing"),
             "incompatible instrumentation/assertion profile",
         )?;
-        if name != "guards" {
-            require(build.optimization == "3", "benchmark is not release optimized")?;
-        }
+        require(
+            build.optimization == if name == "guards" { "1" } else { "3" },
+            "incompatible benchmark optimization level",
+        )?;
     }
     let files = Files::new(&root, &manifest.files)?;
     require(
@@ -729,33 +732,30 @@ pub(super) fn load(directory: &Path) -> Result<Snapshot, Error> {
         };
         require(step.build == role, format!("wrong build for {name}"))?;
     }
-    let compiler = validate_warm(&manifest, steps["warm"], &reports["warm"], &files, false)?;
+    let compiler = installation::kit(&files, "timing")?;
+    let guard = installation::kit(&files, "guards")?;
     require(
-        validate_warm(&manifest, steps["components"], &reports["components"], &files, true)?
-            == compiler,
-        "mixed component compiler builds",
+        compiler["sourceId"] == guard["sourceId"] && compiler["version"] == guard["version"],
+        "mixed compiler and guard sources",
     )?;
+    validate_warm(&manifest, steps["warm"], &reports["warm"], &files, &compiler, false)?;
+    validate_warm(&manifest, steps["components"], &reports["components"], &files, &compiler, true)?;
     validate_memory(&manifest, steps["memory"], &reports["memory"], &files, &compiler)?;
-    let warm_metadata = files.json(&format!("{}/metadata.json", steps["warm"].artifacts))?;
-    validate_allocations(
-        steps["allocations"],
-        &reports["allocations"],
-        &files,
-        &warm_metadata["faiCompiler"]["sourceId"],
-    )?;
+    validate_allocations(steps["allocations"], &reports["allocations"], &files, &compiler)?;
     for name in ["aot-1", "aot-2", "aot-3"] {
         validate_aot(&manifest, steps[name], &reports[name], &files, &compiler)?;
     }
-    for name in ["perceus_space", "perceus_storage"] {
-        require(steps[name].passed.is_some_and(|n| n > 0), format!("no executed tests in {name}"))?;
-        let text = files.text(&steps[name].stdout)?;
-        require(
-            text.contains(&format!(
-                "test result: ok. {} passed; 0 failed;",
-                steps[name].passed.unwrap_or(0)
-            )) && text.contains("0 ignored; 0 measured; 0 filtered out"),
-            "guard result does not match its log",
-        )?;
-    }
-    Ok(Snapshot { manifest, reports })
+    installation::ownership(&files, steps["perceus_space"])?;
+    let storage = steps["perceus_storage"];
+    let text = files.text(&storage.stdout)?;
+    require(
+        storage.passed.is_some_and(|n| {
+            n >= 5
+                && text.contains(&format!(
+                    "test result: ok. {n} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
+                ))
+        }),
+        "native storage guard result does not match its log",
+    )?;
+    Ok(Snapshot { manifest, reports, compiler })
 }
