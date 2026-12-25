@@ -100,6 +100,34 @@ class SelectionTests(unittest.TestCase):
             sensitivity.probes(self.root, [self.fault], self.required, self.sites)
 
 
+class FilteredTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.tests = self.root / "compiler/tests"
+        self.tests.mkdir(parents=True)
+        (self.tests / "Selected.fai").write_text('module Selected\n  Test.test "one" body\n')
+
+    def filtered(self):
+        group, count = sensitivity.test_inputs(self.root, [{"module": "Selected"}])["Selected"]
+        self.assertIn(self.tests / "Selected.fai", group)
+        return count
+
+    def test_a_single_case_has_no_filtered_siblings(self):
+        self.assertEqual(self.filtered(), 0)
+
+    def test_compiler_dependencies_contribute_inline_contracts(self):
+        vendor = self.root / "compiler/src/vendor/lib"
+        vendor.mkdir(parents=True)
+        (vendor / "Library.fai").write_text('module Library\n// λ\nexample: true\nforall a: a = a\n')
+        self.assertEqual(self.filtered(), 2)
+
+    def test_only_the_selected_suites_and_their_helpers_contribute(self):
+        (self.tests / "Selected.fai").write_text('module Selected\n  Test.test "one" Helpers.body\n')
+        (self.tests / "Helpers.fai").write_text('module Helpers\n  Test.property "two" gen law\nexample: true\n')
+        (self.tests / "Other.fai").write_text('module Other\n  Test.test "three" body\nexample: true\n')
+        self.assertEqual(self.filtered(), 2)
+
+
 class LocationTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -280,6 +308,12 @@ class ObservationTests(unittest.TestCase):
 
     def test_focused_run(self):
         self.history["original"]["focused"] = True
+        with self.assertRaisesRegex(ValueError, "selection"):
+            self.verify()
+
+    def test_filtered_count_must_match_the_inputs_even_when_all_stages_agree(self):
+        for item in self.history.values():
+            item["filtered"] += 1
         with self.assertRaisesRegex(ValueError, "selection"):
             self.verify()
 

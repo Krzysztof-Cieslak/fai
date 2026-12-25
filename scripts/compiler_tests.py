@@ -6,7 +6,6 @@ from collections import Counter
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
@@ -47,19 +46,10 @@ def suite(client, project, junit, program=None):
     print(f"{project.name}: {len(cases):,} named Fai tests passed", flush=True)
 
 
-def source_contracts(directory):
-    """Locate top-level contracts in the tracked source layout, using UTF-8 byte offsets."""
-    for path in sorted(directory.rglob("*.fai")):
-        if not path.is_file() or ".fai" in path.relative_to(directory).parts:
-            continue
-        for declaration in re.finditer(rb"^(example|forall)(?=:| )", path.read_bytes(), re.M):
-            yield path, declaration.start(), declaration[1].decode()
-
-
 def standard_sites(directory):
     """The standard library uses authenticated module keys in its worker reports."""
     sites = {}
-    for path, start, kind in source_contracts(directory):
+    for path, start, kind in verify.source_contracts(directory):
         site = ("\0standard:" + path.stem, start)
         check(site not in sites, f"duplicate library site in {path}")
         sites[site] = kind
@@ -137,7 +127,7 @@ def samples(client, project, junit):
         check(not cli(client, copied, "fmt", "--check")["changed"], f"{name}: samples need formatting")
         result = cli(client, copied, "test", "--seed", "42", "--count", "128", "--deny-focused",
                      "--junit", junit.with_name(f"samples-{name}.xml"))
-        expected = Counter(kind for _, _, kind in source_contracts(copied))
+        expected = Counter(kind for _, _, kind in verify.source_contracts(copied))
         executed = Counter(event["kind"] for event in result["events"] if event["status"] == "passed")
         check(result["ok"] and not result["focused"] and not result["summary"]["filteredOut"]
               and result["passed"] == result["total"] == sum(expected.values()) > 0 and executed == expected,

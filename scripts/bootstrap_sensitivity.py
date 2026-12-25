@@ -16,7 +16,7 @@ from bootstrap_native import check
 import bootstrap_portable as portable
 import bootstrap_rebuild as rebuild
 import bootstrap_services as services
-from bootstrap_verify import suite_sites
+from bootstrap_verify import source_contracts, suite_sites
 import compiler
 
 
@@ -172,6 +172,18 @@ def test_sources(root, module):
             refs = re.findall(r"\b([A-Z]\w*)\.", files[current].read_text(encoding="utf-8"))
             pending.extend(key for key in refs if key in files)
     return [files[key] for key in sorted(selected)]
+
+
+def test_inputs(root, selection):
+    """A file-list session filters every other leaf, including inline contracts in compiler dependencies."""
+    inline = sum(1 for _ in source_contracts(root / "compiler/src"))
+    counts = Counter(module for module, _ in declarations(root))
+    counts.update(path.stem for path, _, _ in source_contracts(root / "compiler/tests"))
+    groups = {}
+    for module in sorted({probe["module"] for probe in selection}):
+        files = test_sources(root, module)
+        groups[module] = files, inline + sum(counts[path.stem] for path in files) - 1
+    return groups
 
 
 def source_map(tools, project, work):
@@ -359,9 +371,8 @@ def manifest(root, kit, selection):
 def execute(root, kit, output, verify_only):
     selection = catalogue(root)
     inputs, tools = manifest(root, kit, selection)
-    counts = Counter(module for module, _ in declarations(root))
-    tests = {module: test_sources(root, module) for module in sorted({p["module"] for p in selection})}
     check(selection, "empty sensitivity selection")
+    tests = test_inputs(root, selection)
     if not verify_only:
         output.mkdir(parents=True)
         rebuild.write(output / "inputs.json", inputs)
@@ -377,10 +388,11 @@ def execute(root, kit, output, verify_only):
             with services.session(tools, copied / "work") as session:
                 for index, probe in enumerate(selection):
                     module = probe["module"]
-                    group = [project / "tests" / f.name for f in tests[module]]
+                    sources, filtered = tests[module]
+                    group = [project / "tests" / f.name for f in sources]
                     observed = exercise(session, [*group, *files], project, probe)
                     rebuild.write(output / f"{index:04}.json", {"probe": probe, "history": observed})
-                    verify(probe, observed, sum(counts[f.stem] for f in group) - 1)
+                    verify(probe, observed, filtered)
                     assertion_sites(probe, observed, sites)
                     print(f"{index+1}/{len(selection)} {module}: {probe['title']}", flush=True)
             check(all(rebuild.inventory(project / part) == digest for part, digest in inputs["inputs"].items()),
@@ -394,7 +406,8 @@ def execute(root, kit, output, verify_only):
         path = output / f"{index:04}.json"
         item = read(path)
         check(item["probe"] == probe, "different probe order")
-        verify(probe, item["history"], sum(counts[f.stem] for f in tests[probe["module"]]) - 1)
+        _, filtered = tests[probe["module"]]
+        verify(probe, item["history"], filtered)
         links[path.name] = assertion_sites(probe, item["history"], sites)
         files[path.name] = compiler.file_digest(path)
     summary = {"inputs": rebuild.digest(inputs), "locations": rebuild.digest(table), "sites": links,

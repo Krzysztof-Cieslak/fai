@@ -1,10 +1,10 @@
 """The compiler producer, native dependencies and every installed component are checked."""
 
+from contextlib import redirect_stdout
 import hashlib
 import io
 import json
 import os
-from contextlib import redirect_stdout
 from pathlib import Path
 import re
 import shutil
@@ -17,6 +17,7 @@ from unittest.mock import patch
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import bootstrap_verify as verify
 import compiler
 import compiler_tests
 import qualify_compiler
@@ -604,7 +605,7 @@ class StandardCases(unittest.TestCase):
         (project / ".fai/Old.fai").write_bytes(b"example: false\n")
         source = project / "Main.fai"
         source.write_bytes(b"example: true\n")
-        self.assertEqual(list(compiler_tests.source_contracts(project)), [(source, 0, "example")])
+        self.assertEqual(list(verify.source_contracts(project)), [(source, 0, "example")])
 
     def test_duplicate_success_does_not_cover_a_lost_property(self):
         self.report["results"][1] = self.report["results"][0]
@@ -701,7 +702,7 @@ class ReleaseAssemblyTests(unittest.TestCase):
         for target in qualify_compiler.portable.targets():
             row = json.loads((self.source / f"target-{target}.json").read_bytes())
             row["buildInfo"].update(profile="ci", debugAssertions=True)
-            row.update(schemaVersion=1, fixtures=sorted(qualify_compiler.verify.CASES),
+            row.update(schemaVersion=1, fixtures=sorted(verify.CASES),
                        nativePackages=["fai-driver", "fai-cli", "fai-runtime", "fai-clif-adapter"])
             (directory / f"native-{target}.json").write_text(json.dumps(row))
         return directory

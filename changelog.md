@@ -8,6 +8,7 @@
   `scripts/compiler.py ensure` to build from the published Fai installation,
   `fai test` for named suites and `scripts/qualify_compiler.py` for rebuilds
   and benchmarks. Fai fault checks read the reviewed case links directly.
+  Their filter counts now include inline contracts from compiler dependencies.
   `bootstrap/README.md` links to the historical comparison checkout.
 - Removed the old `scripts/compiler.py build-tests` command and standalone
   Rust compiler cache format. Use `scripts/compiler.py ensure --profile ci`

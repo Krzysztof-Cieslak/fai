@@ -240,8 +240,11 @@ python3 -B scripts/bootstrap_sensitivity.py --kit "$kit" --output target/bootstr
 Only files under `compiler/src` in the temporary tree change. The test
 sources, supervising compiler, adapter and SDK remain fixed. For each case
 one session runs the unchanged code, the edited code twice and the exact
-original again. Every version must compile. The test must pass, report the
-same `FAI6009` assertion failure twice, and pass again. A property also needs
+original again. The filter selects one named case. Its excluded count must
+cover the other cases in the selected files and all supplied inline contracts,
+including those in vendored library sources. Every version must compile.
+The test must pass, report the same `FAI6009` assertion failure twice, and
+pass again. A property also needs
 its seed, settings and counterexample. A crash, timeout or discovery error
 cannot satisfy this check. The second failing request must reuse the query
 results with zero executions. The two passing observations must agree.
