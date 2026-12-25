@@ -1,8 +1,6 @@
 """Portable compiler inventory, native comparisons and client protocol checks."""
 
 from copy import deepcopy
-from contextlib import redirect_stdout
-import hashlib
 import io
 import json
 import os
@@ -11,18 +9,16 @@ import queue
 import shutil
 import sys
 import tempfile
-import tomllib
 from types import SimpleNamespace
 import unittest
 import zipfile
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import bootstrap_compatibility as compatibility
-import bootstrap_editor as editor
 import bootstrap_native as native
 import bootstrap_portable as portable
 import bootstrap_rebuild as rebuild
+import bootstrap_services as services
 import bootstrap_workspace as workspace
 
 
@@ -149,16 +145,9 @@ class NativeObjects(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "differs from requested source"):
                 portable.source_revision(portable.ROOT)
 
-    def test_native_ci_uses_the_declared_runners_except_intel_macos(self):
-        with redirect_stdout(io.StringIO()) as out:
-            portable.matrix()
-        rows = dict(line.split("=", 1) for line in out.getvalue().splitlines())
-        included = json.loads(rows["matrix"])["include"]
-        self.assertEqual(tuple(item["target"] for item in included), CI_TARGETS)
-        catalog = portable.release.config()["targets"]
-        self.assertEqual(included, [item for item in catalog if item["target"] != "x86_64-apple-darwin"])
-        self.assertNotIn("macos-15-intel", rows["matrix"])
-        self.assertEqual(rows["rust"], portable.bootstrap.pin(native=True)["rust"])
+    def test_report_matrix_matches_the_release_hosts_except_intel_macos(self):
+        self.assertEqual(tuple(portable.targets()), CI_TARGETS)
+        self.assertEqual(set(portable.targets()), portable.release_targets().keys() - {"x86_64-apple-darwin"})
 
     def test_intel_macos_remains_available_for_explicit_native_builds(self):
         self.assertIn("x86_64-apple-darwin", portable.release_targets())
@@ -169,7 +158,7 @@ class NativeObjects(unittest.TestCase):
         del hosts["aarch64-apple-darwin"]
         with patch.object(portable, "release_targets", return_value=hosts):
             with self.assertRaisesRegex(ValueError, "native CI"):
-                portable.matrix()
+                portable.targets()
 
     def test_wrong_native_host_is_rejected(self):
         with patch.object(portable.compiler, "host", return_value=("aarch64-apple-darwin", "")):
@@ -350,18 +339,6 @@ class Reproduction(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete semantic"):
             portable.semantics(record)
 
-    def test_package_producers_cannot_agree_on_a_different_program(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            rebuild.write(root / "package-products.json", {"rust": "a" * 64, "fai": "b" * 64})
-            data = {"signatures": {"A.x": "Int"}, "locals": {"A.x": []}}
-            rebuild.write(root / "compiler-package-self-check.json", {"reference": data, "candidate": data})
-            observed = {"compiler-package-self-check": rebuild.digest(data)}
-            build = {"observations": {"signatures": rebuild.digest(data["signatures"]),
-                                      "locals": rebuild.digest({"A.x": [["x", "Int"]]})}}
-            with self.assertRaisesRegex(ValueError, "package and direct compiler locals"):
-                portable.package_results(root, observed, build)
-
     def test_repacking_is_independent_of_file_times_and_input_order(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -379,506 +356,62 @@ class Reproduction(unittest.TestCase):
                 self.assertEqual(archive.getinfo("candidate.json").external_attr >> 16, 0o100644)
 
 
-class CatalogFixture(unittest.TestCase):
-    """Exercise catalog comparisons with a private example and two public libraries."""
-
-    @classmethod
-    def setUpClass(cls):
-        root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
-        cls.enterClassContext(patch.object(compatibility, "PACKAGE_ROOT", root))
-        for query in (compatibility.projects, compatibility.catalog):
-            query.cache_clear()
-            cls.addClassCleanup(query.cache_clear)
-        (root / "fai.toml").write_text('[workspace]\nmembers = ["db", "db/examples", "client"]\n')
-        for name in ("db", "client"):
-            library = root / name
-            (library / "src").mkdir(parents=True)
-            (library / "fai.toml").write_text(f'[package]\nname = "{name}"\n')
-            (library / "src/Library.fai").write_text("module Library\n")
-        (root / "db/examples").mkdir()
-        (root / "db/examples/fai.toml").write_text('[package]\nname = "db-examples"\npublish = false\n')
-
-
-class CombinedReports(CatalogFixture):
+class CompilationTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.folder = Path(temporary.name)
-        self.commit = "b" * 40
-        self.digest = "a" * 64
-        self.files = {"Main.fai": self.digest}
-        self.enterContext(patch.object(rebuild, "inventory", return_value=self.files))
-        self.enterContext(patch.object(compatibility, "catalog_inputs", return_value=self.files))
-        self.enterContext(patch.object(portable.compiler, "source_id", return_value=self.digest))
-        source_id = rebuild.digest([self.digest, self.files])
-        pin = tomllib.loads((portable.ROOT / "bootstrap/seed.toml").read_text())
-        for host in CI_TARGETS:
-            settings = {"schemaVersion": 1, "target": host, "profile": "ci", "debugAssertions": True}
-            manifest = {"schemaVersion": 1, "compiler": self.digest, "hostToolBuildId": self.digest,
-                        "client": self.digest, "adapter": self.digest, "sdk": self.digest,
-                        "sources": source_id, "target": host}
-            identity = hashlib.sha256(rebuild.canonical(manifest) + b"\n").hexdigest()
-            report = {
-                "schemaVersion": 1, "target": host, "commit": self.commit, "inputs": self.files,
-                "catalog": rebuild.digest(self.files),
-                "seed": {"pin": {**pin, "target": host}, "sha256": self.digest,
-                         "buildInfo": {**settings, "sourceId": pin["source-id"]}},
-                "semantics": {"definitions": 4, "blocks": 20, **dict.fromkeys(portable.SEMANTIC_DIGESTS, self.digest)},
-                "manifest": manifest, "objects": 5, "first": self.digest, "second": self.digest,
-                "packageProducts": {"rust": self.digest, "fai": self.digest},
-                "third": self.digest, "snapshot": self.digest, "archive": self.digest,
-                "linker": self.digest, "reports": {"two": self.digest, "three": self.digest},
-                "host": {**settings, "sourceId": self.digest, "toolBuildId": self.digest},
-                "client": {**settings, "sourceId": source_id, "toolBuildId": identity, "backendBuildId": identity},
-                "compatibility": dict.fromkeys(compatibility.required(), self.digest),
-                "numericCallbacks": compatibility.numeric_expected(),
-                "workspace": {
-                    "check": {"cold": 10, "warm": 0},
-                    "initial": {"transferred": len(portable.workspace.standard_keys()) + 2,
-                                "index": self.digest},
-                    "retained": {"recomputed": 0, "transferred": 0, "index": self.digest},
-                    "moved": {"transferred": 1}, "type": {"transferred": 2},
-                    "objects": 5, "warm": 5, "disk": 5, "changed": ["Provider.add"],
-                    "executable": self.digest,
-                },
-            }
-            self.path = self.folder / f"native-{host}.json"
-            rebuild.write(self.path, report)
+        self.row = {"schemaVersion": 1, "ok": True, "diagnostics": [],
+                    "objects": [], "signatures": {"Probe.probe": "Int -> Int"}, "program": None}
 
-    def verify(self):
-        with redirect_stdout(io.StringIO()) as output:
-            portable.verify_reports(self.folder, self.commit)
-        return output.getvalue()
-
-    def test_valid_native_summary(self):
-        report = self.verify()
-        self.assertEqual(sum(line.startswith("| `") for line in report.splitlines()), 5)
-        self.assertIn("aarch64-apple-darwin", report)
-        self.assertNotIn("x86_64-apple-darwin", report)
-        self.assertIn("20 ownership blocks", report)
-
-    def test_four_reports_cannot_qualify(self):
-        self.path.unlink()
-        with self.assertRaisesRegex(ValueError, "incomplete"):
-            self.verify()
-
-    def test_a_wrong_integer_result_is_not_covered_by_matching_client_responses(self):
-        data = json.loads(self.path.read_bytes())
-        data["numericCallbacks"]["results"]["2"]["aot"] = "ok:wrong:ok:wrong\n"
-        rebuild.write(self.path, data)
-        with self.assertRaisesRegex(ValueError, "higher-order integer"):
-            self.verify()
-
-    def test_missing_unary_callback_run(self):
-        data = json.loads(self.path.read_bytes())
-        del data["numericCallbacks"]["results"]["1"]
-        rebuild.write(self.path, data)
-        with self.assertRaisesRegex(ValueError, "higher-order integer"):
-            self.verify()
-
-    def test_missing_message_transfer_evidence(self):
-        data = json.loads(self.path.read_bytes())
-        del data["compatibility"]["transfer-execution"]
-        rebuild.write(self.path, data)
-        with self.assertRaisesRegex(ValueError, "incomplete client"):
-            self.verify()
-
-    def test_intel_mac_cannot_replace_the_apple_silicon_report(self):
-        (self.folder / "native-aarch64-apple-darwin.json").rename(
-            self.folder / "native-x86_64-apple-darwin.json")
-        with self.assertRaisesRegex(ValueError, "missing .*native-aarch64-apple-darwin.json"):
-            self.verify()
-
-    def test_unexpected_intel_report_is_not_part_of_this_run(self):
-        shutil.copyfile(self.path, self.folder / "native-x86_64-apple-darwin.json")
-        with self.assertRaisesRegex(ValueError, "unexpected .*native-x86_64-apple-darwin.json"):
-            self.verify()
-
-    def test_reports_must_use_the_same_checkout(self):
-        self.commit = "c" * 40
+    def test_error_status_without_diagnostic(self):
         with self.assertRaisesRegex(ValueError, "inconsistent"):
-            self.verify()
+            services.validated({**self.row, "ok": False})
 
-    def test_missing_editor_evidence_invalidates_a_run(self):
-        row = json.loads(self.path.read_bytes())
-        del row["compatibility"]["editor-utf-16"]
-        rebuild.write(self.path, row)
-        with self.assertRaisesRegex(ValueError, "incomplete client"):
-            self.verify()
+    def test_error_published_a_program(self):
+        with self.assertRaisesRegex(ValueError, "published"):
+            services.validated({**self.row, "ok": False, "diagnostics": ["error"],
+                                        "program": "old"})
 
-    def test_a_single_type_query_cannot_replace_the_compiler_symbol_comparison(self):
-        row = json.loads(self.path.read_bytes())
-        del row["compatibility"]["compiler-symbols"]
-        rebuild.write(self.path, row)
-        with self.assertRaisesRegex(ValueError, "incomplete client"):
-            self.verify()
+    def test_leaking_scalar_program(self):
+        report = {"domain": "fai-object-storage-v1", "baselineLiveObjects": 0, "finalLiveObjects": 1}
+        with self.assertRaisesRegex(ValueError, "unbalanced"):
+            services.allocation_report(b"fai-allocation-stats: " + json.dumps(report).encode())
 
-    def test_a_detailed_standard_document_cannot_replace_the_compact_capability_check(self):
-        row = json.loads(self.path.read_bytes())
-        del row["compatibility"]["caps-through-standard"]
-        rebuild.write(self.path, row)
-        with self.assertRaisesRegex(ValueError, "incomplete client"):
-            self.verify()
-
-    def test_reject_different_source_library_inventory(self):
-        row = json.loads(self.path.read_bytes())
-        row["catalog"] = "c" * 64
-        rebuild.write(self.path, row)
-        with self.assertRaisesRegex(ValueError, "inconsistent"):
-            self.verify()
-
-    def test_reject_different_local_inference_despite_host_self_reproduction(self):
-        row = json.loads(self.path.read_bytes())
-        row["semantics"]["locals"] = "c" * 64
-        rebuild.write(self.path, row)
-        with self.assertRaisesRegex(ValueError, "different compiler semantics: locals"):
-            self.verify()
-
-    def test_reject_incomplete_ownership_coverage(self):
-        row = json.loads(self.path.read_bytes())
-        row["semantics"]["blocks"] = 3
-        rebuild.write(self.path, row)
-        with self.assertRaisesRegex(ValueError, "incomplete semantic inventory"):
-            self.verify()
-
-    def test_require_assertions_on_every_tool(self):
-        row = json.loads(self.path.read_bytes())
-        row["host"]["debugAssertions"] = False
-        rebuild.write(self.path, row)
-        with self.assertRaisesRegex(ValueError, "unverified build settings"):
-            self.verify()
-
-    def test_backend_cache_is_specific_to_the_installed_compiler(self):
-        row = json.loads(self.path.read_bytes())
-        row["client"]["backendBuildId"] = row["host"]["toolBuildId"]
-        rebuild.write(self.path, row)
-        with self.assertRaisesRegex(ValueError, "identity differs"):
-            self.verify()
-
-    def test_reject_a_report_for_an_unrelated_installation(self):
-        row = json.loads(self.path.read_bytes())
-        row["client"]["toolBuildId"] = "0" * 64
-        rebuild.write(self.path, row)
-        with self.assertRaisesRegex(ValueError, "identity differs"):
-            self.verify()
-
-    def test_reject_extra_native_invalidation(self):
-        row = json.loads(self.path.read_bytes())
-        row["workspace"]["changed"].append("Main.main")
-        rebuild.write(self.path, row)
-        with self.assertRaisesRegex(ValueError, "incremental"):
-            self.verify()
+    def test_missing_allocation_window(self):
+        with self.assertRaisesRegex(ValueError, "allocation window"):
+            services.allocation_report(b"")
 
 
-class Clients(CatalogFixture):
-    def test_same_missing_provisional_symbol_on_both_sides_is_an_error(self):
-        def pair(label, project, *args):
-            return {"symbols": [{"name": "positive", "signature": "Int -> Int"}], "truncated": False}
+class ServiceEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.compilation = {"schemaVersion": 1, "ok": True, "diagnostics": [], "objects": [],
+                            "program": None}
+        self.case = {"code": "FAI6001", "status": "failed", "kind": "forall",
+                     "span": [12, 20], "message": "Succ Zero"}
+        self.result = {"schemaVersion": 1, "ok": False, "compilation": self.compilation,
+                       "results": [self.case]}
 
-        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "provisional symbol"):
-            compatibility.preview_edits(SimpleNamespace(pair=pair), Path(tmp))
+    def test_compiler_fixture_build_has_its_own_timeout(self):
+        with patch("bootstrap_native.subprocess.check_output", side_effect=TimeoutError) as command:
+            with self.assertRaises(TimeoutError):
+                services.build(lambda *_: ["compiler"], Path("driver"), ["entry.fai"], timeout=900)
+        command.assert_called_once_with(["compiler", "--", "entry.fai"], timeout=900)
 
-    def test_paired_recovery_retains_the_original_positions(self):
-        def pair(label, project, *args):
-            self.assertIn(label, compatibility.required())
-            shape = next(types for name, _, types in compatibility.PREVIEWS if "preview-" + name == label)
-            values = {"positive": "Int -> Int", **shape}
-            return {"symbols": [{"name": k, "signature": v} for k, v in values.items()],
-                    "truncated": False, "testPosition": int(label == "preview-revert")}
+    def test_ordinary_build_retains_its_timeout(self):
+        with patch("bootstrap_native.subprocess.check_output", side_effect=TimeoutError) as command:
+            with self.assertRaises(TimeoutError):
+                services.build(lambda *_: ["compiler"], Path("example"), ["main.fai"])
+        command.assert_called_once_with(["compiler", "--", "main.fai"], timeout=150)
 
-        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "restored editor ranges"):
-            compatibility.preview_edits(SimpleNamespace(pair=pair), Path(tmp))
+    def test_dropped_worker_failure_rejected(self):
+        self.result["ok"] = True
+        with self.assertRaisesRegex(ValueError, "inconsistent case summary"):
+            services.worker(self.result)
 
-    def test_a_matching_pure_callback_cannot_replace_the_forwarded_row(self):
-        def pair(label, *args, **options):
-            if label == "transfer-check":
-                return {"ok": True, "diagnostics": []}
-            return {"target": {"path": "RuntimeTransfer.forward"}, "type": {"display": "('a -> 'b) -> 'a -> 'b"}}
+    def test_failed_compilation_cannot_start_cases(self):
+        self.compilation.update(ok=False, diagnostics=[{"code": "FAI3001"}])
+        with self.assertRaisesRegex(ValueError, "executed tests"):
+            services.worker(self.result)
 
-        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "forwarded callback"):
-            compatibility.runtime_transfers(SimpleNamespace(pair=pair), Path(tmp))
-
-    def test_failed_build_cannot_reuse_the_previous_transfer_executable(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / ("transfer" + compatibility.SUFFIX)
-            path.write_bytes(b"old")
-            clients = SimpleNamespace(invoke=lambda *args, **opts: {"ok": True, "artifact": str(path)})
-            with self.assertRaisesRegex(ValueError, "missing transfer executable"):
-                compatibility.transfer_program("tool", clients, path.parent, "Test.fai", [], "ok")
-
-    def sample_report(self):
-        events = [{"kind": "example", "status": "passed"} for _ in range(159)]
-        events.extend({"kind": "forall", "status": "passed"} for _ in range(22))
-        events.extend({"kind": "test", "status": "passed"} for _ in range(3))
-        events.append({"kind": "test", "status": "skipped", "reason": "demonstrates an intentional skip"})
-        summary = {"total": 185, "passed": 184, "examples": 159, "properties": 22, "named": 4,
-                   "skipped": 1, "filteredOut": 0}
-        return {"ok": True, "events": events, "summary": summary}
-
-    def test_preserve_the_documented_sample_skip(self):
-        compatibility.check_sample_tests(self.sample_report())
-
-    def test_reject_a_filtered_sample_run(self):
-        report = self.sample_report()
-        report["summary"]["filteredOut"] = 1
-        with self.assertRaisesRegex(ValueError, "incomplete language sample"):
-            compatibility.check_sample_tests(report)
-
-    def test_reject_a_missing_sample_property_even_if_the_clients_agree(self):
-        report = self.sample_report()
-        del report["events"][159]
-        report["summary"].update(total=184, passed=183, properties=21)
-        with self.assertRaisesRegex(ValueError, "incomplete language sample"):
-            compatibility.check_sample_tests(report)
-
-    def test_a_skipped_sample_must_be_the_intentional_skip(self):
-        report = self.sample_report()
-        report["events"][-1]["reason"] = "unavailable"
-        with self.assertRaisesRegex(ValueError, "incomplete language sample"):
-            compatibility.check_sample_tests(report)
-
-    def test_deadline_comparisons_use_fresh_processes(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp)
-            clients = compatibility.Clients(None, None, {}, folder)
-            with self.assertRaisesRegex(ValueError, "independent client process"):
-                clients.invoke(None, folder, ["test"], env={"FAI_TEST_TIMEOUT_MS": "42"})
-            self.assertEqual(clients.daemons, set())
-
-    def test_compiler_project_keeps_all_source_roles_and_nested_directories(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            project = Path(tmp) / "compiler"
-            compatibility.copy_compiler(project)
-            root = portable.ROOT / "compiler"
-            expected = {p.relative_to(root) for group in ("src", "bench", "tests")
-                        for p in (root / group).rglob("*.fai")}
-            self.assertEqual({p.relative_to(project) for p in project.rglob("*.fai")}, expected)
-            self.assertIn(Path("tests/ProgramEntryTests.fai"), expected)
-            self.assertIn("compiler-tests", compatibility.required())
-
-    def test_every_published_source_library_is_a_required_comparison(self):
-        members, libraries = compatibility.catalog()
-        self.assertIn("db/examples", members)
-        self.assertNotIn("db-examples", libraries)
-        self.assertIn("catalog-db", compatibility.required())
-        self.assertIn("catalog-client", compatibility.required())
-
-    def test_private_examples_and_test_scopes_have_separate_coverage(self):
-        projects = compatibility.projects()
-        members, libraries = compatibility.catalog()
-        self.assertEqual(len(projects), len(members))
-        self.assertEqual(projects["db-examples"][0], "db/examples")
-        self.assertNotIn("db-examples", libraries)
-        self.assertIn("catalog-member-db-examples", compatibility.required())
-        self.assertIn("catalog-member-db", compatibility.required())
-        self.assertIn("catalog-db", compatibility.required())
-
-    def test_package_queries_select_the_helpers_in_their_own_scope(self):
-        calls = []
-
-        def pair(label, project, *args, **options):
-            self.assertIn(label, compatibility.required())
-            self.assertEqual(options, {"direct": True, "frozen": True})
-            calls.append(args)
-            text = "Reader 'a 'e -> Result / 'e" if args[-1] == "compression" else "'a -> Check"
-            return {"target": {"path": args[2]}, "type": {"display": text}}
-
-        compatibility.catalog_effects(SimpleNamespace(pair=pair), Path("packages"))
-        self.assertEqual(calls, [
-            ("query", "type", "CompressionStreamSpec.collect", "--package", "compression"),
-            ("query", "type", "GzipSpec.producer", "--package", "web"),
-        ])
-
-    def test_even_matching_clients_cannot_silently_close_the_reader(self):
-        def pair(*args, **kwargs):
-            return {"target": {"path": "CompressionStreamSpec.collect"}, "type": {"display": "Reader 'a {} -> Result"}}
-
-        with self.assertRaisesRegex(ValueError, "reader's effect"):
-            compatibility.catalog_effects(SimpleNamespace(pair=pair), Path("packages"))
-
-    def test_effectful_writer_cannot_be_charged_at_construction(self):
-        def pair(label, project, *args, **options):
-            text = "Reader 'a 'e -> Result / 'e" if args[-1] == "compression" else "'a -> Check / { Net }"
-            return {"target": {"path": args[2]}, "type": {"display": text}}
-
-        with self.assertRaisesRegex(ValueError, "deferred writer"):
-            compatibility.catalog_effects(SimpleNamespace(pair=pair), Path("packages"))
-
-    def callback_history(self, replacement=None):
-        observed = {}
-
-        def pair(label, project, *args, **options):
-            observed[label] = (project / "Bad.fai").read_text()
-            self.assertIn(label, compatibility.required())
-            if label == "callback-diagnostic":
-                self.assertEqual((args, options), (("check", "--no-examples"), {"status": 1}))
-                return {"diagnostics": [{"code": "FAI3001", "primary": {"file": "Bad.fai"}}]}
-            self.assertEqual(args, ("query", "type", "Bad.use"))
-            effect = "{ Clock | 'e }" if label == "callback-repaired" else "'e"
-            display = f"(() -> () / {effect}) -> () / {effect}"
-            return {"type": {"display": "{unknown}" if replacement == label else display}}
-
-        with tempfile.TemporaryDirectory() as directory:
-            compatibility.callback_edits(SimpleNamespace(pair=pair), Path(directory))
-        return observed
-
-    def test_callback_reversion_compares_the_original_source(self):
-        seen = self.callback_history()
-        self.assertEqual(seen["callback-diagnostic"], seen["callback-provisional"])
-        self.assertEqual(seen["callback-provisional"], seen["callback-reverted"])
-        self.assertNotEqual(seen["callback-repaired"], seen["callback-reverted"])
-
-    def test_a_missing_provisional_type_is_an_error(self):
-        with self.assertRaisesRegex(ValueError, "lost the forwarded effect"):
-            self.callback_history("callback-provisional")
-
-    def test_a_repaired_callback_must_show_the_new_constraint(self):
-        with self.assertRaisesRegex(ValueError, "repaired application"):
-            self.callback_history("callback-repaired")
-
-    def test_a_reverted_callback_cannot_lose_its_original_type(self):
-        with self.assertRaisesRegex(ValueError, "reverted callback type"):
-            self.callback_history("callback-reverted")
-
-    def caller_history(self, fault=None):
-        sources = {}
-
-        def pair(label, project, *args, **options):
-            self.assertIn(label, compatibility.required())
-            self.assertNotIn(label, sources)
-            source = (project / "Bad.fai").read_bytes()
-            sources[label] = source
-            if args[0] == "check":
-                self.assertEqual((args, options), (("check", "--no-examples"), {"status": 1}))
-                errors = []
-                for term in (b"false", b"through 0"):
-                    if term not in source:
-                        continue
-                    start = source.index(term)
-                    errors.append({"code": "FAI3001", "primary": {
-                        "file": "Bad.fai", "byteStart": start, "byteEnd": start + len(term)}})
-                if label == "caller-diagnostic" and fault == "cascade":
-                    errors.append(errors[0])
-                if label == "caller-conflict" and fault == "missing":
-                    errors.pop()
-                if fault == "offset":
-                    errors[0]["primary"]["byteStart"] -= 1
-                return {"diagnostics": errors}
-            self.assertEqual((args, options), (("query", "type", "Bad.through"), {}))
-            result = "String" if b'"yes"' in source else "Int"
-            return {"target": {"path": args[-1]},
-                    "type": {"display": "{unknown}" if label == fault else f"Bool -> {result}"}}
-
-        with tempfile.TemporaryDirectory() as directory:
-            compatibility.caller_edits(SimpleNamespace(pair=pair), Path(directory))
-        return sources
-
-    def test_caller_reversion_uses_the_same_dependent_sources(self):
-        history = self.caller_history()
-        original = history["caller-diagnostic"]
-        self.assertIn(b"let through b = apply b", original)
-        self.assertEqual(history["caller-provisional"], original)
-        self.assertEqual(history["caller-reverted"], original)
-        self.assertIn(b"let wrong = through 0", history["caller-conflict"])
-        self.assertIn(b"public unfinished", history["caller-incomplete"])
-        self.assertNotEqual(history["caller-repaired"], original)
-
-    def test_matching_clients_cannot_repeat_a_callee_error_at_valid_uses(self):
-        with self.assertRaisesRegex(ValueError, "caller-diagnostic: incorrect errors"):
-            self.caller_history("cascade")
-
-    def test_a_failed_callee_must_still_constrain_a_later_argument(self):
-        with self.assertRaisesRegex(ValueError, "caller-conflict: incorrect errors"):
-            self.caller_history("missing")
-
-    def test_callee_diagnostics_count_utf8_bytes(self):
-        with self.assertRaisesRegex(ValueError, "caller-diagnostic: incorrect errors"):
-            self.caller_history("offset")
-
-    def test_an_incomplete_sibling_must_keep_the_callers_type(self):
-        with self.assertRaisesRegex(ValueError, "caller-incomplete: wrong inferred type"):
-            self.caller_history("caller-incomplete")
-
-    def test_repair_preserves_the_callers_new_result_type(self):
-        with self.assertRaisesRegex(ValueError, "caller-repaired: wrong inferred type"):
-            self.caller_history("caller-repaired")
-
-    def test_catalog_rejects_another_platforms_graph(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            lock = Path(tmp) / "fai.lock"
-            lock.write_text('[[graphs]]\nroot="pkg"\ntarget="other"\n')
-            with self.assertRaisesRegex(ValueError, "incomplete native package"):
-                compatibility.check_graphs(lock, "host", {"pkg"})
-
-    def test_catalog_rejects_duplicate_root_graphs(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            lock = Path(tmp) / "fai.lock"
-            lock.write_text('[[graphs]]\nroot="pkg"\ntarget="host"\n' * 2)
-            with self.assertRaisesRegex(ValueError, "incomplete native package"):
-                compatibility.check_graphs(lock, "host", {"pkg"})
-
-    def test_review_every_comparison_before_rejecting_a_run(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            clients = compatibility.Clients(None, None, {}, root)
-            with patch.object(compatibility.sys, "stderr", io.StringIO()), redirect_stdout(io.StringIO()):
-                clients.record("different", [{"type": "Bool"}, {"type": "Int"}])
-                clients.record("later", [True, True])
-            self.assertIn("different", json.loads((root / "failures.json").read_bytes()))
-            self.assertIn("later", clients.observations)
-            self.assertNotIn("different", clients.observations)
-            with self.assertRaisesRegex(ValueError, "failed native comparisons: different"):
-                clients.verified()
-
-    def test_record_a_failed_process_and_still_stop_both_daemons(self):
-        def failed(clients, project):
-            raise ValueError("unexpected exit")
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            clients = compatibility.Clients(None, None, {}, root)
-            with patch.object(compatibility.sys, "stderr", io.StringIO()), patch.object(clients, "stop") as stop:
-                clients.run("project", failed, root)
-            stop.assert_called_once()
-            self.assertEqual(clients.failures, {"project": "unexpected exit"})
-            with self.assertRaisesRegex(ValueError, "failed native comparisons"):
-                clients.verified()
-
-    def test_preserve_counterexample_across_time_normalization(self):
-        report = {"schemaVersion": 2, "summary": {"elapsedMs": 3}, "events": [{"counterexample": "x = 3"}]}
-        self.assertEqual(compatibility.normalize(report, "test"),
-                         {"schemaVersion": 2, "summary": {}, "events": [{"counterexample": "x = 3"}]})
-
-    def test_no_negative_duration(self):
-        with self.assertRaisesRegex(ValueError, "duration"):
-            compatibility.normalize({"schemaVersion": 2, "summary": {"elapsedMs": -1}, "events": []}, "test")
-
-    def test_test_command_requires_the_versioned_test_report(self):
-        with self.assertRaisesRegex(ValueError, "schema"):
-            compatibility.normalize({"schemaVersion": 1, "diagnostics": []}, "test")
-
-    def test_query_still_uses_the_general_schema(self):
-        row = {"schemaVersion": 1, "definitions": []}
-        self.assertEqual(compatibility.normalize(row, "query"), row)
-
-    def test_keep_the_diagnostic_location(self):
-        with self.assertRaisesRegex(ValueError, "check differs"):
-            compatibility.equal("check", {"byteStart": 12}, {"byteStart": 11})
-
-    def test_encoding_matters_after_an_astral_scalar(self):
-        text = "module A\n🙂λx"
-        self.assertEqual(editor.position(text, "x", 0, "utf-16"), {"line": 1, "character": 3})
-        self.assertEqual(editor.position(text, "x", 0, "utf-8"), {"line": 1, "character": 6})
-
-    def test_truncated_editor_message(self):
-        with self.assertRaisesRegex(ValueError, "truncated"):
-            editor.read(io.BytesIO(b"Content-Length: 20\r\n\r\n{}"))
-
-    def test_duplicate_editor_size(self):
-        with self.assertRaisesRegex(ValueError, "duplicate"):
-            editor.read(io.BytesIO(b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}"))
-
-    def test_one_message_consumes_exactly_one_payload(self):
-        data = b'{"jsonrpc":"2.0","id":1,"result":null}'
-        reader = io.BytesIO(f"Content-Length: {len(data)}\r\n\r\n".encode() + data + b"next")
-        self.assertEqual(editor.read(reader)["id"], 1)
-        self.assertEqual(reader.read(), b"next")
+    def test_success_requires_both_output_streams(self):
+        with self.assertRaisesRegex(ValueError, "execution status"):
+            services.worker({"schemaVersion": 1, "ok": True, "compilation": self.compilation,
+                                       "stdout": "ok"})

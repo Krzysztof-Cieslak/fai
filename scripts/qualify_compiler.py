@@ -7,10 +7,8 @@ import os
 from pathlib import Path
 import tempfile
 
-import bootstrap
 import bootstrap_costs as costs
 import bootstrap_feedback as feedback
-import bootstrap_measure as measure
 from bootstrap_native import check
 import bootstrap_portable as portable
 import bootstrap_rebuild as rebuild
@@ -22,7 +20,7 @@ import self_hosted
 
 
 ROOT = compiler.ROOT
-OUT = bootstrap.OUT
+OUT = portable.OUT
 
 
 def prepare(target):
@@ -54,7 +52,7 @@ def native(target):
     compiler_tests.run(client, False)
     for name, (expected, _) in verify.CASES.items():
         source = ROOT / "bootstrap/fixtures/qualification" / (name + ".fai")
-        verify.seed_run(client, source, expected)
+        verify.check_run(client, source, expected)
         program = folder / (name + client.suffix)
         portable.command([client, "--offline", "--no-daemon", "build", source, "--out", program])
         check(portable.command([program]).stdout == expected.encode(), f"incorrect {name} result")
@@ -63,7 +61,7 @@ def native(target):
           "compiler sources changed during native qualification")
     self_hosted.verify_identity(relocated, info)
     rebuild.write(folder / "native.json", report)
-    bootstrap.write_json(OUT / "reports" / f"native-{target}.json", report)
+    self_hosted.write_json(OUT / "reports" / f"native-{target}.json", report)
 
 
 def reports(directory):
@@ -114,7 +112,7 @@ def isolated_build(target, revision, seed, graph, tools):
     self_hosted.verify_producer(seed, entry)
     manifest = {"schemaVersion": 1, "sha256": entry["compiler"]["executableSha256"],
                 "buildInfo": entry["buildInfo"], "release": self_hosted.PRODUCER}
-    bootstrap.write_json(OUT / "seed/ci/manifest.json", manifest)
+    self_hosted.write_json(OUT / "seed/ci/manifest.json", manifest)
     adapter = tools["fai-clif-adapter"]
     linker = {"path": "/usr/bin/cc"}
     report = rebuild.create(ROOT, OUT, seed, manifest, adapter, sdk, metadata, linker)
@@ -124,7 +122,7 @@ def isolated_build(target, revision, seed, graph, tools):
     self_hosted.verify_producer(seed, entry)
     rebuild.write(run / "mutations.json", answers)
     check(revision == portable.source_revision(ROOT) == report["sourceRevision"], "checkout changed during rebuild")
-    bootstrap.write_json(OUT / "reports/self-build-ci.json", {**report, "nativePackages": graph})
+    self_hosted.write_json(OUT / "reports/self-build-ci.json", {**report, "nativePackages": graph})
     print(f"Verified {report['objects']:,} identical objects and typed/owned IR `{report['core']}`.")
 
 
@@ -133,7 +131,7 @@ def benchmark(client, folder):
     revision = portable.source_revision(ROOT)
     folder.mkdir(parents=True)
     kit = client.resolve(strict=True).parent.parent
-    result = {"schemaVersion": 1, "commit": revision, "machine": measure.machine_info(), "results": {}}
+    result = {"schemaVersion": 1, "commit": revision, "machine": feedback.machine_info(), "results": {}}
     with feedback.scratch(folder, revision) as source:
         tools, result["compiler"] = feedback.kit_tools(kit, source)
         project = source / "compiler"

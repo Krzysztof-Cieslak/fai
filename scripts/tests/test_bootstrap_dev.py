@@ -192,3 +192,129 @@ class NativeFaiTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 verify.run_perceus(self.client, self.project, self.folder)
         suite.assert_not_called()
+
+
+class CompilerSuites(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name)
+        self.project = self.folder / "compiler"
+        (self.project / "tests").mkdir(parents=True)
+        for name in ("First", "Second"):
+            (self.project / "tests" / f"{name}.fai").write_text(
+                f'module {name}\n  Test.property "π:λ" Test.int predicate\n')
+
+    @staticmethod
+    def report(path, package="a"):
+        suite = "package:" + package * 64 + ":" + Path(path).stem
+        source = {"file": path, "origin": "user"}
+        names = ["group", "π:λ"]
+        counts = dict.fromkeys(("errored", "skipped", "listed", "failed", "crashed", "timedOut",
+                                "notRun", "blocked", "filteredOut"), 0)
+        config = {"seed": 42, "trials": 128, "maxSize": 100}
+        event = {"kind": "test", "status": "passed", "suite": suite, "path": names, "source": source,
+                 "location": {"line": 2, "column": 3},
+                 "id": json.dumps([source, suite, "tests", names]), **config}
+        return {"schemaVersion": 2, "diagnostics": [], "ok": True, "config": config,
+                "focused": False, "events": [event], "total": 1, "passed": 1, "notRun": 0, "seed": 42,
+                "summary": {**counts, "named": 1, "total": 1, "passed": 1, "examples": 0, "properties": 0}}
+
+    def whole(self):
+        row = self.report("tests/First.fai")
+        row["events"].extend(self.report("tests/Second.fai")["events"])
+        row.update(total=2, passed=2)
+        row["summary"].update(total=2, named=2, passed=2)
+        return row
+
+    def test_private_compiler_receives_the_complete_frozen_package_once(self):
+        reply = subprocess.CompletedProcess([], 0, json.dumps(self.whole()).encode(), b"")
+        with (patch.dict("os.environ", {}, clear=True),
+              patch("bootstrap_verify.subprocess.run", return_value=reply) as run):
+            observed = verify.run_private_suites("private", self.project)
+        self.assertEqual(observed, {("First", ("group", "π:λ")), ("Second", ("group", "π:λ"))})
+        run.assert_called_once_with(
+            ["private", "--no-daemon", "--no-local", "--frozen", "--message-format=json",
+             "-C", self.project, "test", "--deny-focused", "--seed", "42",
+             "--count", "128", "--max-size", "100", "tests"],
+            capture_output=True, timeout=7200, env={"FAI_TEST_DISCOVERY_TIMEOUT_MS": "300000"})
+
+    def test_ci_requests_the_report_and_workload_in_the_same_invocation(self):
+        reply = subprocess.CompletedProcess([], 0, json.dumps(self.whole()).encode(), b"")
+        program, junit = self.folder / "measure", self.folder / "results.xml"
+        with patch("bootstrap_verify.subprocess.run", return_value=reply) as run:
+            verify.run_private_suites("private", self.project, program=program, junit=junit)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0][-3:], ["--junit", junit, "tests"])
+        self.assertEqual(run.call_args.kwargs["env"]["FAI_PERCEUS_PROGRAM"], str(program))
+
+    def test_a_different_package_cannot_supply_a_missing_module(self):
+        report = self.whole()
+        report["events"][1] = self.report("tests/Second.fai", package="b")["events"][0]
+        with self.assertRaisesRegex(ValueError, "package and role"):
+            verify.private_cases(self.project, report)
+
+    def test_a_passing_case_cannot_replace_another_in_the_same_group(self):
+        report = self.whole()
+        report["events"][1] = report["events"][0]
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            verify.private_cases(self.project, report)
+
+    def test_matching_locations_do_not_hide_a_different_test_name(self):
+        (self.project / "tests/First.fai").write_text('module First\n  Test.test "different" case\n')
+        with self.assertRaisesRegex(ValueError, "test name differs"):
+            verify.private_cases(self.project, self.whole())
+
+    def test_the_summary_seed_must_match_the_case_settings(self):
+        report = self.whole()
+        report["seed"] = 1
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            verify.private_cases(self.project, report)
+
+    def test_an_invalid_report_retains_the_exit_status(self):
+        reply = subprocess.CompletedProcess([], 3, b"truncated", b"")
+        with patch("bootstrap_verify.subprocess.run", return_value=reply):
+            with self.assertRaisesRegex(ValueError, "exit 3: .*truncated"):
+                verify.run_private_suites("private", self.project)
+
+    def test_passing_private_report_cannot_omit_a_file(self):
+        with self.assertRaisesRegex(ValueError, "test roots"):
+            verify.private_cases(self.project, self.report("tests/First.fai"))
+
+    def test_passing_private_report_cannot_omit_a_declaration(self):
+        with (self.project / "tests/First.fai").open("a") as source:
+            source.write('  Test.test "third" body\n')
+        with self.assertRaisesRegex(ValueError, "unexecuted"):
+            verify.private_cases(self.project, self.whole())
+
+    def test_private_compiler_must_locate_the_test_call(self):
+        report = self.whole()
+        report["events"][1]["location"]["column"] += 1
+        with self.assertRaisesRegex(ValueError, "test site"):
+            verify.private_cases(self.project, report)
+
+    def test_private_compiler_cannot_reduce_property_trials(self):
+        report = self.whole()
+        report["events"][0]["trials"] = 1
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            verify.private_cases(self.project, report)
+
+    def test_private_compiler_cannot_report_only_a_focused_selection(self):
+        report = self.whole()
+        report["focused"] = True
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            verify.private_cases(self.project, report)
+
+    def test_private_compiler_cannot_return_success_after_a_worker_error(self):
+        report = self.whole()
+        report["events"][0]["status"] = "errored"
+        reply = subprocess.CompletedProcess([], 0, json.dumps(report).encode(), b"")
+        with patch("bootstrap_verify.subprocess.run", return_value=reply):
+            with self.assertRaisesRegex(ValueError, "errored"):
+                verify.run_private_suites("private", self.project)
+
+    def test_passing_private_report_cannot_mask_process_failure(self):
+        reply = subprocess.CompletedProcess([], 1, json.dumps(self.whole()).encode(), b"")
+        with patch("bootstrap_verify.subprocess.run", return_value=reply):
+            with self.assertRaisesRegex(ValueError, "exit 1"):
+                verify.run_private_suites("private", self.project)

@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+from contextlib import redirect_stdout
 from pathlib import Path
 import re
 import shutil
@@ -643,3 +644,155 @@ class ReleaseAssemblyTests(unittest.TestCase):
         (self.source / "target-x86_64-apple-darwin.json").unlink()
         with self.assertRaisesRegex(release.ReleaseError, "incomplete release matrix"):
             self.assemble()
+
+    def native_reports(self):
+        """Use the same self-build observations for local assertion-enabled comparisons."""
+        self.enterContext(patch.object(qualify_compiler.rebuild, "history", return_value=self.commit))
+        self.enterContext(patch.dict(os.environ, BOOTSTRAP_REVISION=self.commit))
+        self.enterContext(redirect_stdout(io.StringIO()))
+        directory = self.root / "reports"
+        directory.mkdir()
+        for target in qualify_compiler.portable.targets():
+            row = json.loads((self.source / f"target-{target}.json").read_bytes())
+            row["buildInfo"].update(profile="ci", debugAssertions=True)
+            row.update(schemaVersion=1, fixtures=sorted(qualify_compiler.verify.CASES),
+                       nativePackages=["fai-driver", "fai-cli", "fai-runtime", "fai-clif-adapter"])
+            (directory / f"native-{target}.json").write_text(json.dumps(row))
+        return directory
+
+    def test_native_reports_accept_host_specific_objects(self):
+        qualify_compiler.reports(self.native_reports())
+
+    def test_native_reports_reject_an_absent_host(self):
+        directory = self.native_reports()
+        (directory / f"native-{HOST}.json").unlink()
+        with self.assertRaisesRegex(ValueError, "missing or unexpected"):
+            qualify_compiler.reports(directory)
+
+    def test_native_reports_reject_a_reference_dependency(self):
+        directory = self.native_reports()
+        path = directory / f"native-{HOST}.json"
+        row = json.loads(path.read_bytes())
+        row["nativePackages"].append("fai-types")
+        path.write_text(json.dumps(row))
+        with self.assertRaisesRegex(ValueError, "incorrect source, host or test coverage"):
+            qualify_compiler.reports(directory)
+
+    def test_native_reports_reject_a_missing_program(self):
+        directory = self.native_reports()
+        path = directory / f"native-{HOST}.json"
+        row = json.loads(path.read_bytes())
+        row["fixtures"].pop()
+        path.write_text(json.dumps(row))
+        with self.assertRaisesRegex(ValueError, "incorrect source, host or test coverage"):
+            qualify_compiler.reports(directory)
+
+    def test_native_reports_reject_different_ownership(self):
+        directory = self.native_reports()
+        path = directory / f"native-{HOST}.json"
+        row = json.loads(path.read_bytes())
+        row["selfBuild"]["semantics"]["owned"] = "e" * 64
+        path.write_text(json.dumps(row))
+        with self.assertRaisesRegex(ValueError, "semantics differ"):
+            qualify_compiler.reports(directory)
+
+
+class SdkTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        for path in ("runtime-abi.json", "std/core/Prelude.fai", "lib/libfai_runtime.a"):
+            file = self.root / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("fixture")
+        self.metadata = {
+            "compiler": {"target": "linux", "profile": "ci", "nativeLibraries": []},
+            "schemaVersion": 1, "runtimeAbiVersion": 1, "allocationCounters": True,
+            "files": self_hosted.sdk_contents(self.root),
+        }
+        self.identity = self.save()
+
+    def save(self):
+        path = self.root / "manifest.json"
+        self_hosted.write_json(path, self.metadata)
+        return compiler.file_digest(path)
+
+    def test_valid_sdk(self):
+        self.assertEqual(self_hosted.validate_sdk(self.root, self.identity, "linux", "ci"),
+                         self.metadata)
+
+    def test_foreign_target(self):
+        with self.assertRaisesRegex(compiler.BundleError, "incompatible"):
+            self_hosted.validate_sdk(self.root, self.identity, "other", "ci")
+
+    def test_wrong_abi(self):
+        self.metadata["runtimeAbiVersion"] = 2
+        with self.assertRaisesRegex(compiler.BundleError, "incompatible"):
+            self_hosted.validate_sdk(self.root, self.save(), "linux", "ci")
+
+    def test_missing_archive(self):
+        (self.root / "lib/libfai_runtime.a").unlink()
+        with self.assertRaisesRegex(compiler.BundleError, "checksums"):
+            self_hosted.validate_sdk(self.root, self.identity, "linux", "ci")
+
+    def test_unsigned_library_source(self):
+        (self.root / "std/Fake.fai").write_text("module Fake")
+        with self.assertRaisesRegex(compiler.BundleError, "checksums"):
+            self_hosted.validate_sdk(self.root, self.identity, "linux", "ci")
+
+    def test_rewritten_manifest(self):
+        self.metadata["nativeFlags"] = ["-lm"]
+        self.save()
+        with self.assertRaisesRegex(compiler.BundleError, "identity"):
+            self_hosted.validate_sdk(self.root, self.identity, "linux", "ci")
+
+    @unittest.skipIf(os.name == "nt", "Windows symlinks need developer privileges")
+    def test_symlink_with_identical_content(self):
+        path = self.root / "std/core/Prelude.fai"
+        path.unlink()
+        path.symlink_to(self.root / "runtime-abi.json")
+        with self.assertRaisesRegex(compiler.BundleError, "symlink"):
+            self_hosted.validate_sdk(self.root, self.identity, "linux", "ci")
+
+
+class RuntimeLayoutTests(unittest.TestCase):
+    def setUp(self):
+        self.layout = {
+            "wordBytes": 8, "unit": 1, "float": 24, "int": 24,
+            "compact": {"fields": 8, "bit": 1 << 63, "countShift": 59,
+                        "scalarShift": 51, "tagShift": 40},
+            "header": {"rc": 0, "descriptor": 8, "size": 16, "immortal": 1 << 38,
+                       "shared": 1 << 39, "stateMask": (1 << 40) - 1},
+            "string": {"length": 24, "bytes": 32},
+            "array": {"length": 24, "elements": 32},
+            "closure": {"arity": 32, "captures": 40, "code": 24, "env": 48},
+        }
+
+    def test_private_runtime_layout(self):
+        self_hosted.validate_layout(self.layout)
+
+    def test_count_mask_cannot_include_a_tag_bit(self):
+        self.layout["header"]["stateMask"] |= 1 << 40
+        with self.assertRaisesRegex(compiler.BundleError, "object or closure layout"):
+            self_hosted.validate_layout(self.layout)
+
+    def test_check_publication_bit_before_count_updates(self):
+        self.layout["header"]["shared"] = 1 << 37
+        with self.assertRaisesRegex(compiler.BundleError, "object or closure layout"):
+            self_hosted.validate_layout(self.layout)
+
+    def test_wrong_array_payload_offset(self):
+        self.layout["array"]["elements"] = 24
+        with self.assertRaisesRegex(compiler.BundleError, "array or scalar"):
+            self_hosted.validate_layout(self.layout)
+
+    def test_wrong_scalar_mask(self):
+        self.layout["compact"]["scalarShift"] = 52
+        with self.assertRaisesRegex(compiler.BundleError, "array or scalar"):
+            self_hosted.validate_layout(self.layout)
+
+    def test_wrong_closure_offset(self):
+        self.layout["closure"]["env"] = 56
+        with self.assertRaisesRegex(compiler.BundleError, "closure layout"):
+            self_hosted.validate_layout(self.layout)

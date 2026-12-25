@@ -13,7 +13,6 @@ import sys
 import tempfile
 import time
 
-import bootstrap_compatibility as compatibility
 import bootstrap_costs
 import bootstrap_native as native
 from bootstrap_native import check
@@ -27,10 +26,10 @@ import self_hosted
 ROOT = compiler.ROOT
 
 
-def cli(client, project, *args, env=None, timeout=900):
+def cli(client, project, *args):
     command = [client, "--no-daemon", "--no-local", "--frozen", "--message-format=json",
                "-C", project, *args]
-    response = subprocess.run(command, env=env, capture_output=True, timeout=timeout)
+    response = subprocess.run(command, capture_output=True, timeout=900)
     if response.returncode or response.stderr:
         print(response.stderr.decode(errors="replace")[-5000:], file=sys.stderr)
         print(response.stdout.decode(errors="replace")[-5000:], file=sys.stderr)
@@ -44,12 +43,7 @@ def suite(client, project, junit, program=None):
     check(not formatted["changed"] and not formatted["diagnostics"], f"noncanonical {project}")
     checked = cli(client, project, "check", "--no-examples")
     check(checked["ok"] and not checked["diagnostics"], f"failed to check {project}")
-    env = {**os.environ, "FAI_TEST_DISCOVERY_TIMEOUT_MS": "300000"}
-    if program is not None:
-        env["FAI_PERCEUS_PROGRAM"] = str(program)
-    report = cli(client, project, "test", "--deny-focused", "--seed", "42", "--count", "128",
-                 "--max-size", "100", "--junit", junit, "tests", env=env, timeout=7200)
-    cases = verify.private_cases(project, report)
+    cases = verify.run_private_suites(client, project, program=program, junit=junit)
     print(f"{project.name}: {len(cases):,} named Fai tests passed", flush=True)
 
 
@@ -102,6 +96,20 @@ def standard(kit, info, work):
     print(f"Standard library: {counts['example']} examples and {counts['forall']} properties passed", flush=True)
 
 
+def check_sample_tests(report):
+    """Require examples, properties and named tests, with just the documented skip."""
+    summary = report["summary"]
+    kinds = Counter(event["kind"] for event in report["events"])
+    statuses = Counter(event["status"] for event in report["events"])
+    skipped = [event.get("reason") for event in report["events"] if event["status"] == "skipped"]
+    check(report["ok"] and summary["total"] == len(report["events"])
+          and summary["examples"] == kinds["example"] >= 159 and summary["properties"] == kinds["forall"] >= 22
+          and summary["named"] == kinds["test"] >= 4 and summary["skipped"] == 1
+          and statuses == {"passed": summary["passed"], "skipped": 1}
+          and summary["filteredOut"] == 0 and skipped == ["demonstrates an intentional skip"],
+          "incomplete language sample results")
+
+
 def samples(client, project, junit):
     project.mkdir()
     for source in (ROOT / "samples").glob("*.fai"):
@@ -109,7 +117,7 @@ def samples(client, project, junit):
     check(not cli(client, project, "fmt", "--check")["changed"], "language samples need formatting")
     check(cli(client, project, "check", "--no-examples")["ok"], "language sample check failed")
     report = cli(client, project, "test", "--seed", "42", "--count", "128", "--deny-focused", "--junit", junit)
-    compatibility.check_sample_tests(report)
+    check_sample_tests(report)
     print(f"Language samples: {report['passed']} passed, one documented skip", flush=True)
     # These projects have independent module scopes. The published-json
     # sample is tied to a released dependency that supports 0.1 and 0.2.
@@ -170,7 +178,7 @@ def controls(client, kit, info, work):
                            info["toolBuildId"], "/usr/bin/cc", tuple(metadata["nativeFlags"]))
     for name, (expected, control) in verify.CASES.items():
         source = ROOT / "bootstrap/fixtures/qualification" / (name + ".fai")
-        verify.seed_run(client, source, expected)
+        verify.check_run(client, source, expected)
         with tempfile.TemporaryDirectory(dir=work) as folder:
             enabled = verify.native(tools, Path(folder) / "normal", source, expected)
             disabled = verify.native(tools, Path(folder) / "control", source, expected, control)

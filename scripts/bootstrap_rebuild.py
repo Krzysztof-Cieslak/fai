@@ -14,7 +14,6 @@ import time
 from bootstrap_native import check, tool_identity
 import bootstrap_ownership as ownership
 import bootstrap_sandbox as isolation
-import bootstrap_scalar as scalar
 import bootstrap_services as services
 import compiler
 
@@ -317,7 +316,7 @@ class Inputs:
         report = {"sources": self.files, "sdk": self.sdk.name, "adapter": tools["adapter"],
                   "linker": self.linker.hashes, "mode": mode, "producer": tools["compiler"],
                   "identity": identity, "output": contents, "trace": trace,
-                  "transport": scalar.transport(row)}
+                  "transport": services.transport(row)}
         write(folder / "native.json", report)
         if detailed:
             request = ["program", "snapshot", mode, "/sdk", *source_args(self.files)]
@@ -449,45 +448,6 @@ def verify_generation(inputs, folder, producer, saved, *, sandbox="/usr/bin/bwra
         check(inspect_snapshot(stream, observed["objects"]) == saved["snapshot"],
               "modified compiler IR or ownership projection")
     return exe
-
-
-def archived(out, report, generations, profile):
-    """Verify the closed set of archived inputs independently of the reader's installed SDK."""
-    folder = out / "rebuilds" / report["directory"]
-    check(folder.parent == out / "rebuilds" and folder.resolve(strict=True) == folder, "invalid archive root")
-    check(all(len(report[key]) == 64 and set(report[key]) <= set("0123456789abcdef")
-              for key in ("sdk", "adapter", "core")), "invalid compiler digest")
-    check(report["seed"] == json.loads(regular(out / "seed" / profile / "manifest.json").read_bytes())
-          and report["environment"] == isolation.ENVIRONMENT, "different seed or execution environment")
-    sdk = out / "sdk" / report["sdk"]
-    check(sdk.resolve(strict=True) == sdk and compiler.file_digest(regular(sdk / "manifest.json")) == sdk.name,
-          "changed SDK manifest")
-    metadata = json.loads((sdk / "manifest.json").read_bytes())
-    check(metadata["compiler"]["profile"] == profile and metadata["nativeFlags"] == report["nativeFlags"],
-          "changed SDK settings")
-    one = generations["one"]
-    producer = regular(folder / "one/compiler-1")
-    check(one["producer"] == report["seed"] and compiler.file_digest(producer) == one["binary"]
-          == report["generations"]["one"]["executable"] and inventory(folder / "one/compiler") == one["inputs"],
-          "changed compiler built by the seed")
-    check(inventory(folder / "one/compiler/src") == report["sources"] and
-          compiler.file_digest(regular(folder / "adapter")) == report["adapter"], "changed compiler inputs")
-    native = report["hostInputs"]
-    [collect] = [path for path in native if path.endswith("/collect2")]
-    links = generations["two"]["output"]["linkedInputs"]
-    startup = tuple(name for name, _ in links if not name.startswith(("/out/", "/sdk/")))
-    # The archive records the original host dependencies by content. The
-    # reader does not need the original system files or a native toolchain.
-    linker = isolation.Linker({}, ("/usr/bin/cc", collect, "/usr/bin/ld"), startup, native)
-    inputs = Inputs(folder / "sources", report["sources"], sdk, metadata, folder / "adapter", linker)
-    check(inventory(inputs.sources) == inputs.files and
-          inventory(sdk) == {**metadata["files"], "manifest.json": sdk.name}, "changed source or SDK bytes")
-    for key in ("two", "three"):
-        saved = generations[key]
-        producer = verify_generation(inputs, folder / key, producer, saved)
-        check(compiler.file_digest(producer) == report["generations"][key]["executable"]
-              and saved["snapshot"]["sha256"] == report["core"]
-              and len(saved["output"]["objects"]) == report["objects"], f"generation {key} summary differs")
 
 
 def restore(root, out, manifest, adapter, sdk, metadata, linker, report):

@@ -8,10 +8,10 @@
     "scripts/compiler-inputs.json",
     "scripts/compiler.py",
     "scripts/self_hosted.py",
-    "scripts/bootstrap.py",
     "scripts/bootstrap_portable.py",
     "scripts/bootstrap_rebuild.py",
     "scripts/bootstrap_native.py",
+    "scripts/bootstrap_ownership.py",
     "bootstrap/producer.json",
     "docs/ERROR_CODES.md"
   ],

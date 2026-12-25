@@ -15,8 +15,8 @@ import bootstrap_feedback as feedback
 from bootstrap_native import check
 import bootstrap_portable as portable
 import bootstrap_rebuild as rebuild
-import bootstrap_scalar as scalar
 import bootstrap_services as services
+from bootstrap_verify import suite_sites
 import compiler
 
 
@@ -115,12 +115,10 @@ def required(root):
 def declarations(root):
     result = {}
     for source in sorted((root / "compiler/tests").glob("*.fai")):
-        for number, line in enumerate(source.read_text(encoding="utf-8").splitlines(), 1):
-            match = re.match(r'^\s*Test\.(test|property)\s+("([^"\\]|\\.)*")', line)
-            if match:
-                key = source.stem, json.loads(match[2])
-                check(key not in result, f"ambiguous declaration: {key}")
-                result[key] = {"line": number, "kind": match[1]}
+        for (number, _), (kind, literal) in suite_sites(source).items():
+            key = source.stem, json.loads(literal)
+            check(key not in result, f"ambiguous declaration: {key}")
+            result[key] = {"line": number, "kind": kind}
     return result
 
 
@@ -180,8 +178,8 @@ def source_map(tools, project, work):
     """Resolve the expression keys in a fresh, unchanged workspace with no selected suites."""
     frame = ["fai-workspace-1", "tests", ""]
     paths = {}
-    with scalar.session(lambda _, mode, path: tools("workspace", mode, path), work) as process:
-        ready, _ = scalar.exchange(process, "cancel", [])
+    with services.session(lambda _, mode, path: tools("workspace", mode, path), work) as process:
+        ready, _ = services.exchange(process, "cancel", [])
         check(ready["ok"], "could not initialize test locations")
         for source in sorted(project.rglob("*.fai")):
             name = source.relative_to(project).as_posix()
@@ -192,7 +190,7 @@ def source_map(tools, project, work):
         for argument in ["--list", *OPTIONS]:
             frame.extend(["argument", argument])
         (work / "request").write_bytes("\0".join([*frame, "end"]).encode())
-        reply, _ = scalar.exchange(process, "request", [], timeout=600, limit=64 << 20)
+        reply, _ = services.exchange(process, "request", [], timeout=600, limit=64 << 20)
     check(reply["ok"] and reply["compilation"]["ok"] and not reply["results"] and reply["locations"],
           "could not resolve unedited test and assertion sites")
     return {key: [paths[path], span] for key, (path, span) in reply["locations"].items()}
@@ -316,7 +314,7 @@ def verify(probe, evidence, filtered):
 
 def observe(session, files, project, probe, source):
     args = ["--filter", probe["title"], *OPTIONS, *files]
-    row, _ = scalar.exchange(session, "test", args, timeout=900, limit=128 << 20)
+    row, _ = services.exchange(session, "test", args, timeout=900, limit=128 << 20)
     services.worker(row)
     typed = row["compilation"]
     check(typed["ok"] and not typed["diagnostics"] and not typed["warnings"],
@@ -376,7 +374,7 @@ def execute(root, kit, output, verify_only):
             table = source_map(tools, project, copied / "locations")
             sites = locations(root, table)
             rebuild.write(output / "locations.json", table)
-            with scalar.session(tools, copied / "work") as session:
+            with services.session(tools, copied / "work") as session:
                 for index, probe in enumerate(selection):
                     module = probe["module"]
                     group = [project / "tests" / f.name for f in tests[module]]

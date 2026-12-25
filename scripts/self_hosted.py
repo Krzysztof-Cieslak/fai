@@ -220,10 +220,62 @@ def link_environment(target, env):
                 os.environ[key] = value
 
 
+def write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                     delete=False) as out:
+        json.dump(data, out, sort_keys=True, indent=2)
+        out.write("\n")
+    os.replace(out.name, path)
+
+
+def sdk_contents(directory):
+    entries = {}
+    for path in sorted(directory.rglob("*")):
+        require(not path.is_symlink(), f"unexpected SDK symlink: {path}")
+        if not path.is_dir() and path != directory / "manifest.json":
+            require(path.is_file(), f"invalid SDK entry: {path}")
+            entries[path.relative_to(directory).as_posix()] = compiler.file_digest(path)
+    return entries
+
+
+def validate_sdk(directory, identity, target, profile):
+    manifest = directory / "manifest.json"
+    require(not directory.is_symlink() and not manifest.is_symlink()
+            and compiler.file_digest(manifest) == identity, "SDK manifest identity differs")
+    data = json.loads(manifest.read_bytes())
+    build = data["compiler"]
+    require(data["schemaVersion"] == 1 and data["runtimeAbiVersion"] == 1
+            and build["target"] == target and build["profile"] == profile
+            and data["allocationCounters"] is (profile != "release"), "incompatible runtime SDK")
+    files = sdk_contents(directory)
+    require(files == data["files"], "SDK file checksums differ")
+    archive = "fai_runtime.lib" if target.endswith("-windows-msvc") else "libfai_runtime.a"
+    require(data.get("archive", archive) == archive, "SDK runtime archive differs from host")
+    for name in ["runtime-abi.json", "std/core/Prelude.fai", "lib/" + archive,
+                 *("lib/" + lib for lib in build["nativeLibraries"])]:
+        require(name in files, f"SDK missing {name}")
+    return data
+
+
+def validate_layout(layout):
+    header = layout["header"]
+    require(layout["wordBytes"] == 8 and layout["unit"] == 1 and layout["compact"]["fields"] == 8
+            and (header["rc"], header["descriptor"], header["size"]) == (0, 8, 16)
+            and header["immortal"] == 1 << 38 and header.get("shared") == 1 << 39
+            and header.get("stateMask") == (1 << 40) - 1
+            and layout["string"]["length"] == 24 and layout["string"]["bytes"] == 32
+            and layout["closure"] == {"arity": 32, "captures": 40, "code": 24, "env": 48},
+            "incompatible runtime object or closure layout")
+    require(layout["array"] == {"length": 24, "elements": 32}
+            and layout["int"] == layout["float"] == 24
+            and layout["compact"] == {"fields": 8, "bit": 1 << 63, "countShift": 59,
+                                      "scalarShift": 51, "tagShift": 40},
+            "incompatible array or scalar field layout")
+
+
 def export_sdk(root, work, tools, target, profile):
     """Prepare the runtime, native linker inputs and authenticated standard modules."""
-    import bootstrap
-    import bootstrap_data
     exported = work / "export"
     metadata = json.loads(subprocess.check_output([tools["bootstrap_sdk"], exported], cwd=root))
     host = metadata["compiler"]
@@ -231,15 +283,15 @@ def export_sdk(root, work, tools, target, profile):
             and host["profile"] == profile and host["debugAssertions"] is (profile != "release")
             and host["version"] == tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["package"]["version"],
             "stale native host or SDK")
-    metadata["files"] = bootstrap.contents(exported)
-    bootstrap.write_json(exported / "manifest.json", metadata)
+    metadata["files"] = sdk_contents(exported)
+    write_json(exported / "manifest.json", metadata)
     sdk = work / compiler.file_digest(exported / "manifest.json")
     if not sdk.exists():
         exported.rename(sdk)
     else:
         shutil.rmtree(exported)
-    bootstrap.validate_sdk(sdk, sdk.name, target, profile)
-    bootstrap_data.validate_layout(json.loads((sdk / "runtime-abi.json").read_bytes()))
+    validate_sdk(sdk, sdk.name, target, profile)
+    validate_layout(json.loads((sdk / "runtime-abi.json").read_bytes()))
     return sdk, metadata
 
 

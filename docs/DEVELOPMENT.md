@@ -490,6 +490,11 @@ individual objects are keyed by their instruction batches within that installati
 
 ## Tooling checks
 
+Use `fai test` for Fai sources, including the compiler's own named suites.
+The Python tests below exercise build and CI scripts, installation checks,
+and the independent checks on compiler output. For example, a successful test
+report must account for every declared case in `compiler/tests`.
+
 Filesystem changes also run `scripts/tests/filesystem_toolchain.py --fai
 /path/to/fai`: a relocated-compiler JIT/AOT fixture covering native paths,
 temporary scopes, cancellation, metadata/links, and atomic replacement. API and
