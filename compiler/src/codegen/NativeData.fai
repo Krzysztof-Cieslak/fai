@@ -432,4 +432,6 @@ let operation borrowed op args builder =
   | (DataOp.Drop, _) -> NativeOps.call "fai_string_drop_raw" args builder
   | (DataOp.Slice, _) -> NativeOps.call "fai_bytes_slice_raw_borrowed" args builder
   | (DataOp.SliceOwned, _) -> NativeOps.call "fai_bytes_slice_raw" args builder
+  | (DataOp.TextSlice, _) -> NativeOps.call "fai_bytes_text_raw_borrowed" args builder
+  | (DataOp.TextSliceOwned, _) -> NativeOps.call "fai_bytes_text_raw" args builder
   | _ -> (-1, builder)

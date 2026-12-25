@@ -1836,6 +1836,9 @@ directly, without first materializing a separate flat body buffer.
 `Bytes.slice` borrows its input and returns an owned reference when the clamped
 range covers the complete buffer. Partial ranges are independent copies.
 Both bounds remain owned and full-width index boxes are released on either path.
+An immediately decoded byte slice can validate the clamped range before
+allocating text. The result is an owned String or `None`. A last-use
+full-width conversion can transfer unique storage after validation.
 Byte length, indexing and UTF-8 validation also borrow their buffer. Borrow
 inference propagates these loans through reader helpers and invariant-buffer
 loops. Builders keep owned arguments for transfer and reuse.

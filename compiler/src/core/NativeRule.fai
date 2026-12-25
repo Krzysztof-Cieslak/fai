@@ -47,6 +47,7 @@ let shape op =
   | DataOp.ShowInt -> sig [i] v
   | DataOp.AppendInt -> sig [v, i, v] v
   | DataOp.Substring | DataOp.Slice | DataOp.SliceOwned -> sig [i, i, v] v
+  | DataOp.TextSlice | DataOp.TextSliceOwned -> sig [i, i, v] Anf.PointerOption
   | DataOp.RegexSliceParts -> sig [v, v, v] Anf.Outcome
   | DataOp.TextPairsParts -> sig [v, v] Anf.Outcome
   | DataOp.PayloadBit | DataOp.PayloadInt -> sig [Anf.Outcome] i

@@ -588,6 +588,16 @@ let reduce ctx names site head args builder =
     (saved, b)
   | (Some (Functional.Reference { binding = "|>", scope = "Prelude" }), [input, fn]) ->
     pipe ctx names site input fn builder
+  | (Some (Functional.Reference { binding = "toString", scope = "Bytes" }), [part]) ->
+    // Validate the selected bytes before allocating the String. The three
+    // slice arguments keep their original strict evaluation order.
+    let fused =
+      ctx.options.native && ctx.options.fusion && representation ctx site = Anf.PointerOption
+    match (fused, Pipeline.application ctx.typed part) with
+    | (true, Some ("Bytes", "slice", [start, end, buffer])) ->
+      let (inputs, first) = values ctx names [start, end, buffer] [] builder
+      NativeRule.emit site DataOp.TextSlice inputs first
+    | _ -> ordinaryCall ctx names site head args builder
   | (Some (Functional.Lambda params result), _) ->
     if List.length args = List.length params && List.isEmpty (LocalEvidence.frame ctx.local index).own then
       let (inputs, a) = values ctx names args [] builder

@@ -9,7 +9,7 @@ let bytes = Library.key "Bytes"
 let engine = Library.key "RegexEngine"
 
 let declarations =
-  "module Bytes\npublic slice : Int -> Int -> Bytes -> Bytes\nlet slice i j b = Prim.bytesSlice i j b\npublic fromString : String -> Bytes\nlet fromString text = Prim.bytesFromString text"
+  "module Bytes\npublic slice : Int -> Int -> Bytes -> Bytes\nlet slice i j b = Prim.bytesSlice i j b\npublic fromString : String -> Bytes\nlet fromString text = Prim.bytesFromString text\npublic toString : Bytes -> Option String\nlet toString b = if Prim.bytesIsUtf8 b then Some (Prim.bytesToString b) else None"
 
 let regex =
   "module RegexEngine\npublic type Error = | EngineError Int String Int Int\npublic slice : String -> Int -> Int -> Result String Error\nlet slice s i j = Prim.regexSlice s i j"
@@ -50,6 +50,24 @@ let slices text expected =
 let capture _ =
   inspect "let f text =\n  let bytes = Bytes.fromString text\n  fun n -> Bytes.slice 0 n bytes" (fun def _ ->
     List.isEmpty (modes def.entry) && List.map modes (Dict.values def.lambdas) = [[false]])
+
+let decoded text options expected =
+  let compiled = run text options
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf subject) compiled.db
+  let select name =
+    match name with
+    | "fai_bytes_text_raw_borrowed" -> ["borrow"]
+    | "fai_bytes_text_raw" -> ["consume"]
+    | "fai_bytes_slice_raw_borrowed" | "fai_bytes_slice_raw" -> ["ordinary"]
+    | _ -> []
+  match (reply.result, Dict.get "M.f" compiled.output.objects) with
+  | (Ok (FunctionalBackend.Function def), Some { functions = fn :: _ | _ }) ->
+    let calls = List.concatMap select (ScalarCodeTests.calls fn)
+    Expect.isTrue (text ++ ": " ++ String.join ", " calls) (List.isEmpty compiled.output.diagnostics && OwnershipVerify.check def = Ok () && calls = expected)
+  | _ ->
+    Expect.fail (String.join "; " (List.map (fun d -> d.issue.message) compiled.output.diagnostics))
+
+let window = "let f i j bytes = Bytes.toString (Bytes.slice i j bytes)"
 
 let checked =
   "let f text start finish = match RegexEngine.slice text start finish with | Ok piece -> piece | Err _ -> \"error\""
@@ -160,6 +178,23 @@ let tests = Test.describe "native slice ownership" [
     false
   ]),
   Test.test "a capture stays borrowed for subsequent invocations" capture,
+  Test.test "decoding a slice checks a borrowed range" (fun _ -> decoded window enabled ["borrow"]),
+  Test.test "decoding takes the last reference to a fresh source" (fun _ -> decoded "let f s = Bytes.toString (Bytes.slice 0 9223372036854775807 (Bytes.fromString s))" enabled [
+    "consume"
+  ]),
+  Test.test "only the last checked slice can transfer its local source" (fun _ -> decoded "let f i text =\n  let b = Bytes.fromString text\n  (Bytes.toString (Bytes.slice 0 i b), Bytes.toString (Bytes.slice i 9223372036854775807 b))" enabled [
+    "borrow",
+    "consume"
+  ]),
+  Test.test "a retained byte slice is still materialized" (fun _ -> decoded "let f n b =\n  let part = Bytes.slice 0 n b\n  (Bytes.toString part, part)" enabled [
+    "ordinary"
+  ]),
+  Test.test "without pointer options keep the ordinary byte slice" (fun _ -> decoded window { enabled with
+    niche = false
+  } ["ordinary"]),
+  Test.test "without fusion keep the ordinary byte slice" (fun _ -> decoded window { enabled with
+    fusion = false
+  } ["ordinary"]),
   Test.test "a checked text result has a raw tag and one owned word" operands,
   Test.test "turning off split results restores the ordinary native entry" disabled,
   Test.test "a partial text slice still retains its source" partial,

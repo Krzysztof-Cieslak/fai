@@ -2939,6 +2939,12 @@ server:
     full range acquires a reference for the result. The consuming runtime
     entry can transfer its input directly. Partial ranges copy; boxed indices
     are released on both paths, and aliases keep their original contents.
+    `Bytes.toString (Bytes.slice start end source)` can validate the selected
+    range directly when pointer-encoded options are enabled. This avoids a
+    temporary buffer and leaves invalid windows allocation-free. Empty ranges
+    are valid even inside a multibyte scalar. Borrowed and aliased inputs stay
+    Bytes; a valid, full-width last use may transfer unique storage. Evaluation
+    order and the ordinary option encoding at public boundaries are unchanged.
   - Byte length, slicing, element access and UTF-8 validation borrow their immutable input.
     Reader helpers and invariant-buffer loops propagate the loan through ordinary
     borrow inference. Concatenation remains owned for transfer and reuse.

@@ -1,0 +1,51 @@
+module Utf8Windows
+
+let label result =
+  match result with
+  | Some text -> "[" ++ text ++ "]"
+  | None -> "invalid"
+
+let measure source n sum =
+  if n = 0 then
+    sum
+  else
+    let end = if n % 2 = 0 then 3 else 2
+    let amount =
+      match Bytes.toString (Bytes.slice 1 end source) with
+      | None -> 10
+      | Some text -> String.length text
+    measure source (n - 1) (sum + amount)
+
+let shared source =
+  let a = Bytes.toString (Bytes.slice 1 3 source)
+  let b = Bytes.toString (Bytes.slice 1 2 source)
+  (a, b, source)
+
+let full text =
+  Bytes.toString (Bytes.slice (-9223372036854775808) 9223372036854775807 (Bytes.fromString text))
+
+let capture source = fun n -> Bytes.toString (Bytes.slice 0 n source)
+
+mark : Console -> String -> 'a -> 'a / { Console }
+let mark console tag input =
+  let _ = console.writeLine tag
+  input
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let print = rt.console.writeLine
+  let (a, b, rest) = shared (Bytes.fromList [255, 206, 187, 254])
+  let _ = print (label a)
+  let _ = print (label b)
+  let _ = print (Int.toString (Bytes.unsafeGet 3 rest))
+  let _ = print (label (Bytes.toString (Bytes.slice 2 1 rest)))
+  let _ = print (label (full "λx"))
+  let source = Bytes.fromString "aλb"
+  let read = capture source
+  let _ = print (label (read 3))
+  let _ = print (label (read 2))
+  let _ = print (label (read 4))
+  let result =
+    Bytes.toString (Bytes.slice (mark rt.console "start" 1) (mark rt.console "end" 3) (mark rt.console "buffer" source))
+  let _ = print (label result)
+  print (Int.toString (measure source 20000 0))

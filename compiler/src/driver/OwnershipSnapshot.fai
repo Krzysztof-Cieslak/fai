@@ -117,6 +117,8 @@ let native value =
   | DataOp.Drop -> tag "drop" []
   | DataOp.Slice -> tag "slice" []
   | DataOp.SliceOwned -> tag "sliceOwned" []
+  | DataOp.TextSlice -> tag "textSlice" []
+  | DataOp.TextSliceOwned -> tag "textSliceOwned" []
   | DataOp.RegexSliceParts -> tag "regexSliceParts" []
   | DataOp.TextPairsParts -> tag "textPairsParts" []
   | DataOp.PayloadBit -> tag "payloadBit" []

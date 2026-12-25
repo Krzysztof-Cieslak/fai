@@ -44,6 +44,8 @@ CASES = {
     "SharedIntegers": ("0\n42\n0\n-2\n9223372036854775807\n-9223372036854775808\n"
                        "9223372036854775807\n20000\n", "no-constructors"),
     "SliceOwners": ("λab\nabc\na\nabc\nbc\nabcd\nλ\nerror\nerror\nab\nλ\nλb\n10000\n", "no-results"),
+    "Utf8Windows": ("[λ]\ninvalid\n254\n[]\n[λx]\n[aλ]\ninvalid\n[aλb]\n"
+                    "start\nend\nbuffer\n[λ]\n110000\n", "no-fusion"),
     "BranchFields": ("100000\n-2\n84\n42\n84\n42\n", "no-static"),
     "DecimalSlots": ("107788\n20\n23\n64\n1\n0\n4611686018427387904\n"
                      "bcdefghijklmnopqrstuvwxyz0123456\n1\n5\n", "no-stack"),
@@ -206,6 +208,11 @@ def controls(name, enabled, disabled):
               "a mismatched token still requires the runtime fallback")
     elif name == "SharedIntegers":
         check(savings >= 20_000, "expected a shared full-width integer peer on each iteration")
+    elif name == "Utf8Windows":
+        on = enabled["native"]["Utf8Windows.measure"]["imports"]
+        off = disabled["native"]["Utf8Windows.measure"]["imports"]
+        check("fai_bytes_text_raw_borrowed" in on and "fai_bytes_slice_raw_borrowed" in off
+              and savings >= 10_000, "invalid UTF-8 windows must avoid temporary byte buffers")
     elif name == "SliceOwners":
         for run in (enabled, disabled):
             calls = run["native"]["SliceOwners.split"]["imports"]
