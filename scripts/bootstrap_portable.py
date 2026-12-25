@@ -94,10 +94,10 @@ def build_args(producer, tools, sdk, metadata, target, folder, files, *, mode="d
     return args, identity, Path(linker)
 
 
-def build_client(root, producer, tools, sdk, metadata, target, folder):
-    """Compile the client against the current SDK, including the host capabilities."""
+def build_host(root, name, producer, tools, sdk, metadata, target, folder):
+    """Build a Fai host program with the complete current standard library."""
     import host_tools
-    host_tools.stage(root, "client", folder, issuer=metadata["compiler"]["toolBuildId"])
+    host_tools.stage(root, name, folder, issuer=metadata.get("compiler", {}).get("toolBuildId"))
     sources = rebuild.inventory(folder / "src")
     # Relative paths keep the entire command within the Windows argument budget.
     files = [name.removeprefix("/") for name in rebuild.source_args(sources)]
@@ -105,12 +105,12 @@ def build_client(root, producer, tools, sdk, metadata, target, folder):
     result = command(args, cwd=folder)
     row = json.loads(result.stdout)
     check(row.get("ok") and not row["diagnostics"] and not result.stderr,
-          f"client build failed: {str(row.get('diagnostics'))[:1500]} {result.stderr[:500]!r}")
+          f"{name} build failed: {str(row.get('diagnostics'))[:1500]} {result.stderr[:500]!r}")
     objects = compare_inputs(row, target, folder, identity)
     output = rebuild.regular(Path(row["program"]))
     check(output == folder / "work" / "0" / ("program" + SUFFIX)
-          and rebuild.inventory(folder / "src") == sources, "client inputs or output changed during the build")
-    print(f"client: {len(objects)} objects, {compiler.file_digest(output)}", flush=True)
+          and rebuild.inventory(folder / "src") == sources, f"{name} inputs or output changed during the build")
+    print(f"{name}: {len(objects)} objects, {compiler.file_digest(output)}", flush=True)
     return output
 
 

@@ -106,9 +106,11 @@ def isolated():
 def isolated_build(target, revision, seed, graph, tools):
     binaries = OUT / "sdk"
     binaries.mkdir(exist_ok=True)
-    sdk, metadata = self_hosted.export_sdk(ROOT, binaries, tools, target, "ci")
     entry = self_hosted.pinned(ROOT, target)
     self_hosted.verify_producer(seed, entry)
+    with tempfile.TemporaryDirectory(dir=binaries) as directory:
+        first = portable.compiler_one(seed, ROOT / "compiler", Path(directory))
+        sdk, metadata = self_hosted.export_sdk(ROOT, binaries, tools, target, "ci", first)
     manifest = {"schemaVersion": 1, "sha256": entry["compiler"]["executableSha256"],
                 "buildInfo": entry["buildInfo"], "release": self_hosted.PRODUCER}
     self_hosted.write_json(OUT / "seed/ci/manifest.json", manifest)

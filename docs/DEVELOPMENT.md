@@ -313,11 +313,12 @@ path of its `bin/fai` (`bin/fai.exe` on Windows). Keep `candidate.json`,
 or a locally rebuilt kit will fail verification. `fetch-producer --offline`
 verifies the selected or cached installation without a download.
 
-Cargo builds the native client, runtime, SDK exporter and low-level Cranelift
-adapter. The published compiler uses its own SDK to build `compiler/src`.
-The resulting executable builds the compiler again with the current SDK.
-`ensure` installs this second generation. A bare Cargo build produces only
-the host components.
+Cargo builds the runtime archive and the low-level Cranelift adapter. The
+published compiler uses its own SDK to build `compiler/src`. That executable
+compiles the Fai SDK exporter against the freshly built archive and uses
+the resulting SDK to compile the compiler again. The second generation
+builds `compiler/host/client`. `ensure` installs both Fai programs, the
+adapter and the SDK. A bare Cargo build produces only the native components.
 `check-graph` checks the complete Cargo workspace. Its default selection must
 include every member. It resolves optional, build and test dependencies and
 checks local package identities, paths and declared features against
@@ -427,21 +428,23 @@ each host. Release verification builds from source even when the same compiler
 is available in the cache. Package CI has its own pinned release.
 
 `python3 scripts/compiler.py ensure --profile ci --cache-native` enables the
-same native tool cache locally. The cache contains the Rust client, the
-Cranelift adapter and the SDK exporter, which embeds the runtime archive,
-native link inputs and standard sources. `key --profile ci` reports these
+same native tool cache locally. The cache contains the Cranelift adapter
+and Cargo's raw runtime archive, library search inputs and native flags.
+The SDK exporter and client always use the selected Fai sources and the
+current standard library. `key --profile ci` reports these
 locations and identities:
 
 | Cache | Identity | Reuse |
 |---|---|---|
 | `producers/<producerKey>` | Published installation ID from the pinned release | Save immediately after verification; verify again after every restore |
-| `native/<nativeKey>` | Native sources, build settings, target, host compatibility and profile | Fai compiler edits reuse the three checked executables |
+| `native/<nativeKey>` | Native sources, build settings, target, host compatibility and profile | Fai edits reuse the checked archive and adapter |
 | `<key>` | Complete compiler inputs, including Fai sources and project metadata | Skip the bootstrap builds on an exact hit |
 
 An edit to `compiler/src` still builds two generations on a compiler cache
 miss. For quick trials with a working installation, use `bootstrap_dev.py`.
-Changing the runtime, adapter, standard sources or toolchain pin invalidates
-native reuse. CI checks the native dependency boundary on each full build.
+Changing the runtime, adapter or toolchain pin invalidates native reuse.
+Standard-library edits invalidate the SDK and the complete kit. CI checks
+the native dependency boundary on each full build.
 
 `--profile package-dev` retains the more highly optimized local-development
 profile and remains the script's default for compatibility. Both profiles keep
