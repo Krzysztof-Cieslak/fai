@@ -24,20 +24,32 @@ let append doc section key value =
   let start = if doc.source = "" || HostFiles.suffix "\n" doc.source then "" else line
   Ok (doc.source ++ start ++ line ++ "[" ++ section ++ "]" ++ line ++ key ++ " = " ++ value ++ line)
 
-let inlineAdd doc node fields key value =
-  let span = TomlTypes.span node
-  let at = span.endByte - 1
-  let comma = if Dict.isEmpty fields then "" else ", "
-  ProjectFile.splice doc.source at at (comma ++ key ++ " = " ++ value)
-
 let statementEnd node = (TomlTypes.span node).endByte
+
+// An inline table can interleave several dotted assignments for one alias
+// with other aliases. Each assignment ends at its own value, even when that
+// value contains commas or spans several lines.
+let inlineEntries fields =
+  let entries (name, node) =
+    match TomlTypes.body node with
+    | TomlTypes.Mapping TomlTypes.Dotted parts ->
+      List.map (fun field -> (statementEnd field, name)) (Dict.values parts)
+    | _ -> [(statementEnd node, name)]
+  List.sort (List.concatMap entries (Dict.toList fields))
+
+let inlineAdd doc node fields declaration =
+  match List.reverse (inlineEntries fields) with
+  | [] ->
+    let start = (TomlTypes.span node).startByte + 1
+    ProjectFile.splice doc.source start start declaration
+  | (last, _) :: _ -> ProjectFile.splice doc.source last last (", " ++ declaration)
 
 let merge doc section node key value =
   let bytes = Bytes.fromString doc.source
   let line = lineEnding doc
   let declaration = key ++ " = " ++ value
   match TomlTypes.body node with
-  | TomlTypes.Mapping TomlTypes.Inline fields -> inlineAdd doc node fields key value
+  | TomlTypes.Mapping TomlTypes.Inline fields -> inlineAdd doc node fields declaration
   | TomlTypes.Mapping TomlTypes.Header fields ->
     let last prior field =
       match TomlTypes.body field with
@@ -60,55 +72,65 @@ let assigned bytes node =
   let key = Option.withDefault span (TomlTypes.keySpan node)
   (startLine bytes key.startByte, endLine bytes span.endByte)
 
-let removeStatements doc entries =
-  let bytes = Bytes.fromString doc.source
-  let spans = List.reverse (Set.toList (Set.fromList (List.map (assigned bytes) entries)))
+let erase doc ranges =
+  let spans = List.reverse (Set.toList (Set.fromList ranges))
   let cut input (start, end) =
     input |> Host.bind (fun source -> ProjectFile.splice source start end "")
   List.foldl cut (Ok doc.source) spans
 
-let replace doc key node value =
-  match TomlTypes.body node with
-  | TomlTypes.Mapping TomlTypes.Header fields ->
-    let bytes = Bytes.fromString doc.source
-    let (start, end) = assigned bytes node
-    let remaining = removeStatements doc (Dict.values fields)
-    let declaration =
-      if value = None then "" else key ++ " = " ++ Option.withDefault "" value ++ lineEnding doc
-    remaining |> Host.bind (fun source -> ProjectFile.splice source start end declaration)
-  | TomlTypes.Mapping TomlTypes.Dotted fields ->
-    let parts = Dict.values fields
-    let start = startLine (Bytes.fromString doc.source) (TomlTypes.span node).startByte
-    let removed = removeStatements doc parts
-    let declaration =
-      if value = None then "" else key ++ " = " ++ Option.withDefault "" value ++ lineEnding doc
-    removed |> Host.bind (fun source -> ProjectFile.splice source start start declaration)
-  | _ ->
-    match value with
-    | None -> removeStatements doc [node]
-    | Some replacement -> ProjectFile.substitute doc node replacement
+// Remove only the selected assignment and its separator. For an unpunctuated
+// last entry the separator belongs to the last surviving field before it.
+let inlineCuts bytes name index preceding ranges entries =
+  match entries with
+  | [] -> Ok ranges
+  | (finish, alias) :: rest ->
+    match (TomlText.trivia bytes index, TomlText.trivia bytes finish) with
+    | (Err issue, _) | (_, Err issue) -> Err issue.message
+    | (Ok start, Ok next) ->
+      let comma = TomlText.at bytes next = 44
+      if alias <> name then
+        inlineCuts bytes name (next + 1) (Some next) ranges rest
+      else
+        let cuts = (start, finish) :: ranges
+        if comma then
+          inlineCuts bytes name (next + 1) preceding ((next, next + 1) :: cuts) rest
+        else
+          match preceding with
+          | Some separator -> Ok ((separator, separator + 1) :: cuts)
+          | None -> Ok cuts
 
-let inlineRemove doc fields name node =
-  let position item = (Option.withDefault (TomlTypes.span item) (TomlTypes.keySpan item)).startByte
-  let before item = position item < position node
-  let nodes = Dict.values (Dict.remove name fields)
-  let earlier = List.reverse (List.sort (List.map statementEnd (List.filter before nodes)))
-  let later = List.sort (List.map position (List.filter (fun item -> not (before item)) nodes))
-  match (earlier, later) with
-  | (_, next :: _) -> ProjectFile.splice doc.source (position node) next ""
-  | (last :: _, []) -> ProjectFile.splice doc.source last (statementEnd node) ""
-  | _ -> ProjectFile.splice doc.source (position node) (statementEnd node) ""
+let remove doc parent name node =
+  let bytes = Bytes.fromString doc.source
+  match TomlTypes.body parent with
+  | TomlTypes.Mapping TomlTypes.Inline fields ->
+    let start = (TomlTypes.span parent).startByte + 1
+    inlineCuts bytes name start None [] (inlineEntries fields) |> Host.bind (erase doc)
+  | _ ->
+    let entries =
+      match TomlTypes.body node with
+      | TomlTypes.Mapping TomlTypes.Header fields -> node :: Dict.values fields
+      | TomlTypes.Mapping TomlTypes.Dotted fields -> Dict.values fields
+      | _ -> [node]
+    erase doc (List.map (assigned bytes) entries)
+
+let add section name text doc =
+  match ProjectFile.node [section] doc with
+  | None -> append doc section name text
+  | Some parent -> merge doc section parent name text
 
 let edit doc section name value =
   match (ProjectFile.node [section] doc, ProjectFile.node [section, name] doc, value) with
   | (_, None, None) -> Err ("dependency `" ++ name ++ "` is not declared in [" ++ section ++ "]")
-  | (None, None, Some text) -> append doc section name text
-  | (Some parent, None, Some text) -> merge doc section parent name text
-  | (Some parent, Some node, None) ->
-    match TomlTypes.body parent with
-    | TomlTypes.Mapping TomlTypes.Inline fields -> inlineRemove doc fields name node
-    | _ -> replace doc name node None
-  | (_, Some node, value) -> replace doc name node value
+  | (_, None, Some text) -> add section name text doc
+  | (Some parent, Some node, None) -> remove doc parent name node
+  | (Some parent, Some node, Some text) ->
+    match TomlTypes.body node with
+    | TomlTypes.Mapping TomlTypes.Header _ | TomlTypes.Mapping TomlTypes.Dotted _ ->
+      // A subtable can follow an unrelated header, or have an implicit
+      // parent. Locate the surviving section before inserting the new value.
+      remove doc parent name node |> Host.bind (ProjectFile.parse doc.path) |> Host.bind (add section name text)
+    | _ -> ProjectFile.substitute doc node text
+  | (None, Some _, _) -> Err "missing parent table"
 
 let validate doc edited =
   match edited with

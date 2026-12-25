@@ -65,6 +65,8 @@
   be read without growing the native stack per entry.
   Change reports follow requested target order while lockfiles retain their
   canonical ordering.
+  `fai add` and `fai remove` handle dependency subtables, dotted assignments
+  and inline tables without changing unrelated fields or comments.
 - The Cargo workspace now contains only `fai-runtime` and `fai-clif-adapter`.
   `check-graph` rejects targets outside their owning crate. Use
   `python3 scripts/benchmark.py SUITE` for the former Cargo benchmarks.
