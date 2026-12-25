@@ -152,6 +152,25 @@ class Project:
         }, issue
         assert not (folder / "fai.local.lock").exists()
 
+    def matrix(self):
+        root = self.root / "matrix"
+        targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin",
+                   "aarch64-apple-darwin", "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
+        write(root / "fai.toml", f"manifest-version=1\nlock-targets={json.dumps(targets)}\n"
+                                 "[workspace]\nmembers=['libs/*']\n")
+        write(root / "libs/shared/fai.toml", package("shared"))
+        extra = "[dependencies]\nshared={path='../shared'}\n[metadata]\nexample=[{a=[1,2]}, {a=[]}]\n"
+        for i in range(32):
+            write(root / f"libs/member-{i}/fai.toml", package(f"member-{i}", extra=extra))
+        self.run(root, "resolve", "--offline")
+        lock = root / "fai.lock"
+        before = lock.read_bytes()
+        graphs = tomllib.loads(before.decode())["graphs"]
+        assert len(graphs) == 33 * len(targets) and all(sum(g["target"] == t for g in graphs) == 33 for t in targets)
+        assert self.run(root, "resolve", "--frozen")["targets"] == targets
+        assert lock.read_bytes() == before
+        print("Reopened all 198 locked workspace graphs", flush=True)
+
     def git_sources(self):
         repo = self.repository()
         write(repo / "nested/fai.toml", package("library"))
@@ -219,6 +238,7 @@ def main():
             project.local()
             project.targets()
             project.locations()
+            project.matrix()
         if args.only != "local":
             project.git_sources()
 

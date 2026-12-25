@@ -1,10 +1,10 @@
 module ProjectFile
 
-internal type Document = { data : Toml.Document, path : Path, source : String }
+internal type Document = { data : TomlTypes.Node, path : Path, source : String }
 
 internal parse : Path -> String -> Result Document String
 let parse path source =
-  match Toml.parse source with
+  match ProjectToml.parse source with
   | Err error ->
     let at = error.primary
     let position = "line " ++ Int.toString at.line ++ ", column " ++ Int.toString at.column
@@ -15,15 +15,15 @@ internal load : FileSystem -> Path -> Result Document String / { FileSystem }
 let load fs path = Host.file (fs.readFile path) |> Host.bind (parse path)
 
 internal node : List String -> Document -> Option TomlTypes.Node
-let node keys doc = Toml.find (List.map TomlTypes.Key keys) doc.data
+let node keys doc = ProjectToml.find keys doc.data
 
-internal get : List String -> Document -> Option Toml.Value
-let get keys doc = Option.map TomlTypes.value (node keys doc)
+internal get : List String -> Document -> Option TomlTypes.Value
+let get keys doc = Option.map ProjectToml.value (node keys doc)
 
 internal onlyNative : Document -> Bool
 let onlyNative doc =
-  match Toml.value doc.data with
-  | TomlTypes.Table table -> List.all (fun key -> key = "native") (Dict.keys table)
+  match TomlTypes.body doc.data with
+  | TomlTypes.Mapping _ table -> List.all (fun key -> key = "native") (Dict.keys table)
   | _ -> false
 
 internal version : Document -> Result (Option String) String

@@ -134,16 +134,15 @@ let file =
     "graphs"
   ]
 
-internal json : Toml.Value -> Json.Value
-let json value =
+let scalar value =
   match value with
   | TomlTypes.String text -> Json.String text
   | TomlTypes.Integer n -> ToolWire.number n
   | TomlTypes.Boolean flag -> Json.Boolean flag
-  | TomlTypes.Array items -> Json.Array (Array.map json items)
-  | TomlTypes.Table entries ->
-    ToolWire.object (List.map (fun (key, item) -> (key, json item)) (Dict.toList entries))
   | _ -> Json.Null
+
+internal json : TomlTypes.Node -> Json.Value
+let json root = ProjectToml.project scalar Json.Array ToolWire.object root
 
 let index entries = Dict.fromList (List.map (fun item -> (item.id, item)) entries)
 
@@ -164,10 +163,7 @@ let decode value =
         Result.map (fun _ -> lock) (LockChecks.validate lock)
 
 internal parse : String -> Result LockRecord.File String
-let parse text =
-  match Toml.parseWith { Toml.options with maxBytes = 67108864, maxNodes = 2000000 } text with
-  | Err problem -> Err problem.message
-  | Ok document -> decode (json (Toml.value document))
+let parse text = ProjectToml.metadata text |> Host.bind (json >> decode)
 
 internal read : String -> Option String -> Result LockRecord.File (List Json.Value)
 let read context input =

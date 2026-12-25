@@ -78,10 +78,10 @@ let decoder =
 
 internal parse : String -> Result Index String
 let parse text =
-  match Toml.parseWith { Toml.options with maxBytes = 67108864, maxNodes = 2000000 } text with
-  | Err problem -> Err problem.message
+  match ProjectToml.metadata text with
+  | Err problem -> Err problem
   | Ok document ->
-    match ToolWire.decode decoder (LockFile.json (Toml.value document)) with
+    match ToolWire.decode decoder (LockFile.json document) with
     | Err error -> Err error
     | Ok index ->
       let ids = Set.fromList (List.map (fun row -> row.id) index.packages)

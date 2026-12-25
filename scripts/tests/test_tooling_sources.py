@@ -22,10 +22,9 @@ def pinned_sources():
 
 def local_names(path, data, *, original):
     """Use the same local JSON modules and avoid shadowing Prelude.compare."""
-    if path.name in ("TomlScalar.fai", "TomlEncode.fai"):
+    if path.name == "TomlScalar.fai":
         header = f"module {path.stem}\n\n".encode()
-        dependency = b"JsonNumber" if path.stem == "TomlScalar" else b"Json"
-        upstream = header + b"import json." + dependency + b"\n\n"
+        upstream = header + b"import json.JsonNumber\n\n"
         return data.replace(header, upstream, 1) if original else data.replace(upstream, header, 1)
     if path.parent.name != "semver":
         return data

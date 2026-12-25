@@ -32,7 +32,7 @@ let root doc = {
   file = HostFiles.spelling doc.path,
   lines = SourceLines.index (Bytes.fromString doc.source),
   name = "",
-  node = Some (Toml.root doc.data),
+  node = Some doc.data,
   parent = { endByte = 0, startByte = 0 },
   path = ""
 }
@@ -89,8 +89,8 @@ let fields field = List.map (child field) (Dict.keys (children field))
 internal has : Field -> String -> Bool
 let has field name = Dict.member name (children field)
 
-internal value : Field -> Option Toml.Value
-let value field = Option.map TomlTypes.value field.node
+internal value : Field -> Option TomlTypes.Value
+let value field = Option.map ProjectToml.value field.node
 
 internal allowed : Field -> List String -> List Json.Value
 let allowed field names =
@@ -189,7 +189,7 @@ let boundary bytes step index =
 
 internal parse : Path -> String -> Result ProjectFile.Document (List Json.Value)
 let parse path source =
-  match Toml.parse source with
+  match ProjectToml.parse source with
   | Ok data -> Ok { data = data, path = path, source = source }
   | Err problem ->
     let bytes = Bytes.fromString source

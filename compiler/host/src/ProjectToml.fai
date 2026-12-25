@@ -1,0 +1,211 @@
+module ProjectToml
+
+// Project files use the pinned TOML token, scalar and table operations.
+// One self-tail loop handles every value transition: a flat list of sibling
+// keys or elements must not add native frames on a compiler task's stack.
+type Frame =
+  | ArrayFrame Int (Array TomlTypes.Node)
+  | TableFrame Int TomlTypes.Node (List (String * TomlTypes.Span))
+
+type Step =
+  | ReadValue
+  | ReadKey Int TomlTypes.Node
+  | Deliver TomlTypes.Node
+
+let fail index message = Err (TomlTypes.issue TomlTypes.Syntax index (index + 1) message)
+
+let limited index =
+  Err (TomlTypes.issue TomlTypes.LimitExceeded index index "TOML node or depth limit exceeded")
+
+let span start finish = { endByte = finish, startByte = start }
+
+let scalar bytes index =
+  match TomlText.at bytes index with
+  | 34 | 39 ->
+    Result.map (fun (text, next) ->
+      (TomlTypes.String text, next)) (TomlText.quoted bytes index true)
+  | _ -> TomlText.atom bytes index
+
+let following bytes index close message =
+  match TomlText.trivia bytes index with
+  | Err error -> Err error
+  | Ok next ->
+    let marker = TomlText.at bytes next
+    if marker = close then
+      Ok next
+    else if marker = 44 then TomlText.trivia bytes (next + 1) else fail next message
+
+let complete start finish body = Deliver (TomlTypes.Node (span start finish) None body)
+
+valueLoop : TomlTypes.Options -> Bytes -> Int -> Int -> Int -> List Frame -> Step -> Result (TomlTypes.Node * Int * Int) TomlTypes.Issue
+let valueLoop options bytes index depth count frames step =
+  if count > options.maxNodes || depth > options.maxDepth then
+    limited index
+  else
+    match step with
+    | ReadValue ->
+      let start = TomlText.horizontal bytes index
+      if count = options.maxNodes then
+        limited index
+      else
+        match TomlText.at bytes start with
+        | 91 ->
+          match TomlText.trivia bytes (start + 1) with
+          | Err error -> Err error
+          | Ok next ->
+            if TomlText.at bytes next = 93 then
+              let empty = complete start (next + 1) (TomlTypes.Items [||])
+              valueLoop options bytes (next + 1) depth (count + 1) frames empty
+            else
+              valueLoop options bytes next (depth + 1) (count + 1) (ArrayFrame start [||] :: frames) ReadValue
+        | 123 ->
+          let table =
+            TomlTypes.Node (span start (start + 1)) None (TomlTypes.Mapping TomlTypes.Root Dict.empty)
+          valueLoop options bytes (start + 1) depth (count + 1) frames (ReadKey start table)
+        | _ ->
+          match scalar bytes start with
+          | Err error -> Err error
+          | Ok (value, next) ->
+            valueLoop options bytes next depth (count + 1) frames (complete start next (TomlTypes.Scalar value))
+    | ReadKey start table ->
+      match TomlText.trivia bytes index with
+      | Err error -> Err error
+      | Ok next ->
+        if TomlText.at bytes next = 125 then
+          match TomlTypes.body table with
+          | TomlTypes.Mapping _ fields ->
+            let result = complete start (next + 1) (TomlTypes.Mapping TomlTypes.Inline fields)
+            valueLoop options bytes (next + 1) depth count frames result
+          | _ -> fail next "expected inline table"
+        else
+          match TomlText.key bytes next options.maxDepth with
+          | Err error -> Err error
+          | Ok (key, end) ->
+            if TomlText.at bytes end <> 61 then
+              fail end "expected ="
+            else
+              valueLoop options bytes (end + 1) (depth + 1) count (TableFrame start table key :: frames) ReadValue
+    | Deliver node ->
+      match frames with
+      | [] -> Ok (node, index, count)
+      | ArrayFrame start values :: rest ->
+        let values = Array.push node values
+        match following bytes index 93 "expected comma or ]" with
+        | Err error -> Err error
+        | Ok next ->
+          if TomlText.at bytes next = 93 then
+            let result = complete start (next + 1) (TomlTypes.Items values)
+            valueLoop options bytes (next + 1) (depth - 1) count rest result
+          else
+            valueLoop options bytes next depth count (ArrayFrame start values :: rest) ReadValue
+      | TableFrame start table key :: rest ->
+        match TomlTree.insert options.maxDepth 0 table key (TomlTree.Assign node) with
+        | Err error -> Err error
+        | Ok (table, added) ->
+          match following bytes index 125 "expected comma or }" with
+          | Err error -> Err error
+          | Ok next ->
+            valueLoop options bytes next (depth - 1) (count + added) rest (ReadKey start table)
+
+let statements options bytes index root current count =
+  if count > options.maxNodes then
+    limited index
+  else
+    match TomlText.trivia bytes index with
+    | Err error -> Err error
+    | Ok start ->
+      if start >= Bytes.length bytes then
+        Ok root
+      else if TomlText.at bytes start = 91 then
+        let array = TomlText.at bytes (start + 1) = 91
+        match TomlText.key bytes (start + (if array then 2 else 1)) options.maxDepth with
+        | Err error -> Err error
+        | Ok (key, end) ->
+          if TomlText.at bytes end <> 93 || (array && TomlText.at bytes (end + 1) <> 93) then
+            fail end "expected closing table bracket"
+          else
+            let finish = end + (if array then 2 else 1)
+            match TomlText.lineEnd bytes finish with
+            | Err error -> Err error
+            | Ok next ->
+              match TomlTree.insert options.maxDepth 0 root key (TomlTree.Declare array (span start finish)) with
+              | Err error -> Err error
+              | Ok (root, added) -> statements options bytes next root key (count + added)
+      else
+        match TomlText.key bytes start options.maxDepth with
+        | Err error -> Err error
+        | Ok (key, end) ->
+          if TomlText.at bytes end <> 61 then
+            fail end "expected ="
+          else
+            match valueLoop options bytes (end + 1) (List.length current + List.length key) count [] ReadValue with
+            | Err error -> Err error
+            | Ok (node, finish, count) ->
+              match TomlText.lineEnd bytes finish with
+              | Err error -> Err error
+              | Ok next ->
+                match TomlTree.insert options.maxDepth (List.length current) root (List.append current key) (TomlTree.Assign node) with
+                | Err error -> Err error
+                | Ok (root, added) -> statements options bytes next root current (count + added)
+
+let depthCheck maximum pending =
+  match pending with
+  | [] -> Ok ()
+  | (node, depth) :: rest ->
+    if depth > maximum then
+      limited (TomlTypes.span node).startByte
+    else
+      let children =
+        match TomlTypes.body node with
+        | TomlTypes.Items nodes -> Array.toList nodes
+        | TomlTypes.Tables nodes -> Array.toList nodes
+        | TomlTypes.Mapping _ fields -> Dict.values fields
+        | _ -> []
+      depthCheck maximum (List.foldl (fun work child -> (child, depth + 1) :: work) rest children)
+
+let parseBytes options bytes =
+  if Bytes.length bytes > options.maxBytes || options.maxDepth < 0 || options.maxNodes < 1 then
+    limited 0
+  else
+    let root =
+      TomlTypes.Node (span 0 (Bytes.length bytes)) None (TomlTypes.Mapping TomlTypes.Root Dict.empty)
+    match statements options bytes 0 root [] 1 with
+    | Err error -> Err error
+    | Ok root -> Result.map (fun _ -> root) (depthCheck options.maxDepth [(root, 0)])
+
+internal parseWith : TomlTypes.Options -> String -> Result TomlTypes.Node TomlTypes.ParseError
+let parseWith options text =
+  let bytes = Bytes.fromString text
+  Result.mapError (TomlTypes.parseError bytes) (parseBytes options bytes)
+
+internal parse : String -> Result TomlTypes.Node TomlTypes.ParseError
+let parse text = parseWith TomlTypes.options text
+
+internal metadata : String -> Result TomlTypes.Node String
+let metadata text =
+  let limits = { TomlTypes.options with maxBytes = 67108864, maxNodes = 2000000 }
+  Result.mapError (fun problem -> problem.message) (parseWith limits text)
+
+internal find : List String -> TomlTypes.Node -> Option TomlTypes.Node
+let find keys node =
+  match keys with
+  | [] -> Some node
+  | key :: rest ->
+    match TomlTypes.body node with
+    | TomlTypes.Mapping _ fields -> Option.andThen (find rest) (Dict.get key fields)
+    | _ -> None
+
+// The parser bounds nesting depth. Iterate siblings inside each container,
+// so projecting a complete lockfile needs only one call per nesting level.
+internal project : (TomlTypes.Value -> 'a) -> (Array 'a -> 'a) -> (List (String * 'a) -> 'a) -> TomlTypes.Node -> 'a
+let project scalar array table node =
+  match TomlTypes.body node with
+  | TomlTypes.Scalar value -> scalar value
+  | TomlTypes.Items items | TomlTypes.Tables items ->
+    array (Array.map (project scalar array table) items)
+  | TomlTypes.Mapping _ entries ->
+    let pair (key, child) = (key, project scalar array table child)
+    table (List.map pair (Dict.toList entries))
+
+internal value : TomlTypes.Node -> TomlTypes.Value
+let value node = project identity TomlTypes.Array (Dict.fromList >> TomlTypes.Table) node
