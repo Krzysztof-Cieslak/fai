@@ -33,12 +33,18 @@ internal type Graph = {
 
 internal type File = {
   context : String,
+  graphOrderReversed : List Graph,
   graphs : Dict String Graph,
   packages : Dict String Package
 }
 
 internal empty : String -> File
-let empty context = { context = context, graphs = Dict.empty, packages = Dict.empty }
+let empty context = {
+  context = context,
+  graphOrderReversed = [],
+  graphs = Dict.empty,
+  packages = Dict.empty
+}
 
 internal hash : String -> Result String String
 let hash text =
@@ -211,13 +217,15 @@ internal ordered : File -> List Graph
 let ordered lock =
   List.sortBy (fun a b -> compare (a.root, a.target) (b.root, b.target)) (Dict.values lock.graphs)
 
+// The command report follows the order of resolution. Sorting by root and
+// triple is for the persisted TOML, independent of the requested target order.
 internal encode : File -> Json.Value
 let encode lock = ToolWire.object [
   ("lock-version", ToolWire.number 1),
   ("resolver-version", ToolWire.number 1),
   ("context", string lock.context),
   ("packages", ToolWire.array descriptor (Dict.values lock.packages)),
-  ("graphs", ToolWire.array graph (ordered lock))
+  ("graphs", ToolWire.array graph (List.reverse lock.graphOrderReversed))
 ]
 
 internal selected : File -> Graph -> List Package
@@ -230,7 +238,17 @@ let selected lock graph =
 
 internal record : File -> Graph -> List Package -> File
 let record file graph records =
+  let others =
+    if Dict.member graph.id file.graphs then
+      List.filter (fun old -> old.id <> graph.id) file.graphOrderReversed
+    else
+      file.graphOrderReversed
+  let recent = graph :: others
   let graphs = Dict.insert graph.id graph file.graphs
-  let live = Set.fromList (List.concatMap (fun entry -> entry.packages) (Dict.values graphs))
+  let live = Set.fromList (List.concatMap (fun entry -> entry.packages) recent)
   let packages = List.foldl (fun items item -> Dict.insert item.id item items) file.packages records
-  { file with graphs = graphs, packages = Dict.filter (fun id _ -> Set.member id live) packages }
+  { file with
+    graphOrderReversed = recent,
+    graphs = graphs,
+    packages = Dict.filter (fun id _ -> Set.member id live) packages
+  }

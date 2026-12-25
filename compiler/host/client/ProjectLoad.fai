@@ -56,6 +56,7 @@ type State = {
   lock : LockRecord.File,
   notices : Set String,
   plan : ProjectPlan.State,
+  roots : List String,
   seen : Set String,
   stale : Set String
 }
@@ -139,6 +140,10 @@ let resolve scope mode shared strict state (target, root) =
         changed = state.changed || selected.changed,
         lock = selected.lock,
         notices = Set.union state.notices (Set.fromList selected.notices),
+        roots = if Set.member root.member state.seen then
+          state.roots
+        else
+          root.member :: state.roots,
         seen = Set.insert root.member state.seen,
         stale = if selected.stale then Set.insert label state.stale else state.stale
       }
@@ -207,7 +212,7 @@ let finish scope mode locks targets state =
       original = locks.original,
       plan = ProjectPlan.finish scope state.plan list observed,
       previous = locks.previous,
-      roots = Set.toList state.seen,
+      roots = List.reverse state.roots,
       scope = scope,
       shared = locks.shared,
       stale = Set.toList state.stale,
@@ -228,6 +233,7 @@ let prepare scope host mode =
       lock = inputs.active,
       notices = Set.empty,
       plan = ProjectPlan.empty,
+      roots = [],
       seen = Set.empty,
       stale = Set.empty
     }

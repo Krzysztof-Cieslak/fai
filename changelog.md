@@ -63,6 +63,8 @@
   characters, including in unsaved editor documents.
   Large lockfiles, vendor inventories and wide TOML arrays and tables can
   be read without growing the native stack per entry.
+  Change reports follow requested target order while lockfiles retain their
+  canonical ordering.
 - The Cargo workspace now contains only `fai-runtime` and `fai-clif-adapter`.
   `check-graph` rejects targets outside their owning crate. Use
   `python3 scripts/benchmark.py SUITE` for the former Cargo benchmarks.

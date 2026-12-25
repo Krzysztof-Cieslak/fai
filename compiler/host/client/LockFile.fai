@@ -154,7 +154,12 @@ let decode value =
     match ToolWire.decode file value with
     | Err error -> Err error
     | Ok (context, packages, graphs) ->
-      let lock = { context = context, graphs = index graphs, packages = index packages }
+      let lock = {
+        context = context,
+        graphOrderReversed = List.reverse graphs,
+        graphs = index graphs,
+        packages = index packages
+      }
       if Dict.size lock.packages <> List.length packages then
         Err "duplicate package record"
       else if Dict.size lock.graphs <> List.length graphs then
