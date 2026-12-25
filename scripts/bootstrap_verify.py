@@ -598,7 +598,7 @@ def declaration_sites(project, events):
         check(not sites, f"{path}: unexecuted compiler test declarations: {sorted(sites)[:3]}")
 
 
-def run_private_suites(client, project, *, program=None, junit=None):
+def run_private_suites(client, project, *, program=None, junit=None, report_path=None):
     """Keep all compiler tests in one package request, each in its own supervised process."""
     args = [client, "--no-daemon", "--no-local", "--frozen", "--message-format=json",
             "-C", project, "test", "--deny-focused", "--seed", "42", "--count", "128",
@@ -619,7 +619,10 @@ def run_private_suites(client, project, *, program=None, junit=None):
     failed = [(e["path"], e["status"]) for e in report.get("events", []) if e["status"] != "passed"]
     check(result.returncode == 0 and report.get("ok") and not failed,
           f"private compiler exit {result.returncode}: {failed[:5]} {report.get('diagnostics', [])[:4]}")
-    return private_cases(project, report)
+    cases = private_cases(project, report)
+    if report_path is not None:
+        report_path.write_bytes(result.stdout)
+    return cases
 
 
 def run_perceus(client, project, folder):

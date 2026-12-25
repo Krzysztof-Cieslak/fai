@@ -152,7 +152,7 @@ impl AllocationSample {
             && value.iterations <= crate::benchmark_aot::MAX_BATCH
             && matches!(
                 value.control.as_str(),
-                "enabled" | "no-fusion" | "no-reuse" | "no-scalar-replacement"
+                "enabled" | "no-fusion" | "no-reuse" | "no-spread" | "no-scalar-replacement"
             )
             && value.counters["domain"] == "fai-object-storage-v1"
             && counters_valid)

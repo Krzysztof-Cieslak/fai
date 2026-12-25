@@ -4,6 +4,9 @@
 
 ### Changed
 
+- Performance measurements can pair the same release compiler with a separately
+  verified, counter-enabled runtime. Ownership checks use the named Fai suites
+  and independent runtime tests for allocator retention and task transfer.
 - Native workload comparisons build standalone programs with the selected
   self-hosted `FAI_BENCH_COMPILER`. The JIT command benchmark measures a
   complete `fai run` invocation separately from native execution.
