@@ -1,0 +1,188 @@
+{
+  "a fused search cannot hide a contract trap": {
+    "files": {"Partial.fai": "module Partial\nexample: List.any (fun x -> x = 1) (List.map (fun n -> 1 / n) [1, 0])\n"},
+    "args": ["test", "Partial.fai"],
+    "exit": 1,
+    "stdout": "running 1 contract (1 example, 0 properties)\n\ntest example [Partial.fai:2:1] ... CRASHED\n\nfailures:\n\nerror[FAI6003]: this example aborted while running\n  --> Partial.fai:2:1\n  = help: a generated input drove the body into a runtime trap (e.g. integer division by zero); each contract runs in isolation, so the rest of the run continued\n\nunsuccessful contracts:\n    test example [Partial.fai:2:1] ... CRASHED\n\ntest result: FAILED. 0 passed; 0 failed; 1 crashed; 0 timed out; 0 not run; 0 filtered out; "
+  },
+  "an unused effectful local function keeps a contract pure": {
+    "files": {"M.fai": "module M\npublic retained : (Unit -> Unit / 'e) -> Int\nlet retained action =\n  let local u = action u\n  42\nexample: retained (fun u -> ()) = 42\n"},
+    "args": ["test", "M.fai"],
+    "exit": 0,
+    "stdout": "running 1 contract (1 example, 0 properties)\n\ntest M.retained [example, M.fai:6:1] ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 crashed; 0 timed out; 0 not run; 0 filtered out; "
+  },
+  "check evaluates a direct match example": {
+    "files": {"MatchContracts.fai": "module MatchContracts\n\n// Exhaustive matches are ordinary expressions in examples and properties.\nexample: (match Ok 42 with\n| Ok value -> value = 42\n| Err message -> false)\nforall xs: (match xs with\n| [] -> true\n| x :: rest -> List.length xs = List.length rest + 1)\n"},
+    "args": ["check", "MatchContracts.fai"],
+    "exit": 0,
+    "stdout": ""
+  },
+  "check rejects a hidden helper effect before eager execution": {
+    "files": {"Main.fai": "module Main\npublic noisy : Int -> Int / { Console }\nlet noisy n =\n  let ignored = stdConsole.writeLine \"EFFECT_EXECUTED\"\n  n\nexample: noisy 1 = 1\n"},
+    "args": ["check", "--message-format=json", "Main.fai"],
+    "exit": 1,
+    "report": {"schemaVersion": 1, "diagnostics": [{"code": "FAI6004", "severity": "error", "message": "a contract must be pure, but evaluating this performs the effect `{ Console }`", "primary": {"file": "Main.fai", "start": {"line": 6, "column": 10}, "end": {"line": 6, "column": 17}, "byteStart": 134, "byteEnd": 141}, "secondary": [], "help": "Move effectful calls outside the contract and state the law over their pure results. An open execution-effect row cannot establish purity.", "suggestions": []}], "ok": false}
+  },
+  "compilation errors report blocked contracts in json": {
+    "files": {"Bad.fai": "module Bad\nlet value = unknown\nexample: true\n"},
+    "args": ["test", "--message-format=json"],
+    "exit": 1,
+    "report": {"focused": false, "schemaVersion": 2, "total": 1, "passed": 0, "notRun": 0, "seed": 0, "config": {"seed": 0, "trials": 100, "maxSize": 100}, "summary": {"named": 0, "errored": 0, "skipped": 0, "listed": 0, "total": 1, "examples": 1, "properties": 0, "passed": 0, "failed": 0, "crashed": 0, "timedOut": 0, "notRun": 0, "blocked": 1, "filteredOut": 0, "elapsedMs": null}, "events": [], "diagnostics": [{"code": "FAI2001", "severity": "error", "message": "cannot find `unknown` in scope", "primary": {"file": "Bad.fai", "start": {"line": 2, "column": 13}, "end": {"line": 2, "column": 20}, "byteStart": 23, "byteEnd": 30}, "secondary": [], "suggestions": []}], "ok": false}
+  },
+  "cross module shadowed option generates valid values": {
+    "files": {"Lib.fai": "module Lib\npublic type Option 'a = | Only 'a\npublic valid : Option Int -> Bool\nlet valid x =\n  match x with\n  | Only n -> Int.toString n <> \"\"\n", "Main.fai": "module Main\nforall x: Lib.valid x\n"},
+    "args": ["test", "Main.fai"],
+    "exit": 0,
+    "stdout": "running 1 contract (0 examples, 1 property)\nseed: 0; trials per property: 100; max size: 100\n\ntest forall [Main.fai:2:1] ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 crashed; 0 timed out; 0 not run; 0 filtered out; "
+  },
+  "direct match contracts run in the worker": {
+    "files": {"MatchContracts.fai": "module MatchContracts\n\n// Exhaustive matches are ordinary expressions in examples and properties.\nexample: (match Ok 42 with\n| Ok value -> value = 42\n| Err message -> false)\nforall xs: (match xs with\n| [] -> true\n| x :: rest -> List.length xs = List.length rest + 1)\n"},
+    "args": ["test", "MatchContracts.fai"],
+    "exit": 0,
+    "stdout": "running 2 contracts (1 example, 1 property)\nseed: 0; trials per property: 100; max size: 100\n\ntest example [MatchContracts.fai:4:1] ... ok\ntest forall [MatchContracts.fai:7:1] ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 crashed; 0 timed out; 0 not run; 0 filtered out; "
+  },
+  "direct match preserves a live property binder": {
+    "files": {"M.fai": "module M\nforall x: (match Some x with | None -> false | Some value -> value = x)\n"},
+    "args": ["test", "M.fai"],
+    "exit": 0,
+    "stdout": "running 1 contract (0 examples, 1 property)\nseed: 0; trials per property: 100; max size: 100\n\ntest forall [M.fai:2:1] ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 crashed; 0 timed out; 0 not run; 0 filtered out; "
+  },
+  "empty file reports no contracts": {
+    "files": {"Empty.fai": "module Empty\n"},
+    "args": ["test"],
+    "exit": 0,
+    "stdout": "running 0 contracts (0 examples, 0 properties)\nno contracts found in the selected files\n\n\ntest result: ok. 0 passed; 0 failed; 0 crashed; 0 timed out; 0 not run; 0 filtered out; "
+  },
+  "false property reports a shrunk counterexample": {
+    "files": {"Bad.fai": "module Bad\n\nforall n: n = n + 1\n"},
+    "args": ["test", "--message-format=json", "Bad.fai"],
+    "exit": 1,
+    "report": {"focused": false, "schemaVersion": 2, "total": 1, "passed": 0, "notRun": 0, "seed": 0, "config": {"seed": 0, "trials": 100, "maxSize": 100}, "summary": {"named": 0, "errored": 0, "skipped": 0, "listed": 0, "total": 1, "examples": 0, "properties": 1, "passed": 0, "failed": 1, "crashed": 0, "timedOut": 0, "notRun": 0, "blocked": 0, "filteredOut": 0, "elapsedMs": null}, "events": [{"source": {"file": "Bad.fai", "origin": "user"}, "ordinal": 0, "location": {"line": 3, "column": 1}, "kind": "forall", "status": "failed", "counterexample": "n = 0", "seed": 0, "trials": 100, "maxSize": 100}], "diagnostics": [{"code": "FAI6001", "severity": "error", "message": "this property does not hold", "primary": {"file": "Bad.fai", "start": {"line": 3, "column": 1}, "end": {"line": 3, "column": 20}, "byteStart": 12, "byteEnd": 31}, "secondary": [], "help": "counterexample: n = 0", "suggestions": []}], "ok": false}
+  },
+  "filtered summary counts only contracts in selected files": {
+    "files": {"Named.fai": "module Named\nlet first = 1\nexample: first = 1\nlet second = 2\nexample: second = 2\n", "Other.fai": "module Other\nexample: true\n"},
+    "args": ["test", "--message-format=json", "--match=first", "Named.fai"],
+    "exit": 0,
+    "report": {"focused": false, "schemaVersion": 2, "total": 1, "passed": 1, "notRun": 0, "seed": 0, "config": {"seed": 0, "trials": 100, "maxSize": 100}, "summary": {"named": 0, "errored": 0, "skipped": 0, "listed": 0, "total": 1, "examples": 1, "properties": 0, "passed": 1, "failed": 0, "crashed": 0, "timedOut": 0, "notRun": 0, "blocked": 0, "filteredOut": 1, "elapsedMs": null}, "events": [{"source": {"file": "Named.fai", "origin": "user"}, "ordinal": 0, "location": {"line": 3, "column": 1}, "symbol": "Named.first", "kind": "example", "status": "passed", "seed": 0, "trials": 100, "maxSize": 100}], "diagnostics": [], "ok": true}
+  },
+  "forced color applies to progress and summary": {
+    "files": {"Color.fai": "module Color\nexample: true\n"},
+    "args": ["test", "--color=always"],
+    "exit": 0,
+    "stdout": "running 1 contract (1 example, 0 properties)\n\ntest example [Color.fai:2:1] ... \u001b[32mok\u001b[0m\n\ntest result: \u001b[32mok\u001b[0m. 1 passed; 0 failed; 0 crashed; 0 timed out; 0 not run; 0 filtered out; "
+  },
+  "human property failure groups diagnostics and reproduction settings": {
+    "files": {"Bad.fai": "module Bad\nforall n: n = n + 1\n"},
+    "args": ["test", "--seed=-9", "--count=23", "--max-size=42"],
+    "exit": 1,
+    "stdout": "running 1 contract (0 examples, 1 property)\nseed: -9; trials per property: 23; max size: 42\n\ntest forall [Bad.fai:2:1] ... FAILED\n\nfailures:\n\nerror[FAI6001]: this property does not hold\n  --> Bad.fai:2:1\n  = help: counterexample: n = 0\n\nunsuccessful contracts:\n    test forall [Bad.fai:2:1] ... FAILED\n\nrerun with the same path/filter and --seed -9 --count 23 --max-size 42\n\ntest result: FAILED. 0 passed; 1 failed; 0 crashed; 0 timed out; 0 not run; 0 filtered out; "
+  },
+  "human report distinguishes contracts attached to the same binding": {
+    "files": {"Named.fai": "module Named\n// 🌍\nlet add n = n + 1\nexample: add 1 = 2\nexample: add 2 = 3\nforall n: add n = n + 1\n"},
+    "args": ["test"],
+    "exit": 0,
+    "stdout": "running 3 contracts (2 examples, 1 property)\nseed: 0; trials per property: 100; max size: 100\n\ntest Named.add [example, Named.fai:4:1] ... ok\ntest Named.add [example, Named.fai:5:1] ... ok\ntest Named.add [forall, Named.fai:6:1] ... ok\n\ntest result: ok. 3 passed; 0 failed; 0 crashed; 0 timed out; 0 not run; 0 filtered out; "
+  },
+  "json output has per contract events and seed": {
+    "files": {"Crash.fai": "module Crash\n\nexample: 1 + 1 = 2\nforall n: 1 / (n - n) = 0\nforall xs: List.length xs >= 0\n"},
+    "args": ["test", "--message-format=json", "Crash.fai"],
+    "exit": 1,
+    "report": {"focused": false, "schemaVersion": 2, "total": 3, "passed": 2, "notRun": 0, "seed": 0, "config": {"seed": 0, "trials": 100, "maxSize": 100}, "summary": {"named": 0, "errored": 0, "skipped": 0, "listed": 0, "total": 3, "examples": 1, "properties": 2, "passed": 2, "failed": 0, "crashed": 1, "timedOut": 0, "notRun": 0, "blocked": 0, "filteredOut": 0, "elapsedMs": null}, "events": [{"source": {"file": "Crash.fai", "origin": "user"}, "ordinal": 0, "location": {"line": 3, "column": 1}, "kind": "example", "status": "passed", "seed": 0, "trials": 100, "maxSize": 100}, {"source": {"file": "Crash.fai", "origin": "user"}, "ordinal": 1, "location": {"line": 4, "column": 1}, "kind": "forall", "status": "crashed", "seed": 0, "trials": 100, "maxSize": 100}, {"source": {"file": "Crash.fai", "origin": "user"}, "ordinal": 2, "location": {"line": 5, "column": 1}, "kind": "forall", "status": "passed", "seed": 0, "trials": 100, "maxSize": 100}], "diagnostics": [{"code": "FAI6003", "severity": "error", "message": "this forall aborted while running", "primary": {"file": "Crash.fai", "start": {"line": 4, "column": 1}, "end": {"line": 4, "column": 26}, "byteStart": 33, "byteEnd": 58}, "secondary": [], "help": "a generated input drove the body into a runtime trap (e.g. integer division by zero); each contract runs in isolation, so the rest of the run continued", "suggestions": []}], "ok": false}
+  },
+  "oversized array capacity is rejected in an isolated jit": {
+    "files": {"Large.fai": "module Large\nexample: Array.length (Array.withCapacity 2305843009213693948) = 0\nexample: true\n"},
+    "args": ["test", "Large.fai"],
+    "exit": 1,
+    "stdout": "running 2 contracts (2 examples, 0 properties)\n\ntest example [Large.fai:2:1] ... CRASHED\ntest example [Large.fai:3:1] ... ok\n\nfailures:\n\nerror[FAI6003]: this example aborted while running\n  --> Large.fai:2:1\n  = help: a generated input drove the body into a runtime trap (e.g. integer division by zero); each contract runs in isolation, so the rest of the run continued\n\nunsuccessful contracts:\n    test example [Large.fai:2:1] ... CRASHED\n\ntest result: FAILED. 1 passed; 0 failed; 1 crashed; 0 timed out; 0 not run; 0 filtered out; "
+  },
+  "passing contracts exit zero": {
+    "files": {"Ok.fai": "module Ok\n\nforall xs: List.reverse (List.reverse xs) = xs\nforall n: n + 0 = n\n"},
+    "args": ["test", "Ok.fai"],
+    "exit": 0,
+    "stdout": "running 2 contracts (0 examples, 2 properties)\nseed: 0; trials per property: 100; max size: 100\n\ntest forall [Ok.fai:3:1] ... ok\ntest forall [Ok.fai:4:1] ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 crashed; 0 timed out; 0 not run; 0 filtered out; "
+  },
+  "private reader contract keeps its array check": {
+    "files": {"Main.fai": "module Main\nlet at depth i xs = if depth <= 0 then Array.unsafeGet i xs else at (depth - 1) i xs\nlet ordinary () = at 0 0 [| 42 |]\nexample: at 0 (-1) [| 42 |] = 0\nexample: true\n"},
+    "args": ["test", "Main.fai"],
+    "exit": 1,
+    "stdout": "running 2 contracts (2 examples, 0 properties)\n\ntest Main.ordinary [example, Main.fai:4:1] ... CRASHED\ntest Main.ordinary [example, Main.fai:5:1] ... ok\n\nfailures:\n\nerror[FAI6003]: this example aborted while running\n  --> Main.fai:4:1\n  = help: a generated input drove the body into a runtime trap (e.g. integer division by zero); each contract runs in isolation, so the rest of the run continued\n\nunsuccessful contracts:\n    test Main.ordinary [example, Main.fai:4:1] ... CRASHED\n\ntest result: FAILED. 1 passed; 0 failed; 1 crashed; 0 timed out; 0 not run; 0 filtered out; "
+  },
+  "private wrapper propagates contract input conservatism": {
+    "files": {"Main.fai": "module Main\nlet at depth i xs = if depth <= 0 then Array.unsafeGet i xs else at (depth - 1) i xs\nlet lookup i = at 0 i [| 42 |]\nlet ordinary () = lookup 0\nexample: lookup (-1) = 0\nexample: true\n"},
+    "args": ["test", "Main.fai"],
+    "exit": 1,
+    "stdout": "running 2 contracts (2 examples, 0 properties)\n\ntest Main.ordinary [example, Main.fai:5:1] ... CRASHED\ntest Main.ordinary [example, Main.fai:6:1] ... ok\n\nfailures:\n\nerror[FAI6003]: this example aborted while running\n  --> Main.fai:5:1\n  = help: a generated input drove the body into a runtime trap (e.g. integer division by zero); each contract runs in isolation, so the rest of the run continued\n\nunsuccessful contracts:\n    test Main.ordinary [example, Main.fai:5:1] ... CRASHED\n\ntest result: FAILED. 1 passed; 0 failed; 1 crashed; 0 timed out; 0 not run; 0 filtered out; "
+  },
+  "property reader keeps generated arguments conservative": {
+    "files": {"Main.fai": "module Main\nlet at depth i xs = if depth <= 0 then Array.unsafeGet i xs else at (depth - 1) i xs\nlet ordinary () = at 0 0 [| 42 |]\nforall i: at 0 (i - i - 1) [| 42 |] = 0\nexample: true\n"},
+    "args": ["test", "Main.fai"],
+    "exit": 1,
+    "stdout": "running 2 contracts (1 example, 1 property)\nseed: 0; trials per property: 100; max size: 100\n\ntest Main.ordinary [forall, Main.fai:4:1] ... CRASHED\ntest Main.ordinary [example, Main.fai:5:1] ... ok\n\nfailures:\n\nerror[FAI6003]: this forall aborted while running\n  --> Main.fai:4:1\n  = help: a generated input drove the body into a runtime trap (e.g. integer division by zero); each contract runs in isolation, so the rest of the run continued\n\nunsuccessful contracts:\n    test Main.ordinary [forall, Main.fai:4:1] ... CRASHED\n\nrerun with the same path/filter and --seed 0 --count 100 --max-size 100\n\ntest result: FAILED. 1 passed; 0 failed; 1 crashed; 0 timed out; 0 not run; 0 filtered out; "
+  },
+  "shadowed option counterexample names the users constructor": {
+    "files": {"Main.fai": "module Main\ntype Option 'a = | Only 'a\nvalid : Option Int -> Bool\nlet valid x = false\nforall x: valid x\n"},
+    "args": ["test", "Main.fai"],
+    "exit": 1,
+    "stdout": "running 1 contract (0 examples, 1 property)\nseed: 0; trials per property: 100; max size: 100\n\ntest Main.valid [forall, Main.fai:5:1] ... FAILED\n\nfailures:\n\nerror[FAI6001]: this property does not hold\n  --> Main.fai:5:1\n  = help: counterexample: x = Only 0\n\nunsuccessful contracts:\n    test Main.valid [forall, Main.fai:5:1] ... FAILED\n\nrerun with the same path/filter and --seed 0 --count 100 --max-size 100\n\ntest result: FAILED. 0 passed; 1 failed; 0 crashed; 0 timed out; 0 not run; 0 filtered out; "
+  },
+  "shadowed option honors custom arbitrary": {
+    "files": {"Main.fai": "module Main\ntype Option 'a = | Only 'a\narbOnly : Test.Arbitrary (Option Int)\nlet arbOnly = { gen = fun size seed -> (Only 9, seed), show = fun x -> \"only\", shrink = fun x -> [] }\nvalid : Option Int -> Bool\nlet valid x =\n  match x with\n  | Only n -> n = 9\nforall x: valid x\n"},
+    "args": ["test", "Main.fai"],
+    "exit": 0,
+    "stdout": "running 1 contract (0 examples, 1 property)\nseed: 0; trials per property: 100; max size: 100\n\ntest Main.valid [forall, Main.fai:9:1] ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 crashed; 0 timed out; 0 not run; 0 filtered out; "
+  },
+  "shadowed option without a base case is not groundable": {
+    "files": {"Main.fai": "module Main\ntype Option 'a = | Again 'a (Option 'a)\nvalid : Option Int -> Bool\nlet valid x = true\nforall x: valid x\n"},
+    "args": ["test", "Main.fai"],
+    "exit": 1,
+    "stdout": "running 1 contract (0 examples, 1 property)\nseed: 0; trials per property: 100; max size: 100\n\ntest Main.valid [forall, Main.fai:5:1] ... NOT RUN\n\nfailures:\n\nerror[FAI6005]: this forall cannot be run: type `Option Int` has no finite value (every constructor is recursive)\n  --> Main.fai:5:1\n\nunsuccessful contracts:\n    test Main.valid [forall, Main.fai:5:1] ... NOT RUN\n\ntest result: FAILED. 0 passed; 0 failed; 0 crashed; 0 timed out; 1 not run; 0 filtered out; "
+  },
+  "shadowed result uses its own tags and arities": {
+    "files": {"Main.fai": "module Main\ntype Result 'a 'b = | Loading | Failure 'b | Success 'a\nvalid : Result Int String -> Bool\nlet valid x =\n  match x with\n  | Loading -> x = Loading\n  | Failure message -> x = Failure message\n  | Success value -> x = Success value\nforall x: valid x\n"},
+    "args": ["test", "Main.fai"],
+    "exit": 0,
+    "stdout": "running 1 contract (0 examples, 1 property)\nseed: 0; trials per property: 100; max size: 100\n\ntest Main.valid [forall, Main.fai:9:1] ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 crashed; 0 timed out; 0 not run; 0 filtered out; "
+  },
+  "test rejects a hidden helper effect before starting a worker": {
+    "files": {"Main.fai": "module Main\npublic noisy : Int -> Int / { Console }\nlet noisy n =\n  let ignored = stdConsole.writeLine \"EFFECT_EXECUTED\"\n  n\nexample: noisy 1 = 1\n"},
+    "args": ["test", "--message-format=json", "Main.fai"],
+    "exit": 1,
+    "report": {"focused": false, "schemaVersion": 2, "total": 1, "passed": 0, "notRun": 0, "seed": 0, "config": {"seed": 0, "trials": 100, "maxSize": 100}, "summary": {"named": 0, "errored": 0, "skipped": 0, "listed": 0, "total": 1, "examples": 1, "properties": 0, "passed": 0, "failed": 0, "crashed": 0, "timedOut": 0, "notRun": 0, "blocked": 1, "filteredOut": 0, "elapsedMs": null}, "events": [], "diagnostics": [{"code": "FAI6004", "severity": "error", "message": "a contract must be pure, but evaluating this performs the effect `{ Console }`", "primary": {"file": "Main.fai", "start": {"line": 6, "column": 10}, "end": {"line": 6, "column": 17}, "byteStart": 134, "byteEnd": 141}, "secondary": [], "help": "Move effectful calls outside the contract and state the law over their pure results. An open execution-effect row cannot establish purity.", "suggestions": []}], "ok": false}
+  },
+  "trapping contract is isolated and the run continues": {
+    "files": {"Crash.fai": "module Crash\n\nexample: 1 + 1 = 2\nforall n: 1 / (n - n) = 0\nforall xs: List.length xs >= 0\n"},
+    "args": ["test", "Crash.fai"],
+    "exit": 1,
+    "stdout": "running 3 contracts (1 example, 2 properties)\nseed: 0; trials per property: 100; max size: 100\n\ntest example [Crash.fai:3:1] ... ok\ntest forall [Crash.fai:4:1] ... CRASHED\ntest forall [Crash.fai:5:1] ... ok\n\nfailures:\n\nerror[FAI6003]: this forall aborted while running\n  --> Crash.fai:4:1\n  = help: a generated input drove the body into a runtime trap (e.g. integer division by zero); each contract runs in isolation, so the rest of the run continued\n\nunsuccessful contracts:\n    test forall [Crash.fai:4:1] ... CRASHED\n\nrerun with the same path/filter and --seed 0 --count 100 --max-size 100\n\ntest result: FAILED. 2 passed; 0 failed; 1 crashed; 0 timed out; 0 not run; 0 filtered out; "
+  },
+  "trapping contract streams live lines in order": {
+    "files": {"Crash.fai": "module Crash\n\nexample: 1 + 1 = 2\nforall n: 1 / (n - n) = 0\nforall xs: List.length xs >= 0\n"},
+    "args": ["test", "Crash.fai"],
+    "exit": 1,
+    "stdout": "running 3 contracts (1 example, 2 properties)\nseed: 0; trials per property: 100; max size: 100\n\ntest example [Crash.fai:3:1] ... ok\ntest forall [Crash.fai:4:1] ... CRASHED\ntest forall [Crash.fai:5:1] ... ok\n\nfailures:\n\nerror[FAI6003]: this forall aborted while running\n  --> Crash.fai:4:1\n  = help: a generated input drove the body into a runtime trap (e.g. integer division by zero); each contract runs in isolation, so the rest of the run continued\n\nunsuccessful contracts:\n    test forall [Crash.fai:4:1] ... CRASHED\n\nrerun with the same path/filter and --seed 0 --count 100 --max-size 100\n\ntest result: FAILED. 2 passed; 0 failed; 1 crashed; 0 timed out; 0 not run; 0 filtered out; "
+  },
+  "ungeneratable property is not reported as ignored or passed": {
+    "files": {"Missing.fai": "module Missing\nforall f: call f\ncall : (Int -> Int) -> Bool\nlet call f = f 0 = 0\n"},
+    "args": ["test"],
+    "exit": 1,
+    "stdout": "running 1 contract (0 examples, 1 property)\nseed: 0; trials per property: 100; max size: 100\n\ntest forall [Missing.fai:2:1] ... NOT RUN\n\nfailures:\n\nerror[FAI6002]: this forall cannot be run: cannot generate values of type `Int -> Int`\n  --> Missing.fai:2:1\n\nunsuccessful contracts:\n    test forall [Missing.fai:2:1] ... NOT RUN\n\ntest result: FAILED. 0 passed; 0 failed; 0 crashed; 0 timed out; 1 not run; 0 filtered out; "
+  },
+  "unmatched filter reports zero selected without failure": {
+    "files": {"Only.fai": "module Only\nexample: true\n"},
+    "args": ["test", "--match=missing"],
+    "exit": 0,
+    "stdout": "running 0 contracts (0 examples, 0 properties)\nno contracts matched the filter\n\n\ntest result: ok. 0 passed; 0 failed; 0 crashed; 0 timed out; 0 not run; 1 filtered out; "
+  },
+  "user option type gets its own constructor generator": {
+    "files": {"Main.fai": "module Main\ntype Option 'a = | Only 'a\nvalid : Option Int -> Bool\nlet valid value =\n  match value with\n  | Only n -> Int.toString n <> \"\"\nforall value: valid value\n"},
+    "args": ["test", "Main.fai"],
+    "exit": 0,
+    "stdout": "running 1 contract (0 examples, 1 property)\nseed: 0; trials per property: 100; max size: 100\n\ntest Main.valid [forall, Main.fai:7:1] ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 crashed; 0 timed out; 0 not run; 0 filtered out; "
+  },
+  "wrapping a live property binder in some preserves its value": {
+    "files": {"M.fai": "module M\nforall x: Option.withDefault 0 (Some x) = x\n"},
+    "args": ["test", "M.fai"],
+    "exit": 0,
+    "stdout": "running 1 contract (0 examples, 1 property)\nseed: 0; trials per property: 100; max size: 100\n\ntest forall [M.fai:2:1] ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 crashed; 0 timed out; 0 not run; 0 filtered out; "
+  }
+}

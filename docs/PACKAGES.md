@@ -1874,11 +1874,11 @@ Sharing a release commit never forces permanent lockstep.
 
 ### 20.1 Current implementation seams
 
-`crates/fai-driver/src/project.rs` prepares manifest-owned source scopes and
-`project/resolution.rs` validates or repairs locked source graphs. `fai-package`
-owns the pure metadata and solver; `fai-package-store` owns Git, vendor, and
-metadata storage. The legacy native-only reader remains in `manifest.rs` for
-explicit directory workflows.
+In [`compiler/host/client`](../compiler/host/client/), `ProjectFiles` and
+`ProjectPlan` prepare manifest-owned source scopes. `ProjectLoad` validates
+or repairs locked graphs with the solver in `compiler/src/tooling`.
+`Manifest` also recognizes legacy native-only configuration for explicit
+directory workflows.
 
 In-tree libraries and shared example packages under `packages/` use `fai.toml`.
 Their workspace supplies explicit local replacements for portable Git declarations,
@@ -1926,14 +1926,14 @@ type or function definition.
 | Component | Responsibility |
 |---|---|
 | `compiler/src/tooling/Package*.fai` | Package command sessions, workspace members, targets, source ownership, dependency previews and search, version and selector matching, lock validation, updates, vendor selection, publication decisions and API comparison |
-| `fai-package` / `fai-package-store` | Manifest and lock models, Git/cache providers, vendor and metadata transactions |
-| `fai-driver` | Native directory inventories, physical path validation, manifest locations and preparation of compiler input snapshots |
-| `fai-db` | Stable owners, source registries, graph/context inputs and projections |
+| `Manifest`, `LockFile`, `Repository`, `GitSource`, `VendorStore`, `Metadata` | Manifest and lock models, Git/cache providers, vendor and metadata transactions |
+| `ProjectFiles`, `ProjectLoad`, `ProjectPlan` | Directory inventories, physical path validation, manifest locations and preparation of compiler input snapshots |
+| `SourceView`, `WorkspacePipe` | Stable owners, source registries, graph/context inputs and projections |
 | `compiler/src/syntax` and `format` | Import/re-export grammar, item-tree representation, canonical formatting |
 | `compiler/src/resolution` and `types` | Scoped module/alias lookup, visibility, identity-preserving re-exports, public-signature resolution |
 | `compiler/src/core` and `codegen` | Context-correct definition IDs, symbols, ABI/cache boundaries |
 | `compiler/src/tooling/Cli*.fai` | Command grammar, workspace and execution mode selection, package requests and reports |
-| `fai-server` / `fai-lsp` | Native snapshot publication, asynchronous restoration and editor transport |
+| `WarmWorkspace`, `EditorProject`, `LanguageServer` | Snapshot publication, asynchronous restoration and editor transport |
 | `compiler/src/tooling` | Package-aware navigation, completion, diagnostics and editor restore generations |
 | CI/package scripts | Read manifests for dependency-aware selection; keep CI-only settings separate |
 
@@ -1942,7 +1942,7 @@ metadata. It requests sources through a provider, so a retrieval failure
 stops the solve with the original diagnostic. Git and filesystem operations
 run outside semantic queries, before the driver publishes prepared inputs
 to the compiler database. The provider-backed resolution tests are in
-`crates/fai-driver/tests/resolution.rs`; the in-memory graph and lock checks
+`scripts/tests/client_packages.py`; the in-memory graph and lock checks
 are in `compiler/tests/ToolPackageTests.fai`. `ToolPolicyTests.fai` covers
 target selection and shared baselines. `ToolPublicationTests.fai` checks batch
 membership, portability, eligible release tags and API changes without a Git

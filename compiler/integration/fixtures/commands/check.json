@@ -1,0 +1,80 @@
+{
+  "correct example passes check": {
+    "files": {"Ok.fai": "module Ok\nexample: 1 + 1 = 2\n"},
+    "args": ["check", "Ok.fai"],
+    "exit": 0,
+    "stdout": ""
+  },
+  "example in an imported module is evaluated": {
+    "files": {"M.fai": "module M\nexample: List.map (fun x -> x * 2) [1, 2] = [2, 3]\n"},
+    "args": ["check", "M.fai"],
+    "exit": 1,
+    "stdout": "error[FAI6001]: this example does not hold\n  --> M.fai:2:1\n"
+  },
+  "exported signature cannot hide effects from a dependent contract": {
+    "files": {"Lib.fai": "module Lib\npublic invoke : (Unit -> Unit / 'e) -> Unit\nlet invoke action = action ()\n", "Main.fai": "module Main\nhidden : Console -> Unit\nlet hidden c = Lib.invoke (fun u -> c.writeLine \"must not run\")\nexample: hidden stdConsole = ()\n"},
+    "args": ["check", "--message-format=json"],
+    "exit": 1,
+    "report": {"schemaVersion": 1, "diagnostics": [{"code": "FAI3004", "severity": "error", "message": "the body of `invoke` does not match its declared type `(() -> () / 'e) -> ()`", "primary": {"file": "Lib.fai", "start": {"line": 3, "column": 1}, "end": {"line": 3, "column": 30}, "byteStart": 55, "byteEnd": 84}, "secondary": [{"span": {"file": "Lib.fai", "start": {"line": 2, "column": 1}, "end": {"line": 2, "column": 44}, "byteStart": 11, "byteEnd": 54}, "label": "declared here"}], "suggestions": []}, {"code": "FAI6004", "severity": "error", "message": "a contract must be pure, but this references the `Console` capability", "primary": {"file": "Main.fai", "start": {"line": 4, "column": 10}, "end": {"line": 4, "column": 16}, "byteStart": 110, "byteEnd": 116}, "secondary": [], "help": "Contracts are checked by `fai check` and run by `fai test`, so they must be deterministic and pure — they cannot use the host capabilities (Console, Clock, Random, FileSystem, Env) or the `Runtime` that bundles them. Express the law over pure values instead.", "suggestions": []}], "ok": false}
+  },
+  "formatter keeps a same line declaration in the original file": {
+    "files": {"Bad.fai": "module Bad\nlet x = 1 let y = 2\n"},
+    "args": ["fmt", "--message-format=json", "Bad.fai"],
+    "exit": 1,
+    "report": {"schemaVersion": 1, "changed": [], "diagnostics": [{"code": "FAI1020", "severity": "error", "message": "unexpected token after declaration", "primary": {"file": "Bad.fai", "start": {"line": 2, "column": 11}, "end": {"line": 2, "column": 14}, "byteStart": 21, "byteEnd": 24}, "secondary": [], "suggestions": []}]}
+  },
+  "formatter keeps a stray delimiter in a nested module": {
+    "files": {"Bad.fai": "module Bad\nmodule Inner =\n  let x = \"é😀\" )\n"},
+    "args": ["fmt", "--message-format=json", "Bad.fai"],
+    "exit": 1,
+    "report": {"schemaVersion": 1, "changed": [], "diagnostics": [{"code": "FAI1020", "severity": "error", "message": "unexpected token after declaration", "primary": {"file": "Bad.fai", "start": {"line": 3, "column": 16}, "end": {"line": 3, "column": 17}, "byteStart": 45, "byteEnd": 46}, "secondary": [], "suggestions": []}]}
+  },
+  "formatter preserves a file with an invalid unicode escape": {
+    "files": {"Bad.fai": "module Bad\nlet value = '\\u{D800}'\n"},
+    "args": ["fmt", "Bad.fai"],
+    "exit": 1,
+    "stdout": "error[FAI1006]: invalid unicode escape; expected `\\u{...}` containing a Unicode scalar value\n  --> Bad.fai:2:14\n"
+  },
+  "invalid unicode escape is rejected without running examples": {
+    "files": {"Bad.fai": "module Bad\nlet value = \"\\u{110000}\"\n"},
+    "args": ["check", "--no-examples", "Bad.fai"],
+    "exit": 1,
+    "stdout": "error[FAI1006]: invalid unicode escape; expected `\\u{...}` containing a Unicode scalar value\n  --> Bad.fai:2:14\n"
+  },
+  "json output reports the example failure": {
+    "files": {"Bad.fai": "module Bad\nexample: 2 + 2 = 5\n"},
+    "args": ["check", "--message-format=json", "Bad.fai"],
+    "exit": 1,
+    "report": {"schemaVersion": 1, "diagnostics": [{"code": "FAI6001", "severity": "error", "message": "this example does not hold", "primary": {"file": "Bad.fai", "start": {"line": 2, "column": 1}, "end": {"line": 2, "column": 19}, "byteStart": 11, "byteEnd": 29}, "secondary": [], "suggestions": []}], "ok": false}
+  },
+  "no examples flag restores a pure type check": {
+    "files": {"Bad.fai": "module Bad\nexample: 1 = 2\n"},
+    "args": ["check", "--no-examples", "Bad.fai"],
+    "exit": 0,
+    "stdout": ""
+  },
+  "non exhaustive array element is rejected before execution": {
+    "files": {"Bad.fai": "module Bad\nlet value = [| (match false with | true -> 1) |]\n"},
+    "args": ["check", "Bad.fai"],
+    "exit": 1,
+    "stdout": "error[FAI4001]: this match does not cover every case\n  --> Bad.fai:2:23\n  = help: add arms for: false\n"
+  },
+  "non exhaustive contract is rejected with examples disabled": {
+    "files": {"Bad.fai": "module Bad\nexample: match true with | true -> true\n"},
+    "args": ["check", "--no-examples", "Bad.fai"],
+    "exit": 1,
+    "stdout": "error[FAI4001]: this match does not cover every case\n  --> Bad.fai:2:16\n  = help: add arms for: false\n"
+  },
+  "trapping example is isolated and check succeeds": {
+    "files": {"Trap.fai": "module Trap\nexample: 1 / 0 = 0\n"},
+    "args": ["check", "Trap.fai"],
+    "exit": 0,
+    "stdout": ""
+  },
+  "wrong example is reported by check": {
+    "files": {"Bad.fai": "module Bad\nexample: 1 = 2\n"},
+    "args": ["check", "Bad.fai"],
+    "exit": 1,
+    "stdout": "error[FAI6001]: this example does not hold\n  --> Bad.fai:2:1\n"
+  }
+}

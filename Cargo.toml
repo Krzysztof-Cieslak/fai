@@ -1,19 +1,8 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/fai-span",
-    "crates/fai-diagnostics",
-    "crates/fai-package",
-    "crates/fai-package-store",
-    "crates/fai-db",
     "crates/fai-clif-adapter",
     "crates/fai-runtime",
-    "crates/fai-driver",
-    "crates/fai-server",
-    "crates/fai-lsp",
-    "crates/fai-cli",
-    "crates/fai-toolchain",
-    "crates/fai-corpus",
     "crates/fai-bench-workloads",
     "crates/fai-bench",
 ]
@@ -28,13 +17,9 @@ license = "MIT"
 # Centralized dependency versions. Concrete versions are pinned by the committed
 # Cargo.lock; these caret ranges allow compatible updates. (See docs/MEMORY.md.)
 [workspace.dependencies]
-# Input snapshots and source membership for the native host.
-salsa = "0.26"
 # Serialization for the stable JSON wire schema.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Deterministic, fast hashing for internal maps (AGENTS.md §8).
-rustc-hash = "2"
 # Independent Cranelift compilation tasks.
 rayon = "1"
 # Stackful coroutines: the per-task green-thread stacks + context switch for the
@@ -43,7 +28,6 @@ corosensei = "0.3"
 # Lock-free Chase-Lev work-stealing deques: the runtime scheduler's per-worker run
 # queues + stealing. (crossbeam-deque is already in the tree via rayon.)
 crossbeam-deque = "0.8"
-crossbeam-channel = "0.5"
 # Cross-platform non-blocking I/O readiness (epoll/kqueue/IOCP): the runtime's
 # network reactor (TCP/UDP). Pure Rust, no C toolchain. `os-poll` + the `net`
 # sources are all we need.
@@ -81,13 +65,6 @@ regex-syntax = "0.8.11"
 memchr = "2.8"
 # UTF-8 paths (clean JSON, no lossy conversion). `serde1` for wire params.
 camino = { version = "1", features = ["serde1"] }
-# MessagePack encoding for the client<->daemon JSON-RPC wire.
-rmp-serde = "1"
-# Language Server Protocol: synchronous framing/connection + the LSP type surface.
-lsp-server = "0.7"
-# 0.95 keeps `Url` with `to_file_path`/`from_file_path`; 0.97 swapped to a `Uri`
-# type without filesystem-path helpers.
-lsp-types = "0.95"
 # Cross-platform local IPC (unix sockets / Windows named pipes), safe API.
 interprocess = "2"
 # Unix process control: setsid (daemon detachment), kill, setrlimit.
@@ -101,15 +78,8 @@ windows-sys = "0.61"
 wait-timeout = "0.2"
 # Scoped temporary directories for native linker staging.
 tempfile = "3"
-# Typed library errors.
-thiserror = "2"
-# Logging spine (also a salsa dependency).
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Property-based (generative) testing.
 proptest = "1"
-# Readable multi-line string literals in tests (strips common indentation).
-indoc = "2"
 # Microbenchmark harness (lean; throughput counters). Wall-clock benches are for
 # local profiling — CI gates performance via the deterministic guard tests.
 divan = "0.1"
@@ -122,34 +92,15 @@ cranelift-jit = "0.132"
 cranelift-object = "0.132"
 target-lexicon = "0.13"
 object = "0.39"
-# Native-dependency manifest (`fai.toml`) parsing for the foreign-function FFI.
-toml = "0.8"
-# Span-preserving project manifests and explicit package version requirements.
-toml_edit = "0.22.27"
-semver = "1"
-url = "2"
-glob = "0.3"
-roxmltree = "0.21"
 # Dynamic loading of user native libraries for the JIT run/test path.
 libloading = "0.8"
 
 # Internal crates (path deps, versions inherited from the workspace).
-fai-span = { path = "crates/fai-span" }
-fai-diagnostics = { path = "crates/fai-diagnostics" }
-fai-package = { path = "crates/fai-package" }
-fai-package-store = { path = "crates/fai-package-store" }
-fai-db = { path = "crates/fai-db" }
 fai-runtime = { path = "crates/fai-runtime" }
-fai-driver = { path = "crates/fai-driver" }
-fai-server = { path = "crates/fai-server" }
-fai-lsp = { path = "crates/fai-lsp" }
-fai-toolchain = { path = "crates/fai-toolchain" }
-fai-corpus = { path = "crates/fai-corpus" }
 fai-bench-workloads = { path = "crates/fai-bench-workloads" }
 
 # Lints denied workspace-wide.
-# Inherited by each crate via `[lints] workspace = true`. `deny` (not `forbid`)
-# so crates that need salsa-generated `unsafe impl` can scope an override.
+# Inherited by each crate via `[lints] workspace = true`.
 [workspace.lints.rust]
 warnings = { level = "deny", priority = -1 }
 unsafe_code = "deny"

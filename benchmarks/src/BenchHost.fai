@@ -1,0 +1,142 @@
+module BenchHost
+
+// Use a complete explicitly selected kit. The launcher could otherwise
+// select different compilers for different working directories.
+internal type Compiler = { counters : Bool, file : String, info : Json.Value }
+
+internal type Context = { app : Host.App, compiler : Compiler, root : Path }
+
+internal clean : List { name : String, value : Option String }
+let clean = List.map (fun key -> {
+  name = key,
+  value = None
+}) [
+  "FAI_TOOLCHAIN",
+  "FAI_TOOLCHAIN_DISPATCHED",
+  "FAI_TOOLCHAIN_PROBE",
+  "FAI_REPORT_RSS",
+  "FAI_REPORT_ALLOCATIONS"
+]
+
+internal command : Path -> String -> List String -> ProcessHost.Command
+let command cwd binary args = { (HostProcess.capture binary args) with
+  directory = HostFiles.spelling cwd,
+  edits = clean
+}
+
+internal text : Bytes -> Result String String
+let text bytes =
+  match Bytes.toString bytes with
+  | None -> Err "invalid UTF-8 from benchmark process"
+  | Some value -> Ok value
+
+internal checked : Host.App -> ProcessHost.Command -> Result String String / { Clock, ProcessHost.Process }
+let checked app spec =
+  match HostProcess.collect app 67108864 spec with
+  | Err reason -> Err reason
+  | Ok output ->
+    if output.status <> ProcessHost.Exited 0 || not (Bytes.isEmpty output.stderr) then
+      let details = Bytes.concat output.stdout output.stderr
+      Err (spec.executable ++ ": " ++ Result.withDefault "invalid process output" (text details))
+    else
+      text output.stdout
+
+configured : Env -> Option String / { Env }
+let configured env =
+  match env.get "FAI_BENCH_COMPILER" with
+  | Some name -> Some name
+  | None -> env.get "FAI_BOOTSTRAP_TEST_CLIENT"
+
+internal release : Compiler -> Result Unit String
+let release compiler =
+  if ToolData.text "profile" compiler.info = "release" && ToolData.get "debugAssertions" compiler.info = Json.Boolean false && not compiler.counters then
+    Ok ()
+  else
+    Err "timing and footprint measurements require an uninstrumented release installation"
+
+let verify path expected info sdk =
+  let build = ToolData.get "toolBuildId" info
+  let valid =
+    ToolData.get "schemaVersion" info = ToolWire.number 1 && ToolData.get "selfHosted" info <> Json.Null && ToolData.string build <> "" && ToolData.get "backendBuildId" info = build && ToolData.get "target" info = ToolData.at [
+      "compiler",
+      "target"
+    ] sdk
+  if not valid then
+    Err "expected a self-hosted compiler"
+  else if Option.isSome expected && Some (ToolData.string build) <> expected then
+    Err "benchmark installation changed"
+  else
+    match ToolData.get "allocationCounters" sdk with
+    | Json.Boolean enabled -> Ok { counters = enabled, file = path, info = info }
+    | _ -> Err "missing SDK counter mode"
+
+internal installed : Host.App -> Result Compiler String / { Clock, Env, FileSystem, ProcessHost.Process }
+let installed app =
+  match configured app.env with
+  | None -> Err "set FAI_BENCH_COMPILER to the installed bin/fai"
+  | Some name ->
+    match Host.path name |> Host.bind (fun file -> Host.file (app.fs.canonicalize file)) with
+    | Err error -> Err error
+    | Ok file ->
+      let path = HostFiles.spelling file
+      let root = Host.parent (Host.parent file)
+      let expected = app.env.get "FAI_BENCH_BUILD_ID"
+      let response = checked app (command Path.empty path ["build-info"]) |> Host.bind Host.json
+      match (response, Host.read app.fs (Host.child root "sdk/manifest.json")) with
+      | (Ok info, Ok sdk) -> verify path expected info sdk
+      | (Err error, _) | (_, Err error) -> Err error
+
+internal write : FileSystem -> Path -> String -> Result Unit String / { FileSystem }
+let write fs path data =
+  Host.file (fs.createDirectories (Host.parent path)) |> Host.bind (fun _ ->
+    Host.file (fs.writeFile path data))
+
+internal temporary : Host.App -> (Path -> Result 'a String / 'e) -> Result 'a String / { Concurrency, FileSystem | 'e }
+let temporary app work =
+  match Host.file (app.fs.temporaryDirectory ()) with
+  | Err reason -> Err reason
+  | Ok path -> Temp.withDirectory app path (fun dir -> work dir.path) |> Host.scope
+
+internal elapsed : SystemHost.System -> (Unit -> Result 'a String / 'e) -> Result ('a * Int) String / { SystemHost.System | 'e }
+let elapsed system action =
+  let start = system.monotonicNanos ()
+  let answer = action ()
+  let nanos = system.monotonicNanos () - start
+  Result.map (fun value -> (value, if nanos > 0 then nanos else 1)) answer
+
+internal source : Context -> String -> (Path -> Result 'a String / 'e) -> Result 'a String / { Concurrency, FileSystem | 'e }
+let source context body work =
+  let app = context.app
+  let staged root =
+    let path = Host.child root "Main.fai"
+    match write app.fs path body with
+    | Err error -> Err error
+    | Ok _ -> work root
+  temporary app staged
+
+internal request : Context -> Path -> List String -> Result String String / { Clock, ProcessHost.Process }
+let request context root args =
+  let options = ["--no-daemon", "--no-local", "--offline"]
+  checked context.app (command root context.compiler.file (List.append options args))
+
+internal build : Context -> String -> Path -> Result Unit String / { Clock, Concurrency, FileSystem, ProcessHost.Process }
+let build context body path =
+  let fs = context.app.fs
+  let verify report =
+    let artifact = ToolData.text "artifact" report
+    if ToolData.get "schemaVersion" report <> ToolWire.number 1 || ToolData.get "ok" report <> Json.Boolean true || ToolData.get "diagnostics" report <> Json.Array [||] || not (Host.isFile fs path) || HostFiles.spelling path <> artifact then
+      Err ("unexpected Fai build result: " ++ Json.toString report)
+    else
+      Ok ()
+  let compile dir =
+    request context dir [
+      "--message-format=json",
+      "build",
+      "Main.fai",
+      "--out",
+      HostFiles.spelling path
+    ] |> Host.bind Host.json |> Host.bind verify
+  if not (Path.isAbsolute path) || FileSystem.entryExists fs path <> Ok false then
+    Err ("benchmark output must be a fresh absolute path: " ++ HostFiles.spelling path)
+  else
+    source context body compile

@@ -1,0 +1,229 @@
+{
+  "an empty change list is a no op": {
+    "files": {"Main.fai": "module M\n\npublic n : Int\nlet n = 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic n : Int\nlet n = 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"method": "textDocument/didChange", "params": {"contentChanges": [], "textDocument": {"uri": "$workspace/Main.fai", "version": 2}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "closing a dependency reverts it for open dependents": {
+    "files": {"B.fai": "module B\n\npublic m : Int\nlet m = A.n + 1\n", "A.fai": "module A\n\npublic n : Int\nlet n = 0\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module A\n\npublic n : Int\nlet n = 0\n", "uri": "$workspace/A.fai", "version": 1}}},
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module B\n\npublic m : Int\nlet m = A.n + 1\n", "uri": "$workspace/B.fai", "version": 1}}},
+      {"method": "textDocument/didChange", "params": {"contentChanges": [{"text": "module A\n\npublic n : Bool\nlet n = true\n"}], "textDocument": {"uri": "$workspace/A.fai", "version": 2}}},
+      {"method": "textDocument/didClose", "params": {"textDocument": {"uri": "$workspace/A.fai"}}},
+      {"id": 4, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/A.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/A.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/B.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/A.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI3001", "message": "type mismatch in an arithmetic operand: `Bool` vs `'a`", "range": {"end": {"character": 15, "line": 3}, "start": {"character": 8, "line": 3}}, "severity": 1, "source": "fai"}], "uri": "$workspace/B.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/A.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/B.fai"}},
+      {"jsonrpc": "2.0", "id": 4, "result": null}
+    ]
+  },
+  "did close clears a files diagnostics": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Bool\nlet inc x = x + 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Bool\nlet inc x = x + 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"method": "textDocument/didClose", "params": {"textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 4, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI3004", "message": "the body of `inc` does not match its declared type `Int -> Bool`", "range": {"end": {"character": 17, "line": 3}, "start": {"character": 0, "line": 3}}, "severity": 1, "source": "fai"}], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 4, "result": null}
+    ]
+  },
+  "did save keeps diagnostics current": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Bool\nlet inc x = x + 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Bool\nlet inc x = x + 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"method": "textDocument/didSave", "params": {"textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI3004", "message": "the body of `inc` does not match its declared type `Int -> Bool`", "range": {"end": {"character": 17, "line": 3}, "start": {"character": 0, "line": 3}}, "severity": 1, "source": "fai"}], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI3004", "message": "the body of `inc` does not match its declared type `Int -> Bool`", "range": {"end": {"character": 17, "line": 3}, "start": {"character": 0, "line": 3}}, "severity": 1, "source": "fai"}], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "editing a dependency refreshes every open dependent": {
+    "files": {"B.fai": "module B\n\npublic m : Int\nlet m = A.n + 1\n", "A.fai": "module A\n\npublic n : Int\nlet n = 0\n", "C.fai": "module C\n\npublic k : Int\nlet k = 7\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module A\n\npublic n : Int\nlet n = 0\n", "uri": "$workspace/A.fai", "version": 1}}},
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module B\n\npublic m : Int\nlet m = A.n + 1\n", "uri": "$workspace/B.fai", "version": 1}}},
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module C\n\npublic k : Int\nlet k = 7\n", "uri": "$workspace/C.fai", "version": 1}}},
+      {"method": "textDocument/didChange", "params": {"contentChanges": [{"text": "module A\n\npublic n : Bool\nlet n = true\n"}], "textDocument": {"uri": "$workspace/A.fai", "version": 2}}},
+      {"id": 6, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/A.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/A.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/B.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/A.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/B.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/C.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/A.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI3001", "message": "type mismatch in an arithmetic operand: `Bool` vs `'a`", "range": {"end": {"character": 15, "line": 3}, "start": {"character": 8, "line": 3}}, "severity": 1, "source": "fai"}], "uri": "$workspace/B.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/C.fai"}},
+      {"jsonrpc": "2.0", "id": 6, "result": null}
+    ]
+  },
+  "incremental delete removes text": {
+    "files": {"Main.fai": "module M\n\npublic n : Int\nlet n = 1 + 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic n : Int\nlet n = 1 + 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"method": "textDocument/didChange", "params": {"contentChanges": [{"range": {"end": {"character": 13, "line": 3}, "start": {"character": 9, "line": 3}}, "text": ""}], "textDocument": {"uri": "$workspace/Main.fai", "version": 2}}},
+      {"id": 2, "method": "textDocument/formatting", "params": {"options": {"insertSpaces": true, "tabSize": 2}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"newText": "module M\n\npublic n : Int\nlet n = 1\n", "range": {"end": {"character": 0, "line": 4}, "start": {"character": 0, "line": 0}}}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "incremental edit then hover reflects the new text": {
+    "files": {"Main.fai": "module M\n\npublic n : Int\nlet n = 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic n : Int\nlet n = 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"method": "textDocument/didChange", "params": {"contentChanges": [{"range": {"end": {"character": 0, "line": 4}, "start": {"character": 0, "line": 4}}, "text": "\npublic m : Int\nlet m = n\n"}], "textDocument": {"uri": "$workspace/Main.fai", "version": 2}}},
+      {"id": 2, "method": "textDocument/hover", "params": {"position": {"character": 8, "line": 6}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"contents": {"kind": "markdown", "value": "```fai\nn : Int\n```"}, "range": {"end": {"character": 9, "line": 6}, "start": {"character": 8, "line": 6}}}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "incremental insert adds text": {
+    "files": {"Main.fai": "module M\n\npublic n : Int\nlet n = 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic n : Int\nlet n = 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"method": "textDocument/didChange", "params": {"contentChanges": [{"range": {"end": {"character": 9, "line": 3}, "start": {"character": 9, "line": 3}}, "text": " + 1"}], "textDocument": {"uri": "$workspace/Main.fai", "version": 2}}},
+      {"id": 3, "method": "textDocument/formatting", "params": {"options": {"insertSpaces": true, "tabSize": 2}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 4, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 3, "result": [{"newText": "module M\n\npublic n : Int\nlet n = 1 + 1\n", "range": {"end": {"character": 0, "line": 4}, "start": {"character": 0, "line": 0}}}]},
+      {"jsonrpc": "2.0", "id": 4, "result": null}
+    ]
+  },
+  "incremental replace swaps text": {
+    "files": {"Main.fai": "module M\n\npublic n : Int\nlet n = 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic n : Int\nlet n = 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"method": "textDocument/didChange", "params": {"contentChanges": [{"range": {"end": {"character": 9, "line": 3}, "start": {"character": 8, "line": 3}}, "text": "42"}], "textDocument": {"uri": "$workspace/Main.fai", "version": 2}}},
+      {"id": 2, "method": "textDocument/formatting", "params": {"options": {"insertSpaces": true, "tabSize": 2}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"newText": "module M\n\npublic n : Int\nlet n = 42\n", "range": {"end": {"character": 0, "line": 4}, "start": {"character": 0, "line": 0}}}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "multi line incremental replace": {
+    "files": {"Main.fai": "module M\n\npublic f : Int -> Int\nlet f x =\n  let y = x\n  y\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic f : Int -> Int\nlet f x =\n  let y = x\n  y\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"method": "textDocument/didChange", "params": {"contentChanges": [{"range": {"end": {"character": 0, "line": 6}, "start": {"character": 0, "line": 4}}, "text": "  x\n"}], "textDocument": {"uri": "$workspace/Main.fai", "version": 2}}},
+      {"id": 3, "method": "textDocument/formatting", "params": {"options": {"insertSpaces": true, "tabSize": 2}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 4, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 3, "result": [{"newText": "module M\n\npublic f : Int -> Int\nlet f x = x\n", "range": {"end": {"character": 0, "line": 5}, "start": {"character": 0, "line": 0}}}]},
+      {"jsonrpc": "2.0", "id": 4, "result": null}
+    ]
+  },
+  "multiple changes in one notification apply in order": {
+    "files": {"Main.fai": "module M\n\npublic a : Int\nlet a = 1\n\npublic b : Int\nlet b = 2\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic a : Int\nlet a = 1\n\npublic b : Int\nlet b = 2\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"method": "textDocument/didChange", "params": {"contentChanges": [{"range": {"end": {"character": 9, "line": 3}, "start": {"character": 8, "line": 3}}, "text": "10"}, {"range": {"end": {"character": 9, "line": 6}, "start": {"character": 8, "line": 6}}, "text": "20"}], "textDocument": {"uri": "$workspace/Main.fai", "version": 2}}},
+      {"id": 2, "method": "textDocument/formatting", "params": {"options": {"insertSpaces": true, "tabSize": 2}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"newText": "module M\n\npublic a : Int\nlet a = 10\n\npublic b : Int\nlet b = 20\n", "range": {"end": {"character": 0, "line": 7}, "start": {"character": 0, "line": 0}}}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "reopening a closed file works": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"method": "textDocument/didClose", "params": {"textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/hover", "params": {"position": {"character": 10, "line": 6}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"contents": {"kind": "markdown", "value": "```fai\ninc : Int -> Int\n```"}, "range": {"end": {"character": 13, "line": 6}, "start": {"character": 10, "line": 6}}}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "utf8 position encoding locates tokens after a multibyte char": {
+    "files": {"Main.fai": "module M\n\npublic pair : String * Int\nlet pair = (\"té\", 1)\n"},
+    "initialize": {"capabilities": {"general": {"positionEncodings": ["utf-8"]}}},
+    "capabilities": {"positionEncoding": "utf-8"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic pair : String * Int\nlet pair = (\"té\", 1)\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/hover", "params": {"position": {"character": 19, "line": 3}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"contents": {"kind": "markdown", "value": "```fai\nInt\n```"}, "range": {"end": {"character": 20, "line": 3}, "start": {"character": 19, "line": 3}}}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  }
+}

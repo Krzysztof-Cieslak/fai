@@ -1,0 +1,74 @@
+{
+  "a long iterate stream uses constant stack and releases its tail": {
+    "files": {"Main.fai": "module Main\npublic main : Runtime -> Unit / { Console }\nlet main r = r.console.writeLine (if Stream.fold (fun acc x -> acc + x) 0 (Stream.take 100000 (Stream.iterate (fun x -> x + 1) 0)) = Ok 4999950000 then \"ok\" else \"failed\")\n"},
+    "args": ["run", "Main.fai"],
+    "env": {"FAI_RUN_TIMEOUT_MS": "10000"},
+    "exit": 0,
+    "stdout": "ok\n"
+  },
+  "a materialized prefix never forces a deferred tail early": {
+    "files": {"Main.fai": "module Main\ntail : Console -> Unit -> Stream Int { Console } / { Console }\nlet tail console _ =\n  let _ = console.writeLine \"tail\"\n  Stream.failed \"stop\"\npublic main : Runtime -> Unit / { Console }\nlet main r =\n  let values = Stream.cons 1 (Stream.defer (tail r.console))\n  let first = Stream.toList (Stream.take 1 values)\n  let _ = r.console.writeLine (if first = Ok [1] then \"first\" else \"wrong\")\n  let all = Stream.toList values\n  r.console.writeLine (if all = Err \"stop\" then \"failed\" else \"wrong\")\n"},
+    "args": ["run", "Main.fai"],
+    "env": {"FAI_RUN_TIMEOUT_MS": "10000"},
+    "exit": 0,
+    "stdout": "first\ntail\nfailed\n"
+  },
+  "a shared materialized stream can be pulled independently": {
+    "files": {"Main.fai": "module Main\nlet check xs =\n  match Stream.uncons xs with\n  | Ok (Some (x, rest)) ->\n    x = \"α\" && Stream.toList rest = Ok [\"β\", \"γ\"] && Stream.toList xs = Ok [\"α\", \"β\", \"γ\"]\n  | _ -> false\npublic main : Runtime -> Unit / { Console }\nlet main r =\n  let xs = Stream.fromList [\"α\", \"β\", \"γ\"]\n  r.console.writeLine (if check xs then \"ok\" else \"wrong\")\n"},
+    "args": ["run", "Main.fai"],
+    "env": {"FAI_RUN_TIMEOUT_MS": "10000"},
+    "exit": 0,
+    "stdout": "ok\n"
+  },
+  "four pulls run three successor effects": {
+    "files": {"Main.fai": "module Main\nstep : Console -> Int -> Int / { Console }\nlet step console n =\n  let _ = console.writeLine \"step\"\n  n + 1\npublic main : Runtime -> Unit / { Console }\nlet main r =\n  let values = Stream.iterate (step r.console) 0\n  let _ = r.console.writeLine \"created\"\n  let result = Stream.toList (Stream.take 4 values)\n  r.console.writeLine (Int.toString (List.length (Result.withDefault [] result)))\n"},
+    "args": ["run", "Main.fai"],
+    "env": {"FAI_RUN_TIMEOUT_MS": "10000"},
+    "exit": 0,
+    "stdout": "created\nstep\nstep\nstep\n4\n"
+  },
+  "iterate head does not compute the next element": {
+    "files": {"Main.fai": "module Main\npublic main : Runtime -> Unit / { Console }\nlet main r = r.console.writeLine (if Stream.head (Stream.iterate (fun n -> 1 / 0) 42) = Ok (Some 42) then \"ok\" else \"failed\")\n"},
+    "args": ["run", "Main.fai"],
+    "env": {"FAI_RUN_TIMEOUT_MS": "10000"},
+    "exit": 0,
+    "stdout": "ok\n"
+  },
+  "iterate take one does not compute the next element": {
+    "files": {"Main.fai": "module Main\npublic main : Runtime -> Unit / { Console }\nlet main r = r.console.writeLine (if Stream.toList (Stream.take 1 (Stream.iterate (fun n -> 1 / 0) 42)) = Ok [42] then \"ok\" else \"failed\")\n"},
+    "args": ["run", "Main.fai"],
+    "env": {"FAI_RUN_TIMEOUT_MS": "10000"},
+    "exit": 0,
+    "stdout": "ok\n"
+  },
+  "one pull runs no successor effects": {
+    "files": {"Main.fai": "module Main\nstep : Console -> Int -> Int / { Console }\nlet step console n =\n  let _ = console.writeLine \"step\"\n  n + 1\npublic main : Runtime -> Unit / { Console }\nlet main r =\n  let values = Stream.iterate (step r.console) 0\n  let _ = r.console.writeLine \"created\"\n  let result = Stream.toList (Stream.take 1 values)\n  r.console.writeLine (Int.toString (List.length (Result.withDefault [] result)))\n"},
+    "args": ["run", "Main.fai"],
+    "env": {"FAI_RUN_TIMEOUT_MS": "10000"},
+    "exit": 0,
+    "stdout": "created\n1\n"
+  },
+  "requesting the second element does run the successor": {
+    "files": {"Main.fai": "module Main\npublic main : Runtime -> Unit / { Console }\nlet main r =\n  let result = Stream.head (Stream.drop 1 (Stream.iterate (fun n -> 1 / 0) 42))\n  r.console.writeLine (if result = Ok (Some 42) then \"unexpected\" else \"also unexpected\")\n"},
+    "args": ["run", "Main.fai"],
+    "env": {"FAI_RUN_TIMEOUT_MS": "10000"},
+    "exit": 134,
+    "stdout": "",
+    "stderr": "fai runtime error: integer division by zero\n",
+    "trap": true
+  },
+  "taking no elements does not run the successor": {
+    "files": {"Main.fai": "module Main\npublic main : Runtime -> Unit / { Console }\nlet main r = r.console.writeLine (if Stream.toList (Stream.take 0 (Stream.iterate (fun n -> 1 / 0) 42)) = Ok [] then \"ok\" else \"failed\")\n"},
+    "args": ["run", "Main.fai"],
+    "env": {"FAI_RUN_TIMEOUT_MS": "10000"},
+    "exit": 0,
+    "stdout": "ok\n"
+  },
+  "zero pulls run no effects": {
+    "files": {"Main.fai": "module Main\nstep : Console -> Int -> Int / { Console }\nlet step console n =\n  let _ = console.writeLine \"step\"\n  n + 1\npublic main : Runtime -> Unit / { Console }\nlet main r =\n  let values = Stream.iterate (step r.console) 0\n  let _ = r.console.writeLine \"created\"\n  let result = Stream.toList (Stream.take 0 values)\n  r.console.writeLine (Int.toString (List.length (Result.withDefault [] result)))\n"},
+    "args": ["run", "Main.fai"],
+    "env": {"FAI_RUN_TIMEOUT_MS": "10000"},
+    "exit": 0,
+    "stdout": "created\n0\n"
+  }
+}

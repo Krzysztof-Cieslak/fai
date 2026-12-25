@@ -7,12 +7,9 @@ rust-version.workspace = true
 publish = false
 license.workspace = true
 
-# Built as a static archive (embedded and linked into AOT executables) and as an
-# rlib (linked into the compiler so the JIT can resolve runtime symbols by
-# address). The runtime's M:N concurrency scheduler needs a few native crates
-# (stackful coroutines, work-stealing deques, the IO reactor), so the archive is
-# built by a nested `cargo` invocation (see fai-driver/build.rs) rather than a
-# single `$RUSTC`; a `staticlib` bundles those dependencies into the one archive.
+# A static archive for AOT programs and an rlib for the adapter's JIT.
+# Cargo bundles the scheduler and other native dependencies into the archive;
+# the Fai SDK exporter records its layout and the remaining linker inputs.
 [lib]
 crate-type = ["staticlib", "rlib"]
 

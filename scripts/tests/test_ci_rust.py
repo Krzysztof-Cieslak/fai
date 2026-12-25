@@ -205,7 +205,7 @@ class CiBuildConfigurationTests(unittest.TestCase):
 
     def test_nextest_build_and_run_use_the_same_profile_and_archive(self):
         folder = Path("archive directory")
-        with mock.patch.object(ci_tests.cross_os, "cargo_args", return_value=["--package", "fai-cli"]):
+        with mock.patch.object(ci_tests.cross_os, "cargo_args", return_value=["--package", "fai-runtime"]):
             linux = list(ci_tests.native_tests(True, "client", folder, False))
             cross = list(ci_tests.native_tests(False, "client", folder, False))
         self.assertEqual(linux[0][:8], ["cargo", "nextest", "archive", "--locked", "--cargo-profile", "ci",

@@ -34,7 +34,7 @@ cargo bench --locked -p fai-bench --bench algorithms_aot -- fib
 cargo bench --locked -p fai-bench --bench algorithms_mem -- --module MemoryList --input 4096
 cargo bench --locked -p fai-bench --bench sort_patterns
 cargo bench --locked -p fai-bench --bench tree_lookup
-cargo bench --locked -p fai-cli --bench test_loop
+python3 scripts/benchmark.py test_loop --samples 5
 ```
 
 Use `--test` after `--` on the warm or memory suite for a correctness run.
@@ -61,11 +61,12 @@ same checks with pinned OCaml and no publication.
 | `sort_patterns` | Construction, sorting and a position-sensitive checksum on ascending, descending, shuffled, equal, four-key and partially sorted inputs. |
 | `tree_lookup` | Native workers that either build a tree for each request or hold one tree across queries. Includes separate map-library alternatives. |
 | `concurrency` | Fai scheduler, task, channel, random contention and TCP/UDP loopback workloads. |
-| `test_loop` (in `fai-cli`) | A cold workspace or repeated edits to a synthetic package with one focused or whole-project test request per edit. |
+| `test_loop` | A cold workspace or repeated edits to a synthetic package with one focused or whole-project test request per edit. |
 
 Use `cargo bench --locked -p fai-bench --bench SUITE` with one of the first
-seven names. For `test_loop`, use `cargo bench --locked -p fai-cli --bench
-test_loop`. The installed `FAI_BENCH_COMPILER` supplies the client, compiler
+seven names. `python3 scripts/benchmark.py test_loop --test` runs one small
+sample of each edit scenario. The Fai runner emits JSON records with elapsed
+nanoseconds. The installed `FAI_BENCH_COMPILER` supplies the client, compiler
 and SDK. `FAI_BENCH_OCAMLOPT` selects an explicit OCaml toolchain. Local
 checks can omit OCaml if the default `ocamlopt` is absent; an explicit selection
 must work. Full checkpoints require **OCaml 5.5.1 with Flambda and `-O3`**.

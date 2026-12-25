@@ -1,0 +1,39 @@
+{
+  "as pattern keeps a scalar scrutinee unboxed": {
+    "files": {"Main.fai": "module Main\nlet read x =\n  match x with\n  | (_ as value) -> value\npublic main : Runtime -> Unit / { Console }\nlet main r = r.console.writeLine (Float.toString (read (3.5)))\n"},
+    "args": ["run", "Main.fai"],
+    "exit": 0,
+    "stdout": "3.5\n"
+  },
+  "jit constructor match returns an unboxed float": {
+    "files": {"Main.fai": "module Main\ntype Wrapped = | Wrapped Float\nlet read wrapped =\n  match wrapped with\n  | Wrapped value -> value\npublic main : Runtime -> Unit / { Console }\nlet main r = r.console.writeLine (Float.toString (read (Wrapped 3.5)))\n"},
+    "args": ["run", "Main.fai"],
+    "exit": 0,
+    "stdout": "3.5\n"
+  },
+  "literal pattern returns an unboxed float": {
+    "files": {"Main.fai": "module Main\nlet read tag =\n  match tag with\n  | 0 -> 3.5\n  | _ -> 4.5\npublic main : Runtime -> Unit / { Console }\nlet main r = r.console.writeLine (Float.toString (read (0)))\n"},
+    "args": ["run", "Main.fai"],
+    "exit": 0,
+    "stdout": "3.5\n"
+  },
+  "native constructor match returns an unboxed float": {
+    "files": {"Main.fai": "module Main\ntype Wrapped = | Wrapped Float\nlet read wrapped =\n  match wrapped with\n  | Wrapped value -> value\npublic main : Runtime -> Unit / { Console }\nlet main r = r.console.writeLine (Float.toString (read (Wrapped 3.5)))\n"},
+    "args": ["build", "Main.fai"],
+    "exit": 0,
+    "execute": true,
+    "stdout": "3.5\n"
+  },
+  "nested list tuple pattern returns an unboxed float": {
+    "files": {"Main.fai": "module Main\nlet read values =\n  match values with\n  | [(value, _)] -> value\n  | _ -> 0.0\npublic main : Runtime -> Unit / { Console }\nlet main r = r.console.writeLine (Float.toString (read ([(3.5, 1)])))\n"},
+    "args": ["run", "Main.fai"],
+    "exit": 0,
+    "stdout": "3.5\n"
+  },
+  "record pattern returns an unboxed float": {
+    "files": {"Main.fai": "module Main\nlet read record =\n  match record with\n  | { value = value } -> value\npublic main : Runtime -> Unit / { Console }\nlet main r = r.console.writeLine (Float.toString (read ({ value = 3.5 })))\n"},
+    "args": ["run", "Main.fai"],
+    "exit": 0,
+    "stdout": "3.5\n"
+  }
+}

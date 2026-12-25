@@ -33,6 +33,7 @@ def native_tests(linux, client, directory, restored):
     yield [sys.executable, "scripts/tests/launcher.py", "--fai", client, "--launcher", launcher]
     yield [sys.executable, "scripts/tests/smoke_compiler.py", "--fai", client,
            "--launcher", launcher]
+    yield [sys.executable, "scripts/host_tools.py", "client", "--fai", client, "--integration"]
     if linux:
         yield ["sh", "scripts/check-nextest-partition.sh", "ci", source]
         if not restored:
@@ -52,6 +53,7 @@ def integrations(client, full, tooling, linux):
         yield [sys.executable, "scripts/tests/client_editor.py", "--fai", client]
         yield [sys.executable, "scripts/tests/client_daemon.py", "--fai", client]
         yield [sys.executable, "scripts/tests/client_native.py", "--fai", client]
+        yield [sys.executable, "scripts/benchmark.py", "--fai", client, "--test", "test_loop", "--test"]
         yield ["cargo", "test", "--locked", "--release", "-p", "fai-runtime", "--lib",
                "migrated_task_reads_the_resuming_threads_context"]
         if linux:
@@ -81,7 +83,7 @@ def run_group(name, commands, output):
     env = os.environ.copy()
     # Allow the other suites to make progress while Cargo or a JIT worker is busy.
     if name == "native":
-        env.update(CARGO_BUILD_JOBS="2", NEXTEST_TEST_THREADS="2")
+        env.update(CARGO_BUILD_JOBS="2", NEXTEST_TEST_THREADS="2", FAI_WORKERS="2", RAYON_NUM_THREADS="2")
     else:
         env.update(RAYON_NUM_THREADS="2", FAI_WORKERS="2", CARGO_BUILD_JOBS="1")
         env["FAI_RUNTIME_DIR"] = str(output.parent / name)

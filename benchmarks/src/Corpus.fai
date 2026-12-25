@@ -1,0 +1,84 @@
+module Corpus
+
+// Each leaf calls the same typed Core functions. The first public function
+// has a pair of contracts that remain true across every public-body edit.
+internal type Spec = {
+  bodyDepth : Int,
+  contracts : Int,
+  core : Int,
+  modules : Int,
+  privateDefs : Int,
+  publicDefs : Int
+}
+
+internal modules : Int -> Spec
+let modules count = {
+  bodyDepth = 3,
+  contracts = 0,
+  core = 8,
+  modules = count,
+  privateDefs = 2,
+  publicDefs = 4
+}
+
+internal contracted : Int -> Spec
+let contracted count = { (modules count) with contracts = 2 }
+
+let index = Int.toString
+
+let section count f = String.join "" (List.map f (List.range 0 count))
+
+let positive value = if value > 0 then value else 1
+
+let core spec =
+  let entry i =
+    let name = "f" ++ index i
+    "public " ++ name ++ " : Int -> Int\nlet " ++ name ++ " x = x + " ++ index i ++ "\n\n"
+  "module Core\n\n" ++ section spec.core entry
+
+let variable n = if n = 0 then "x" else "t" ++ index (n - 1)
+
+let body depth tail =
+  let line i = "  let t" ++ index i ++ " = " ++ variable i ++ " + " ++ index i ++ "\n"
+  let result = variable depth
+  section depth line ++ "  " ++ tail ++ " + " ++ result ++ " - " ++ result ++ "\n\n"
+
+internal file : Int -> String
+let file i = "M" ++ index i ++ ".fai"
+
+internal leaf : Spec -> Int -> String
+let leaf spec i =
+  let target j = index (j % positive spec.core)
+  let definition j =
+    let name = "g" ++ index j
+    let head = "public " ++ name ++ " : Int -> Int\nlet " ++ name ++ " x =\n"
+    head ++ body spec.bodyDepth ("Core.f" ++ target j ++ " x")
+  let helper j = "let h" ++ index j ++ " x =\n" ++ body spec.bodyDepth "x + 1"
+  let contract k =
+    let j = (k / 2) % positive spec.publicDefs
+    let name = "g" ++ index j
+    if k % 2 = 0 then
+      "example: " ++ name ++ " 0 = " ++ target j ++ "\n"
+    else
+      "forall x: " ++ name ++ " x = " ++ name ++ " x\n"
+  String.join "" [
+    "module M",
+    index i,
+    "\n\n",
+    section spec.publicDefs definition,
+    section spec.privateDefs helper,
+    section spec.contracts contract
+  ]
+
+internal generate : Spec -> List (String * String)
+let generate spec =
+  ("Core.fai", core spec) :: List.map (fun i -> (file i, leaf spec i)) (List.range 0 spec.modules)
+
+internal edit : Spec -> Int -> Int -> String
+let edit spec i revision =
+  let source = leaf spec i
+  match String.splitOnce "  let t0 = x + 0\n" source with
+  | None -> source
+  | Some (before, after) ->
+    let value = index revision
+    before ++ "  let t0 = x + 0 + " ++ value ++ " - " ++ value ++ "\n" ++ after

@@ -1,0 +1,247 @@
+{
+  "document symbols carry kinds": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\nmodule Inner =\n  public deep : Int\n  let deep = 0\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\nmodule Inner =\n  public deep : Int\n  let deep = 0\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/documentSymbol", "params": {"textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"children": [{"detail": "Int", "kind": 13, "name": "deep", "range": {"end": {"character": 14, "line": 10}, "start": {"character": 2, "line": 10}}, "selectionRange": {"end": {"character": 14, "line": 10}, "start": {"character": 2, "line": 10}}}], "kind": 2, "name": "Inner", "range": {"end": {"character": 0, "line": 11}, "start": {"character": 0, "line": 8}}, "selectionRange": {"end": {"character": 0, "line": 11}, "start": {"character": 0, "line": 8}}}, {"detail": "Int -> Int", "kind": 12, "name": "inc", "range": {"end": {"character": 17, "line": 3}, "start": {"character": 0, "line": 3}}, "selectionRange": {"end": {"character": 17, "line": 3}, "start": {"character": 0, "line": 3}}}, {"detail": "Int", "kind": 13, "name": "two", "range": {"end": {"character": 15, "line": 6}, "start": {"character": 0, "line": 6}}, "selectionRange": {"end": {"character": 15, "line": 6}, "start": {"character": 0, "line": 6}}}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "document symbols carry signatures as detail": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\nmodule Inner =\n  public deep : Int\n  let deep = 0\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\nmodule Inner =\n  public deep : Int\n  let deep = 0\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/documentSymbol", "params": {"textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"children": [{"detail": "Int", "kind": 13, "name": "deep", "range": {"end": {"character": 14, "line": 10}, "start": {"character": 2, "line": 10}}, "selectionRange": {"end": {"character": 14, "line": 10}, "start": {"character": 2, "line": 10}}}], "kind": 2, "name": "Inner", "range": {"end": {"character": 0, "line": 11}, "start": {"character": 0, "line": 8}}, "selectionRange": {"end": {"character": 0, "line": 11}, "start": {"character": 0, "line": 8}}}, {"detail": "Int -> Int", "kind": 12, "name": "inc", "range": {"end": {"character": 17, "line": 3}, "start": {"character": 0, "line": 3}}, "selectionRange": {"end": {"character": 17, "line": 3}, "start": {"character": 0, "line": 3}}}, {"detail": "Int", "kind": 13, "name": "two", "range": {"end": {"character": 15, "line": 6}, "start": {"character": 0, "line": 6}}, "selectionRange": {"end": {"character": 15, "line": 6}, "start": {"character": 0, "line": 6}}}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "document symbols list top level bindings": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\nmodule Inner =\n  public deep : Int\n  let deep = 0\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\nmodule Inner =\n  public deep : Int\n  let deep = 0\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/documentSymbol", "params": {"textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"children": [{"detail": "Int", "kind": 13, "name": "deep", "range": {"end": {"character": 14, "line": 10}, "start": {"character": 2, "line": 10}}, "selectionRange": {"end": {"character": 14, "line": 10}, "start": {"character": 2, "line": 10}}}], "kind": 2, "name": "Inner", "range": {"end": {"character": 0, "line": 11}, "start": {"character": 0, "line": 8}}, "selectionRange": {"end": {"character": 0, "line": 11}, "start": {"character": 0, "line": 8}}}, {"detail": "Int -> Int", "kind": 12, "name": "inc", "range": {"end": {"character": 17, "line": 3}, "start": {"character": 0, "line": 3}}, "selectionRange": {"end": {"character": 17, "line": 3}, "start": {"character": 0, "line": 3}}}, {"detail": "Int", "kind": 13, "name": "two", "range": {"end": {"character": 15, "line": 6}, "start": {"character": 0, "line": 6}}, "selectionRange": {"end": {"character": 15, "line": 6}, "start": {"character": 0, "line": 6}}}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "document symbols nest modules": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\nmodule Inner =\n  public deep : Int\n  let deep = 0\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\nmodule Inner =\n  public deep : Int\n  let deep = 0\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/documentSymbol", "params": {"textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"children": [{"detail": "Int", "kind": 13, "name": "deep", "range": {"end": {"character": 14, "line": 10}, "start": {"character": 2, "line": 10}}, "selectionRange": {"end": {"character": 14, "line": 10}, "start": {"character": 2, "line": 10}}}], "kind": 2, "name": "Inner", "range": {"end": {"character": 0, "line": 11}, "start": {"character": 0, "line": 8}}, "selectionRange": {"end": {"character": 0, "line": 11}, "start": {"character": 0, "line": 8}}}, {"detail": "Int -> Int", "kind": 12, "name": "inc", "range": {"end": {"character": 17, "line": 3}, "start": {"character": 0, "line": 3}}, "selectionRange": {"end": {"character": 17, "line": 3}, "start": {"character": 0, "line": 3}}}, {"detail": "Int", "kind": 13, "name": "two", "range": {"end": {"character": 15, "line": 6}, "start": {"character": 0, "line": 6}}, "selectionRange": {"end": {"character": 15, "line": 6}, "start": {"character": 0, "line": 6}}}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "document symbols of an empty module are empty": {
+    "files": {"Main.fai": "module M\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/documentSymbol", "params": {"textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": []},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "signature help highlights the first argument": {
+    "files": {"Main.fai": "module M\n\npublic add : Int -> Int -> Int\nlet add x y = x + y\n\npublic r : Int\nlet r = add 7 8\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic add : Int -> Int -> Int\nlet add x y = x + y\n\npublic r : Int\nlet r = add 7 8\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/signatureHelp", "params": {"position": {"character": 12, "line": 6}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"activeParameter": 0, "activeSignature": 0, "signatures": [{"activeParameter": 0, "label": "add : Int -> Int -> Int", "parameters": [{"label": [6, 9]}, {"label": [13, 16]}]}]}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "signature help highlights the second argument": {
+    "files": {"Main.fai": "module M\n\npublic add : Int -> Int -> Int\nlet add x y = x + y\n\npublic r : Int\nlet r = add 7 8\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic add : Int -> Int -> Int\nlet add x y = x + y\n\npublic r : Int\nlet r = add 7 8\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/signatureHelp", "params": {"position": {"character": 14, "line": 6}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"activeParameter": 1, "activeSignature": 0, "signatures": [{"activeParameter": 1, "label": "add : Int -> Int -> Int", "parameters": [{"label": [6, 9]}, {"label": [13, 16]}]}]}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "signature help lists two parameters": {
+    "files": {"Main.fai": "module M\n\npublic add : Int -> Int -> Int\nlet add x y = x + y\n\npublic r : Int\nlet r = add 7 8\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic add : Int -> Int -> Int\nlet add x y = x + y\n\npublic r : Int\nlet r = add 7 8\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/signatureHelp", "params": {"position": {"character": 12, "line": 6}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"activeParameter": 0, "activeSignature": 0, "signatures": [{"activeParameter": 0, "label": "add : Int -> Int -> Int", "parameters": [{"label": [6, 9]}, {"label": [13, 16]}]}]}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "signature help off a call is empty": {
+    "files": {"Main.fai": "module M\n\npublic add : Int -> Int -> Int\nlet add x y = x + y\n\npublic r : Int\nlet r = add 7 8\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic add : Int -> Int -> Int\nlet add x y = x + y\n\npublic r : Int\nlet r = add 7 8\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/signatureHelp", "params": {"position": {"character": 0, "line": 0}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": null},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "signature help parameter labels index the signature": {
+    "files": {"Main.fai": "module M\n\npublic add : Int -> Int -> Int\nlet add x y = x + y\n\npublic r : Int\nlet r = add 7 8\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic add : Int -> Int -> Int\nlet add x y = x + y\n\npublic r : Int\nlet r = add 7 8\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/signatureHelp", "params": {"position": {"character": 12, "line": 6}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"activeParameter": 0, "activeSignature": 0, "signatures": [{"activeParameter": 0, "label": "add : Int -> Int -> Int", "parameters": [{"label": [6, 9]}, {"label": [13, 16]}]}]}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "signature help shows the callee signature": {
+    "files": {"Main.fai": "module M\n\npublic add : Int -> Int -> Int\nlet add x y = x + y\n\npublic r : Int\nlet r = add 7 8\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic add : Int -> Int -> Int\nlet add x y = x + y\n\npublic r : Int\nlet r = add 7 8\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/signatureHelp", "params": {"position": {"character": 12, "line": 6}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"activeParameter": 0, "activeSignature": 0, "signatures": [{"activeParameter": 0, "label": "add : Int -> Int -> Int", "parameters": [{"label": [6, 9]}, {"label": [13, 16]}]}]}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "signature help works for a qualified call": {
+    "files": {"Main.fai": "module M\n\npublic f : List Int -> List Int -> List Int\nlet f a b = List.append a b\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic f : List Int -> List Int -> List Int\nlet f a b = List.append a b\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/signatureHelp", "params": {"position": {"character": 24, "line": 3}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"activeParameter": 0, "activeSignature": 0, "signatures": [{"activeParameter": 0, "label": "append : List Int -> List Int -> List Int", "parameters": [{"label": [9, 17]}, {"label": [21, 29]}]}]}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "workspace symbols are case insensitive": {
+    "files": {"B.fai": "module B\n\npublic beta : Int\nlet beta = 3\n\npublic shared2 : Int\nlet shared2 = 4\n", "A.fai": "module A\n\npublic alpha : Int\nlet alpha = 1\n\npublic shared : Int\nlet shared = 2\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"id": 2, "method": "workspace/symbol", "params": {"query": "ALPHA"}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "id": 2, "result": [{"containerName": "A", "kind": 13, "location": {"range": {"end": {"character": 13, "line": 3}, "start": {"character": 0, "line": 3}}, "uri": "$workspace/A.fai"}, "name": "alpha"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "workspace symbols find by name": {
+    "files": {"B.fai": "module B\n\npublic beta : Int\nlet beta = 3\n\npublic shared2 : Int\nlet shared2 = 4\n", "A.fai": "module A\n\npublic alpha : Int\nlet alpha = 1\n\npublic shared : Int\nlet shared = 2\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"id": 2, "method": "workspace/symbol", "params": {"query": "alpha"}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "id": 2, "result": [{"containerName": "A", "kind": 13, "location": {"range": {"end": {"character": 13, "line": 3}, "start": {"character": 0, "line": 3}}, "uri": "$workspace/A.fai"}, "name": "alpha"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "workspace symbols match a substring": {
+    "files": {"B.fai": "module B\n\npublic beta : Int\nlet beta = 3\n\npublic shared2 : Int\nlet shared2 = 4\n", "A.fai": "module A\n\npublic alpha : Int\nlet alpha = 1\n\npublic shared : Int\nlet shared = 2\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"id": 2, "method": "workspace/symbol", "params": {"query": "shared"}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "id": 2, "result": [{"containerName": "A", "kind": 13, "location": {"range": {"end": {"character": 14, "line": 6}, "start": {"character": 0, "line": 6}}, "uri": "$workspace/A.fai"}, "name": "shared"}, {"containerName": "B", "kind": 13, "location": {"range": {"end": {"character": 15, "line": 6}, "start": {"character": 0, "line": 6}}, "uri": "$workspace/B.fai"}, "name": "shared2"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "workspace symbols report the container module": {
+    "files": {"B.fai": "module B\n\npublic beta : Int\nlet beta = 3\n\npublic shared2 : Int\nlet shared2 = 4\n", "A.fai": "module A\n\npublic alpha : Int\nlet alpha = 1\n\npublic shared : Int\nlet shared = 2\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"id": 2, "method": "workspace/symbol", "params": {"query": "beta"}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "id": 2, "result": [{"containerName": "B", "kind": 13, "location": {"range": {"end": {"character": 12, "line": 3}, "start": {"character": 0, "line": 3}}, "uri": "$workspace/B.fai"}, "name": "beta"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "workspace symbols span files": {
+    "files": {"B.fai": "module B\n\npublic beta : Int\nlet beta = 3\n\npublic shared2 : Int\nlet shared2 = 4\n", "A.fai": "module A\n\npublic alpha : Int\nlet alpha = 1\n\npublic shared : Int\nlet shared = 2\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"id": 2, "method": "workspace/symbol", "params": {"query": ""}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "id": 2, "result": [{"containerName": "A", "kind": 13, "location": {"range": {"end": {"character": 13, "line": 3}, "start": {"character": 0, "line": 3}}, "uri": "$workspace/A.fai"}, "name": "alpha"}, {"containerName": "A", "kind": 13, "location": {"range": {"end": {"character": 14, "line": 6}, "start": {"character": 0, "line": 6}}, "uri": "$workspace/A.fai"}, "name": "shared"}, {"containerName": "B", "kind": 13, "location": {"range": {"end": {"character": 12, "line": 3}, "start": {"character": 0, "line": 3}}, "uri": "$workspace/B.fai"}, "name": "beta"}, {"containerName": "B", "kind": 13, "location": {"range": {"end": {"character": 15, "line": 6}, "start": {"character": 0, "line": 6}}, "uri": "$workspace/B.fai"}, "name": "shared2"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  }
+}

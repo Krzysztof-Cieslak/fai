@@ -104,14 +104,13 @@ class NativeTests(unittest.TestCase):
         self.assertIn("FAI3001", emitted)
         self.assertEqual(emitted - set(headings), set())
 
-    def test_native_diagnostic_constants_are_in_the_embedded_catalogue(self):
+    def test_installed_diagnostic_constants_are_in_the_embedded_catalogue(self):
         text = (compiler.ROOT / "docs/ERROR_CODES.md").read_text(encoding="utf-8")
         headings = set(re.findall(r"^### (FAI[0-9]{4}) — ", text, re.M))
-        pattern = re.compile(r'pub const \w+: DiagnosticCode\s*=\s*DiagnosticCode::new\("([^"]+)"\)')
-        native = {code for path in (compiler.ROOT / "crates").glob("*/src/**/*.rs")
-                  for code in pattern.findall(path.read_text(encoding="utf-8"))}
-        self.assertTrue({"FAI0001", "FAI0800", "FAI6011"} <= native)
-        self.assertEqual(native - headings, set())
+        codes = {code for path in (compiler.ROOT / "compiler/host/client").glob("*.fai")
+                 for code in re.findall(r'"(FAI[0-9]{4})"', path.read_text(encoding="utf-8"))}
+        self.assertTrue({"FAI0008", "FAI0800", "FAI6011"} <= codes)
+        self.assertEqual(codes - headings, set())
 
     def test_reserved_diagnostic_codes_remain_addressable(self):
         text = (compiler.ROOT / "docs/ERROR_CODES.md").read_text(encoding="utf-8")
@@ -156,7 +155,7 @@ class NativeGraphTests(unittest.TestCase):
         self.assertEqual(self_hosted.check_graph(self.graph), sorted(self.members))
 
     def test_a_workspace_member_cannot_be_hidden_from_default_builds(self):
-        self.graph["workspace_default_members"].remove("fai-cli")
+        self.graph["workspace_default_members"].remove("fai-runtime")
         with self.assertRaisesRegex(compiler.BundleError, "selected by default"):
             self_hosted.check_graph(self.graph)
 
@@ -173,15 +172,15 @@ class NativeGraphTests(unittest.TestCase):
             self_hosted.check_graph(self.graph)
 
     def test_path_identity_is_checked_for_renamed_target_specific_dev_dependencies(self):
-        self.members["fai-driver"]["dependencies"].append({
+        self.members["fai-clif-adapter"]["dependencies"].append({
             "name": "fai-runtime", "rename": "test_support", "path": "outside",
             "kind": "dev", "target": "cfg(windows)",
         })
-        with self.assertRaisesRegex(compiler.BundleError, "unexpected path dependency of fai-driver: fai-runtime"):
+        with self.assertRaisesRegex(compiler.BundleError, "unexpected path dependency of fai-clif-adapter: fai-runtime"):
             self_hosted.check_graph(self.graph)
 
     def test_new_features_must_be_reviewed_even_when_disabled_by_default(self):
-        self.members["fai-cli"]["features"]["different-backend"] = []
+        self.members["fai-clif-adapter"]["features"]["different-backend"] = []
         with self.assertRaisesRegex(compiler.BundleError, "unexpected native feature.*different-backend"):
             self_hosted.check_graph(self.graph)
 
@@ -191,8 +190,8 @@ class NativeGraphTests(unittest.TestCase):
             self_hosted.check_graph(self.graph)
 
     def test_a_second_copy_of_a_workspace_package_is_rejected(self):
-        self.graph["packages"].append(self.members["fai-db"])
-        with self.assertRaisesRegex(compiler.BundleError, "unexpected native Cargo package: fai-db"):
+        self.graph["packages"].append(self.members["fai-runtime"])
+        with self.assertRaisesRegex(compiler.BundleError, "unexpected native Cargo package: fai-runtime"):
             self_hosted.check_graph(self.graph)
 
 

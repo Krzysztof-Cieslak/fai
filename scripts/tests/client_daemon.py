@@ -365,9 +365,25 @@ let tests = Test.describe "effects" [Test.test "record" record, Test.test "hold"
             output = self.invoke("run", "Main.fai", FAI_RUNTIME_DIR=str(blocked))
             assert b"running in-process" in output.stderr and output.stdout == b"hello\n"
 
+    def memory_limit(self):
+        if os.name != "nt":
+            return
+        self.env["FAI_RUN_AS_BYTES"] = str(128 << 20)
+        write(self.source, """module Main
+let build n acc = if n = 0 then acc else build (n - 1) (n :: acc)
+public main : Runtime -> Unit / { Console }
+let main r = r.console.writeLine (Int.toString (List.length (build 100000000 [])))
+""")
+        self.invoke("daemon", "start")
+        pid = self.pid()
+        proc = subprocess.run(self.command("run", "Main.fai"), env=self.env, capture_output=True, timeout=60)
+        assert proc.returncode not in (0, 124), proc
+        assert self.pid() == pid
+        self.invoke("check", "--no-examples")
+
 
 CASES = ("revisions", "parallel", "retire_workers", "large_report", "tap", "idle", "duplex", "timeout", "streamed_test", "disconnect",
-         "lost_run", "lost_test", "fallback")
+         "lost_run", "lost_test", "fallback", "memory_limit")
 
 
 def main():

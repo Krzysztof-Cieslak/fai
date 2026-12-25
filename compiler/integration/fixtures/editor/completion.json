@@ -1,0 +1,338 @@
+{
+  "bare completion offers a local in scope": {
+    "files": {"Main.fai": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic describe : Color -> Int\nlet describe c =\n  let label = 1\n  label\n\npublic flip : Color -> Color\nlet flip c =\n  match c with\n  | Red -> Green\n  | Green -> Red\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic describe : Color -> Int\nlet describe c =\n  let label = 1\n  label\n\npublic flip : Color -> Color\nlet flip c =\n  match c with\n  | Red -> Green\n  | Green -> Red\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/completion", "params": {"position": {"character": 2, "line": 12}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"data": {"file": 0, "name": "++"}, "detail": "String -> String -> String", "kind": 3, "label": "++"}, {"data": {"file": 0, "name": ">>"}, "detail": "('a -> 'b / 'e) -> ('b -> 'c / 'e) -> 'a -> 'c / 'e", "kind": 3, "label": ">>"}, {"data": {"file": 0, "name": "Err"}, "detail": "'a -> Result 'b 'a", "kind": 4, "label": "Err"}, {"data": {"file": 0, "name": "Green"}, "detail": "Color", "kind": 4, "label": "Green"}, {"data": {"file": 0, "name": "None"}, "detail": "Option 'a", "kind": 4, "label": "None"}, {"data": {"file": 0, "name": "Ok"}, "detail": "'a -> Result 'a 'b", "kind": 4, "label": "Ok"}, {"data": {"file": 0, "name": "Red"}, "detail": "Color", "kind": 4, "label": "Red"}, {"data": {"file": 0, "name": "Some"}, "detail": "'a -> Option 'a", "kind": 4, "label": "Some"}, {"detail": "Color", "kind": 6, "label": "c"}, {"data": {"file": 0, "name": "compare"}, "detail": "'a -> 'a -> Int", "kind": 3, "label": "compare"}, {"data": {"file": 0, "name": "const"}, "detail": "'a -> 'b -> 'a", "kind": 3, "label": "const"}, {"data": {"file": 0, "name": "defaultRuntime"}, "detail": "{ clock : Clock, concurrency : Concurrency, console : Console, env : Env, fs : FileSystem, net : Net, random : Random, tls : Tls }", "kind": 6, "label": "defaultRuntime"}, {"data": {"file": 0, "name": "describe"}, "detail": "Color -> Int", "kind": 3, "label": "describe"}, {"data": {"file": 0, "name": "flip"}, "detail": "Color -> Color", "kind": 3, "label": "flip"}, {"data": {"file": 0, "name": "identity"}, "detail": "'a -> 'a", "kind": 3, "label": "identity"}, {"data": {"file": 0, "name": "inc"}, "detail": "Int -> Int", "kind": 3, "label": "inc"}, {"detail": "Int", "kind": 6, "label": "label"}, {"data": {"file": 0, "name": "not"}, "detail": "Bool -> Bool", "kind": 3, "label": "not"}, {"data": {"file": 0, "name": "stdClock"}, "detail": "Clock", "kind": 6, "label": "stdClock"}, {"data": {"file": 0, "name": "stdConcurrency"}, "detail": "Concurrency", "kind": 6, "label": "stdConcurrency"}, {"data": {"file": 0, "name": "stdConsole"}, "detail": "Console", "kind": 6, "label": "stdConsole"}, {"data": {"file": 0, "name": "stdEnv"}, "detail": "Env", "kind": 6, "label": "stdEnv"}, {"data": {"file": 0, "name": "stdFs"}, "detail": "FileSystem", "kind": 6, "label": "stdFs"}, {"data": {"file": 0, "name": "stdNet"}, "detail": "Net", "kind": 6, "label": "stdNet"}, {"data": {"file": 0, "name": "stdRandom"}, "detail": "Random", "kind": 6, "label": "stdRandom"}, {"data": {"file": 0, "name": "stdTls"}, "detail": "Tls", "kind": 6, "label": "stdTls"}, {"data": {"file": 0, "name": "|>"}, "detail": "'a -> ('a -> 'b / 'e) -> 'b / 'e", "kind": 3, "label": "|>"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "bare completion offers a parameter": {
+    "files": {"Main.fai": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic describe : Color -> Int\nlet describe c =\n  let label = 1\n  label\n\npublic flip : Color -> Color\nlet flip c =\n  match c with\n  | Red -> Green\n  | Green -> Red\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic describe : Color -> Int\nlet describe c =\n  let label = 1\n  label\n\npublic flip : Color -> Color\nlet flip c =\n  match c with\n  | Red -> Green\n  | Green -> Red\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/completion", "params": {"position": {"character": 2, "line": 12}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"data": {"file": 0, "name": "++"}, "detail": "String -> String -> String", "kind": 3, "label": "++"}, {"data": {"file": 0, "name": ">>"}, "detail": "('a -> 'b / 'e) -> ('b -> 'c / 'e) -> 'a -> 'c / 'e", "kind": 3, "label": ">>"}, {"data": {"file": 0, "name": "Err"}, "detail": "'a -> Result 'b 'a", "kind": 4, "label": "Err"}, {"data": {"file": 0, "name": "Green"}, "detail": "Color", "kind": 4, "label": "Green"}, {"data": {"file": 0, "name": "None"}, "detail": "Option 'a", "kind": 4, "label": "None"}, {"data": {"file": 0, "name": "Ok"}, "detail": "'a -> Result 'a 'b", "kind": 4, "label": "Ok"}, {"data": {"file": 0, "name": "Red"}, "detail": "Color", "kind": 4, "label": "Red"}, {"data": {"file": 0, "name": "Some"}, "detail": "'a -> Option 'a", "kind": 4, "label": "Some"}, {"detail": "Color", "kind": 6, "label": "c"}, {"data": {"file": 0, "name": "compare"}, "detail": "'a -> 'a -> Int", "kind": 3, "label": "compare"}, {"data": {"file": 0, "name": "const"}, "detail": "'a -> 'b -> 'a", "kind": 3, "label": "const"}, {"data": {"file": 0, "name": "defaultRuntime"}, "detail": "{ clock : Clock, concurrency : Concurrency, console : Console, env : Env, fs : FileSystem, net : Net, random : Random, tls : Tls }", "kind": 6, "label": "defaultRuntime"}, {"data": {"file": 0, "name": "describe"}, "detail": "Color -> Int", "kind": 3, "label": "describe"}, {"data": {"file": 0, "name": "flip"}, "detail": "Color -> Color", "kind": 3, "label": "flip"}, {"data": {"file": 0, "name": "identity"}, "detail": "'a -> 'a", "kind": 3, "label": "identity"}, {"data": {"file": 0, "name": "inc"}, "detail": "Int -> Int", "kind": 3, "label": "inc"}, {"detail": "Int", "kind": 6, "label": "label"}, {"data": {"file": 0, "name": "not"}, "detail": "Bool -> Bool", "kind": 3, "label": "not"}, {"data": {"file": 0, "name": "stdClock"}, "detail": "Clock", "kind": 6, "label": "stdClock"}, {"data": {"file": 0, "name": "stdConcurrency"}, "detail": "Concurrency", "kind": 6, "label": "stdConcurrency"}, {"data": {"file": 0, "name": "stdConsole"}, "detail": "Console", "kind": 6, "label": "stdConsole"}, {"data": {"file": 0, "name": "stdEnv"}, "detail": "Env", "kind": 6, "label": "stdEnv"}, {"data": {"file": 0, "name": "stdFs"}, "detail": "FileSystem", "kind": 6, "label": "stdFs"}, {"data": {"file": 0, "name": "stdNet"}, "detail": "Net", "kind": 6, "label": "stdNet"}, {"data": {"file": 0, "name": "stdRandom"}, "detail": "Random", "kind": 6, "label": "stdRandom"}, {"data": {"file": 0, "name": "stdTls"}, "detail": "Tls", "kind": 6, "label": "stdTls"}, {"data": {"file": 0, "name": "|>"}, "detail": "'a -> ('a -> 'b / 'e) -> 'b / 'e", "kind": 3, "label": "|>"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "bare completion offers module definitions": {
+    "files": {"Main.fai": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic describe : Color -> Int\nlet describe c =\n  let label = 1\n  label\n\npublic flip : Color -> Color\nlet flip c =\n  match c with\n  | Red -> Green\n  | Green -> Red\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic describe : Color -> Int\nlet describe c =\n  let label = 1\n  label\n\npublic flip : Color -> Color\nlet flip c =\n  match c with\n  | Red -> Green\n  | Green -> Red\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/completion", "params": {"position": {"character": 2, "line": 12}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"data": {"file": 0, "name": "++"}, "detail": "String -> String -> String", "kind": 3, "label": "++"}, {"data": {"file": 0, "name": ">>"}, "detail": "('a -> 'b / 'e) -> ('b -> 'c / 'e) -> 'a -> 'c / 'e", "kind": 3, "label": ">>"}, {"data": {"file": 0, "name": "Err"}, "detail": "'a -> Result 'b 'a", "kind": 4, "label": "Err"}, {"data": {"file": 0, "name": "Green"}, "detail": "Color", "kind": 4, "label": "Green"}, {"data": {"file": 0, "name": "None"}, "detail": "Option 'a", "kind": 4, "label": "None"}, {"data": {"file": 0, "name": "Ok"}, "detail": "'a -> Result 'a 'b", "kind": 4, "label": "Ok"}, {"data": {"file": 0, "name": "Red"}, "detail": "Color", "kind": 4, "label": "Red"}, {"data": {"file": 0, "name": "Some"}, "detail": "'a -> Option 'a", "kind": 4, "label": "Some"}, {"detail": "Color", "kind": 6, "label": "c"}, {"data": {"file": 0, "name": "compare"}, "detail": "'a -> 'a -> Int", "kind": 3, "label": "compare"}, {"data": {"file": 0, "name": "const"}, "detail": "'a -> 'b -> 'a", "kind": 3, "label": "const"}, {"data": {"file": 0, "name": "defaultRuntime"}, "detail": "{ clock : Clock, concurrency : Concurrency, console : Console, env : Env, fs : FileSystem, net : Net, random : Random, tls : Tls }", "kind": 6, "label": "defaultRuntime"}, {"data": {"file": 0, "name": "describe"}, "detail": "Color -> Int", "kind": 3, "label": "describe"}, {"data": {"file": 0, "name": "flip"}, "detail": "Color -> Color", "kind": 3, "label": "flip"}, {"data": {"file": 0, "name": "identity"}, "detail": "'a -> 'a", "kind": 3, "label": "identity"}, {"data": {"file": 0, "name": "inc"}, "detail": "Int -> Int", "kind": 3, "label": "inc"}, {"detail": "Int", "kind": 6, "label": "label"}, {"data": {"file": 0, "name": "not"}, "detail": "Bool -> Bool", "kind": 3, "label": "not"}, {"data": {"file": 0, "name": "stdClock"}, "detail": "Clock", "kind": 6, "label": "stdClock"}, {"data": {"file": 0, "name": "stdConcurrency"}, "detail": "Concurrency", "kind": 6, "label": "stdConcurrency"}, {"data": {"file": 0, "name": "stdConsole"}, "detail": "Console", "kind": 6, "label": "stdConsole"}, {"data": {"file": 0, "name": "stdEnv"}, "detail": "Env", "kind": 6, "label": "stdEnv"}, {"data": {"file": 0, "name": "stdFs"}, "detail": "FileSystem", "kind": 6, "label": "stdFs"}, {"data": {"file": 0, "name": "stdNet"}, "detail": "Net", "kind": 6, "label": "stdNet"}, {"data": {"file": 0, "name": "stdRandom"}, "detail": "Random", "kind": 6, "label": "stdRandom"}, {"data": {"file": 0, "name": "stdTls"}, "detail": "Tls", "kind": 6, "label": "stdTls"}, {"data": {"file": 0, "name": "|>"}, "detail": "'a -> ('a -> 'b / 'e) -> 'b / 'e", "kind": 3, "label": "|>"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "bare completion offers prelude constructors": {
+    "files": {"Main.fai": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic describe : Color -> Int\nlet describe c =\n  let label = 1\n  label\n\npublic flip : Color -> Color\nlet flip c =\n  match c with\n  | Red -> Green\n  | Green -> Red\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic describe : Color -> Int\nlet describe c =\n  let label = 1\n  label\n\npublic flip : Color -> Color\nlet flip c =\n  match c with\n  | Red -> Green\n  | Green -> Red\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/completion", "params": {"position": {"character": 2, "line": 12}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"data": {"file": 0, "name": "++"}, "detail": "String -> String -> String", "kind": 3, "label": "++"}, {"data": {"file": 0, "name": ">>"}, "detail": "('a -> 'b / 'e) -> ('b -> 'c / 'e) -> 'a -> 'c / 'e", "kind": 3, "label": ">>"}, {"data": {"file": 0, "name": "Err"}, "detail": "'a -> Result 'b 'a", "kind": 4, "label": "Err"}, {"data": {"file": 0, "name": "Green"}, "detail": "Color", "kind": 4, "label": "Green"}, {"data": {"file": 0, "name": "None"}, "detail": "Option 'a", "kind": 4, "label": "None"}, {"data": {"file": 0, "name": "Ok"}, "detail": "'a -> Result 'a 'b", "kind": 4, "label": "Ok"}, {"data": {"file": 0, "name": "Red"}, "detail": "Color", "kind": 4, "label": "Red"}, {"data": {"file": 0, "name": "Some"}, "detail": "'a -> Option 'a", "kind": 4, "label": "Some"}, {"detail": "Color", "kind": 6, "label": "c"}, {"data": {"file": 0, "name": "compare"}, "detail": "'a -> 'a -> Int", "kind": 3, "label": "compare"}, {"data": {"file": 0, "name": "const"}, "detail": "'a -> 'b -> 'a", "kind": 3, "label": "const"}, {"data": {"file": 0, "name": "defaultRuntime"}, "detail": "{ clock : Clock, concurrency : Concurrency, console : Console, env : Env, fs : FileSystem, net : Net, random : Random, tls : Tls }", "kind": 6, "label": "defaultRuntime"}, {"data": {"file": 0, "name": "describe"}, "detail": "Color -> Int", "kind": 3, "label": "describe"}, {"data": {"file": 0, "name": "flip"}, "detail": "Color -> Color", "kind": 3, "label": "flip"}, {"data": {"file": 0, "name": "identity"}, "detail": "'a -> 'a", "kind": 3, "label": "identity"}, {"data": {"file": 0, "name": "inc"}, "detail": "Int -> Int", "kind": 3, "label": "inc"}, {"detail": "Int", "kind": 6, "label": "label"}, {"data": {"file": 0, "name": "not"}, "detail": "Bool -> Bool", "kind": 3, "label": "not"}, {"data": {"file": 0, "name": "stdClock"}, "detail": "Clock", "kind": 6, "label": "stdClock"}, {"data": {"file": 0, "name": "stdConcurrency"}, "detail": "Concurrency", "kind": 6, "label": "stdConcurrency"}, {"data": {"file": 0, "name": "stdConsole"}, "detail": "Console", "kind": 6, "label": "stdConsole"}, {"data": {"file": 0, "name": "stdEnv"}, "detail": "Env", "kind": 6, "label": "stdEnv"}, {"data": {"file": 0, "name": "stdFs"}, "detail": "FileSystem", "kind": 6, "label": "stdFs"}, {"data": {"file": 0, "name": "stdNet"}, "detail": "Net", "kind": 6, "label": "stdNet"}, {"data": {"file": 0, "name": "stdRandom"}, "detail": "Random", "kind": 6, "label": "stdRandom"}, {"data": {"file": 0, "name": "stdTls"}, "detail": "Tls", "kind": 6, "label": "stdTls"}, {"data": {"file": 0, "name": "|>"}, "detail": "'a -> ('a -> 'b / 'e) -> 'b / 'e", "kind": 3, "label": "|>"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "bare completion offers prelude values": {
+    "files": {"Main.fai": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic describe : Color -> Int\nlet describe c =\n  let label = 1\n  label\n\npublic flip : Color -> Color\nlet flip c =\n  match c with\n  | Red -> Green\n  | Green -> Red\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic describe : Color -> Int\nlet describe c =\n  let label = 1\n  label\n\npublic flip : Color -> Color\nlet flip c =\n  match c with\n  | Red -> Green\n  | Green -> Red\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/completion", "params": {"position": {"character": 2, "line": 12}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"data": {"file": 0, "name": "++"}, "detail": "String -> String -> String", "kind": 3, "label": "++"}, {"data": {"file": 0, "name": ">>"}, "detail": "('a -> 'b / 'e) -> ('b -> 'c / 'e) -> 'a -> 'c / 'e", "kind": 3, "label": ">>"}, {"data": {"file": 0, "name": "Err"}, "detail": "'a -> Result 'b 'a", "kind": 4, "label": "Err"}, {"data": {"file": 0, "name": "Green"}, "detail": "Color", "kind": 4, "label": "Green"}, {"data": {"file": 0, "name": "None"}, "detail": "Option 'a", "kind": 4, "label": "None"}, {"data": {"file": 0, "name": "Ok"}, "detail": "'a -> Result 'a 'b", "kind": 4, "label": "Ok"}, {"data": {"file": 0, "name": "Red"}, "detail": "Color", "kind": 4, "label": "Red"}, {"data": {"file": 0, "name": "Some"}, "detail": "'a -> Option 'a", "kind": 4, "label": "Some"}, {"detail": "Color", "kind": 6, "label": "c"}, {"data": {"file": 0, "name": "compare"}, "detail": "'a -> 'a -> Int", "kind": 3, "label": "compare"}, {"data": {"file": 0, "name": "const"}, "detail": "'a -> 'b -> 'a", "kind": 3, "label": "const"}, {"data": {"file": 0, "name": "defaultRuntime"}, "detail": "{ clock : Clock, concurrency : Concurrency, console : Console, env : Env, fs : FileSystem, net : Net, random : Random, tls : Tls }", "kind": 6, "label": "defaultRuntime"}, {"data": {"file": 0, "name": "describe"}, "detail": "Color -> Int", "kind": 3, "label": "describe"}, {"data": {"file": 0, "name": "flip"}, "detail": "Color -> Color", "kind": 3, "label": "flip"}, {"data": {"file": 0, "name": "identity"}, "detail": "'a -> 'a", "kind": 3, "label": "identity"}, {"data": {"file": 0, "name": "inc"}, "detail": "Int -> Int", "kind": 3, "label": "inc"}, {"detail": "Int", "kind": 6, "label": "label"}, {"data": {"file": 0, "name": "not"}, "detail": "Bool -> Bool", "kind": 3, "label": "not"}, {"data": {"file": 0, "name": "stdClock"}, "detail": "Clock", "kind": 6, "label": "stdClock"}, {"data": {"file": 0, "name": "stdConcurrency"}, "detail": "Concurrency", "kind": 6, "label": "stdConcurrency"}, {"data": {"file": 0, "name": "stdConsole"}, "detail": "Console", "kind": 6, "label": "stdConsole"}, {"data": {"file": 0, "name": "stdEnv"}, "detail": "Env", "kind": 6, "label": "stdEnv"}, {"data": {"file": 0, "name": "stdFs"}, "detail": "FileSystem", "kind": 6, "label": "stdFs"}, {"data": {"file": 0, "name": "stdNet"}, "detail": "Net", "kind": 6, "label": "stdNet"}, {"data": {"file": 0, "name": "stdRandom"}, "detail": "Random", "kind": 6, "label": "stdRandom"}, {"data": {"file": 0, "name": "stdTls"}, "detail": "Tls", "kind": 6, "label": "stdTls"}, {"data": {"file": 0, "name": "|>"}, "detail": "'a -> ('a -> 'b / 'e) -> 'b / 'e", "kind": 3, "label": "|>"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "bare completion offers this files constructors": {
+    "files": {"Main.fai": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic describe : Color -> Int\nlet describe c =\n  let label = 1\n  label\n\npublic flip : Color -> Color\nlet flip c =\n  match c with\n  | Red -> Green\n  | Green -> Red\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic describe : Color -> Int\nlet describe c =\n  let label = 1\n  label\n\npublic flip : Color -> Color\nlet flip c =\n  match c with\n  | Red -> Green\n  | Green -> Red\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/completion", "params": {"position": {"character": 2, "line": 12}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"data": {"file": 0, "name": "++"}, "detail": "String -> String -> String", "kind": 3, "label": "++"}, {"data": {"file": 0, "name": ">>"}, "detail": "('a -> 'b / 'e) -> ('b -> 'c / 'e) -> 'a -> 'c / 'e", "kind": 3, "label": ">>"}, {"data": {"file": 0, "name": "Err"}, "detail": "'a -> Result 'b 'a", "kind": 4, "label": "Err"}, {"data": {"file": 0, "name": "Green"}, "detail": "Color", "kind": 4, "label": "Green"}, {"data": {"file": 0, "name": "None"}, "detail": "Option 'a", "kind": 4, "label": "None"}, {"data": {"file": 0, "name": "Ok"}, "detail": "'a -> Result 'a 'b", "kind": 4, "label": "Ok"}, {"data": {"file": 0, "name": "Red"}, "detail": "Color", "kind": 4, "label": "Red"}, {"data": {"file": 0, "name": "Some"}, "detail": "'a -> Option 'a", "kind": 4, "label": "Some"}, {"detail": "Color", "kind": 6, "label": "c"}, {"data": {"file": 0, "name": "compare"}, "detail": "'a -> 'a -> Int", "kind": 3, "label": "compare"}, {"data": {"file": 0, "name": "const"}, "detail": "'a -> 'b -> 'a", "kind": 3, "label": "const"}, {"data": {"file": 0, "name": "defaultRuntime"}, "detail": "{ clock : Clock, concurrency : Concurrency, console : Console, env : Env, fs : FileSystem, net : Net, random : Random, tls : Tls }", "kind": 6, "label": "defaultRuntime"}, {"data": {"file": 0, "name": "describe"}, "detail": "Color -> Int", "kind": 3, "label": "describe"}, {"data": {"file": 0, "name": "flip"}, "detail": "Color -> Color", "kind": 3, "label": "flip"}, {"data": {"file": 0, "name": "identity"}, "detail": "'a -> 'a", "kind": 3, "label": "identity"}, {"data": {"file": 0, "name": "inc"}, "detail": "Int -> Int", "kind": 3, "label": "inc"}, {"detail": "Int", "kind": 6, "label": "label"}, {"data": {"file": 0, "name": "not"}, "detail": "Bool -> Bool", "kind": 3, "label": "not"}, {"data": {"file": 0, "name": "stdClock"}, "detail": "Clock", "kind": 6, "label": "stdClock"}, {"data": {"file": 0, "name": "stdConcurrency"}, "detail": "Concurrency", "kind": 6, "label": "stdConcurrency"}, {"data": {"file": 0, "name": "stdConsole"}, "detail": "Console", "kind": 6, "label": "stdConsole"}, {"data": {"file": 0, "name": "stdEnv"}, "detail": "Env", "kind": 6, "label": "stdEnv"}, {"data": {"file": 0, "name": "stdFs"}, "detail": "FileSystem", "kind": 6, "label": "stdFs"}, {"data": {"file": 0, "name": "stdNet"}, "detail": "Net", "kind": 6, "label": "stdNet"}, {"data": {"file": 0, "name": "stdRandom"}, "detail": "Random", "kind": 6, "label": "stdRandom"}, {"data": {"file": 0, "name": "stdTls"}, "detail": "Tls", "kind": 6, "label": "stdTls"}, {"data": {"file": 0, "name": "|>"}, "detail": "'a -> ('a -> 'b / 'e) -> 'b / 'e", "kind": 3, "label": "|>"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "completion marks functions with the function kind": {
+    "files": {"Main.fai": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic describe : Color -> Int\nlet describe c =\n  let label = 1\n  label\n\npublic flip : Color -> Color\nlet flip c =\n  match c with\n  | Red -> Green\n  | Green -> Red\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic describe : Color -> Int\nlet describe c =\n  let label = 1\n  label\n\npublic flip : Color -> Color\nlet flip c =\n  match c with\n  | Red -> Green\n  | Green -> Red\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/completion", "params": {"position": {"character": 2, "line": 12}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"data": {"file": 0, "name": "++"}, "detail": "String -> String -> String", "kind": 3, "label": "++"}, {"data": {"file": 0, "name": ">>"}, "detail": "('a -> 'b / 'e) -> ('b -> 'c / 'e) -> 'a -> 'c / 'e", "kind": 3, "label": ">>"}, {"data": {"file": 0, "name": "Err"}, "detail": "'a -> Result 'b 'a", "kind": 4, "label": "Err"}, {"data": {"file": 0, "name": "Green"}, "detail": "Color", "kind": 4, "label": "Green"}, {"data": {"file": 0, "name": "None"}, "detail": "Option 'a", "kind": 4, "label": "None"}, {"data": {"file": 0, "name": "Ok"}, "detail": "'a -> Result 'a 'b", "kind": 4, "label": "Ok"}, {"data": {"file": 0, "name": "Red"}, "detail": "Color", "kind": 4, "label": "Red"}, {"data": {"file": 0, "name": "Some"}, "detail": "'a -> Option 'a", "kind": 4, "label": "Some"}, {"detail": "Color", "kind": 6, "label": "c"}, {"data": {"file": 0, "name": "compare"}, "detail": "'a -> 'a -> Int", "kind": 3, "label": "compare"}, {"data": {"file": 0, "name": "const"}, "detail": "'a -> 'b -> 'a", "kind": 3, "label": "const"}, {"data": {"file": 0, "name": "defaultRuntime"}, "detail": "{ clock : Clock, concurrency : Concurrency, console : Console, env : Env, fs : FileSystem, net : Net, random : Random, tls : Tls }", "kind": 6, "label": "defaultRuntime"}, {"data": {"file": 0, "name": "describe"}, "detail": "Color -> Int", "kind": 3, "label": "describe"}, {"data": {"file": 0, "name": "flip"}, "detail": "Color -> Color", "kind": 3, "label": "flip"}, {"data": {"file": 0, "name": "identity"}, "detail": "'a -> 'a", "kind": 3, "label": "identity"}, {"data": {"file": 0, "name": "inc"}, "detail": "Int -> Int", "kind": 3, "label": "inc"}, {"detail": "Int", "kind": 6, "label": "label"}, {"data": {"file": 0, "name": "not"}, "detail": "Bool -> Bool", "kind": 3, "label": "not"}, {"data": {"file": 0, "name": "stdClock"}, "detail": "Clock", "kind": 6, "label": "stdClock"}, {"data": {"file": 0, "name": "stdConcurrency"}, "detail": "Concurrency", "kind": 6, "label": "stdConcurrency"}, {"data": {"file": 0, "name": "stdConsole"}, "detail": "Console", "kind": 6, "label": "stdConsole"}, {"data": {"file": 0, "name": "stdEnv"}, "detail": "Env", "kind": 6, "label": "stdEnv"}, {"data": {"file": 0, "name": "stdFs"}, "detail": "FileSystem", "kind": 6, "label": "stdFs"}, {"data": {"file": 0, "name": "stdNet"}, "detail": "Net", "kind": 6, "label": "stdNet"}, {"data": {"file": 0, "name": "stdRandom"}, "detail": "Random", "kind": 6, "label": "stdRandom"}, {"data": {"file": 0, "name": "stdTls"}, "detail": "Tls", "kind": 6, "label": "stdTls"}, {"data": {"file": 0, "name": "|>"}, "detail": "'a -> ('a -> 'b / 'e) -> 'b / 'e", "kind": 3, "label": "|>"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "constructors are offered in pattern position": {
+    "files": {"Main.fai": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic describe : Color -> Int\nlet describe c =\n  let label = 1\n  label\n\npublic flip : Color -> Color\nlet flip c =\n  match c with\n  | Red -> Green\n  | Green -> Red\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic describe : Color -> Int\nlet describe c =\n  let label = 1\n  label\n\npublic flip : Color -> Color\nlet flip c =\n  match c with\n  | Red -> Green\n  | Green -> Red\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/completion", "params": {"position": {"character": 4, "line": 17}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"data": {"file": 0, "name": "++"}, "detail": "String -> String -> String", "kind": 3, "label": "++"}, {"data": {"file": 0, "name": ">>"}, "detail": "('a -> 'b / 'e) -> ('b -> 'c / 'e) -> 'a -> 'c / 'e", "kind": 3, "label": ">>"}, {"data": {"file": 0, "name": "Err"}, "detail": "'a -> Result 'b 'a", "kind": 4, "label": "Err"}, {"data": {"file": 0, "name": "Green"}, "detail": "Color", "kind": 4, "label": "Green"}, {"data": {"file": 0, "name": "None"}, "detail": "Option 'a", "kind": 4, "label": "None"}, {"data": {"file": 0, "name": "Ok"}, "detail": "'a -> Result 'a 'b", "kind": 4, "label": "Ok"}, {"data": {"file": 0, "name": "Red"}, "detail": "Color", "kind": 4, "label": "Red"}, {"data": {"file": 0, "name": "Some"}, "detail": "'a -> Option 'a", "kind": 4, "label": "Some"}, {"detail": "Color", "kind": 6, "label": "c"}, {"data": {"file": 0, "name": "compare"}, "detail": "'a -> 'a -> Int", "kind": 3, "label": "compare"}, {"data": {"file": 0, "name": "const"}, "detail": "'a -> 'b -> 'a", "kind": 3, "label": "const"}, {"data": {"file": 0, "name": "defaultRuntime"}, "detail": "{ clock : Clock, concurrency : Concurrency, console : Console, env : Env, fs : FileSystem, net : Net, random : Random, tls : Tls }", "kind": 6, "label": "defaultRuntime"}, {"data": {"file": 0, "name": "describe"}, "detail": "Color -> Int", "kind": 3, "label": "describe"}, {"data": {"file": 0, "name": "flip"}, "detail": "Color -> Color", "kind": 3, "label": "flip"}, {"data": {"file": 0, "name": "identity"}, "detail": "'a -> 'a", "kind": 3, "label": "identity"}, {"data": {"file": 0, "name": "inc"}, "detail": "Int -> Int", "kind": 3, "label": "inc"}, {"data": {"file": 0, "name": "not"}, "detail": "Bool -> Bool", "kind": 3, "label": "not"}, {"data": {"file": 0, "name": "stdClock"}, "detail": "Clock", "kind": 6, "label": "stdClock"}, {"data": {"file": 0, "name": "stdConcurrency"}, "detail": "Concurrency", "kind": 6, "label": "stdConcurrency"}, {"data": {"file": 0, "name": "stdConsole"}, "detail": "Console", "kind": 6, "label": "stdConsole"}, {"data": {"file": 0, "name": "stdEnv"}, "detail": "Env", "kind": 6, "label": "stdEnv"}, {"data": {"file": 0, "name": "stdFs"}, "detail": "FileSystem", "kind": 6, "label": "stdFs"}, {"data": {"file": 0, "name": "stdNet"}, "detail": "Net", "kind": 6, "label": "stdNet"}, {"data": {"file": 0, "name": "stdRandom"}, "detail": "Random", "kind": 6, "label": "stdRandom"}, {"data": {"file": 0, "name": "stdTls"}, "detail": "Tls", "kind": 6, "label": "stdTls"}, {"data": {"file": 0, "name": "|>"}, "detail": "'a -> ('a -> 'b / 'e) -> 'b / 'e", "kind": 3, "label": "|>"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "qualified completion lists dict members": {
+    "files": {"Main.fai": "module M\n\npublic d : Dict Int Int\nlet d = Dict.empty\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic d : Dict Int Int\nlet d = Dict.empty\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/completion", "params": {"position": {"character": 13, "line": 3}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"data": {"file": 0, "name": "difference"}, "detail": "Dict 'k 'v -> Dict 'k 'v -> Dict 'k 'v", "kind": 3, "label": "difference"}, {"data": {"file": 0, "name": "empty"}, "detail": "Dict 'k 'v", "kind": 6, "label": "empty"}, {"data": {"file": 0, "name": "filter"}, "detail": "('k -> 'v -> Bool) -> Dict 'k 'v -> Dict 'k 'v", "kind": 3, "label": "filter"}, {"data": {"file": 0, "name": "foldl"}, "detail": "('k -> 'v -> 'acc -> 'acc) -> 'acc -> Dict 'k 'v -> 'acc", "kind": 3, "label": "foldl"}, {"data": {"file": 0, "name": "foldr"}, "detail": "('k -> 'v -> 'acc -> 'acc) -> 'acc -> Dict 'k 'v -> 'acc", "kind": 3, "label": "foldr"}, {"data": {"file": 0, "name": "fromList"}, "detail": "List ('k * 'v) -> Dict 'k 'v", "kind": 3, "label": "fromList"}, {"data": {"file": 0, "name": "get"}, "detail": "'k -> Dict 'k 'v -> Option 'v", "kind": 3, "label": "get"}, {"data": {"file": 0, "name": "getOr"}, "detail": "'v -> 'k -> Dict 'k 'v -> 'v", "kind": 3, "label": "getOr"}, {"data": {"file": 0, "name": "getOrElse"}, "detail": "(() -> 'v / 'e) -> 'k -> Dict 'k 'v -> 'v / 'e", "kind": 3, "label": "getOrElse"}, {"data": {"file": 0, "name": "insert"}, "detail": "'k -> 'v -> Dict 'k 'v -> Dict 'k 'v", "kind": 3, "label": "insert"}, {"data": {"file": 0, "name": "intersection"}, "detail": "Dict 'k 'v -> Dict 'k 'v -> Dict 'k 'v", "kind": 3, "label": "intersection"}, {"data": {"file": 0, "name": "isEmpty"}, "detail": "Dict 'k 'v -> Bool", "kind": 3, "label": "isEmpty"}, {"data": {"file": 0, "name": "keys"}, "detail": "Dict 'k 'v -> List 'k", "kind": 3, "label": "keys"}, {"data": {"file": 0, "name": "map"}, "detail": "('k -> 'v -> 'w) -> Dict 'k 'v -> Dict 'k 'w", "kind": 3, "label": "map"}, {"data": {"file": 0, "name": "member"}, "detail": "'k -> Dict 'k 'v -> Bool", "kind": 3, "label": "member"}, {"data": {"file": 0, "name": "remove"}, "detail": "'k -> Dict 'k 'v -> Dict 'k 'v", "kind": 3, "label": "remove"}, {"data": {"file": 0, "name": "singleton"}, "detail": "'k -> 'v -> Dict 'k 'v", "kind": 3, "label": "singleton"}, {"data": {"file": 0, "name": "size"}, "detail": "Dict 'k 'v -> Int", "kind": 3, "label": "size"}, {"data": {"file": 0, "name": "toList"}, "detail": "Dict 'k 'v -> List ('k * 'v)", "kind": 3, "label": "toList"}, {"data": {"file": 0, "name": "union"}, "detail": "Dict 'k 'v -> Dict 'k 'v -> Dict 'k 'v", "kind": 3, "label": "union"}, {"data": {"file": 0, "name": "update"}, "detail": "'k -> (Option 'v -> Option 'v) -> Dict 'k 'v -> Dict 'k 'v", "kind": 3, "label": "update"}, {"data": {"file": 0, "name": "values"}, "detail": "Dict 'k 'v -> List 'v", "kind": 3, "label": "values"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "qualified completion lists float members": {
+    "files": {"Main.fai": "module M\n\npublic x : Float\nlet x = Float.sqrt 4.0\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic x : Float\nlet x = Float.sqrt 4.0\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/completion", "params": {"position": {"character": 14, "line": 3}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"data": {"file": 0, "name": "fromBits"}, "detail": "Int -> Float", "kind": 3, "label": "fromBits"}, {"data": {"file": 0, "name": "pi"}, "detail": "Float", "kind": 6, "label": "pi"}, {"data": {"file": 0, "name": "sqrt"}, "detail": "Float -> Float", "kind": 3, "label": "sqrt"}, {"data": {"file": 0, "name": "toBits"}, "detail": "Float -> Int", "kind": 3, "label": "toBits"}, {"data": {"file": 0, "name": "toInt"}, "detail": "Float -> Int", "kind": 3, "label": "toInt"}, {"data": {"file": 0, "name": "toString"}, "detail": "Float -> String", "kind": 3, "label": "toString"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "qualified completion lists int members": {
+    "files": {"Main.fai": "module M\n\npublic s : String\nlet s = Int.toString 0\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic s : String\nlet s = Int.toString 0\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/completion", "params": {"position": {"character": 12, "line": 3}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"data": {"file": 0, "name": "abs"}, "detail": "Int -> Int", "kind": 3, "label": "abs"}, {"data": {"file": 0, "name": "and"}, "detail": "Int -> Int -> Int", "kind": 3, "label": "and"}, {"data": {"file": 0, "name": "complement"}, "detail": "Int -> Int", "kind": 3, "label": "complement"}, {"data": {"file": 0, "name": "floorDiv"}, "detail": "Int -> Int -> Int", "kind": 3, "label": "floorDiv"}, {"data": {"file": 0, "name": "floorMod"}, "detail": "Int -> Int -> Int", "kind": 3, "label": "floorMod"}, {"data": {"file": 0, "name": "fromString"}, "detail": "String -> Option Int", "kind": 3, "label": "fromString"}, {"data": {"file": 0, "name": "or"}, "detail": "Int -> Int -> Int", "kind": 3, "label": "or"}, {"data": {"file": 0, "name": "shiftLeft"}, "detail": "Int -> Int -> Int", "kind": 3, "label": "shiftLeft"}, {"data": {"file": 0, "name": "shiftRight"}, "detail": "Int -> Int -> Int", "kind": 3, "label": "shiftRight"}, {"data": {"file": 0, "name": "shiftRightLogical"}, "detail": "Int -> Int -> Int", "kind": 3, "label": "shiftRightLogical"}, {"data": {"file": 0, "name": "toFloat"}, "detail": "Int -> Float", "kind": 3, "label": "toFloat"}, {"data": {"file": 0, "name": "toString"}, "detail": "Int -> String", "kind": 3, "label": "toString"}, {"data": {"file": 0, "name": "xor"}, "detail": "Int -> Int -> Int", "kind": 3, "label": "xor"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "qualified completion lists list members": {
+    "files": {"Main.fai": "module M\n\npublic f : List Int -> Int\nlet f xs = List.length xs\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic f : List Int -> Int\nlet f xs = List.length xs\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/completion", "params": {"position": {"character": 16, "line": 3}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"data": {"file": 0, "name": "all"}, "detail": "('a -> Bool / 'e) -> List 'a -> Bool / 'e", "kind": 3, "label": "all"}, {"data": {"file": 0, "name": "any"}, "detail": "('a -> Bool / 'e) -> List 'a -> Bool / 'e", "kind": 3, "label": "any"}, {"data": {"file": 0, "name": "append"}, "detail": "List 'a -> List 'a -> List 'a", "kind": 3, "label": "append"}, {"data": {"file": 0, "name": "concat"}, "detail": "List (List 'a) -> List 'a", "kind": 3, "label": "concat"}, {"data": {"file": 0, "name": "concatMap"}, "detail": "('a -> List 'b / 'e) -> List 'a -> List 'b / 'e", "kind": 3, "label": "concatMap"}, {"data": {"file": 0, "name": "drop"}, "detail": "Int -> List 'a -> List 'a", "kind": 3, "label": "drop"}, {"data": {"file": 0, "name": "dropWhile"}, "detail": "('a -> Bool / 'e) -> List 'a -> List 'a / 'e", "kind": 3, "label": "dropWhile"}, {"data": {"file": 0, "name": "filter"}, "detail": "('a -> Bool / 'e) -> List 'a -> List 'a / 'e", "kind": 3, "label": "filter"}, {"data": {"file": 0, "name": "find"}, "detail": "('a -> Bool / 'e) -> List 'a -> Option 'a / 'e", "kind": 3, "label": "find"}, {"data": {"file": 0, "name": "foldl"}, "detail": "('acc -> 'a -> 'acc / 'e) -> 'acc -> List 'a -> 'acc / 'e", "kind": 3, "label": "foldl"}, {"data": {"file": 0, "name": "foldr"}, "detail": "('a -> 'acc -> 'acc / 'e) -> 'acc -> List 'a -> 'acc / 'e", "kind": 3, "label": "foldr"}, {"data": {"file": 0, "name": "head"}, "detail": "List 'a -> Option 'a", "kind": 3, "label": "head"}, {"data": {"file": 0, "name": "isEmpty"}, "detail": "List 'a -> Bool", "kind": 3, "label": "isEmpty"}, {"data": {"file": 0, "name": "length"}, "detail": "List 'a -> Int", "kind": 3, "label": "length"}, {"data": {"file": 0, "name": "map"}, "detail": "('a -> 'b / 'e) -> List 'a -> List 'b / 'e", "kind": 3, "label": "map"}, {"data": {"file": 0, "name": "member"}, "detail": "'a -> List 'a -> Bool", "kind": 3, "label": "member"}, {"data": {"file": 0, "name": "partition"}, "detail": "('a -> Bool / 'e) -> List 'a -> List 'a * List 'a / 'e", "kind": 3, "label": "partition"}, {"data": {"file": 0, "name": "range"}, "detail": "Int -> Int -> List Int", "kind": 3, "label": "range"}, {"data": {"file": 0, "name": "reverse"}, "detail": "List 'a -> List 'a", "kind": 3, "label": "reverse"}, {"data": {"file": 0, "name": "sort"}, "detail": "List 'a -> List 'a", "kind": 3, "label": "sort"}, {"data": {"file": 0, "name": "sortBy"}, "detail": "('a -> 'a -> Int / 'e) -> List 'a -> List 'a / 'e", "kind": 3, "label": "sortBy"}, {"data": {"file": 0, "name": "sum"}, "detail": "List Int -> Int", "kind": 3, "label": "sum"}, {"data": {"file": 0, "name": "tail"}, "detail": "List 'a -> List 'a", "kind": 3, "label": "tail"}, {"data": {"file": 0, "name": "take"}, "detail": "Int -> List 'a -> List 'a", "kind": 3, "label": "take"}, {"data": {"file": 0, "name": "takeWhile"}, "detail": "('a -> Bool / 'e) -> List 'a -> List 'a / 'e", "kind": 3, "label": "takeWhile"}, {"data": {"file": 0, "name": "zip"}, "detail": "List 'a -> List 'b -> List ('a * 'b)", "kind": 3, "label": "zip"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "qualified completion lists option members": {
+    "files": {"Main.fai": "module M\n\npublic n : Int\nlet n = Option.withDefault 0 None\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic n : Int\nlet n = Option.withDefault 0 None\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/completion", "params": {"position": {"character": 15, "line": 3}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"data": {"file": 0, "name": "andThen"}, "detail": "('a -> Option 'b / 'e) -> Option 'a -> Option 'b / 'e", "kind": 3, "label": "andThen"}, {"data": {"file": 0, "name": "getOrElse"}, "detail": "(() -> 'a / 'e) -> Option 'a -> 'a / 'e", "kind": 3, "label": "getOrElse"}, {"data": {"file": 0, "name": "isNone"}, "detail": "Option 'a -> Bool", "kind": 3, "label": "isNone"}, {"data": {"file": 0, "name": "isSome"}, "detail": "Option 'a -> Bool", "kind": 3, "label": "isSome"}, {"data": {"file": 0, "name": "map"}, "detail": "('a -> 'b / 'e) -> Option 'a -> Option 'b / 'e", "kind": 3, "label": "map"}, {"data": {"file": 0, "name": "withDefault"}, "detail": "'a -> Option 'a -> 'a", "kind": 3, "label": "withDefault"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "qualified completion lists result members": {
+    "files": {"Main.fai": "module M\n\npublic b : Bool\nlet b = Result.isOk (Ok 1)\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic b : Bool\nlet b = Result.isOk (Ok 1)\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/completion", "params": {"position": {"character": 15, "line": 3}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"data": {"file": 0, "name": "getOrElse"}, "detail": "('err -> 'ok / 'e) -> Result 'ok 'err -> 'ok / 'e", "kind": 3, "label": "getOrElse"}, {"data": {"file": 0, "name": "isErr"}, "detail": "Result 'ok 'err -> Bool", "kind": 3, "label": "isErr"}, {"data": {"file": 0, "name": "isOk"}, "detail": "Result 'ok 'err -> Bool", "kind": 3, "label": "isOk"}, {"data": {"file": 0, "name": "map"}, "detail": "('a -> 'b / 'e) -> Result 'a 'err -> Result 'b 'err / 'e", "kind": 3, "label": "map"}, {"data": {"file": 0, "name": "mapError"}, "detail": "('a -> 'b / 'e) -> Result 'ok 'a -> Result 'ok 'b / 'e", "kind": 3, "label": "mapError"}, {"data": {"file": 0, "name": "toOption"}, "detail": "Result 'ok 'err -> Option 'ok", "kind": 3, "label": "toOption"}, {"data": {"file": 0, "name": "withDefault"}, "detail": "'ok -> Result 'ok 'err -> 'ok", "kind": 3, "label": "withDefault"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "qualified completion lists set members": {
+    "files": {"Main.fai": "module M\n\npublic s : Set Int\nlet s = Set.empty\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic s : Set Int\nlet s = Set.empty\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/completion", "params": {"position": {"character": 12, "line": 3}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"data": {"file": 0, "name": "difference"}, "detail": "Set 'a -> Set 'a -> Set 'a", "kind": 3, "label": "difference"}, {"data": {"file": 0, "name": "empty"}, "detail": "Set 'a", "kind": 6, "label": "empty"}, {"data": {"file": 0, "name": "filter"}, "detail": "('a -> Bool) -> Set 'a -> Set 'a", "kind": 3, "label": "filter"}, {"data": {"file": 0, "name": "foldl"}, "detail": "('a -> 'acc -> 'acc) -> 'acc -> Set 'a -> 'acc", "kind": 3, "label": "foldl"}, {"data": {"file": 0, "name": "foldr"}, "detail": "('a -> 'acc -> 'acc) -> 'acc -> Set 'a -> 'acc", "kind": 3, "label": "foldr"}, {"data": {"file": 0, "name": "fromList"}, "detail": "List 'a -> Set 'a", "kind": 3, "label": "fromList"}, {"data": {"file": 0, "name": "insert"}, "detail": "'a -> Set 'a -> Set 'a", "kind": 3, "label": "insert"}, {"data": {"file": 0, "name": "intersection"}, "detail": "Set 'a -> Set 'a -> Set 'a", "kind": 3, "label": "intersection"}, {"data": {"file": 0, "name": "isEmpty"}, "detail": "Set 'a -> Bool", "kind": 3, "label": "isEmpty"}, {"data": {"file": 0, "name": "isSubset"}, "detail": "Set 'a -> Set 'a -> Bool", "kind": 3, "label": "isSubset"}, {"data": {"file": 0, "name": "map"}, "detail": "('a -> 'b) -> Set 'a -> Set 'b", "kind": 3, "label": "map"}, {"data": {"file": 0, "name": "member"}, "detail": "'a -> Set 'a -> Bool", "kind": 3, "label": "member"}, {"data": {"file": 0, "name": "remove"}, "detail": "'a -> Set 'a -> Set 'a", "kind": 3, "label": "remove"}, {"data": {"file": 0, "name": "singleton"}, "detail": "'a -> Set 'a", "kind": 3, "label": "singleton"}, {"data": {"file": 0, "name": "size"}, "detail": "Set 'a -> Int", "kind": 3, "label": "size"}, {"data": {"file": 0, "name": "toList"}, "detail": "Set 'a -> List 'a", "kind": 3, "label": "toList"}, {"data": {"file": 0, "name": "union"}, "detail": "Set 'a -> Set 'a -> Set 'a", "kind": 3, "label": "union"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "qualified completion lists string members": {
+    "files": {"Main.fai": "module M\n\npublic n : Int\nlet n = String.length \"hi\"\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic n : Int\nlet n = String.length \"hi\"\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/completion", "params": {"position": {"character": 15, "line": 3}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"data": {"file": 0, "name": "contains"}, "detail": "String -> String -> Bool", "kind": 3, "label": "contains"}, {"data": {"file": 0, "name": "drop"}, "detail": "Int -> String -> String", "kind": 3, "label": "drop"}, {"data": {"file": 0, "name": "join"}, "detail": "String -> List String -> String", "kind": 3, "label": "join"}, {"data": {"file": 0, "name": "joinArray"}, "detail": "String -> Array String -> String", "kind": 3, "label": "joinArray"}, {"data": {"file": 0, "name": "length"}, "detail": "String -> Int", "kind": 3, "label": "length"}, {"data": {"file": 0, "name": "padStart"}, "detail": "Int -> String -> String -> String", "kind": 3, "label": "padStart"}, {"data": {"file": 0, "name": "split"}, "detail": "String -> String -> List String", "kind": 3, "label": "split"}, {"data": {"file": 0, "name": "splitArray"}, "detail": "String -> String -> Array String", "kind": 3, "label": "splitArray"}, {"data": {"file": 0, "name": "splitOnce"}, "detail": "String -> String -> Option (String * String)", "kind": 3, "label": "splitOnce"}, {"data": {"file": 0, "name": "substring"}, "detail": "Int -> Int -> String -> String", "kind": 3, "label": "substring"}, {"data": {"file": 0, "name": "take"}, "detail": "Int -> String -> String", "kind": 3, "label": "take"}, {"data": {"file": 0, "name": "toLower"}, "detail": "String -> String", "kind": 3, "label": "toLower"}, {"data": {"file": 0, "name": "toUpper"}, "detail": "String -> String", "kind": 3, "label": "toUpper"}, {"data": {"file": 0, "name": "trim"}, "detail": "String -> String", "kind": 3, "label": "trim"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "qualified completion offers constructors of a module": {
+    "files": {"Main.fai": "module M\n\npublic n : Int\nlet n = Option.withDefault 0 None\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic n : Int\nlet n = Option.withDefault 0 None\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/completion", "params": {"position": {"character": 15, "line": 3}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"data": {"file": 0, "name": "andThen"}, "detail": "('a -> Option 'b / 'e) -> Option 'a -> Option 'b / 'e", "kind": 3, "label": "andThen"}, {"data": {"file": 0, "name": "getOrElse"}, "detail": "(() -> 'a / 'e) -> Option 'a -> 'a / 'e", "kind": 3, "label": "getOrElse"}, {"data": {"file": 0, "name": "isNone"}, "detail": "Option 'a -> Bool", "kind": 3, "label": "isNone"}, {"data": {"file": 0, "name": "isSome"}, "detail": "Option 'a -> Bool", "kind": 3, "label": "isSome"}, {"data": {"file": 0, "name": "map"}, "detail": "('a -> 'b / 'e) -> Option 'a -> Option 'b / 'e", "kind": 3, "label": "map"}, {"data": {"file": 0, "name": "withDefault"}, "detail": "'a -> Option 'a -> 'a", "kind": 3, "label": "withDefault"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "record field completion carries the field type": {
+    "files": {"Main.fai": "module M\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/completion", "params": {"position": {"character": 21, "line": 3}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"detail": "Int", "kind": 5, "label": "height"}, {"detail": "Int", "kind": 5, "label": "width"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "record field completion lists the fields": {
+    "files": {"Main.fai": "module M\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/completion", "params": {"position": {"character": 21, "line": 3}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"detail": "Int", "kind": 5, "label": "height"}, {"detail": "Int", "kind": 5, "label": "width"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "resolving a documented member fills its docs and contracts": {
+    "files": {"Main.fai": "module M\n\npublic s : String\nlet s = Int.toString 0\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic s : String\nlet s = Int.toString 0\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/completion", "params": {"position": {"character": 12, "line": 3}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "completionItem/resolve", "params": {"data": {"file": 45, "name": "toString"}, "detail": "Int -> String", "kind": 3, "label": "toString"}},
+      {"id": 4, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"data": {"file": 0, "name": "abs"}, "detail": "Int -> Int", "kind": 3, "label": "abs"}, {"data": {"file": 0, "name": "and"}, "detail": "Int -> Int -> Int", "kind": 3, "label": "and"}, {"data": {"file": 0, "name": "complement"}, "detail": "Int -> Int", "kind": 3, "label": "complement"}, {"data": {"file": 0, "name": "floorDiv"}, "detail": "Int -> Int -> Int", "kind": 3, "label": "floorDiv"}, {"data": {"file": 0, "name": "floorMod"}, "detail": "Int -> Int -> Int", "kind": 3, "label": "floorMod"}, {"data": {"file": 0, "name": "fromString"}, "detail": "String -> Option Int", "kind": 3, "label": "fromString"}, {"data": {"file": 0, "name": "or"}, "detail": "Int -> Int -> Int", "kind": 3, "label": "or"}, {"data": {"file": 0, "name": "shiftLeft"}, "detail": "Int -> Int -> Int", "kind": 3, "label": "shiftLeft"}, {"data": {"file": 0, "name": "shiftRight"}, "detail": "Int -> Int -> Int", "kind": 3, "label": "shiftRight"}, {"data": {"file": 0, "name": "shiftRightLogical"}, "detail": "Int -> Int -> Int", "kind": 3, "label": "shiftRightLogical"}, {"data": {"file": 0, "name": "toFloat"}, "detail": "Int -> Float", "kind": 3, "label": "toFloat"}, {"data": {"file": 0, "name": "toString"}, "detail": "Int -> String", "kind": 3, "label": "toString"}, {"data": {"file": 0, "name": "xor"}, "detail": "Int -> Int -> Int", "kind": 3, "label": "xor"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": {"data": {"file": 45, "name": "toString"}, "detail": "Int -> String", "documentation": {"kind": "markdown", "value": "```fai\ntoString : Int -> String\n```\n\nRender an integer in base 10.\n\n```fai\nexample: toString 42 = \"42\"\nexample: toString 0 = \"0\"\n```"}, "kind": 3, "label": "toString"}},
+      {"jsonrpc": "2.0", "id": 4, "result": null}
+    ]
+  },
+  "resolving a field item leaves it unchanged": {
+    "files": {"Main.fai": "module M\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/completion", "params": {"position": {"character": 21, "line": 3}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "completionItem/resolve", "params": {"detail": "Int", "kind": 5, "label": "width"}},
+      {"id": 4, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"detail": "Int", "kind": 5, "label": "height"}, {"detail": "Int", "kind": 5, "label": "width"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": {"detail": "Int", "kind": 5, "label": "width"}},
+      {"jsonrpc": "2.0", "id": 4, "result": null}
+    ]
+  },
+  "resolving an undocumented definition yields only its type": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/completion", "params": {"position": {"character": 10, "line": 6}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "completionItem/resolve", "params": {"data": {"file": 52, "name": "inc"}, "detail": "Int -> Int", "kind": 3, "label": "inc"}},
+      {"id": 4, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"data": {"file": 0, "name": "++"}, "detail": "String -> String -> String", "kind": 3, "label": "++"}, {"data": {"file": 0, "name": ">>"}, "detail": "('a -> 'b / 'e) -> ('b -> 'c / 'e) -> 'a -> 'c / 'e", "kind": 3, "label": ">>"}, {"data": {"file": 0, "name": "Err"}, "detail": "'a -> Result 'b 'a", "kind": 4, "label": "Err"}, {"data": {"file": 0, "name": "None"}, "detail": "Option 'a", "kind": 4, "label": "None"}, {"data": {"file": 0, "name": "Ok"}, "detail": "'a -> Result 'a 'b", "kind": 4, "label": "Ok"}, {"data": {"file": 0, "name": "Some"}, "detail": "'a -> Option 'a", "kind": 4, "label": "Some"}, {"data": {"file": 0, "name": "compare"}, "detail": "'a -> 'a -> Int", "kind": 3, "label": "compare"}, {"data": {"file": 0, "name": "const"}, "detail": "'a -> 'b -> 'a", "kind": 3, "label": "const"}, {"data": {"file": 0, "name": "defaultRuntime"}, "detail": "{ clock : Clock, concurrency : Concurrency, console : Console, env : Env, fs : FileSystem, net : Net, random : Random, tls : Tls }", "kind": 6, "label": "defaultRuntime"}, {"data": {"file": 0, "name": "identity"}, "detail": "'a -> 'a", "kind": 3, "label": "identity"}, {"data": {"file": 0, "name": "inc"}, "detail": "Int -> Int", "kind": 3, "label": "inc"}, {"data": {"file": 0, "name": "not"}, "detail": "Bool -> Bool", "kind": 3, "label": "not"}, {"data": {"file": 0, "name": "stdClock"}, "detail": "Clock", "kind": 6, "label": "stdClock"}, {"data": {"file": 0, "name": "stdConcurrency"}, "detail": "Concurrency", "kind": 6, "label": "stdConcurrency"}, {"data": {"file": 0, "name": "stdConsole"}, "detail": "Console", "kind": 6, "label": "stdConsole"}, {"data": {"file": 0, "name": "stdEnv"}, "detail": "Env", "kind": 6, "label": "stdEnv"}, {"data": {"file": 0, "name": "stdFs"}, "detail": "FileSystem", "kind": 6, "label": "stdFs"}, {"data": {"file": 0, "name": "stdNet"}, "detail": "Net", "kind": 6, "label": "stdNet"}, {"data": {"file": 0, "name": "stdRandom"}, "detail": "Random", "kind": 6, "label": "stdRandom"}, {"data": {"file": 0, "name": "stdTls"}, "detail": "Tls", "kind": 6, "label": "stdTls"}, {"data": {"file": 0, "name": "two"}, "detail": "Int", "kind": 6, "label": "two"}, {"data": {"file": 0, "name": "|>"}, "detail": "'a -> ('a -> 'b / 'e) -> 'b / 'e", "kind": 3, "label": "|>"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": {"data": {"file": 52, "name": "inc"}, "detail": "Int -> Int", "documentation": {"kind": "markdown", "value": "```fai\ninc : Int -> Int\n```"}, "kind": 3, "label": "inc"}},
+      {"jsonrpc": "2.0", "id": 4, "result": null}
+    ]
+  }
+}

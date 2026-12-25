@@ -1,0 +1,221 @@
+module StoreTests
+
+let app = Host.native
+
+let bytes = Bytes.fromString
+
+let code issue = ToolData.text "code" issue
+
+let rejected name result =
+  match result with
+  | Ok _ -> Expect.fail ("expected " ++ name)
+  | Err issues ->
+    Expect.isTrue (Json.toString (ToolWire.array identity issues)) (List.member name (List.map code issues))
+
+let transaction = {
+  edits = [Metadata.edit "fai.toml" (Some "before") "after", Metadata.edit "fai.lock" None "lock"],
+  observed = Dict.empty
+}
+
+let journal root = Host.child root ".fai/transaction.json"
+
+let manifest root = Host.child root "fai.toml"
+
+let lock root = Host.child root "fai.lock"
+
+let read file = app.fs.readFile file
+
+let save path text = app.fs.writeFile path text
+
+let exists path = FileSystem.entryExists app.fs path
+
+let commit ctx =
+  let root = ctx.tempRoot
+  let initial = save (manifest root) "before"
+  let result = Metadata.commit app root transaction
+  Expect.all [
+    Expect.isTrue "prepared" (initial = Ok () && result = Ok ()),
+    Expect.isTrue "both edits" (read (manifest root) = Ok "after" && read (lock root) = Ok "lock"),
+    Expect.isTrue "journal consumed" (exists (journal root) = Ok false)
+  ]
+
+let conflicting ctx =
+  let root = ctx.tempRoot
+  let initial = save (manifest root) "user edit"
+  let result = Metadata.commit app root { transaction with edits = List.reverse transaction.edits }
+  Expect.all [
+    rejected "FAI0825" result,
+    Expect.isTrue "no partial write" (exists (lock root) = Ok false && read (manifest root) = Ok "user edit")
+  ]
+
+let recovery conflict ctx =
+  let root = ctx.tempRoot
+  let content = if conflict then "independent" else "after"
+  let initial = save (manifest root) content
+  let saved = Host.write app (journal root) (Metadata.encode transaction)
+  let first = Metadata.recover app root
+  let second = Metadata.recover app root
+  let ready = Expect.isTrue "prepared" (initial = Ok () && saved = Ok ())
+  let retained = Expect.isTrue "existing manifest" (read (manifest root) = Ok content)
+  if conflict then
+    Expect.all [
+      ready,
+      retained,
+      rejected "FAI0825" first,
+      rejected "FAI0825" second,
+      Expect.isTrue "no overwrite" (exists (lock root) = Ok false && exists (journal root) = Ok true)
+    ]
+  else
+    Expect.all [
+      ready,
+      retained,
+      rejected "FAI0825" first,
+      Expect.isTrue "new inputs required once" (second = Ok () && read (lock root) = Ok "lock" && exists (journal root) = Ok false)
+    ]
+
+let observed ctx =
+  let file = Host.child ctx.tempRoot "fai.local.toml"
+  let stored = save file "new personal settings"
+  let edit = {
+    edits = [Metadata.edit "fai.lock" None "value"],
+    observed = Dict.singleton file None
+  }
+  let result = Metadata.commit app ctx.tempRoot edit
+  Expect.all [
+    rejected "FAI0825" result,
+    Expect.isTrue "no edit" (exists (lock ctx.tempRoot) = Ok false)
+  ]
+
+let competing ctx =
+  let root = ctx.tempRoot
+  let change value u = Metadata.commit app root {
+    edits = [Metadata.edit "fai.lock" None value],
+    observed = Dict.empty
+  }
+  let (a, b) = Async.parallel2 app.concurrency (change "first") (change "second")
+  match (a, b) with
+  | (Ok _, Err _) -> Expect.all [
+    rejected "FAI0825" b,
+    Expect.isTrue "first" (read (lock root) = Ok "first")
+  ]
+  | (Err _, Ok _) -> Expect.all [
+    rejected "FAI0825" a,
+    Expect.isTrue "second" (read (lock root) = Ok "second")
+  ]
+  | _ -> Expect.fail "expected exactly one successful compare and replace"
+
+let cancelPending ctx =
+  let root = ctx.tempRoot
+  let first = save (manifest root) "before"
+  let reserve = Metadata.reserve app root transaction
+  match reserve with
+  | Err _ -> Expect.fail "unable to reserve journal"
+  | Ok reserved ->
+    let user = save (manifest root) "saved while restoring"
+    let outcome = Metadata.publish app reserved
+    Expect.all [
+      rejected "FAI0825" outcome,
+      Expect.isTrue "newer metadata preserved" (read (manifest root) = Ok "saved while restoring" && exists (lock root) = Ok false)
+    ]
+
+let edit name ctx =
+  let change = { edits = [Metadata.edit name None "text"], observed = Dict.empty }
+  rejected "FAI0811" (Metadata.commit app ctx.tempRoot change)
+
+let plain path text = ({ executable = false, path = path, symlink = false }, bytes text)
+
+let link path text = ({ executable = false, path = path, symlink = true }, bytes text)
+
+let invalid files = rejected "FAI0827" (PackageTree.validate files)
+
+let changes ctx =
+  let root = ctx.tempRoot
+  let (file, data) = plain "src/Code.fai" "module Code\n"
+  let files = [(file, data)]
+  let expected = PackageTree.checksum files
+  let verify u = PackageTree.verify app root [file] expected
+  let saved = PackageTree.write app root files
+  let valid = verify ()
+  let edited = save (Host.child root file.path) "module Else\n"
+  Expect.all [
+    Expect.isTrue "initial tree" (Result.isOk saved && Result.isOk valid && Result.isOk edited),
+    rejected "FAI0814" (verify ())
+  ]
+
+let sha1 = String.padStart 40 "1" ""
+
+let sha256 = String.padStart 64 "2" ""
+
+let tree mode name = GitSource.inventory (bytes (mode ++ " " ++ sha1 ++ "\t" ++ name ++ "\0"))
+
+let refs _ =
+  let raw = String.join "\n" [
+    sha256 ++ " refs/heads/main",
+    sha1 ++ " refs/tags/v7.0.0",
+    sha1 ++ " refs/tags/pkg/v1.0.0",
+    sha256 ++ " refs/tags/pkg/v1.0.0^{}",
+    sha1 ++ " refs/tags/pkg/v2.0.0"
+  ]
+  match Repository.refs raw with
+  | Err reason -> Expect.fail reason
+  | Ok parsed ->
+    let scoped = Repository.inventory "pkg" parsed
+    Expect.all [
+      Expect.isTrue "branches" (scoped.branches = Dict.singleton "main" sha256),
+      Expect.isTrue "peeled tags" (Dict.toList scoped.releases = [
+        ("1.0.0", sha256),
+        ("2.0.0", sha1)
+      ])
+    ]
+
+tests : Test.Suite Test.Context { Clock, Concurrency, FileSystem, SystemHost.System }
+let tests = Test.describe "package storage" [
+  Test.test "a manifest and lock commit together" commit,
+  Test.test "an intervening edit prevents all prepared writes" conflicting,
+  Test.test "a partial journal completes once" (recovery false),
+  Test.test "journal recovery preserves independent changes" (recovery true),
+  Test.test "an absent personal manifest is part of the observation" observed,
+  Test.test "competing transactions have a single winner" competing,
+  Test.test "a reserved editor update rechecks all inputs" cancelPending,
+  Test.test "a parent traversal cannot be a destination" (edit "../fai.toml"),
+  Test.test "a project source cannot be a destination" (edit "src/Main.fai"),
+  Test.test "an intervening file edit changes the immutable tree" changes,
+  Test.test "a symlink cannot leave its source root" (fun _ -> invalid [link "escape" "../other"]),
+  Test.test "intermediate links expand before parent components" (fun _ -> invalid [
+    link "dir/up" "..",
+    link "other" "dir/up/../outside"
+  ]),
+  Test.test "a contained link can be visited twice" (fun _ ->
+    Expect.isTrue "valid" (PackageTree.validate [
+      link "self" ".",
+      link "other" "self/self/file"
+    ] = Ok ())),
+  Test.test "a cycle stops at a bounded depth" (fun _ -> invalid [link "a" "b", link "b" "a"]),
+  Test.test "an LFS pointer does not stand in for source bytes" (fun _ -> invalid [
+    plain "data" "version https://git-lfs.github.com/spec/v1\noid sha256:0\nsize 1\n"
+  ]),
+  Test.test "tree checksums include link identity" (fun _ ->
+    Expect.isTrue "link type" (PackageTree.checksum [
+      link "a" "b"
+    ] <> PackageTree.checksum [plain "a" "b"])),
+  Test.test "tree checksums sort entries by canonical path" (fun _ ->
+    Expect.isTrue "order" (PackageTree.checksum [
+      plain "a" "λ",
+      plain "b" "x"
+    ] = PackageTree.checksum [plain "b" "x", plain "a" "λ"])),
+  Test.test "Git preserves ordinary executable mode" (fun _ ->
+    Expect.isTrue "mode" (tree "100755 blob" "bin/tool" = Ok [
+      ({ executable = true, path = "bin/tool", symlink = false }, sha1)
+    ])),
+  Test.test "Git preserves link identity" (fun _ ->
+    Expect.isTrue "symlink" (tree "120000 blob" "alias" = Ok [
+      ({ executable = false, path = "alias", symlink = true }, sha1)
+    ])),
+  Test.test "Git excludes submodule links" (fun _ ->
+    rejected "FAI0827" (tree "160000 commit" "inner")),
+  Test.test "Git excludes noncanonical blob paths" (fun _ ->
+    rejected "FAI0827" (tree "100644 blob" "src/../path")),
+  Test.test "Git requires UTF-8 file names" (fun _ ->
+    rejected "FAI0827" (GitSource.inventory (Bytes.fromList [255]))),
+  Test.test "annotated and ordinary tags retain the commit identities of their own package" refs
+]

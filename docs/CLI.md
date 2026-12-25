@@ -801,9 +801,8 @@ final response keep it active; passive tap subscribers do not.
 ## 7. Daemon protocol (IPC / wire)
 
 The client↔daemon link is a **versioned, length-prefixed MessagePack protocol**.
-It serializes the Rust enums and records in
-[`crates/fai-server/src/protocol.rs`](../crates/fai-server/src/protocol.rs), not
-JSON-RPC `method`/`params` envelopes. The JSON examples below show decoded frame
+[`MessagePack.fai`](../compiler/host/client/MessagePack.fai) encodes tagged
+requests and responses with named fields. The JSON examples below show decoded frame
 bodies as printed by `--protocol-log` and `fai daemon tap`; JSON is not a wire
 transport option. The LSP endpoint is separate and remains standard LSP JSON-RPC
 with `Content-Length` framing.
@@ -833,7 +832,7 @@ with `Content-Length` framing.
   serialized with `rmp_serde::to_vec_named`. Readers reject bodies over 64 MiB.
 - Enums are externally tagged: a payload variant is a single-key object such as
   `{"Initialize": {...}}`; a unit variant is a string such as `"Status"`.
-  Record fields use their Rust snake-case names. Variant names are case-sensitive.
+  Record fields use snake-case names. Variant names are case-sensitive.
 - There are no request IDs. Clients issue one operation at a time on a connection,
   reading any streamed frames until a terminal `{"Result": ...}` frame. The
   connection can then carry another operation. A run additionally accepts credited
@@ -938,7 +937,7 @@ speculative-edit API. Unsaved editor overlays belong to the separate LSP session
 
 `CommandSpec` is itself tagged: `Check`, `Build`, `Fmt`, or `Query`. `Query` wraps
 the tagged query variants from
-[`crates/fai-driver/src/query.rs`](../crates/fai-driver/src/query.rs), such as
+[`CliActions.fai`](../compiler/src/tooling/CliActions.fai), such as
 `{"Query": {"Api": {"module": "Collections"}}}`. `RenderOpts.format` is `"Human"`
 or `"Json"`; it selects rendered CLI output, not the MessagePack framing.
 

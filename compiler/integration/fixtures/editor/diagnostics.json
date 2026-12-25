@@ -1,0 +1,244 @@
+{
+  "a comment only body has no diagnostics": {
+    "files": {"Main.fai": "module M\n\n// just a note\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\n// just a note\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "a diagnostic points inside the file": {
+    "files": {"Main.fai": "module M\n\npublic bad : Int -> Bool\nlet bad x = x + 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic bad : Int -> Bool\nlet bad x = x + 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI3004", "message": "the body of `bad` does not match its declared type `Int -> Bool`", "range": {"end": {"character": 17, "line": 3}, "start": {"character": 0, "line": 3}}, "severity": 1, "source": "fai"}], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "a duplicate definition is reported": {
+    "files": {"Main.fai": "module M\n\nlet a = 1\nlet a = 2\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\nlet a = 1\nlet a = 2\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI2004", "message": "`a` is defined more than once", "range": {"end": {"character": 9, "line": 3}, "start": {"character": 0, "line": 3}}, "severity": 1, "source": "fai"}], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "a missing public signature is reported": {
+    "files": {"Main.fai": "module M\n\npublic let f x = x + 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic let f x = x + 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI3003", "message": "public binding `f` needs a signature\nadd a signature, e.g. `f : Int -> Int`", "range": {"end": {"character": 22, "line": 2}, "start": {"character": 0, "line": 2}}, "severity": 1, "source": "fai"}], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "a non exhaustive match is reported": {
+    "files": {"Main.fai": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic f : Color -> Int\nlet f c =\n  match c with\n  | Red -> 0\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic f : Color -> Int\nlet f c =\n  match c with\n  | Red -> 0\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI4001", "message": "this match does not cover every case\nadd arms for: Green", "range": {"end": {"character": 9, "line": 8}, "start": {"character": 8, "line": 8}}, "severity": 1, "source": "fai"}], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "a private type in a public signature is reported": {
+    "files": {"Main.fai": "module M\n\ntype Color =\n  | Red\n\npublic c : Color\nlet c = Red\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\ntype Color =\n  | Red\n\npublic c : Color\nlet c = Red\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI2015", "message": "this public surface exposes the private type `Color`\nwiden `Color`'s visibility, or make this surface less visible", "range": {"end": {"character": 16, "line": 5}, "start": {"character": 11, "line": 5}}, "severity": 1, "source": "fai"}], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "a syntax error is reported": {
+    "files": {"Main.fai": "module M\n\npublic f : Int\nlet f = (\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic f : Int\nlet f = (\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI1020", "message": "expected an expression", "range": {"end": {"character": 0, "line": 4}, "start": {"character": 0, "line": 4}}, "severity": 1, "source": "fai"}, {"code": "FAI1020", "message": "expected `)`", "range": {"end": {"character": 0, "line": 4}, "start": {"character": 0, "line": 4}}, "severity": 1, "source": "fai"}], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "a type mismatch is reported": {
+    "files": {"Main.fai": "module M\n\npublic bad : Int -> Bool\nlet bad x = x + 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic bad : Int -> Bool\nlet bad x = x + 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI3004", "message": "the body of `bad` does not match its declared type `Int -> Bool`", "range": {"end": {"character": 17, "line": 3}, "start": {"character": 0, "line": 3}}, "severity": 1, "source": "fai"}], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "a well typed file has no diagnostics": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "an empty module has no diagnostics": {
+    "files": {"Main.fai": "module M\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "an unbound constructor is reported": {
+    "files": {"Main.fai": "module M\n\npublic f : Int\nlet f = Mystery\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic f : Int\nlet f = Mystery\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI2012", "message": "cannot find constructor `Mystery` in scope", "range": {"end": {"character": 15, "line": 3}, "start": {"character": 8, "line": 3}}, "severity": 1, "source": "fai"}], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "an unbound name is reported": {
+    "files": {"Main.fai": "module M\n\npublic f : Int -> Int\nlet f x = mystery x\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic f : Int -> Int\nlet f x = mystery x\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI2001", "message": "cannot find `mystery` in scope", "range": {"end": {"character": 17, "line": 3}, "start": {"character": 10, "line": 3}}, "severity": 1, "source": "fai"}], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "an unreachable match arm is reported": {
+    "files": {"Main.fai": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic f : Color -> Int\nlet f c =\n  match c with\n  | other -> 0\n  | Red -> 1\n  | Green -> 2\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic f : Color -> Int\nlet f c =\n  match c with\n  | other -> 0\n  | Red -> 1\n  | Green -> 2\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI4002", "message": "this match arm is unreachable", "range": {"end": {"character": 12, "line": 10}, "start": {"character": 2, "line": 10}}, "severity": 1, "source": "fai"}, {"code": "FAI4002", "message": "this match arm is unreachable", "range": {"end": {"character": 14, "line": 11}, "start": {"character": 2, "line": 11}}, "severity": 1, "source": "fai"}], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "breaking then repairing a buffer cycles diagnostics": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"method": "textDocument/didChange", "params": {"contentChanges": [{"text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + true\n"}], "textDocument": {"uri": "$workspace/Main.fai", "version": 2}}},
+      {"method": "textDocument/didChange", "params": {"contentChanges": [{"text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n"}], "textDocument": {"uri": "$workspace/Main.fai", "version": 2}}},
+      {"id": 5, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI3001", "message": "type mismatch in an arithmetic operand: `Bool` vs `Int`", "range": {"end": {"character": 20, "line": 3}, "start": {"character": 12, "line": 3}}, "severity": 1, "source": "fai"}], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 5, "result": null}
+    ]
+  },
+  "fixing a type error clears the diagnostic": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Bool\nlet inc x = x + 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Bool\nlet inc x = x + 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"method": "textDocument/didChange", "params": {"contentChanges": [{"text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n"}], "textDocument": {"uri": "$workspace/Main.fai", "version": 2}}},
+      {"id": 4, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI3004", "message": "the body of `inc` does not match its declared type `Int -> Bool`", "range": {"end": {"character": 17, "line": 3}, "start": {"character": 0, "line": 3}}, "severity": 1, "source": "fai"}], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 4, "result": null}
+    ]
+  },
+  "fixing one error leaves the other": {
+    "files": {"Main.fai": "module M\n\npublic a : Int -> Bool\nlet a x = x + 1\n\npublic b : Int -> Bool\nlet b y = y + 2\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic a : Int -> Bool\nlet a x = x + 1\n\npublic b : Int -> Bool\nlet b y = y + 2\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"method": "textDocument/didChange", "params": {"contentChanges": [{"text": "module M\n\npublic a : Int -> Int\nlet a x = x + 1\n\npublic b : Int -> Bool\nlet b y = y + 2\n"}], "textDocument": {"uri": "$workspace/Main.fai", "version": 2}}},
+      {"id": 4, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI3004", "message": "the body of `a` does not match its declared type `Int -> Bool`", "range": {"end": {"character": 15, "line": 3}, "start": {"character": 0, "line": 3}}, "severity": 1, "source": "fai"}, {"code": "FAI3004", "message": "the body of `b` does not match its declared type `Int -> Bool`", "range": {"end": {"character": 15, "line": 6}, "start": {"character": 0, "line": 6}}, "severity": 1, "source": "fai"}], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI3004", "message": "the body of `b` does not match its declared type `Int -> Bool`", "range": {"end": {"character": 15, "line": 6}, "start": {"character": 0, "line": 6}}, "severity": 1, "source": "fai"}], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 4, "result": null}
+    ]
+  },
+  "several errors are reported together": {
+    "files": {"Main.fai": "module M\n\npublic let f x = mystery x\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic let f x = mystery x\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI3003", "message": "public binding `f` needs a signature\nadd a signature, e.g. `f : 'a -> 'b`", "range": {"end": {"character": 26, "line": 2}, "start": {"character": 0, "line": 2}}, "severity": 1, "source": "fai"}, {"code": "FAI2001", "message": "cannot find `mystery` in scope", "range": {"end": {"character": 24, "line": 2}, "start": {"character": 17, "line": 2}}, "severity": 1, "source": "fai"}], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "shadowing a prelude name warns": {
+    "files": {"Main.fai": "module M\n\nlet identity = 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\nlet identity = 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI2010", "message": "`identity` shadows a prelude name", "range": {"end": {"character": 16, "line": 2}, "start": {"character": 0, "line": 2}}, "severity": 2, "source": "fai"}], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  }
+}

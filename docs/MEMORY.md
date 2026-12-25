@@ -55,7 +55,7 @@ retired; IDs are not reused).
 | R6 | Exhaustiveness checking bugs (rows/literals) | Med | Med | A known algorithm (Maranget-style); golden tests for false pos/neg. An unresolved/ill-typed pattern that left an arity-inconsistent matrix row once panicked the checker (#27); such rows are now lowered to a distinct unmatchable value and the matrix splits guard against short rows. |
 | R8 | Scope creep from "AI-first" features | Med | Med | Effect rows are built (D115); extension/restriction remains a proposal (#36). The package system has a bounded design and pure metadata foundation (D160, #37); compiler integration proceeds through explicit package/source boundaries. |
 | R9 | Docs drifting from implementation | Med | Low | Self-hosted check: `samples/` files are part of the test suite (DoD #6). |
-| R11 | Native snapshot API changes | Med | Med | Pin a version; wrap behind `fai-db` so the engine is swappable; keep query definitions framework-agnostic. |
+| R11 | Snapshot protocol changes | Med | Med | Version worker messages and check the installed compiler identity. Keep query definitions independent of the transport. |
 | R12 | Incremental-cache correctness (stale results → wrong diagnostics) | Med | High | Incremental-vs-clean **verifier** in CI; content-addressed keys stamped with compiler version + flags; determinism is a locked invariant. |
 | R13 | Span/position instability collapses incrementality | Med | High | Position-independent item tree + spans in a side-table; edit-churn test asserts "add a comment → near-zero recompute". |
 | R14 | Daemon lifecycle: stale/version-mismatch, spawn races, memory growth | Med | Med | Version handshake + auto-restart; version-stamped socket path + spawn-lock; LRU eviction + idle-timeout shutdown. `stop`/`restart` are synchronous — they block until the prior daemon's endpoint refuses connections, so `restart` spawns a genuinely fresh daemon instead of reattaching to the one still shutting down. The Windows spawn clears inheritance on the client's std handles so the detached daemon no longer holds them open; the daemon e2e suite runs on Windows CI. |
@@ -723,12 +723,12 @@ Initial design decisions (summarized in the locked table in `AGENTS.md` §3):
   human output, JSON, JUnit or LSP diagnostics. Never reuse an earlier revision's byte
   offsets after a source edit.
 
-- **D24 Database ownership.** A native `fai-db` snapshot holds synchronized file
+- **D24 Database ownership.** A Fai `SourceView` snapshot holds synchronized file
   inputs and package environments. The incremental compiler owns its typed query
   database in Fai. Immutable snapshots allow cancellation and retry while retaining
   the last valid revision for readers.
 
-- **D25 Client boundary.** The native host verifies a single installation and
+- **D25 Client boundary.** The Fai client verifies a single installation and
   transfers command facts, streams and project snapshots. Fai owns the command grammar
   and report rendering. Input and execution errors remain distinguishable across the
   transport.
@@ -3272,7 +3272,7 @@ server:
   publish through path-scoped tags; shared/local lockfiles will retain exact source
   selections for root/platform graphs. The agreed model and remaining detailed
   defaults are in `docs/PACKAGES.md`.
-  The `fai-package` crate provides pure, typed source identities, explicit full
+  The Fai client provides pure, typed source identities, explicit full
   version requirements, platform predicates, strict located manifest parsing,
   comment-preserving package-version edits, and deterministic source plans over
   supplied file inventories. Bare requirements are exact; caret ranges retain
@@ -3282,9 +3282,8 @@ server:
   overlapping override scopes and potentially duplicate active dependency aliases.
   Source plans isolate executable entries and tests from the shared library and
   reserve inactive platform roots and nested package boundaries. These APIs perform
-  no filesystem/network access or compiler queries. The current compiler loader
-  and CLI retain their existing native-manifest behavior until package-aware
-  compilation is integrated.
+  no filesystem/network access or compiler queries. `ProjectLoad` supplies the
+  observed inputs and publishes the resulting graph.
 
 - **D161 Package and target source ownership.** The query database registers
   stable package instantiation keys, separate normal/development dependency

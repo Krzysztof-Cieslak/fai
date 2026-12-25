@@ -1,0 +1,75 @@
+module InstalledFixture
+
+// Each named case has its own project, output files, and working directory.
+// The child receives the same checked kit that is running the test.
+internal type Fixture = { app : Host.App, client : String, data : Json.Value, root : Path }
+
+let get = ToolData.get
+
+internal entries : Json.Value -> List (String * Json.Value)
+let entries object =
+  match object with
+  | Json.Object fields -> Array.toList fields
+  | _ -> []
+
+save : Host.App -> Path -> String * Json.Value -> Result Unit String / { FileSystem }
+let save app root (name, value) =
+  match value with
+  | Json.String text ->
+    if not (HostFiles.safeRelative name) then
+      Err ("invalid input path " ++ name)
+    else
+      let path = Host.child root name
+      let parents = Host.file (app.fs.createDirectories (Host.parent path))
+      parents |> Host.bind (fun _ -> Host.file (app.fs.writeFile path text))
+  | _ -> Err ("expected text for " ++ name)
+
+internal prepare : Test.Context -> String -> String -> Result Fixture String / { Env, FileSystem }
+let prepare ctx suite name =
+  let app = Host.native
+  let root = Host.child ctx.tempRoot "project"
+  let source = Host.child Path.empty ("fixtures/" ++ suite ++ ".json")
+  match (app.env.get "FAI_HOST_TEST_CLIENT", Host.read app.fs source) with
+  | (None, _) -> Err "missing FAI_HOST_TEST_CLIENT"
+  | (_, Err reason) -> Err reason
+  | (Some client, Ok cases) ->
+    let data = get name cases
+    let files = entries (get "files" data)
+    if data = Json.Null then
+      Err ("missing fixture: " ++ name)
+    else
+      Host.file (app.fs.createDirectories root) |> Host.bind (fun _ ->
+        Host.each (save app root) files) |> Result.map (fun _ -> {
+        app = app,
+        client = client,
+        data = data,
+        root = root
+      })
+
+internal invoke : Fixture -> String -> List String -> Bytes -> Result HostProcess.Output String / { Clock, Concurrency, ProcessHost.Process }
+let invoke fixture binary arguments bytes =
+  let setting (name, value) = { name = name, value = Some (ToolData.string value) }
+  let edits = List.map setting (entries (get "env" fixture.data))
+  let command = { (HostProcess.capture binary arguments) with
+    directory = HostFiles.spelling fixture.root,
+    edits = edits
+  }
+  HostProcess.withInput fixture.app 16777216 command bytes
+
+internal command : Fixture -> List String -> Bytes -> Result HostProcess.Output String / { Clock, Concurrency, ProcessHost.Process }
+let command fixture args bytes =
+  let options = ["--no-daemon", "-C", HostFiles.spelling fixture.root]
+  invoke fixture fixture.client (List.append options args) bytes
+
+internal text : Bytes -> String
+let text bytes = Option.withDefault "<invalid UTF-8>" (Bytes.toString bytes)
+
+internal exit : HostProcess.Output -> Int
+let exit output =
+  match output.status with
+  | ProcessHost.Exited status -> status
+  | _ -> -1
+
+internal compareJson : Json.Value -> Json.Value -> Test.Check
+let compareJson expected actual =
+  Expect.equal Json.toString (HostJson.canonical expected) (HostJson.canonical actual)

@@ -1,0 +1,302 @@
+{
+  "malformed code action parameters are reported": {
+    "files": {},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"id": "bad-请求", "method": "textDocument/codeAction", "params": {}},
+      {"id": 2, "method": "workspace/symbol", "params": {"query": "__absent__"}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "id": "bad-请求", "error": {"code": -32602, "message": "invalid parameters for textDocument/codeAction: $[\"textDocument\"]: missing required field"}},
+      {"jsonrpc": "2.0", "id": 2, "result": []},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "malformed completion parameters are reported": {
+    "files": {},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"id": "bad-请求", "method": "textDocument/completion", "params": {}},
+      {"id": 2, "method": "workspace/symbol", "params": {"query": "__absent__"}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "id": "bad-请求", "error": {"code": -32602, "message": "invalid parameters for textDocument/completion: $[\"textDocument\"]: missing required field"}},
+      {"jsonrpc": "2.0", "id": 2, "result": []},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "malformed completion resolution parameters are reported": {
+    "files": {},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"id": "bad-请求", "method": "completionItem/resolve", "params": {}},
+      {"id": 2, "method": "workspace/symbol", "params": {"query": "__absent__"}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "id": "bad-请求", "error": {"code": -32602, "message": "invalid parameters for completionItem/resolve: $[\"label\"]: missing required field"}},
+      {"jsonrpc": "2.0", "id": 2, "result": []},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "malformed definition parameters are reported": {
+    "files": {},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"id": "bad-请求", "method": "textDocument/definition", "params": {}},
+      {"id": 2, "method": "workspace/symbol", "params": {"query": "__absent__"}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "id": "bad-请求", "error": {"code": -32602, "message": "invalid parameters for textDocument/definition: $[\"textDocument\"]: missing required field"}},
+      {"jsonrpc": "2.0", "id": 2, "result": []},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "malformed document symbol parameters are reported": {
+    "files": {},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"id": "bad-请求", "method": "textDocument/documentSymbol", "params": {}},
+      {"id": 2, "method": "workspace/symbol", "params": {"query": "__absent__"}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "id": "bad-请求", "error": {"code": -32602, "message": "invalid parameters for textDocument/documentSymbol: $[\"textDocument\"]: missing required field"}},
+      {"jsonrpc": "2.0", "id": 2, "result": []},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "malformed formatting parameters are reported": {
+    "files": {},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"id": "bad-请求", "method": "textDocument/formatting", "params": {}},
+      {"id": 2, "method": "workspace/symbol", "params": {"query": "__absent__"}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "id": "bad-请求", "error": {"code": -32602, "message": "invalid parameters for textDocument/formatting: $[\"textDocument\"]: missing required field"}},
+      {"jsonrpc": "2.0", "id": 2, "result": []},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "malformed inlay hint parameters are reported": {
+    "files": {},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"id": "bad-请求", "method": "textDocument/inlayHint", "params": {}},
+      {"id": 2, "method": "workspace/symbol", "params": {"query": "__absent__"}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "id": "bad-请求", "error": {"code": -32602, "message": "invalid parameters for textDocument/inlayHint: $[\"textDocument\"]: missing required field"}},
+      {"jsonrpc": "2.0", "id": 2, "result": []},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "malformed on type formatting parameters are reported": {
+    "files": {},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"id": "bad-请求", "method": "textDocument/onTypeFormatting", "params": {}},
+      {"id": 2, "method": "workspace/symbol", "params": {"query": "__absent__"}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "id": "bad-请求", "error": {"code": -32602, "message": "invalid parameters for textDocument/onTypeFormatting: $[\"textDocument\"]: missing required field"}},
+      {"jsonrpc": "2.0", "id": 2, "result": []},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "malformed prepare rename parameters are reported": {
+    "files": {},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"id": "bad-请求", "method": "textDocument/prepareRename", "params": {}},
+      {"id": 2, "method": "workspace/symbol", "params": {"query": "__absent__"}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "id": "bad-请求", "error": {"code": -32602, "message": "invalid parameters for textDocument/prepareRename: $[\"textDocument\"]: missing required field"}},
+      {"jsonrpc": "2.0", "id": 2, "result": []},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "malformed range formatting parameters are reported": {
+    "files": {},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"id": "bad-请求", "method": "textDocument/rangeFormatting", "params": {}},
+      {"id": 2, "method": "workspace/symbol", "params": {"query": "__absent__"}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "id": "bad-请求", "error": {"code": -32602, "message": "invalid parameters for textDocument/rangeFormatting: $[\"textDocument\"]: missing required field"}},
+      {"jsonrpc": "2.0", "id": 2, "result": []},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "malformed reference parameters are reported": {
+    "files": {},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"id": "bad-请求", "method": "textDocument/references", "params": {}},
+      {"id": 2, "method": "workspace/symbol", "params": {"query": "__absent__"}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "id": "bad-请求", "error": {"code": -32602, "message": "invalid parameters for textDocument/references: $[\"textDocument\"]: missing required field"}},
+      {"jsonrpc": "2.0", "id": 2, "result": []},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "malformed rename parameters are reported": {
+    "files": {},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"id": "bad-请求", "method": "textDocument/rename", "params": {}},
+      {"id": 2, "method": "workspace/symbol", "params": {"query": "__absent__"}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "id": "bad-请求", "error": {"code": -32602, "message": "invalid parameters for textDocument/rename: $[\"textDocument\"]: missing required field"}},
+      {"jsonrpc": "2.0", "id": 2, "result": []},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "malformed semantic token parameters are reported": {
+    "files": {},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"id": "bad-请求", "method": "textDocument/semanticTokens/full", "params": {}},
+      {"id": 2, "method": "workspace/symbol", "params": {"query": "__absent__"}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "id": "bad-请求", "error": {"code": -32602, "message": "invalid parameters for textDocument/semanticTokens/full: $[\"textDocument\"]: missing required field"}},
+      {"jsonrpc": "2.0", "id": 2, "result": []},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "malformed shutdown leaves the session usable": {
+    "files": {},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"id": "bad-请求", "method": "shutdown", "params": {"unexpected": true}},
+      {"id": 2, "method": "workspace/symbol", "params": {"query": "__absent__"}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "id": "bad-请求", "error": {"code": -32602, "message": "invalid parameters for shutdown: expected null"}},
+      {"jsonrpc": "2.0", "id": 2, "result": []},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "malformed signature help parameters are reported": {
+    "files": {},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"id": "bad-请求", "method": "textDocument/signatureHelp", "params": {}},
+      {"id": 2, "method": "workspace/symbol", "params": {"query": "__absent__"}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "id": "bad-请求", "error": {"code": -32602, "message": "invalid parameters for textDocument/signatureHelp: $[\"textDocument\"]: missing required field"}},
+      {"jsonrpc": "2.0", "id": 2, "result": []},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "malformed workspace symbol parameters are reported": {
+    "files": {},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"id": "bad-请求", "method": "workspace/symbol", "params": {}},
+      {"id": 2, "method": "workspace/symbol", "params": {"query": "__absent__"}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "id": "bad-请求", "error": {"code": -32602, "message": "invalid parameters for workspace/symbol: $[\"query\"]: missing required field"}},
+      {"jsonrpc": "2.0", "id": 2, "result": []},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "missing hover parameters are reported": {
+    "files": {},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"id": "bad-请求", "method": "textDocument/hover"},
+      {"id": 2, "method": "workspace/symbol", "params": {"query": "__absent__"}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "id": "bad-请求", "error": {"code": -32602, "message": "invalid parameters for textDocument/hover: $: expected object, got null"}},
+      {"jsonrpc": "2.0", "id": 2, "result": []},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "negative position is an invalid parameter": {
+    "files": {},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"id": "bad-请求", "method": "textDocument/hover", "params": {"position": {"character": 0, "line": -1}, "textDocument": {"uri": "file:///Main.fai"}}},
+      {"id": 2, "method": "workspace/symbol", "params": {"query": "__absent__"}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "id": "bad-请求", "error": {"code": -32602, "message": "invalid parameters for textDocument/hover: $[\"position\"][\"line\"]: expected an unsigned 32-bit integer"}},
+      {"jsonrpc": "2.0", "id": 2, "result": []},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "unknown and malformed notifications leave the session usable": {
+    "files": {},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "unknown/notification", "params": {}},
+      {"method": "textDocument/didOpen"},
+      {"id": 2, "method": "workspace/symbol", "params": {"query": "__absent__"}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "id": 2, "result": []},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "unknown method returns method not found with its numeric id": {
+    "files": {},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"id": -17, "method": "unknown/request", "params": {}},
+      {"id": 2, "method": "workspace/symbol", "params": {"query": "__absent__"}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "id": -17, "error": {"code": -32601, "message": "unsupported method: unknown/request"}},
+      {"jsonrpc": "2.0", "id": 2, "result": []},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  }
+}
