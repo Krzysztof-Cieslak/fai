@@ -1,0 +1,84 @@
+module KeepAlive
+
+// Exercise the managed HTTP server with independent, persistent TCP clients.
+// Each client checks a complete response before sending its next request.
+let parameter name url = Option.andThen Int.fromString (Url.queryValue name url)
+
+let sum request =
+  match (parameter "a" request.url, parameter "b" request.url) with
+  | (Some a, Some b) ->
+    if request.method = Http.GET then
+      Ok (a + b)
+    else
+      match Http.bodyText request.body with
+      | Err error -> Err error
+      | Ok body ->
+        match Int.fromString body with
+        | Some n -> Ok (a + b + n)
+        | None -> Err "invalid body"
+  | _ -> Err "invalid query"
+
+let reply request = Result.map (fun n -> Http.textResponse 200 (Int.toString n)) (sum request)
+
+let exchange method fields answer =
+  let request = method ++ " /sum?a=17&b=25 HTTP/1.1\r\nHost: localhost\r\n" ++ fields
+  let response =
+    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\n\r\n" ++ answer
+  (Bytes.fromString request, Bytes.fromString response)
+
+let requests = [|
+  exchange "GET" "\r\n" "42",
+  exchange "POST" "Content-Length: 1\r\n\r\n1" "43",
+  exchange "POST" "Transfer-Encoding: chunked\r\n\r\n1\r\n2\r\n0\r\n\r\n" "44"
+|]
+
+receive : Net -> Connection -> Bytes -> Bytes -> Bool / { Net }
+let receive net connection expected buffer =
+  if Bytes.length buffer >= Bytes.length expected then
+    buffer = expected
+  else
+    match net.recv connection 256 with
+    | Err _ -> false
+    | Ok part ->
+      not (Bytes.isEmpty part) && receive net connection expected (Bytes.concat buffer part)
+
+repeat : Net -> Connection -> Array (Bytes * Bytes) -> Int -> Int / { Net }
+let repeat net connection messages i =
+  if i = 192 then
+    i
+  else
+    let (request, expected) = Array.unsafeGet (i % Array.length messages) messages
+    match net.send connection request with
+    | Err _ -> -1
+    | Ok _ ->
+      if receive net connection expected Bytes.empty then
+        repeat net connection messages (i + 1)
+      else
+        -1
+
+client : Net -> Int -> Int -> Int / { Net }
+let client net port _ =
+  match net.connect "127.0.0.1" port with
+  | Err _ -> -1
+  | Ok connection ->
+    let count = repeat net connection requests 0
+    let closed = net.close connection
+    count
+
+session : Runtime -> Listener -> Nursery -> Int / { Concurrency, Net, Tls }
+let session runtime listener nursery =
+  let c = runtime.concurrency
+  let server = c.spawn nursery (fun _ -> Http.serveListener runtime listener reply)
+  let port = runtime.net.localPort listener
+  let counts = Async.mapConcurrent c (client runtime.net port) (List.range 0 64)
+  let stopped = c.cancel server
+  List.sum counts
+
+public main : Runtime -> Unit / { Clock, Concurrency, Console, Net, Tls }
+let main runtime =
+  let run _ =
+    match runtime.net.listen 0 with
+    | Err _ -> -1
+    | Ok listener -> runtime.concurrency.scope (session runtime listener)
+  let answer = Async.timeout runtime.concurrency runtime.clock 30000 run
+  runtime.console.writeLine (Int.toString (Option.withDefault (-1) answer))

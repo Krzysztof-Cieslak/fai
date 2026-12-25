@@ -62,8 +62,19 @@ same checks with pinned OCaml and no publication.
 | `algorithms_jit` | A complete isolated `fai run` command, including compilation, using the registered smaller input. |
 | `sort_patterns` | Construction, sorting and a position-sensitive checksum on ascending, descending, shuffled, equal, four-key and partially sorted inputs. |
 | `tree_lookup` | Native workers that either build a tree for each request or hold one tree across queries. Includes separate map-library alternatives. |
-| `concurrency` | Fai scheduler, task, channel, random contention and TCP/UDP loopback workloads. |
+| `concurrency` | Fai scheduler, task, channel, random contention, TCP/UDP loopback and HTTP/1.1 keep-alive workloads. |
 | `test_loop` | A cold workspace or repeated edits to a synthetic package with one focused or whole-project test request per edit. |
+
+The `http_keep_alive` cases compile one server/client program and run it with
+one worker, four workers and the inherited `FAI_WORKERS` setting (by default,
+the host's available parallelism). Each of 64 clients makes 192 sequential
+requests over its own connection, alternating GET, fixed-length POST and
+chunked POST. Every reply must match its expected status, headers and body,
+including when TCP splits it across reads. The measured time includes both
+sides of all 12,288 exchanges, connection setup and shutdown. Use
+`python3 scripts/benchmark.py concurrency --test` for a correctness run.
+For server-only throughput, run the load generator in a separate process
+on disjoint CPUs and record the workload, client CPU and server CPU separately.
 
 `test_loop` owns a separate daemon process for each workspace. This keeps the
 daemon alive when a measured client exits under Windows Job supervision.
