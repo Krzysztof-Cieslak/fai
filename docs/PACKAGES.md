@@ -197,8 +197,8 @@ including GitHub and private Git servers, supplies source storage and refs.
    source-selector constraints.
 8. Network failure is not evidence that a candidate version is incompatible.
 9. Missing content never causes silent substitution of another commit.
-10. Semantic compiler queries consume immutable graph inputs; Git/network I/O is
-    outside Salsa queries.
+10. Semantic compiler queries consume immutable graph inputs. The package manager
+    performs Git and network I/O before handing the graph to the compiler.
 11. A resolution can be committed only while its relevant inputs and lock revision
     still match the observed snapshot.
 12. Ownership is loader metadata. Paths, aliases, and names cannot grant std privileges.
@@ -1533,10 +1533,11 @@ Choose the compiler before daemon selection, using the existing compiler-build
 identity separation. A daemon database can contain several graph contexts, but a
 request identifies its root/platform/context and target source scope.
 
-Git/network work does not hold the semantic database write lock. On completion,
-verify source integrity and expected inputs, then publish the new immutable graph
-snapshot as tracked compiler inputs. The existing cancellation model applies to
-read requests whose graph/source inputs changed.
+The daemon releases its worker-pool lock before Git or network operations.
+After verifying source integrity and expected inputs, the host supplies an
+immutable graph and source snapshot to the request's compiler worker.
+Concurrent reads can finish on separate snapshots. Only the latest request
+for a configuration can replace its retained worker.
 
 ### 17.2 Editor restoration
 

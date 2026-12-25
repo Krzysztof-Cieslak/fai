@@ -111,7 +111,7 @@ table **and** the decision log in `docs/MEMORY.md`).
 | Compilation model | **Demand-driven Fai query engine**; per-workspace **daemon** retains the compiler database; **content-addressed on-disk cache**; **JIT** for `run`/`test`, **AOT** for `build`; incremental at definition/SCC granularity |
 | Compiler distribution | Bootstrap from the complete, verified Fai 0.3.0-alpha release for the host, pinned by `bootstrap/producer.json`. Install the second generation and require a matching third generation for releases. Preserve `bin/`, `libexec/`, `candidate.json` and `sdk/` together. Only the runtime and Cranelift adapter use Rust. `scripts/compiler.py check-graph` verifies both native members, target paths, dependencies and feature declarations. |
 | Prereleases | An absent `fai-version` permits a selected prerelease. Authored constraints, including `*`, follow SemVer prerelease rules. The repository packages explicitly admit `0.3.0-alpha`; published tags keep their original constraints. |
-| Tooling | `fai build/run/check/fmt/test/lsp` + read-only `fai query …`; CLI and editor code intelligence share a Fai workspace view tied to the database revision and source registry. Rename checks a speculative snapshot. Per-workspace daemon (MessagePack JSON-RPC); global `--message-format=json`; stable error codes `FAInnnn`. Full reference: **`docs/CLI.md`** |
+| Tooling | `fai build/run/check/fmt/test/lsp` + read-only `fai query …`; CLI and editor code intelligence share a Fai workspace view tied to the database revision and source registry. Rename checks a speculative snapshot. The per-workspace daemon uses length-prefixed MessagePack; LSP uses JSON-RPC. Global `--message-format=json`; stable error codes `FAInnnn`. Full reference: **`docs/CLI.md`** |
 | Command reports | Fai renders workspace and test reports from resolved snapshot coordinates. The Fai client owns streams and atomic artifact publication. Lost replies after submission of `run`, `test`, `build` or writing `fmt` produce `FAI0008` without automatic replay. |
 | Dependency resolution | One selected source per logical package in each root/platform graph. Root normal and development constraints resolve together; consumed dependencies contribute only normal edges. Conservative solving first retains pins; targeted updates prioritize requested keys, and full updates prefer root dependencies before transitive keys. Providers supply immutable metadata and explicit branch bindings; retrieval failures never become silent version fallback. |
 | Package storage | Versioned lock records validate graph-local references, aliases, reachability and normal cycles. `Repository` and `GitSource` use installed Git for exact raw source snapshots, canonical tree checksums and immutable observed release mappings. Metadata publication is journaled and compare-and-replace; recovery retains conflicting user edits. Dependency edits retain the preview's configuration root, lock context and input observations. Vendoring also checks the absence of optional metadata before publication. |
@@ -1423,7 +1423,7 @@ The CLI is a **thin client** to a per-workspace **daemon** that keeps the
 incremental query database hot. `fai query` is a **read-only** introspection
 surface for agents (definitions, usages, types, module APIs, capability
 footprints, type search). See **`docs/CLI.md`** for every command, all flags, the JSON
-output schemas, and the daemon (MessagePack JSON-RPC) protocol.
+output schemas, and the daemon's MessagePack protocol.
 
 ## Compiler releases and changelog
 
