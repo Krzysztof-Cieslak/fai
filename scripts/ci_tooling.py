@@ -12,7 +12,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = {
     "release": ("test_release.py", "test_install_ps1.py", "test_tooling_packaging.py", "test_self_hosted.py"),
-    "performance": ("test_performance.py",),
+    "performance": ("test_performance.py", "test_performance_build.py"),
     "junit": ("test_junit_summary.py",),
 }
 PATHS = {
@@ -22,7 +22,8 @@ PATHS = {
         "scripts/tests/assert_installer_archive.ps1",
         "scripts/tests/test_tooling_packaging.py",
     },
-    "performance": {"scripts/performance.py", "scripts/performance_publish.py", "scripts/tests/test_performance.py"},
+    "performance": {"scripts/performance.py", "scripts/performance_publish.py", "scripts/tests/test_performance.py",
+                    "scripts/tests/test_performance_build.py"},
     "junit": {"scripts/junit-summary.py", "scripts/tests/test_junit_summary.py"},
 }
 

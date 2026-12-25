@@ -54,12 +54,55 @@ impl Fixture {
             build: build.into(),
             started_at: "2026-10-12T00:00:00Z".into(),
             finished_at: "2026-10-12T00:00:01Z".into(),
-            passed: (build == "guards").then_some(2),
+            passed: (build == "guards").then_some(if name == "perceus_storage" { 5 } else { 2 }),
         });
     }
 
-    fn compiler() -> serde_json::Value {
-        serde_json::json!({"toolBuildId": "c".repeat(64), "sourceId": "d".repeat(64), "debugAssertions": false})
+    fn tool(&mut self, path: &str, data: &[u8]) -> String {
+        self.file(path, data);
+        format!("{:x}", Sha256::digest(data))
+    }
+
+    fn sdk(&mut self, role: &str, root: &str) -> String {
+        let checked = role == "guards";
+        let data = serde_json::json!({
+            "schemaVersion":1, "runtimeAbiVersion":1, "allocationCounters":role != "timing",
+            "compiler":{"target":"x86_64-unknown-linux-gnu","version":"1.0.0", "toolBuildId":role,
+                "profile":if checked {"ci"} else {"release"}, "debugAssertions":checked},
+            "files":{
+                "lib/libfai_runtime.a": self.tool(&format!("{root}/lib/libfai_runtime.a"), role.as_bytes()),
+                "runtime-abi.json": self.tool(&format!("{root}/runtime-abi.json"), b"abi"),
+                "std/core/Prelude.fai": self.tool(&format!("{root}/std/core/Prelude.fai"), b"prelude"),
+            }
+        });
+        self.tool(&format!("{root}/manifest.json"), &serde_json::to_vec(&data).unwrap())
+    }
+
+    fn kit(&mut self, role: &str) -> serde_json::Value {
+        let root = format!("tools/{role}/kit");
+        let sdk = self.sdk(role, &format!("{root}/sdk"));
+        let compiler = self.tool(&format!("{root}/libexec/fai-compiler"), b"compiler");
+        let adapter = self.tool(&format!("{root}/libexec/fai-clif-adapter"), b"adapter");
+        let client = self.tool(&format!("{root}/bin/fai"), b"client");
+        let manifest = serde_json::json!({
+            "schemaVersion":1, "target":"x86_64-unknown-linux-gnu", "sources":"d".repeat(64),
+            "client":client, "compiler":compiler, "adapter":adapter, "sdk":sdk, "hostToolBuildId":role,
+        });
+        let id =
+            self.tool(&format!("{root}/candidate.json"), &serde_json::to_vec(&manifest).unwrap());
+        let info = serde_json::json!({
+            "schemaVersion":1, "toolBuildId":id, "backendBuildId":id, "version":"1.0.0",
+            "sourceId":"d".repeat(64), "profile":if role=="guards" {"ci"} else {"release"},
+            "target":"x86_64-unknown-linux-gnu", "debugAssertions":role=="guards",
+            "selfHosted":{"compilerSha256":compiler, "adapterSha256":adapter, "sdkSha256":sdk}
+        });
+        self.json(
+            &format!("tools/{role}/build.json"),
+            serde_json::json!({
+                "compiler":info, "proof":{"second":compiler, "third":compiler}
+            }),
+        );
+        info
     }
 
     fn peers(&mut self, root: &str, module: &str, mode: &str) -> (String, Vec<String>) {
@@ -147,7 +190,7 @@ impl Fixture {
                         name: name.into(),
                         revision: revision.clone(),
                         commands: vec![vec!["cargo".into()]],
-                        optimization: if name == "guards" { "0" } else { "3" }.into(),
+                        optimization: if name == "guards" { "1" } else { "3" }.into(),
                         debug_assertions: name == "guards",
                         instrumented: name != "timing",
                     })
@@ -162,11 +205,20 @@ impl Fixture {
             .toolchains
             .insert("ocamlConfiguration".into(), "version: fixture\nflambda: true".into());
         fixture.json("catalog.json", catalog());
+        let compiler = fixture.kit("timing");
+        fixture.kit("guards");
+        let sdk = fixture.sdk("allocation", "tools/allocation/sdk");
+        fixture.json(
+            "tools/allocation/build.json",
+            serde_json::json!({"compiler":compiler, "sdk":sdk}),
+        );
+        let key = format!("{}:{sdk}", compiler["toolBuildId"].as_str().unwrap());
+        let allocation_id = format!("{:x}", Sha256::digest(key.as_bytes()));
         for (name, algorithms) in
             [("warm", algorithms::ALGORITHMS), ("components", tail_components::COMPONENTS)]
         {
             let root = format!("artifacts/{name}");
-            fixture.json(&format!("{root}/metadata.json"), serde_json::json!({"methodology": contracts::METHODOLOGY, "gitRevision": revision, "debugAssertions": false, "inputWindow": 32, "passes": 3, "samplesPerPass": 21, "faiCompiler": Self::compiler()}));
+            fixture.json(&format!("{root}/metadata.json"), serde_json::json!({"methodology": contracts::METHODOLOGY, "gitRevision": revision, "debugAssertions": false, "inputWindow": 32, "passes": 3, "samplesPerPass": 21, "faiCompiler": compiler}));
             let mut text = String::new();
             for algorithm in algorithms {
                 let contract = contracts::for_module(algorithm.module).unwrap();
@@ -240,7 +292,7 @@ impl Fixture {
             let profile = memory_workloads::profile(algorithm.module).unwrap();
             fixture.json(
                 &format!("{root}/{}/identity.json", algorithm.module),
-                serde_json::json!({"faiCompiler": Self::compiler(), "methodology": memory_workloads::METHODOLOGY,
+                serde_json::json!({"faiCompiler": compiler, "methodology": memory_workloads::METHODOLOGY,
                     "memoryProfile": {"unit": profile.unit, "scale": profile.scale, "sizes": profile.sizes}}),
             );
             for &size in profile.sizes {
@@ -275,7 +327,7 @@ impl Fixture {
         fixture.step("memory", "timing", &memory);
         fixture.json(
             "artifacts/allocations/compiler-info.json",
-            serde_json::json!({"compiler": Self::compiler(), "allocationStats": true}),
+            serde_json::json!({"compiler": compiler, "sdk":sdk, "allocationStats": true}),
         );
         let mut allocation = String::new();
         for case in allocation_design::CASES {
@@ -288,6 +340,12 @@ impl Fixture {
                     &format!("artifacts/allocations/{}/{control}", case.name),
                     format!("{}:{control}", case.name).as_bytes(),
                 );
+                let entry = format!("Allocation{}.main", case.name);
+                fixture.json(&format!("artifacts/allocations/{}/{control}.ir", case.name), serde_json::json!({
+                    "compilerId":allocation_id, "sourceHash":source, "executableHash":executable,
+                    "mode": if control == "enabled" {"default"} else {control},
+                    "functions":{&entry:{"hash":"e".repeat(64)}}, "batches":{&entry:{"functions":[{}]}},
+                }));
                 for &size in case.inputs {
                     let count = if control == "enabled" { 0 } else { 1000 };
                     let row = AllocationSample {
@@ -295,7 +353,7 @@ impl Fixture {
                         algorithm: case.name.into(),
                         control: control.into(),
                         source_hash: source.clone(),
-                        compiler_id: "c".repeat(64),
+                        compiler_id: allocation_id.clone(),
                         executable_hash: executable.clone(),
                         size,
                         iterations: 1,
@@ -322,7 +380,7 @@ impl Fixture {
                 text.push_str(&format!("├─ {}\n", algorithm.module));
                 for (index, side) in ["fai", "rust", "ocaml"].into_iter().enumerate() {
                     let details = match side {
-                        "fai" => serde_json::json!({"compiler": Self::compiler()}),
+                        "fai" => serde_json::json!({"compiler": compiler}),
                         "rust" => serde_json::from_slice(
                             &std::fs::read(fixture.directory.path().join(format!(
                                 "{root}/{}/rust-compiler-info.json",
@@ -343,13 +401,29 @@ impl Fixture {
             }
             fixture.step(&name, "timing", &text);
         }
-        for name in ["perceus_space", "perceus_storage"] {
-            fixture.step(
-                name,
-                "guards",
-                "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
-            );
-        }
+        let report = serde_json::json!({
+            "schemaVersion":2, "passed":2, "total":2, "ok":true, "focused":false,
+            "config":{"seed":42,"trials":128,"maxSize":100},
+            "summary":{"filteredOut":0, "named":2},
+            "events":([1,2].map(|line| serde_json::json!({
+                "source":{"file":"tests/One.fai","origin":"user"},
+                "location":{"line":line,"column":3},
+                "kind":"test","path":[line.to_string()],"status":"passed"
+            })))
+        })
+        .to_string();
+        fixture.file(
+            "artifacts/perceus_space/tests/One.fai",
+            b"  Test.test \"1\" a\n  Test.property \"2\" b",
+        );
+        fixture.file("artifacts/perceus_space/measure", b"program");
+        fixture.file("artifacts/perceus_space/tests.json", report.as_bytes());
+        fixture.step("perceus_space", "guards", &report);
+        fixture.step(
+            "perceus_storage",
+            "guards",
+            "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+        );
         fixture.save();
         fixture
     }
@@ -381,6 +455,7 @@ fn complete_snapshot_exports_stable_versioned_data() {
     let data = snapshot.report_data();
     assert_eq!(data, snapshot.report_data());
     assert_eq!(data["schemaVersion"], REPORT_DATA_VERSION);
+    assert_eq!(data["measurement"]["faiCompiler"]["version"], "1.0.0");
     assert_eq!(data["runtime"]["cases"].as_array().unwrap().len(), 80);
     assert_eq!(data["runtime"]["endToEnd"].as_array().unwrap().len(), 40);
     assert_eq!(data["memory"]["cases"].as_array().unwrap().len(), 254);
@@ -661,9 +736,50 @@ fn stale_allocation_compiler_sources_cannot_pair_with_new_timings() {
 fn filtered_out_memory_guards_prevent_publication() {
     let mut fixture = Fixture::new();
     fixture.rewrite("raw/perceus_space.stdout", |text| {
-        text.replace("0 filtered out", "1 filtered out")
+        text.replace("\"filteredOut\":0", "\"filteredOut\":1")
     });
     assert!(fixture.load().unwrap_err().to_string().contains("guard result"));
+}
+
+#[test]
+fn a_replaced_compiler_cannot_claim_the_original_kit() {
+    let mut fixture = Fixture::new();
+    fixture.rewrite("tools/timing/kit/libexec/fai-compiler", |_| "other program".into());
+    assert!(fixture.load().unwrap_err().to_string().contains("timing installation"));
+}
+
+#[test]
+fn an_unmeasured_runtime_cannot_supply_the_allocation_results() {
+    let mut fixture = Fixture::new();
+    fixture.rewrite("tools/allocation/sdk/lib/libfai_runtime.a", |_| "timing".into());
+    assert!(fixture.load().unwrap_err().to_string().contains("SDK digest mismatch"));
+}
+
+#[test]
+fn stale_control_instructions_are_rejected() {
+    let mut fixture = Fixture::new();
+    fixture.rewrite("artifacts/allocations/Scalars/no-spread.ir", |text| {
+        text.replace("no-spread", "default")
+    });
+    assert!(fixture.load().unwrap_err().to_string().contains("allocation instructions"));
+}
+
+#[test]
+fn new_ownership_assertions_cannot_be_skipped() {
+    let mut fixture = Fixture::new();
+    fixture.rewrite("artifacts/perceus_space/tests/One.fai", |text| {
+        format!("{text}\n  Test.test \"missing\" c")
+    });
+    assert!(fixture.load().unwrap_err().to_string().contains("unexecuted ownership"));
+}
+
+#[test]
+fn native_storage_guards_cannot_be_filtered() {
+    let mut fixture = Fixture::new();
+    fixture.rewrite("raw/perceus_storage.stdout", |text| {
+        text.replace("0 filtered out", "1 filtered out")
+    });
+    assert!(fixture.load().unwrap_err().to_string().contains("native storage guard"));
 }
 
 #[test]

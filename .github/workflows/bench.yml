@@ -3,6 +3,11 @@ name: Benchmarks
 # Timings are informational. The Fai tests in CI check deterministic work counts.
 on:
   workflow_dispatch:
+    inputs:
+      comparison:
+        description: Run the complete Fai, Rust and OCaml comparison on main
+        type: boolean
+        default: false
 
 concurrency:
   group: bench-${{ github.ref }}
@@ -20,6 +25,7 @@ env:
 
 jobs:
   bench:
+    if: ${{ !inputs.comparison }}
     name: Fai compiler edits and allocation controls
     runs-on: ubuntu-latest
     timeout-minutes: 150
@@ -47,3 +53,38 @@ jobs:
             ${{ runner.temp }}/observations/*.json
             ${{ runner.temp }}/measurements.txt
           if-no-files-found: warn
+
+  compare:
+    if: ${{ inputs.comparison }}
+    name: Cross-language native execution and ownership
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: ./.github/actions/producer
+      - uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: "ocaml-variants.5.5.1+options,ocaml-option-flambda"
+      - name: Measure the selected main revision
+        run: |
+          python -Bu scripts/performance.py run --expected-revision "$GITHUB_SHA" \
+            --ocaml "$(opam var bin)/ocamlopt" --output "$RUNNER_TEMP/checkpoint"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-comparison-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/checkpoint/**
+            !${{ runner.temp }}/checkpoint/build/**
+            !${{ runner.temp }}/checkpoint/tmp/**
+            !${{ runner.temp }}/checkpoint/source/**
+          if-no-files-found: warn
+          retention-days: 14

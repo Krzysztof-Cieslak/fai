@@ -156,6 +156,10 @@ def finish(doc, meta, key, evidence, method):
     doc.write(f"- **Snapshot:** `{meta['runId']}`\n- **Completed:** {meta['completedAt']}\n"
               f"- **Host:** {machine.get('system', 'unspecified')} / {machine.get('machine', 'unspecified')}\n"
               f"- **CPU:** {machine.get('cpu', 'unspecified')}\n- **Rust compiler:** {tools.get('rustVersion', 'unspecified')}\n")
+    if "faiCompiler" in meta:
+        kit = meta["faiCompiler"]
+        doc.line(f"- **Fai:** {kit['version']} (self-hosted), `{kit['target']}`")
+        doc.line(f"- **Fai build:** `{kit['toolBuildId']}`")
     if key != "perceus":
         doc.line(f"- **OCaml:** {tools.get('ocamlVersion', 'unspecified')} with Flambda and `-O3`")
     doc.line(f"- **Measurement protocol:** `{meta['memoryMethodology'] if key == 'memory' else meta['methodology']}`")
@@ -334,8 +338,13 @@ def allocation_report(data, evidence):
     doc, meta, values = Document(), data["measurement"], data["allocations"]
     header(doc, meta, "perceus", TITLES["perceus"], evidence)
     doc.write("Perceus is Fai's reference-counting and storage-reuse model. These checks verify ownership, reuse and memory release within Fai.\n\n## Memory guarantees\n\n**All required memory checks passed.**\n\n| Check suite | Tests passed | What it checks |\n|---|---:|---|\n")
-    for key, label, scope in (("perceus_space", "Live memory and ownership", "Reference balance, reuse, sharing and resource lifetimes"),
-                              ("perceus_storage", "Retained runtime storage", "Bounded allocator storage and release of large buffers")):
+    if "faiCompiler" in meta:
+        suites = (("perceus_space", "Fai ownership tests", "Reuse, sharing, live and retained storage, effects and resource lifetimes"),
+                  ("perceus_storage", "Native allocator tests", "Worker exit, cross-thread transfers and bounded header retention"))
+    else:
+        suites = (("perceus_space", "Live memory and ownership", "Reference balance, reuse, sharing and resource lifetimes"),
+                  ("perceus_storage", "Retained runtime storage", "Bounded allocator storage and release of large buffers"))
+    for key, label, scope in suites:
         doc.row(label, number(values["guards"][key]), scope)
     names = {"Fusion": "Sequence fusion", "Scalars": "Scalar replacement", "SharedList": "Shared list", "UniqueList": "Unique list"}
     cases = sorted(values["cases"], key=lambda row: (row["benchmark"], row["input"]))

@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use super::Report;
 
 /// Version of the retained snapshot and generated report contract.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Version of the validated, presentation-independent report data.
 pub const REPORT_DATA_VERSION: u32 = 1;
@@ -170,6 +170,7 @@ impl From<serde_json::Error> for Error {
 pub struct Snapshot {
     manifest: Manifest,
     reports: BTreeMap<String, Report>,
+    compiler: serde_json::Value,
 }
 
 impl Snapshot {

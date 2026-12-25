@@ -43,6 +43,12 @@ answers, including the tree shape, individual lookups and sort distributions.
 `algorithms_jit` measures the end-to-end `fai run` command, including compilation
 and the isolated worker. Keep these numbers separate from warm native timings.
 
+For the [complete checkpoint](PERFORMANCE_REPORTS.md#run-a-fresh-main-checkpoint),
+`scripts/performance.py` builds the exact release installation from the measured
+revision. It validates the emitted executable and SDK identities and renders the
+three reports. The optional `comparison` input on the manual workflow runs the
+same checks with pinned OCaml and no publication.
+
 ## Historical compiler comparisons
 
 The following Rust harness and cross-language reports describe the earlier

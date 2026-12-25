@@ -96,6 +96,8 @@ def archive_files(run, config, migration):
         for path in sorted((run / folder).rglob("*")):
             if path.is_file() and path.suffix in {".json", ".jsonl", ".txt", ".fai", ".rs", ".ml", ".ir", ".stdout", ".stderr", ".py"}:
                 provenance[path.relative_to(run).as_posix()] = path.read_text()
+    for path in sorted((run / "tools").rglob("*.json")):
+        provenance[path.relative_to(run).as_posix()] = path.read_text()
     files["artifact-provenance.json"] = {"content": json.dumps(provenance, indent=2)}
     if migration:
         files["superseded-issues.json"] = {"content": json.dumps(migration, indent=2)}

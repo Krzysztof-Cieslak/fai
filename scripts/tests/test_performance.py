@@ -210,6 +210,45 @@ class PerformanceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "pinned revision"):
                 performance.environment(manifest, self.root)
 
+    def test_benchmarks_use_the_selected_self_build_and_no_ambient_client(self):
+        manifest = {"environment": {}, "measuredRevision": "a" * 40, "repository": "example/fai",
+                    "toolchains": {"ocamlExecutable": "ocamlopt"}}
+        with patch.dict("os.environ", FAI_BENCH_COMPILER="/unrelated", FAI_REPORT_ALLOCATIONS="1",
+                        FAI_BOOTSTRAP_TEST_CLIENT="/other", FAI_TOOLCHAIN="other"), \
+                patch("performance.output", side_effect=[manifest["measuredRevision"], ""]):
+            env = performance.environment(manifest, self.root / "source")
+        self.assertFalse({"FAI_BENCH_COMPILER", "FAI_REPORT_ALLOCATIONS", "FAI_BOOTSTRAP_TEST_CLIENT",
+                          "FAI_TOOLCHAIN"}.intersection(env))
+        receipt = self.root / "tools/timing/build.json"
+        performance.write_json(receipt, {"compiler": {"toolBuildId": "d" * 64}})
+        with patch("performance.subprocess.run"):
+            performance.prepare_tools(self.root, {}, "timing", env)
+        self.assertEqual(env["FAI_BENCH_COMPILER"], str(self.root / "tools/timing/kit/bin/fai"))
+        self.assertEqual(env["FAI_BENCH_BUILD_ID"], "d" * 64)
+
+    def test_resume_refuses_a_replaced_allocation_sdk(self):
+        receipt = self.root / "tools/allocation/build.json"
+        performance.write_json(receipt, {"sdk": "a" * 64})
+        state = {}
+        with patch("performance.subprocess.run"):
+            performance.prepare_tools(self.root, state, "allocation", {})
+            performance.write_json(receipt, {"sdk": "b" * 64})
+            with self.assertRaisesRegex(ValueError, "inputs changed"):
+                performance.prepare_tools(self.root, state, "allocation", {})
+
+    def test_an_older_incomplete_checkpoint_needs_its_own_runner(self):
+        performance.write_json(self.root / "snapshot.json", {"status": "incomplete", "schemaVersion": 2})
+        with self.assertRaisesRegex(ValueError, "original source"):
+            performance.execute(self.root)
+
+    def test_benchmark_workflow_cannot_publish_or_run_on_push(self):
+        workflow = (performance.ROOT / ".github/workflows/bench.yml").read_text()
+        self.assertIn("workflow_dispatch:", workflow)
+        self.assertIn("scripts/performance.py run --expected-revision", workflow)
+        self.assertNotIn("push:", workflow)
+        self.assertNotIn("scripts/performance.py publish", workflow)
+        self.assertNotIn("contents: write", workflow)
+
     def test_identical_executable_archives_share_storage_without_changing_contents(self):
         folder = self.root / "artifacts"
         folder.mkdir()
