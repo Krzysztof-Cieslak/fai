@@ -1,10 +1,6 @@
 //! Matched binary nodes and explicit BTreeMap/Map alternatives, by measured phase.
 
-use divan::Bencher;
-use fai_db::Db;
-use fai_runtime as rt;
-use fai_syntax::Symbol;
-use fai_tests::tree_lookup::{self as tree, BinaryTree, KEYS, QUERIES};
+use fai_bench::tree_lookup::KEYS;
 
 #[path = "support/tree_fixture.rs"]
 mod fixture;
@@ -14,77 +10,11 @@ fn main() {
     divan::main();
 }
 
-fn database(source: String) -> (fai_db::FaiDatabase, fai_db::SourceFile) {
-    let mut db = fai_db::FaiDatabase::new();
-    fai_types::std_lib::load_std(&mut db);
-    let id = db.add_source("OptionTreeFind.fai".into(), source);
-    let file = db.source_file(id).unwrap();
-    (db, file)
-}
-
-fn fai(bencher: Bencher, n: i64, build: bool) {
-    let (db, file) = database(tree::fai_source());
-    let mut program = fai_driver::jit_compile(&db, file).unwrap_or_else(|d| panic!("{d:?}"));
-    let make = program.function(Symbol::intern("make")).unwrap();
-    let held = (!build).then(|| rt::apply(make, &[rt::make_int(KEYS)]));
-    let f = program.function(Symbol::intern(if build { "buildProbe" } else { "probe" })).unwrap();
-    let call = || {
-        let n = rt::make_int(divan::black_box(n));
-        let result = match held {
-            Some(held) => rt::apply(f, &[rt::fai_dup(held), n]),
-            None => rt::apply(f, &[n]),
-        };
-        let value = rt::read_int(result);
-        rt::fai_drop(result);
-        value
-    };
-    assert_eq!(call(), tree::expected(n));
-    bencher.bench(call);
-    if let Some(held) = held {
-        rt::fai_drop(held);
-    }
-}
-
-mod in_process_build_lookup {
-    use super::*;
-    #[divan::bench(args = QUERIES)]
-    fn fai_binary(bencher: Bencher, n: i64) {
-        fai(bencher, n, true);
-    }
-    #[divan::bench(args = QUERIES)]
-    fn rust_binary(bencher: Bencher, n: i64) {
-        bencher.bench(|| BinaryTree::build(KEYS).checksum(divan::black_box(n)));
-    }
-    #[divan::bench(args = QUERIES)]
-    fn rust_btree_map(bencher: Bencher, n: i64) {
-        bencher.bench(|| {
-            let map = tree::btree();
-            tree::checksum(divan::black_box(n), |key| map.get(&key).copied())
-        });
-    }
-}
-
-mod in_process_lookup_only {
-    use super::*;
-    #[divan::bench(args = QUERIES)]
-    fn fai_binary(bencher: Bencher, n: i64) {
-        fai(bencher, n, false);
-    }
-    #[divan::bench(args = QUERIES)]
-    fn rust_binary(bencher: Bencher, n: i64) {
-        let tree = BinaryTree::build(KEYS);
-        bencher.bench(|| tree.checksum(divan::black_box(n)));
-    }
-    #[divan::bench(args = QUERIES)]
-    fn rust_btree_map(bencher: Bencher, n: i64) {
-        let map = tree::btree();
-        bencher.bench(|| tree::checksum(divan::black_box(n), |key| map.get(&key).copied()));
-    }
-}
-
 #[cfg(not(windows))]
 mod native {
-    use super::*;
+    use divan::Bencher;
+    use fai_bench::compiler::{Source, installed};
+    use fai_bench::tree_lookup::{self as tree, QUERIES};
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Child, ChildStdin, Command, Stdio};
     use std::sync::mpsc::{self, Receiver};
@@ -149,12 +79,10 @@ mod native {
         let mode = if build { "build" } else { "lookup" };
         let command = match backend {
             "fai" => {
-                let path =
-                    camino::Utf8PathBuf::from_path_buf(directory.path().join("tree")).unwrap();
-                let (db, file) = database(tree::fai_worker(build));
-                let built = fai_driver::build_native(&db, file, &path);
-                assert!(built.ok, "{:?}", built.diagnostics);
-                Command::new(built.artifact.unwrap())
+                installed().require_release();
+                let path = directory.path().join("tree");
+                Source::new(&tree::fai_worker(build)).build(&path);
+                Command::new(path)
             }
             "rust_binary" | "rust_btree" => {
                 let mut command = Command::new(env!("CARGO_BIN_EXE_tree-baseline"));
@@ -162,7 +90,7 @@ mod native {
                 command
             }
             _ => {
-                let Some(path) = fai_tests::ocaml::tree_baseline() else { return };
+                let Some(path) = fai_bench::ocaml::tree_baseline() else { return };
                 let mut command = Command::new(path);
                 command.args([if backend == "ocaml_binary" { "binary" } else { "map" }, mode]);
                 command

@@ -1,7 +1,7 @@
 //! Concurrency and networking benchmarks (Fai-only, informational).
 //!
 //! These measure the runtime's M:N scheduler and I/O reactor through *delivered
-//! binaries*: each Fai program is built once with [`fai_driver::build_native`] in
+//! binaries*: each Fai program is built once with the installed compiler in
 //! untimed setup, then spawned in the timed loop (the same approach as the
 //! `algorithms_aot` bench). Each program bakes a large fixed workload so process
 //! startup is amortized. There is no cross-language baseline — a green-thread M:N
@@ -20,15 +20,12 @@
 //! Not run on Windows (the build/link + spawn path mirrors the `algorithms_aot`
 //! and daemon e2e benches); it still compiles there so `build --all-targets` keeps
 //! it from bitrotting, and the Benchmarks workflow runs on Linux. Run with
-//! `cargo bench -p fai-tests --bench concurrency`.
+//! `cargo bench -p fai-bench --bench concurrency`.
 
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use camino::Utf8PathBuf;
 use divan::Bencher;
-use fai_db::{Db, FaiDatabase};
-use fai_driver::build_native;
+use fai_bench::compiler::{Source, installed};
+use std::path::Path;
+use std::process::Command;
 
 fn main() {
     // The build/link + spawn path is skipped on Windows (see the module docs); on
@@ -37,36 +34,13 @@ fn main() {
     divan::main();
 }
 
-/// A unique temporary path for a built executable.
-fn unique_exe(name: &str) -> Utf8PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let dir = Utf8PathBuf::from_path_buf(std::env::temp_dir()).expect("temp dir is UTF-8");
-    dir.join(format!(
-        "fai-conc-{name}-{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ))
-}
-
-/// Links a Fai program into a native executable, returning the path produced.
-fn build(name: &str, src: &str) -> Utf8PathBuf {
-    let mut db = FaiDatabase::new();
-    fai_types::std_lib::load_std(&mut db);
-    let id = db.add_source(format!("{name}.fai").into(), src.to_owned());
-    let file = db.source_file(id).expect("source registered");
-    let outcome = build_native(&db, file, &unique_exe(name));
-    outcome.artifact.unwrap_or_else(|| {
-        panic!("{name} failed to build a native executable: {:?}", outcome.diagnostics)
-    })
-}
-
 /// Runs `exe`, optionally pinning the scheduler's worker count, capturing output.
-fn run(exe: &Utf8PathBuf, workers: Option<usize>) -> std::process::Output {
+fn run(exe: &Path, workers: Option<usize>) -> std::process::Output {
     let mut command = Command::new(exe);
     if let Some(n) = workers {
         command.env("FAI_WORKERS", n.to_string());
     }
-    command.output().expect("spawn benchmark binary")
+    fai_bench::benchmark_process::spawn_checked(&mut command).unwrap()
 }
 
 /// Builds a program, confirms one untimed run exits cleanly (0 also means
@@ -79,7 +53,10 @@ fn bench_program(
     workers: Option<usize>,
     expect: Option<&str>,
 ) {
-    let exe = build(name, src);
+    installed().require_release();
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join(name);
+    Source::new(src).build(&exe);
     let first = run(&exe, workers);
     assert!(first.status.success(), "{name} exited with {:?}", first.status);
     if let Some(expected) = expect {
@@ -87,7 +64,6 @@ fn bench_program(
         assert_eq!(stdout.trim_end(), expected, "{name} produced unexpected output");
     }
     bencher.bench(|| divan::black_box(run(&exe, workers)));
-    let _ = std::fs::remove_file(&exe);
 }
 
 // ---------------------------------------------------------------------------

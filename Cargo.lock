@@ -838,13 +838,16 @@ version = "0.3.0-alpha"
 dependencies = [
  "blake3",
  "camino",
+ "divan",
  "fai-bench-workloads",
  "flate2",
  "object",
+ "proptest",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "wait-timeout",
 ]
 
 [[package]]

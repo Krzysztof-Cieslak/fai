@@ -13,8 +13,6 @@
 mod backend_incremental;
 #[path = "../tests/benchmark_fixtures.rs"]
 mod benchmark_fixtures;
-#[path = "../tests/benchmark_process.rs"]
-mod benchmark_process;
 #[path = "../tests/bounds_safety.rs"]
 mod bounds_safety;
 #[path = "../tests/catalog.rs"]
