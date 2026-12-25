@@ -693,6 +693,11 @@ Initial design decisions (summarized in the locked table in `AGENTS.md` §3):
   Resolve files against the module names they can use, retaining the full
   directory for editor completion. Native recursive groups are computed
   within strongly connected components of the resolved module graph.
+  Signature queries follow type aliases and effect atoms. Inference and
+  native layouts use the package facts reachable through module bindings
+  and re-exports, including indirect results and complete cycles. Keep the
+  full environment for unscoped or very wide selections. A type change
+  rechecks the relevant layout proofs before reprocessing typed bodies.
 
 - **D15 Runtime topology.** Keep a warm compiler workspace behind the thin client.
   Native services provide local byte streams. The Fai tools handle length-prefixed

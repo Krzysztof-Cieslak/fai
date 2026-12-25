@@ -31,19 +31,27 @@ let collect graph work visited members =
       let next = List.append (Dict.getOr [] key graph) rest
       collect graph next (Set.insert key visited) (key :: members)
 
-let components graph order visited result =
+let components add graph order visited result =
   match order with
   | [] -> result
   | key :: rest ->
     if Set.member key visited then
-      components graph rest visited result
+      components add graph rest visited result
     else
       let (seen, members) = collect graph [key] visited []
-      let next = List.foldl (fun groups k -> Dict.insert k members groups) result members
-      components graph rest seen next
+      components add graph rest seen (add result members)
+
+let fold add initial graph =
+  let order = postorder graph (List.map Enter (Dict.keys graph)) Set.empty []
+  let inverse = Dict.foldl (addEdges graph) Dict.empty graph
+  components add inverse order Set.empty initial
+
+// The second traversal visits callers before dependencies. Reversing
+// that order lets a component inherit facts from all its dependencies.
+internal ordered : Dict 'k (List 'k) -> List (List 'k)
+let ordered graph = fold (fun acc members -> members :: acc) [] graph
 
 internal groups : Dict 'k (List 'k) -> Dict 'k (List 'k)
 let groups graph =
-  let order = postorder graph (List.map Enter (Dict.keys graph)) Set.empty []
-  let inverse = Dict.foldl (addEdges graph) Dict.empty graph
-  components inverse order Set.empty Dict.empty
+  let add groups members = List.foldl (fun known k -> Dict.insert k members known) groups members
+  fold add Dict.empty graph

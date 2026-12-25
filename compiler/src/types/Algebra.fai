@@ -498,7 +498,59 @@ let build definitions =
   | Err error -> Err [error]
   | Ok table -> classified definitions table
 
-internal signature : Catalog -> Global.Name -> Ast.Visibility -> Poly.Ty -> Result Poly.Ty Global.Problem
+// Signature normalization looks through aliases but stops at a nominal
+// type. Kind checks and their diagnostic sites refer to the written
+// applications. Alias bodies have already been classified by the catalog.
+internal type SignatureScope = { definitions : Definitions, kinds : TypeKinds.Table }
+
+let effectName label found =
+  let next = Set.insert (EffectRow.interfaceName label) found
+  if List.member label EffectRow.hosts then Set.insert "Prelude.Runtime" next else next
+
+let typeNames found ty =
+  match ty with
+  | Poly.Apply name args ->
+    let names =
+      if name = "!" || name = "*" || FieldRow.record name then
+        found
+      else if EffectRow.isRow name then
+        Set.foldl effectName found (EffectRow.labels name)
+      else if name = "Runtime" then Set.insert "Prelude.Runtime" found else Set.insert name found
+    List.foldl typeNames names args
+  | _ -> found
+
+internal signatureNames : Poly.Ty -> List String
+let signatureNames ty = Set.toList (typeNames Set.empty ty)
+
+selectTypes : Definitions -> List String -> Definitions -> Definitions
+let selectTypes definitions pending found =
+  match pending with
+  | [] -> found
+  | name :: rest ->
+    if Dict.member name found then
+      selectTypes definitions rest found
+    else
+      match Dict.get name definitions with
+      | None -> selectTypes definitions rest found
+      | Some declaration ->
+        let more =
+          match declaration.form with
+          | Alias body -> List.append (signatureNames body) rest
+          | _ -> rest
+        selectTypes definitions more (Dict.insert name declaration found)
+
+internal signatureScope : Catalog -> List String -> SignatureScope
+let signatureScope table names =
+  let include kinds name =
+    match Dict.get name table.kinds with
+    | None -> kinds
+    | Some positions -> Dict.insert name positions kinds
+  {
+    definitions = selectTypes table.definitions names Dict.empty,
+    kinds = List.foldl include Dict.empty names
+  }
+
+internal signature : SignatureScope -> Global.Name -> Ast.Visibility -> Poly.Ty -> Result Poly.Ty Global.Problem
 let signature table id visibility ty =
   match TypeKinds.check table.kinds ty with
   | Err issue -> Err issue

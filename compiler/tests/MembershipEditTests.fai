@@ -46,6 +46,39 @@ let independent added _ =
   let valid trace = untouched ["lib", "use"] trace
   Expect.isTrue "unrelated files keep resolution, diagnostics and native objects" (List.isEmpty after.output.diagnostics && after.output = clean.output && before.output = removed.output && valid after.trace && valid removed.trace && again.output = clean.output && again.trace.edges = 0 && again.trace.runs = [])
 
+let signatureCutoff _ =
+  let added = source "extra" "L" "module More\npublic type Choice = Yes | No"
+  let original = [lib, source "use" "T" "module Use\nlet answer = Some (Lib.f 41)"]
+  let files = added :: original
+  let first = compile original empty
+  let second = compile files first.db
+  let restored = compile original (FunctionalBackend.remove "extra" second.db)
+  let affected key =
+    match key with
+    | FunctionalBackend.Frontend (FunctionalQueries.Header _) | FunctionalBackend.Frontend (FunctionalQueries.Interface _ _) | FunctionalBackend.Frontend (FunctionalQueries.Infer _) | FunctionalBackend.Frontend (FunctionalQueries.Represented _) ->
+      true
+    | _ -> false
+  let warm result =
+    untouched ["lib", "use"] result.trace && not (List.any affected result.trace.runs)
+  Expect.isTrue "a new union leaves other declarations and callers warm" (warm second && warm restored && List.isEmpty second.output.diagnostics && second.output = (compile files empty).output && restored.output = first.output)
+
+let inferenceCutoff declaration _ =
+  let original = [lib, caller]
+  let added = source "extra" "L" ("module More\n" ++ declaration)
+  let files = added :: original
+  let first = compile original empty
+  let after = compile files first.db
+  let restored = compile original (FunctionalBackend.remove "extra" after.db)
+  let unrelated id = id.scope = "Papp$L$Lib" || id.scope = "Papp$T$Use"
+  let repeated key =
+    match key with
+    | FunctionalBackend.Frontend (FunctionalQueries.Infer ids) -> List.any unrelated ids
+    | FunctionalBackend.Frontend (FunctionalQueries.Represented id) | FunctionalBackend.Frontend (FunctionalQueries.Header id) | FunctionalBackend.Frontend (FunctionalQueries.Interface _ id) ->
+      unrelated id
+    | _ -> false
+  let warm result = not (List.any repeated result.trace.runs)
+  Expect.isTrue "unreachable declarations do not change the inference environment" (List.isEmpty after.output.diagnostics && after.output = (compile files empty).output && restored.output = first.output && warm after && warm restored)
+
 let provider _ =
   let dependent = source "use" "T" "module Use\nlet answer = New.value"
   let item value = source "new" "L" ("module New\ninternal value : Int\nlet value = " ++ value)
@@ -237,6 +270,10 @@ let churn edits =
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "incremental workspace membership" [
   Test.test "adding a sibling test keeps existing files warm" (independent extra),
+  Test.test "new types preserve unrelated signatures and file checks" signatureCutoff,
+  Test.test "unrelated opaque aliases keep inference warm" (inferenceCutoff "internal opaque type Token = Int"),
+  Test.test "unrelated interfaces keep inference warm" (inferenceCutoff "internal interface Service = value : Int"),
+  Test.test "unrelated effect parameters keep inference warm" (inferenceCutoff "internal type Delay 'e = | Later (Unit -> Int / 'e)"),
   Test.test "adding a library keeps unrelated sources and tests warm" (independent (source "extra" "L" "module More\nlet f x = x + 1")),
   Test.test "late library satisfies an unresolved name" provider,
   Test.test "bare reference notices a new module" bareModule,

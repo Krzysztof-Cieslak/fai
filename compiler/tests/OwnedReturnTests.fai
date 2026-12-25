@@ -103,6 +103,34 @@ let changed _ =
   let inferred = FunctionalBackend.Frontend (FunctionalQueries.Infer [Global.name "M" "f"])
   Expect.isTrue "only the physical result and its consumers lose the permission to split" (List.isEmpty before.output.diagnostics && List.isEmpty edit.output.diagnostics && registers before = 2 && registers edit = 1 && emitted "f" && not (emitted "unrelated") && not (List.member inferred edit.trace.runs) && edit.output = clean.output && restored.output = before.output)
 
+let layoutEdit before after observe =
+  let text =
+    "module M\nmake : Lib.Cell -> Int -> Lib.Cell\nlet make x n = if n <= 0 then x else make x (n - 1)"
+  let base = FunctionalBackend.put "M" (Bytes.fromString text) (FunctionalBackend.empty 4096)
+  let run cases db =
+    let code = "module Lib\npublic type Cell = " ++ cases
+    let input = FunctionalBackend.put "Lib" (Bytes.fromString code) db
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M", "Lib"] input
+  let key = FunctionalBackend.Frontend (FunctionalQueries.Represented name)
+  let facts result =
+    let (_, answer) = Query.get key result.db
+    match answer.result with
+    | Ok (FunctionalBackend.Semantic (FunctionalQueries.Checked typed)) ->
+      Some (observe typed.layouts)
+    | _ -> None
+  let a = run before base
+  let b = run after a.db
+  let c = run before b.db
+  let changed result = List.member key result.trace.runs
+  Expect.isTrue "a changed proof refreshes the representation of an unchanged signature" (List.isEmpty b.output.diagnostics && facts a = Some true && facts b = Some false && facts c = Some true && changed b && changed c && b.output = (run after base).output && c.output = a.output)
+
+let boxedParameter _ =
+  layoutEdit "| Cell Int" "Cell Int | Empty" (fun facts -> Set.member "Lib.Cell" facts.boxed)
+
+let scanLifetime _ =
+  layoutEdit "| Cell Int" "| Cell (Unit -> Int)" (fun facts ->
+    Set.member (Poly.atom "Lib.Cell") facts.plain)
+
 let malformed _ =
   let initial = Anf.begin [Anf.Fields 2]
   let (_, bad) = Anf.project 0 0 2 2 initial
@@ -169,5 +197,7 @@ let tests = Test.describe "owned native results" [
   Test.test "both controls keep the ordinary fallback" control,
   Test.test "the largest native return fits eight registers" registers,
   Test.test "an opaque alternative changes the direct convention across files" changed,
+  Test.test "adding a nullary variant withdraws the boxed parameter proof" boxedParameter,
+  Test.test "a callback field withdraws the recursive scan proof" scanLifetime,
   Test.test "reject the wrong width or index for a projected word" malformed
 ]

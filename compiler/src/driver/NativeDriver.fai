@@ -215,10 +215,11 @@ let optimizations language selection = {
   tokens = selection <> "no-tokens"
 }
 
-// A complete compiler test run retains its inference graph, generated
-// harnesses and the encoded worker units. The tables grow on demand.
+// A complete compiler test run retains its inference graph, type and
+// layout projections, generated harnesses and encoded worker units.
+// The tables grow on demand.
 let functionalDb language selection =
-  let capacity = if language = Program then 196608 else 65536
+  let capacity = if language = Program then 229376 else 65536
   FunctionalBackend.configure (optimizations language selection) (FunctionalBackend.empty capacity)
 
 library : FileSystem -> String -> List Library.Module -> List String -> FunctionalBackend.Database -> Result Database String / { FileSystem }

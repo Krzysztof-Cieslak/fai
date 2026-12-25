@@ -1,0 +1,156 @@
+module TypeVisibilityTests
+
+let root name = "Papp$L$" ++ name
+
+let name i = root ("Module" ++ Int.toString i)
+
+let hidden key = (key ++ ".Token", key)
+
+let surface names = {
+  hidden = Dict.fromList (List.map hidden names),
+  interfaces = Dict.empty,
+  kinds = Dict.empty
+}
+
+let reachable table key = Dict.getOr None key table
+
+let cycles _ =
+  let a = name 0
+  let b = name 1
+  let c = name 2
+  let d = name 3
+  let unused = name 4
+  let graph = Dict.fromList [(a, [b]), (b, [c, d]), (c, [b]), (d, []), (unused, [unused])]
+  let privateTypes = surface ["Prelude", "Legacy", a, c, unused]
+  let types = { privateTypes with kinds = Dict.singleton (d ++ ".Inner.Delay") (Set.singleton 0) }
+  let table = TypeVisibility.build types graph
+  let fromB = TypeVisibility.restrict (reachable table b) types
+  let sees node expected = Option.map Set.toList (reachable table node) = Some expected
+  Expect.isTrue "a cycle shares only its own and downstream type facts" (sees a [
+    a,
+    c,
+    d
+  ] && sees b [
+    c,
+    d
+  ] && sees c [
+    c,
+    d
+  ] && sees d [
+    d
+  ] && sees unused [
+    unused
+  ] && fromB.kinds = types.kinds && Dict.keys fromB.hidden = [
+    "Legacy.Token",
+    c ++ ".Token",
+    "Prelude.Token"
+  ])
+
+let limit count expected =
+  let keys = List.map name (List.range 0 count)
+  let graph = Dict.fromList [(root "Client", [root "Middle"]), (root "Middle", keys)]
+  let all = List.foldl (fun g key -> Dict.insert key [] g) graph keys
+  let types = surface (root "Other" :: keys)
+  let table = TypeVisibility.build types all
+  let seen = reachable table (root "Client")
+  let selected = TypeVisibility.restrict seen types
+  Expect.isTrue "wide dependencies keep the full table through every caller" (Option.map Set.size seen = expected && Dict.size selected.hidden = (if expected = None then
+    count + 1
+  else
+    count))
+
+let walk graph pending visited =
+  match pending with
+  | [] -> visited
+  | key :: rest ->
+    if Set.member key visited then
+      walk graph rest visited
+    else
+      walk graph (List.append (Dict.getOr [] key graph) rest) (Set.insert key visited)
+
+let closure edges =
+  let nodes = List.map name (List.range 0 8)
+  let initial = Dict.fromList (List.map (fun key -> (key, [])) nodes)
+  let add graph n =
+    let from = name (Int.and n 7)
+    let to = name (Int.and (Int.shiftRightLogical n 3) 7)
+    Dict.insert from (to :: Dict.getOr [] from graph) graph
+  let graph = List.foldl add initial edges
+  let table = TypeVisibility.build (surface nodes) graph
+  let agree key =
+    Option.map Set.toList (reachable table key) = Some (Set.toList (walk graph [key] Set.empty))
+  Expect.isTrue "each component agrees with a direct graph traversal" (List.all agree nodes)
+
+let source key owner deps body =
+  (key, { dependencies = Dict.fromList deps, package = owner, role = "L" }, body)
+
+let put (owners, db) (key, owner, body) =
+  (Dict.insert key owner owners, FunctionalBackend.put key (Bytes.fromString body) db)
+
+let empty = FunctionalBackend.empty 4096
+
+let compile files db =
+  let (owners, loaded) = List.foldl put (Dict.empty, db) files
+  FunctionalWorkspace.run ScalarWorkspace.Objects (Dict.keys owners) (FunctionalBackend.packages owners loaded)
+
+let provider typeName =
+  source "origin" "origin" [] ("module Origin\npublic opaque type Token = " ++ typeName ++ "\npublic interface Reader = read : Token -> Token\npublic pass : Token -> Token\nlet pass x = x")
+
+let facade =
+  source "api" "api" [("origin", "origin")] "module Facade\npublic import origin.Origin as Values"
+
+let service =
+  source "service" "service" [
+    ("api", "api")
+  ] "module Service\nimport api.Facade as F\nmodule Nested =\n  public forward : F.Values.Token -> F.Values.Token\n  let forward x = F.Values.pass x\n  public get : F.Values.Reader -> F.Values.Reader\n  let get r = r"
+
+let client text =
+  source "client" "app" [
+    ("service", "service")
+  ] ("module Client\nimport service.Service.Nested as S\n" ++ text)
+
+let input repr text = [provider repr, facade, service, client text]
+
+let imported _ =
+  let call = "let use reader x = (S.get reader).read (S.forward x)"
+  let files representation = input representation call
+  let original = compile (files "Int") empty
+  let changed = compile (files "Float") original.db
+  let restored = compile (files "Int") changed.db
+  let key = "Papp$L$Client.use"
+  let scheme run = Dict.get (Global.name (root "Client") "use") run.output.signatures
+  let object run = Dict.get key run.output.objects
+  Expect.isTrue "an inferred method and its hidden parameter travel through nested aliases" (List.isEmpty original.output.diagnostics && List.isEmpty changed.output.diagnostics && scheme original = scheme changed && Option.isSome (object original) && object original <> object changed && changed.output = (compile (files "Float") empty).output && restored.output = original.output)
+
+let opaqueField _ =
+  let files = input "{ field : Int }" "let read x = (S.forward x).field"
+  let run = compile files empty
+  match run.output.diagnostics with
+  | [{ issue, path }] ->
+    Expect.isTrue issue.message (path = "client" && issue.code = "FAI3018" && Dict.isEmpty run.output.objects)
+  | _ -> Expect.fail "expected an opaque field access diagnostic"
+
+let inferredKind _ =
+  let stream =
+    source "delay" "app" [] "module Delay\ninternal type Delay 'e = | Later (Unit -> Int / 'e)"
+  let make =
+    source "make" "app" [] "module Make\ninternal create : (Unit -> Int / 'e) -> Delay.Delay 'e\nlet create f = Delay.Later f"
+  let f = source "user" "app" [] "module Use\nlet value f = Make.create f"
+  let run = compile [stream, make, f] empty
+  let key = FunctionalBackend.Frontend (FunctionalQueries.FileSurface (root "Use"))
+  let (_, result) = Query.get key run.db
+  match result.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.PublicTypes types)) ->
+    Expect.isTrue "an unmentioned result type still supplies its effect positions" (List.isEmpty run.output.diagnostics && Dict.get (root "Delay" ++ ".Delay") types.kinds = Some (Set.singleton 0))
+  | _ -> Expect.fail "missing inference context"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "package type visibility" [
+  Test.test "type facts propagate through cycles in dependency order" cycles,
+  Test.property "visible providers agree with reachability" (Test.list Test.int) closure,
+  Test.test "a sparse view retains up to 128 providers" (fun _ -> limit 128 (Some 128)),
+  Test.test "a wide view falls back to all providers" (fun _ -> limit 129 None),
+  Test.test "opaque representation edits cross indirect interface calls" imported,
+  Test.test "indirectly returned opaque values stay abstract" opaqueField,
+  Test.test "transitive results retain their effect kinds" inferredKind
+]
