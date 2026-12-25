@@ -2,17 +2,15 @@
 //! benchmarks compare against Fai, plus the registry tying each to its Fai sample
 //! module and workload sizes.
 //!
-//! These are application and kernel baselines with the same observable results,
-//! not uniformly identical data structures. Many pair a contiguous `Vec` with
-//! Fai's `Array`, or the persistent [`PList`] with Fai's `List`. Exceptions include
+//! All peers compute the same observable results. Many pair a contiguous `Vec`
+//! with Fai's `Array`, or the persistent `PList` with Fai's `List`. Exceptions include
 //! native library hashing; its probing and growth policies
 //! remain explicit application-level comparisons. See
 //! `docs/BENCHMARK.md` for the scope of each comparison. Optimizers may simplify
 //! the whole computation; benchmark barriers belong around calls, not inside a
 //! reference implementation that its peers are free to optimize.
-//! They are shared by the in-process JIT bench (the Rust side and the correctness
-//! oracle), the `algo-baseline` binary (the Rust side of the subprocess AOT
-//! bench), and the sample validation tests.
+//! Native Rust workers execute these workloads. Sample validation and the
+//! end-to-end `fai run` benchmark use their answers for untimed checks.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -1347,7 +1345,7 @@ pub struct Algorithm {
     /// The benched top-level binding (`run` for an Int workload, `runF` for a
     /// Float one).
     pub entry: &'static str,
-    /// The in-process JIT workload size, kept small for stable medians.
+    /// The smaller workload size used by the `fai run` command benchmark.
     pub jit_size: i64,
     /// The subprocess AOT workload size — large, to amortize process startup —
     /// equal to the literal baked into the sample's `main`.
