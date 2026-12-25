@@ -60,16 +60,27 @@ def arguments(test):
     binary = location / ("args" + SUFFIX)
     test.run(location, "build", "Main.fai", "--out", binary)
     root = [test.client, "-C", location]
+
+    def daemon():
+        status = checked([*root, "daemon", "status"], location, test.env)
+        assert status.startswith(b"daemon running: pid "), status
+        return status.partition(b",")[0]
+
     try:
+        previous = None
         for args in [mixed, []]:
             expected = f"{len(args)}:{'|'.join(args)}\n".encode()
             assert checked([binary, *args], location, test.env) == expected
             for mode in ([], ["--no-daemon"]):
                 assert checked([*root, *mode, "run", "Main.fai", "--", *args], location, test.env) == expected
+            current = daemon()
+            assert previous is None or previous == current
+            previous = current
         write(location / "Main.fai", source.replace("Console, Env", "Console, Concurrency, Env").replace(
             "r.env.args ()", "r.concurrency.scope (fun n -> r.concurrency.await (r.concurrency.spawn n (fun _ -> r.env.args ())))"))
         assert checked([*root, "run", "Main.fai", "--", *mixed], location, test.env) == \
             f"{len(mixed)}:{'|'.join(mixed)}\n".encode()
+        assert daemon() == previous
     finally:
         checked([*root, "daemon", "stop"], location, test.env)
     if os.name != "nt":
@@ -137,8 +148,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fai", type=Path, required=True)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="fai-native-") as root:
+    # A macOS temporary workspace can already fill a Unix socket address.
+    # Keep the workspace intact and independently exercise the compact name
+    # at the 103-byte limit, including a multibyte directory component.
+    with tempfile.TemporaryDirectory(prefix="fai-native-") as root, \
+            tempfile.TemporaryDirectory(prefix="fai-rt-", dir="/tmp" if os.name != "nt" else None) as endpoint:
         test = Project(args.fai.resolve(), Path(root).resolve())
+        if os.name != "nt":
+            prefix = endpoint + "/λ"
+            remaining = 103 - len(os.fsencode(prefix + "/fai/" + "0" * 32 + ".sock"))
+            assert remaining >= 0
+            test.env["FAI_RUNTIME_DIR"] = prefix + "x" * remaining
         for case in (foreign, arguments, projects, reports):
             case(test)
             print("Native integration:", case.__name__, "passed", flush=True)
