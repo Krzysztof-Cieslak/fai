@@ -1,5 +1,0 @@
----
-source: crates/fai-tests/tests/cli.rs
-expression: out
----
-

@@ -8,12 +8,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-allocation-stats = ["fai-runtime/allocation-stats", "fai-codegen?/allocation-stats"]
-rust-reference = [
-    "dep:fai-syntax", "dep:fai-fmt", "dep:fai-resolve", "dep:fai-types",
-    "dep:fai-core", "dep:fai-rc", "dep:fai-codegen", "dep:fai-contracts",
-    "dep:rayon", "dep:salsa", "fai-ide/rust-reference",
-]
+allocation-stats = ["fai-runtime/allocation-stats"]
 
 [dependencies]
 fai-toolchain.workspace = true
@@ -22,37 +17,21 @@ fai-diagnostics.workspace = true
 fai-package.workspace = true
 fai-package-store.workspace = true
 fai-db.workspace = true
-fai-syntax = { workspace = true, optional = true }
-fai-fmt = { workspace = true, optional = true }
-fai-resolve = { workspace = true, optional = true }
-fai-types = { workspace = true, optional = true }
-fai-ide = { workspace = true, optional = true }
-fai-core = { workspace = true, optional = true }
-fai-rc = { workspace = true, optional = true }
-fai-codegen = { workspace = true, optional = true }
 fai-runtime = { workspace = true, features = ["native-libraries"] }
-fai-contracts = { workspace = true, optional = true }
-salsa = { workspace = true, optional = true }
 rustc-hash.workspace = true
-rayon = { workspace = true, optional = true }
-serde = { workspace = true }
-# `unbounded_depth` exposes `Deserializer::disable_recursion_limit`, used to read the
-# trusted run/test bundle (whose inlined IR can nest past serde_json's default guard).
-serde_json = { workspace = true, features = ["unbounded_depth"] }
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 camino.workspace = true
 blake3.workspace = true
 sha2.workspace = true
 target-lexicon.workspace = true
-wait-timeout.workspace = true
 toml.workspace = true
 tempfile.workspace = true
 glob.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-roxmltree.workspace = true
-indoc.workspace = true
 proptest.workspace = true
 
 [build-dependencies]

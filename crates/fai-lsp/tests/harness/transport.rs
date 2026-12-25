@@ -1,5 +1,4 @@
-//! Run the same editor requests against the in-process server or an installed
-//! compiler's stdio endpoint. The client still uses ordinary LSP messages.
+//! Drive the installed compiler's stdio endpoint over an LSP connection.
 
 use std::io::BufReader;
 use std::path::Path;
@@ -12,12 +11,8 @@ use lsp_server::{Connection, Message};
 pub fn start(root: Utf8PathBuf) -> (Connection, JoinHandle<()>) {
     let (server, client) = Connection::memory();
     let worker = thread::spawn(move || {
-        let Some(executable) = std::env::var_os("FAI_BOOTSTRAP_TEST_CLIENT") else {
-            #[cfg(not(feature = "rust-reference"))]
-            panic!("set FAI_BOOTSTRAP_TEST_CLIENT to the client from scripts/compiler.py ensure");
-            #[cfg(feature = "rust-reference")]
-            return fai_lsp::serve(&server, root).unwrap();
-        };
+        let executable = std::env::var_os("FAI_BOOTSTRAP_TEST_CLIENT")
+            .expect("set FAI_BOOTSTRAP_TEST_CLIENT to the client from scripts/compiler.py ensure");
         assert!(Path::new(&executable).is_absolute());
         let mut child = Command::new(executable)
             .arg("-C")
@@ -47,7 +42,6 @@ pub fn start(root: Utf8PathBuf) -> (Connection, JoinHandle<()>) {
         let status = child.wait().unwrap();
         reader.join().unwrap();
         assert!(status.success(), "installed language server exited with {status}");
-        eprintln!("FAI_BOOTSTRAP_TEST_CLIENT: completed");
     });
     (client, worker)
 }

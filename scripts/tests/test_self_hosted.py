@@ -25,7 +25,6 @@ import release
 import self_hosted
 
 HOST = "x86_64-unknown-linux-gnu"
-NATIVE = "fai-cli v1.0.0|\nfai-driver v1.0.0|\nfai-clif-adapter v1.0.0|\nfai-runtime v1.0.0|native-libraries\n"
 
 
 class ProducerTests(unittest.TestCase):
@@ -119,25 +118,6 @@ class NativeTests(unittest.TestCase):
         headings = set(re.findall(r"^### (FAI[0-9]{4}) — ", text, re.M))
         self.assertTrue({"FAI1030", "FAI2013", "FAI3005", "FAI3009", "FAI7002"} <= headings)
 
-    def test_native_runtime_and_adapter_are_permitted(self):
-        self.assertEqual(self_hosted.check_graph(NATIVE), ["fai-cli", "fai-clif-adapter", "fai-driver", "fai-runtime"])
-
-    def test_transitive_rust_phase_is_rejected(self):
-        with self.assertRaisesRegex(compiler.BundleError, "fai-types"):
-            self_hosted.check_graph(NATIVE + "fai-types v0.2.0 (dependency)|\n")
-
-    def test_rust_ide_is_excluded_even_without_reference_features(self):
-        with self.assertRaisesRegex(compiler.BundleError, "fai-ide"):
-            self_hosted.check_graph(NATIVE + "fai-ide v0.2.0 (dependency)|\n")
-
-    def test_enabling_reference_feature_is_rejected(self):
-        with self.assertRaisesRegex(compiler.BundleError, "rust-reference"):
-            self_hosted.check_graph(NATIVE + "fai-driver v0.2.0 (path)|default,rust-reference\n")
-
-    def test_empty_graph_does_not_look_like_a_native_build(self):
-        with self.assertRaisesRegex(compiler.BundleError, "incomplete"):
-            self_hosted.check_graph("")
-
     def test_compiler_cache_tracks_fai_implementation_edits_separately_from_host_sources(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (root / "scripts").mkdir()
@@ -156,6 +136,64 @@ class NativeTests(unittest.TestCase):
         self.assertNotEqual(before["sourceId"], after["sourceId"])
         self.assertNotEqual(before["key"], after["key"])
         self.assertEqual(compiler.native_key(before, root), compiler.native_key(after, root))
+
+
+class NativeGraphTests(unittest.TestCase):
+    def setUp(self):
+        root = Path("workspace")
+        self.members = {
+            name: {"name": name, "id": name, "source": None,
+                   "manifest_path": str(root / "crates" / name / "Cargo.toml"),
+                   "features": dict.fromkeys(self_hosted.NATIVE_FEATURES.get(name, set())),
+                   "dependencies": []}
+            for name in self_hosted.NATIVE_PACKAGES
+        }
+        self.graph = {"workspace_root": str(root), "workspace_members": sorted(self.members),
+                      "workspace_default_members": sorted(self.members), "packages": list(self.members.values())}
+
+    def test_native_runtime_and_adapter_are_permitted(self):
+        self.graph["packages"].append({"name": "serde", "source": "registry"})
+        self.assertEqual(self_hosted.check_graph(self.graph), sorted(self.members))
+
+    def test_a_workspace_member_cannot_be_hidden_from_default_builds(self):
+        self.graph["workspace_default_members"].remove("fai-cli")
+        with self.assertRaisesRegex(compiler.BundleError, "selected by default"):
+            self_hosted.check_graph(self.graph)
+
+    def test_a_missing_native_crate_is_rejected_even_if_cargo_omits_it_everywhere(self):
+        self.graph["workspace_members"].remove("fai-clif-adapter")
+        self.graph["workspace_default_members"].remove("fai-clif-adapter")
+        self.graph["packages"].remove(self.members["fai-clif-adapter"])
+        with self.assertRaisesRegex(compiler.BundleError, "incomplete.*fai-clif-adapter"):
+            self_hosted.check_graph(self.graph)
+
+    def test_a_transitive_local_crate_must_be_a_reviewed_workspace_member(self):
+        self.graph["packages"].append({"name": "other", "source": None})
+        with self.assertRaisesRegex(compiler.BundleError, "unexpected native Cargo package: other"):
+            self_hosted.check_graph(self.graph)
+
+    def test_path_identity_is_checked_for_renamed_target_specific_dev_dependencies(self):
+        self.members["fai-driver"]["dependencies"].append({
+            "name": "fai-runtime", "rename": "test_support", "path": "outside",
+            "kind": "dev", "target": "cfg(windows)",
+        })
+        with self.assertRaisesRegex(compiler.BundleError, "unexpected path dependency of fai-driver: fai-runtime"):
+            self_hosted.check_graph(self.graph)
+
+    def test_new_features_must_be_reviewed_even_when_disabled_by_default(self):
+        self.members["fai-cli"]["features"]["different-backend"] = []
+        with self.assertRaisesRegex(compiler.BundleError, "unexpected native feature.*different-backend"):
+            self_hosted.check_graph(self.graph)
+
+    def test_external_fai_package_cannot_shadow_native_code(self):
+        self.graph["packages"].append({"name": "fai-driver", "source": "registry"})
+        with self.assertRaisesRegex(compiler.BundleError, "external Fai dependency: fai-driver"):
+            self_hosted.check_graph(self.graph)
+
+    def test_a_second_copy_of_a_workspace_package_is_rejected(self):
+        self.graph["packages"].append(self.members["fai-db"])
+        with self.assertRaisesRegex(compiler.BundleError, "unexpected native Cargo package: fai-db"):
+            self_hosted.check_graph(self.graph)
 
 
 class NativeToolCacheTests(unittest.TestCase):
@@ -717,7 +755,7 @@ class ReleaseAssemblyTests(unittest.TestCase):
             row = json.loads((self.source / f"target-{target}.json").read_bytes())
             row["buildInfo"].update(profile="ci", debugAssertions=True)
             row.update(schemaVersion=1, fixtures=sorted(verify.CASES),
-                       nativePackages=["fai-driver", "fai-cli", "fai-runtime", "fai-clif-adapter"])
+                       nativePackages=sorted(self_hosted.NATIVE_PACKAGES))
             (directory / f"native-{target}.json").write_text(json.dumps(row))
         return directory
 
@@ -730,11 +768,11 @@ class ReleaseAssemblyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing or unexpected"):
             qualify_compiler.reports(directory)
 
-    def test_native_reports_reject_a_reference_dependency(self):
+    def test_native_reports_reject_unreviewed_dependencies(self):
         directory = self.native_reports()
         path = directory / f"native-{HOST}.json"
         row = json.loads(path.read_bytes())
-        row["nativePackages"].append("fai-types")
+        row["nativePackages"].append("unexpected")
         path.write_text(json.dumps(row))
         with self.assertRaisesRegex(ValueError, "incorrect source, host or test coverage"):
             qualify_compiler.reports(directory)

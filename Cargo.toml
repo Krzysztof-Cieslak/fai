@@ -6,40 +6,6 @@ members = [
     "crates/fai-package",
     "crates/fai-package-store",
     "crates/fai-db",
-    "crates/fai-syntax",
-    "crates/fai-fmt",
-    "crates/fai-resolve",
-    "crates/fai-types",
-    "crates/fai-ide",
-    "crates/fai-core",
-    "crates/fai-rc",
-    "crates/fai-codegen",
-    "crates/fai-clif-adapter",
-    "crates/fai-runtime",
-    "crates/fai-contracts",
-    "crates/fai-driver",
-    "crates/fai-server",
-    "crates/fai-lsp",
-    "crates/fai-cli",
-    "crates/fai-toolchain",
-    "crates/fai-installer",
-    "crates/fai-corpus",
-    "crates/fai-bench-workloads",
-    "crates/fai-bench",
-    "crates/fai-tests",
-    "crates/fai-test-cases",
-]
-
-# The development and release toolchain builds the native host, adapter and
-# runtime. The original compiler crates are available to historical comparisons
-# only. Keep this list explicit so a new reference dependency cannot enter CI
-# through workspace feature unification.
-default-members = [
-    "crates/fai-span",
-    "crates/fai-diagnostics",
-    "crates/fai-package",
-    "crates/fai-package-store",
-    "crates/fai-db",
     "crates/fai-clif-adapter",
     "crates/fai-runtime",
     "crates/fai-driver",
@@ -63,7 +29,7 @@ license = "MIT"
 # Centralized dependency versions. Concrete versions are pinned by the committed
 # Cargo.lock; these caret ranges allow compatible updates. (See docs/MEMORY.md.)
 [workspace.dependencies]
-# Incremental query engine (wrapped behind fai-db; decision Q11/R11).
+# Input snapshots and source membership for the native host.
 salsa = "0.26"
 # Serialization for the stable JSON wire schema.
 serde = { version = "1", features = ["derive"] }
@@ -72,7 +38,7 @@ serde_json = "1"
 clap = { version = "4", features = ["derive"] }
 # Deterministic, fast hashing for internal maps (AGENTS.md §8).
 rustc-hash = "2"
-# Data parallelism (work-stealing pool) for per-definition codegen/lowering.
+# Independent Cranelift compilation tasks.
 rayon = "1"
 # Stackful coroutines: the per-task green-thread stacks + context switch for the
 # runtime's M:N scheduler (the compiled program's concurrency, not the compiler's).
@@ -116,8 +82,6 @@ regex = "1.13.1"
 regex-automata = "0.4.16"
 regex-syntax = "0.8.11"
 memchr = "2.8"
-# String interning for identifiers (the non-salsa `Symbol`).
-lasso = { version = "0.7", features = ["multi-threaded"] }
 # UTF-8 paths (clean JSON, no lossy conversion). `serde1` for wire params.
 camino = { version = "1", features = ["serde1"] }
 # MessagePack encoding for the client<->daemon JSON-RPC wire.
@@ -145,8 +109,6 @@ thiserror = "2"
 # Logging spine (also a salsa dependency).
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-# Snapshot testing.
-insta = "1"
 # Property-based (generative) testing.
 proptest = "1"
 # Readable multi-line string literals in tests (strips common indentation).
@@ -154,14 +116,13 @@ indoc = "2"
 # Microbenchmark harness (lean; throughput counters). Wall-clock benches are for
 # local profiling — CI gates performance via the deterministic guard tests.
 divan = "0.1"
-# Native code generation backend (M3): Cranelift, plus object emission and the
+# Native code generation backend: Cranelift, plus object emission and the
 # target triple. Pinned together; JIT and AOT share one codegen path.
 cranelift-codegen = "0.132"
 cranelift-frontend = "0.132"
 cranelift-module = "0.132"
 cranelift-jit = "0.132"
 cranelift-object = "0.132"
-cranelift-native = "0.132"
 target-lexicon = "0.13"
 object = "0.39"
 # Native-dependency manifest (`fai.toml`) parsing for the foreign-function FFI.
@@ -184,28 +145,15 @@ fai-diagnostics = { path = "crates/fai-diagnostics" }
 fai-package = { path = "crates/fai-package" }
 fai-package-store = { path = "crates/fai-package-store" }
 fai-db = { path = "crates/fai-db" }
-fai-syntax = { path = "crates/fai-syntax" }
-fai-fmt = { path = "crates/fai-fmt" }
-fai-resolve = { path = "crates/fai-resolve" }
-fai-types = { path = "crates/fai-types" }
-fai-ide = { path = "crates/fai-ide" }
-fai-core = { path = "crates/fai-core" }
-fai-rc = { path = "crates/fai-rc" }
-fai-codegen = { path = "crates/fai-codegen" }
 fai-runtime = { path = "crates/fai-runtime" }
-fai-contracts = { path = "crates/fai-contracts" }
 fai-driver = { path = "crates/fai-driver" }
 fai-server = { path = "crates/fai-server" }
 fai-lsp = { path = "crates/fai-lsp" }
-fai-cli = { path = "crates/fai-cli" }
 fai-toolchain = { path = "crates/fai-toolchain" }
 fai-corpus = { path = "crates/fai-corpus" }
-fai-test-cases = { path = "crates/fai-test-cases" }
-fai-clif-adapter = { path = "crates/fai-clif-adapter" }
 fai-bench-workloads = { path = "crates/fai-bench-workloads" }
-fai-bench = { path = "crates/fai-bench" }
 
-# Lints denied workspace-wide (decision Q3: "deny in table, hard everywhere").
+# Lints denied workspace-wide.
 # Inherited by each crate via `[lints] workspace = true`. `deny` (not `forbid`)
 # so crates that need salsa-generated `unsafe impl` can scope an override.
 [workspace.lints.rust]

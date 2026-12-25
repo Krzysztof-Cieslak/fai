@@ -706,15 +706,6 @@ impl Session {
         files
     }
 
-    /// Bounds the in-memory native-object cache to `capacity` blobs (0 =
-    /// unbounded). These `object_code` blobs are large and backed by the on-disk
-    /// content-addressed cache, so the long-lived daemon caps them to keep its
-    /// warm database's footprint bounded; the one-shot CLI leaves it unbounded.
-    #[cfg(feature = "rust-reference")]
-    pub fn set_object_cache_capacity(&mut self, capacity: usize) {
-        crate::backend::set_object_cache_capacity(&mut self.db, capacity);
-    }
-
     /// A read-only snapshot of this session: an independent database handle that
     /// shares salsa's storage (and thus its memoization) with the original, plus
     /// a consistent copy of the live-file set.

@@ -85,6 +85,31 @@ fn sample_project_loads_path_dependencies_and_default_entry() {
 }
 
 #[test]
+fn a_package_image_runs_with_only_the_verified_adapter_and_image_path() {
+    let project = sample_project();
+    let session = project.open("app");
+    let entry = session.entry_file(Utf8Path::new("")).unwrap();
+    let image =
+        fai_driver::candidate::image(&session, entry, &["--".into(), "two words".into()]).unwrap();
+    let mut worker = fai_driver::candidate::worker_command(&image).unwrap();
+    let client = std::env::var_os("FAI_BOOTSTRAP_TEST_CLIENT").unwrap();
+    let kit = Path::new(&client).parent().unwrap().parent().unwrap();
+    let adapter =
+        kit.join("libexec").join(format!("fai-clif-adapter{}", std::env::consts::EXE_SUFFIX));
+    assert_eq!(
+        Path::new(worker.get_program()).canonicalize().unwrap(),
+        adapter.canonicalize().unwrap()
+    );
+    assert_eq!(
+        worker.get_args().collect::<Vec<_>>(),
+        [std::ffi::OsStr::new("--jit"), image.as_os_str()]
+    );
+    let output = worker.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8(output.stdout).unwrap().trim_end(), "42");
+}
+
+#[test]
 fn workspace_selects_members_and_coalesces_shared_local_libraries() {
     let project = sample_project();
     let session = project.open("");

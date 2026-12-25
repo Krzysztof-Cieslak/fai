@@ -8,9 +8,6 @@ mod runtime;
 mod supervision;
 mod validate;
 
-#[cfg(feature = "test-images")]
-pub use jit::TestImage;
-
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};

@@ -213,7 +213,7 @@ def run(client, full, group="all"):
           "expected an assertion-enabled installation for the current checkout")
     self_hosted.verify_identity(kit, info)
     parent = os.environ.get("RUNNER_TEMP")
-    with tempfile.TemporaryDirectory(prefix="fai-tests-", dir=parent) as directory:
+    with tempfile.TemporaryDirectory(prefix="fai-checks-", dir=parent) as directory:
         work = Path(directory).resolve()
         junit = (Path(parent) if parent else work) / "fai-junit"
         junit.mkdir(parents=True, exist_ok=True)

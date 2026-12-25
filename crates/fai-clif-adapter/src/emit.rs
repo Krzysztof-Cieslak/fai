@@ -275,8 +275,7 @@ fn function(
         }
     }
     verify_function(&ctx.func, module.isa()).map_err(Fault::new)?;
-    // Record the verified function before legalization, at the same point
-    // used by the Rust backend's instruction assertions.
+    // Instruction checks inspect the verified function before legalization.
     if let Some(list) = inspection {
         list.push(ctx.func.display().to_string());
     }

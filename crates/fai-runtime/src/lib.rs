@@ -1,7 +1,5 @@
-// The runtime is the one place (with fai-codegen) permitted hand-written unsafe:
-// it manipulates raw tagged values, the heap, and reference counts. Every unsafe
-// block carries a `// SAFETY:` note. The crate is std-only and dependency-free so
-// the AOT archive can be produced by a single `$RUSTC` invocation.
+// The runtime manipulates raw tagged values, the heap and reference counts.
+// Each unsafe block documents the invariants that justify the operation.
 #![allow(unsafe_code)]
 
 //! The Fai native runtime.
@@ -66,8 +64,7 @@ mod benchmark_stats;
 pub use benchmark_stats::{fai_benchmark_begin, fai_benchmark_end};
 
 // ---------------------------------------------------------------------------
-// Object layout (shared with fai-codegen, which emits static strings/closures
-// and reads these offsets).
+// The SDK exports these offsets to the compiler for static data and field access.
 // ---------------------------------------------------------------------------
 
 /// Byte offset of the count/state word (also compact-data metadata) in a heap object.

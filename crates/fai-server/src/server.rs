@@ -23,8 +23,6 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
-#[cfg(feature = "rust-reference")]
-use fai_driver::{ContractEvent, EXIT_FAILURES, EXIT_INTERNAL, EXIT_OK, TestPlan, WireBundle};
 use fai_driver::{
     DirtyFile, OutputFormat, RenderOpts, Rendered, Session, TestConfig, catch_cancellation,
     run_command,
@@ -52,20 +50,6 @@ const DEFAULT_RUN_TIMEOUT_MS: u64 = 300_000;
 
 /// Default idle lifetime before the daemon shuts itself down.
 const DEFAULT_IDLE_SECS: u64 = 600;
-
-/// Default cap on the warm database's in-memory native-object cache (number of
-/// `object_code` blobs; 0 = unbounded). Overridable via `FAI_DAEMON_OBJECT_CACHE`.
-#[cfg(feature = "rust-reference")]
-const DEFAULT_OBJECT_CACHE: usize = 1024;
-
-/// The configured native-object cache cap (see [`DEFAULT_OBJECT_CACHE`]).
-#[cfg(feature = "rust-reference")]
-fn object_cache_capacity() -> usize {
-    std::env::var("FAI_DAEMON_OBJECT_CACHE")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_OBJECT_CACHE)
-}
 
 /// Shared daemon state.
 struct Daemon {
@@ -157,12 +141,6 @@ fn with_fresh_snapshot<T>(
         match sessions.entry(project.no_local) {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 let session = Session::open_prepared(prepared).map_err(&render_error)?;
-                #[cfg(feature = "rust-reference")]
-                let session = {
-                    let mut session = session;
-                    session.set_object_cache_capacity(object_cache_capacity());
-                    session
-                };
                 entry.insert(session);
             }
             std::collections::btree_map::Entry::Occupied(mut entry) => {
@@ -230,8 +208,7 @@ pub fn serve(root: Utf8PathBuf) -> std::io::Result<()> {
             Ok(stream) => {
                 let daemon = Arc::clone(&daemon);
                 let id = daemon.conn_seq.fetch_add(1, Ordering::Relaxed);
-                // Requests lower and compile on this thread before their work
-                // reaches the pool; use its compiler-sized stack budget here too.
+                // Keep the host stack budget consistent across local and daemon requests.
                 if let Err(error) = std::thread::Builder::new()
                     .name("fai-client".into())
                     .stack_size(64 * 1024 * 1024)
@@ -445,23 +422,11 @@ fn sync_error(message: &str) -> Rendered {
     }
 }
 
-/// Handles a `run` request: build the bundle warm, then supervise an isolated
+/// Handles a `run` request: prepare the JIT image, then supervise an isolated
 /// worker, streaming its output and enforcing a timeout. Writes its own
 /// `$/output` frames and terminal `RunExit`.
 fn handle_run(conn: &mut Conn, request: &RunRequest) -> std::io::Result<()> {
     let (path, notices) = match prepare_run(conn.daemon, request) {
-        #[cfg(feature = "rust-reference")]
-        Prepared::Bundle(bundle, notices) => match write_bundle(&bundle) {
-            Ok(path) => (path, notices),
-            Err(message) => {
-                conn.send(&ServerMessage::Output {
-                    stream: OutputStream::Stderr,
-                    chunk: format!("error: {message}\n").into_bytes(),
-                })?;
-                return conn
-                    .send(&ServerMessage::Result(Response::RunExit(fai_driver::EXIT_WORKSPACE)));
-            }
-        },
         Prepared::Image(path, notices) => (path, notices),
         Prepared::Failed(message) => {
             if !message.is_empty() {
@@ -480,19 +445,17 @@ fn handle_run(conn: &mut Conn, request: &RunRequest) -> std::io::Result<()> {
         })?;
     }
 
-    let exit = supervise(conn, &path, &request.args)?;
+    let exit = supervise(conn, &path)?;
     conn.send(&ServerMessage::Result(Response::RunExit(exit)))
 }
 
-/// The result of preparing a run: a ready bundle, or rendered failure text.
+/// The result of preparing a run: a worker image or rendered failure text.
 enum Prepared {
-    #[cfg(feature = "rust-reference")]
-    Bundle(WireBundle, String),
     Image(tempfile::TempPath, String),
     Failed(String),
 }
 
-/// Builds the run bundle on a warm off-lock snapshot (front end), rendering any
+/// Builds the JIT image on a warm off-lock snapshot (front end), rendering any
 /// diagnostics server-side. The snapshot is dropped before the worker runs, so a
 /// concurrent edit is never blocked behind the supervised program.
 fn prepare_run(daemon: &Daemon, request: &RunRequest) -> Prepared {
@@ -502,124 +465,12 @@ fn prepare_run(daemon: &Daemon, request: &RunRequest) -> Prepared {
                 Ok(entry) => entry,
                 Err(error) => return Prepared::Failed(format!("error: {error}\n")),
             };
-            #[cfg(feature = "rust-reference")]
-            if !fai_driver::candidate::active() {
-                return prepare_reference(snapshot, entry);
-            }
             match fai_driver::candidate::image(snapshot, entry, &request.args) {
                 Ok(path) => Prepared::Image(path, package_notices(snapshot)),
                 Err(reason) => Prepared::Failed(reason),
             }
         });
     prepared.unwrap_or_else(|rendered| Prepared::Failed(rendered.stderr))
-}
-
-#[cfg(feature = "rust-reference")]
-fn prepare_reference(snapshot: &Session, entry: fai_driver::SourceFile) -> Prepared {
-    if snapshot.is_package_project() {
-        let checked = fai_driver::check(snapshot.db(), &[entry]);
-        if !checked.ok {
-            return Prepared::Failed(checked.render_human(&snapshot.resolver(), false));
-        }
-    }
-    // Native dependencies for user `foreign` functions (from `fai.toml`).
-    let native = match snapshot.native_dependencies(entry) {
-        Ok(deps) => deps,
-        Err(message) => return Prepared::Failed(format!("error: {message}\n")),
-    };
-    let result = fai_driver::build_run_bundle_with_deps(snapshot.db(), entry, &native);
-    match result.bundle {
-        Some(bundle) => Prepared::Bundle(bundle, package_notices(snapshot)),
-        None => {
-            let resolver = snapshot.resolver();
-            Prepared::Failed(fai_driver::render_diagnostics(&result.diagnostics, &resolver))
-        }
-    }
-}
-
-/// Handles a `test` request: build the plan warm (on a snapshot), then supervise
-/// the isolated worker(s) off-lock, streaming each contract's result as a
-/// `$/testEvent`, and finally render the report with its captured coordinates as the
-/// terminal `Test` result. The worker execution — the long part — runs off-lock
-/// (and after the snapshot is dropped) so the daemon stays responsive and a
-/// concurrent edit is never blocked; a crashing contract is a separate process,
-/// so the daemon always survives.
-fn handle_test(conn: &mut Conn, request: &TestRequest) -> std::io::Result<()> {
-    #[cfg(feature = "rust-reference")]
-    if !fai_driver::candidate::active() {
-        return reference_test(conn, request);
-    }
-    candidate_test(conn, request)
-}
-
-#[cfg(feature = "rust-reference")]
-fn reference_test(conn: &mut Conn, request: &TestRequest) -> std::io::Result<()> {
-    let (plan, notices) = match prepare_test(conn.daemon, request) {
-        Ok(plan) => plan,
-        Err(rendered) => {
-            if request.junit {
-                conn.send(&ServerMessage::JunitReport(fai_driver::junit_error_report(&format!(
-                    "{}{}",
-                    rendered.stdout, rendered.stderr
-                ))))?;
-            }
-            return conn.send(&ServerMessage::Result(Response::Test(rendered)));
-        }
-    };
-    if !notices.is_empty() {
-        conn.send(&ServerMessage::Output {
-            stream: OutputStream::Stderr,
-            chunk: notices.into_bytes(),
-        })?;
-    }
-
-    if matches!(request.opts.format, OutputFormat::Human) {
-        conn.send(&ServerMessage::Output {
-            stream: OutputStream::Stdout,
-            chunk: plan.render_header().into_bytes(),
-        })?;
-    }
-    let execution = {
-        let mut send_err: std::io::Result<()> = Ok(());
-        let results = {
-            let mut on_event = |event: &ContractEvent| {
-                if send_err.is_ok() {
-                    send_err = conn.send(&ServerMessage::TestEvent(Box::new(event.clone())));
-                }
-            };
-            fai_driver::execute_tests(&plan, &mut on_event)
-        };
-        send_err?;
-        results
-    };
-
-    let outcome = fai_driver::assemble_execution(&plan, &execution);
-    if request.junit {
-        conn.send(&ServerMessage::JunitReport(fai_driver::render_junit(&plan, &outcome)))?;
-    }
-    let rendered = render_test(request, &plan, &outcome);
-    conn.send(&ServerMessage::Result(Response::Test(rendered)))
-}
-
-/// Builds the test plan on a warm off-lock snapshot (front end). The snapshot is
-/// dropped before the worker(s) run, so a concurrent edit is never blocked behind
-/// the (potentially long) test execution.
-#[cfg(feature = "rust-reference")]
-fn prepare_test(daemon: &Daemon, request: &TestRequest) -> Result<(TestPlan, String), Rendered> {
-    with_fresh_snapshot(daemon, &request.dirty, &request.project, Some(request.opts), |snapshot| {
-        let files = snapshot
-            .select_files_checked(request.path.as_deref().map(Utf8Path::new))
-            .map_err(|error| fai_driver::render_workspace_error(&error, request.opts))?;
-        let mut plan = fai_driver::build_test_plan_with_options(
-            snapshot.db(),
-            &files,
-            request.r#match.as_deref(),
-            test_config(request),
-            fai_driver::TestOptions { list: request.list, deny_focused: request.deny_focused },
-        );
-        fai_driver::configure_test_plan(&mut plan, snapshot);
-        Ok((plan, package_notices(snapshot)))
-    })?
 }
 
 fn test_config(request: &TestRequest) -> TestConfig {
@@ -631,7 +482,9 @@ fn test_config(request: &TestRequest) -> TestConfig {
     }
 }
 
-fn candidate_test(conn: &mut Conn, request: &TestRequest) -> std::io::Result<()> {
+/// Prepare the tests on a snapshot, then release it before supervising workers.
+/// Stream individual results and render the final report with its saved coordinates.
+fn handle_test(conn: &mut Conn, request: &TestRequest) -> std::io::Result<()> {
     let prepared = with_fresh_snapshot(
         conn.daemon,
         &request.dirty,
@@ -731,40 +584,13 @@ fn package_notices(session: &Session) -> String {
     text
 }
 
-/// Renders the outcome using coordinates captured before worker execution, so a
-/// concurrent edit cannot reinterpret old byte spans in new source text.
-#[cfg(feature = "rust-reference")]
-fn render_test(
-    request: &TestRequest,
-    plan: &TestPlan,
-    outcome: &fai_driver::TestOutcome,
-) -> Rendered {
-    let exit = if outcome.ok { EXIT_OK } else { EXIT_FAILURES };
-    let resolver = &plan.render_spans;
-    match request.opts.format {
-        OutputFormat::Json => match serde_json::to_string_pretty(&outcome.to_output(resolver)) {
-            Ok(json) => Rendered { stdout: format!("{json}\n"), stderr: String::new(), exit },
-            Err(error) => Rendered {
-                stdout: String::new(),
-                stderr: format!("internal error: failed to serialize output: {error}\n"),
-                exit: EXIT_INTERNAL,
-            },
-        },
-        OutputFormat::Human => Rendered {
-            stdout: outcome.render_human(resolver, request.opts.color),
-            stderr: String::new(),
-            exit,
-        },
-    }
-}
-
 /// Spawns and supervises the worker, streaming its stdout/stderr as `$/output`
 /// and enforcing the wall-clock timeout. Returns the program's exit code.
-fn supervise(conn: &mut Conn, bundle_path: &Path, program_args: &[String]) -> std::io::Result<i32> {
+fn supervise(conn: &mut Conn, image: &Path) -> std::io::Result<i32> {
     let timeout = run_timeout();
     let cpu_secs = timeout.as_secs().max(1);
 
-    let mut command = fai_driver::candidate::worker_command(bundle_path, program_args)?;
+    let mut command = fai_driver::candidate::worker_command(image)?;
     let mut child = command
         .env("FAI_RUN_CPU_SECS", cpu_secs.to_string())
         .stdin(Stdio::piped())
@@ -907,12 +733,4 @@ fn run_timeout() -> Duration {
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_RUN_TIMEOUT_MS);
     Duration::from_millis(ms)
-}
-
-/// Serializes a run bundle to a unique temp file (JSON), returning its path.
-#[cfg(feature = "rust-reference")]
-fn write_bundle(bundle: &WireBundle) -> Result<tempfile::TempPath, String> {
-    let mut file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
-    serde_json::to_writer(&mut file, bundle).map_err(|e| format!("writing run bundle: {e}"))?;
-    Ok(file.into_temp_path())
 }

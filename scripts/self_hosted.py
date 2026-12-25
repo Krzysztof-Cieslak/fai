@@ -24,10 +24,15 @@ PRODUCER_VERSION = "0.3.0-alpha"
 PRODUCER = "0cccf59714dc5ca2726de2d79b7e5a8f1c1adc7fb509cbedfba58d395ae13af4"
 RELEASE = f"https://github.com/Krzysztof-Cieslak/fai/releases/download/v{PRODUCER_VERSION}/"
 RELEASE_FILES = ("metadata.json", "LICENSE")
-REFERENCE = frozenset({
-    "fai-syntax", "fai-fmt", "fai-resolve", "fai-types", "fai-core", "fai-rc",
-    "fai-codegen", "fai-contracts", "fai-ide", "fai-tests", "fai-test-cases",
+NATIVE_PACKAGES = frozenset({
+    "fai-span", "fai-diagnostics", "fai-db", "fai-package", "fai-package-store",
+    "fai-toolchain", "fai-installer", "fai-cli", "fai-driver", "fai-server", "fai-lsp",
+    "fai-clif-adapter", "fai-runtime", "fai-corpus", "fai-bench-workloads", "fai-bench",
 })
+NATIVE_FEATURES = {
+    "fai-driver": {"allocation-stats"},
+    "fai-runtime": {"allocation-stats", "fuzzing", "native-libraries"},
+}
 
 
 def require(condition, message):
@@ -110,28 +115,39 @@ def producer(root, target, cache, *, fetch=False):
     return probe(directory / relative)
 
 
-def check_graph(tree):
-    """Reject Rust language phases, including features activated only by tests."""
-    packages = set()
-    for line in tree.splitlines():
-        if not line.startswith("fai-"):
+def check_graph(metadata):
+    """Check local sources and feature declarations, including test-only dependencies."""
+    root = Path(metadata["workspace_root"])
+    members = set(metadata["workspace_members"])
+    require(members and set(metadata["workspace_default_members"]) == members,
+            "the complete native workspace must be selected by default")
+    seen = set()
+    for package in metadata["packages"]:
+        name = package["name"]
+        if package["source"] is not None:
+            require(not name.startswith("fai-"), f"unexpected external Fai dependency: {name}")
             continue
-        package, _, features = line.partition("|")
-        name = package.split()[0]
-        require(name not in REFERENCE and "rust-reference" not in features.split(","),
-                f"Rust reference compiler reached the native build: {line}")
-        packages.add(name)
-    require({"fai-cli", "fai-driver", "fai-clif-adapter", "fai-runtime"} <= packages,
-            "incomplete native Cargo graph")
-    return sorted(packages)
+        require(name in NATIVE_PACKAGES and name not in seen and package["id"] in members
+                and Path(package["manifest_path"]) == root / "crates" / name / "Cargo.toml",
+                f"unexpected native Cargo package: {name}")
+        seen.add(name)
+        require(package["features"].keys() == NATIVE_FEATURES.get(name, set()),
+                f"unexpected native feature set for {name}: {sorted(package['features'])}")
+        # Cargo retains declarations for other platforms even in a host-filtered graph.
+        for dep in package["dependencies"]:
+            if "path" in dep:
+                require(dep["name"] in NATIVE_PACKAGES and Path(dep["path"]) == root / "crates" / dep["name"],
+                        f"unexpected path dependency of {name}: {dep['name']}")
+    require(seen == NATIVE_PACKAGES and len(members) == len(seen),
+            f"incomplete native Cargo graph: {sorted(NATIVE_PACKAGES - seen)}")
+    return sorted(seen)
 
 
 def native_graph(root, env):
-    tree = subprocess.check_output(
-        ["cargo", "tree", "--locked", "--no-dedupe", "--prefix", "none",
-         "--edges", "normal,build,dev", "--format", "{p}|{f}"],
-        cwd=root, env=env, text=True)
-    return check_graph(tree)
+    metadata = subprocess.check_output(
+        ["cargo", "metadata", "--locked", "--format-version", "1", "--all-features",
+         "--filter-platform", compiler.host()[0]], cwd=root, env=env)
+    return check_graph(json.loads(metadata))
 
 
 def native_tools(root, env, profile, target, *, release=False, build=True):

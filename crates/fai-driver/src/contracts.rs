@@ -1,42 +1,23 @@
 //! Test configuration, event and result types shared with the CLI and daemon.
 
-#[cfg(feature = "rust-reference")]
-use fai_diagnostics::wire::{DiagnosticWire, to_wire};
-use fai_diagnostics::{Diagnostic, DiagnosticCode};
+use fai_diagnostics::{
+    CONTRACT_ABORTED, CONTRACT_FAILED, ContractKind, Diagnostic, DiagnosticCode,
+};
 use fai_span::Span;
-#[cfg(feature = "rust-reference")]
-use fai_span::SpanResolver;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 mod candidate;
-#[cfg(feature = "rust-reference")]
-mod junit;
 mod named;
-#[cfg(feature = "rust-reference")]
-mod reference;
 mod report;
 pub use candidate::{CandidateProgress, CandidateRun, CandidateTests, prepare_candidate_tests};
-#[cfg(feature = "rust-reference")]
-pub use junit::render_junit;
 pub use named::TestOptions;
-#[cfg(feature = "rust-reference")]
-pub use named::worker as named_suite_worker;
-#[cfg(feature = "rust-reference")]
-pub use reference::*;
-#[cfg(feature = "rust-reference")]
-pub use report::render_test_event_line;
 pub use report::{TestDisplay, TestSummary, junit_error_report};
 
-use fai_diagnostics::{CONTRACT_ABORTED, CONTRACT_FAILED, ContractKind};
-
-/// Default wall-clock limit for a single supervised test-worker batch.
+/// Default wall-clock limit for a supervised test worker.
 const DEFAULT_TEST_TIMEOUT_MS: u64 = 300_000;
 
-/// Default wall-clock limit for `fai check`'s eager example evaluation. Shorter
-/// than the test limit: the daemon holds the session lock while checking, so a
-/// runaway example must not stall it for long (a timed-out example is dropped,
-/// since `fai check` reports only definite failures — see the example runner).
+/// Keep eager example evaluation bounded for interactive `fai check` requests.
 const DEFAULT_CHECK_TIMEOUT_MS: u64 = 10_000;
 
 /// Generator configuration for a `fai test` run (fixed defaults are deterministic).
@@ -205,12 +186,6 @@ pub struct ContractMeta {
 /// The outcome of running one contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultStatus {
-    /// The contract held.
-    #[cfg(feature = "rust-reference")]
-    Passed,
-    /// The contract did not hold.
-    #[cfg(feature = "rust-reference")]
-    Failed,
     /// The body aborted at runtime (a trap) before producing a result.
     Crashed,
     /// The contract did not finish within the time limit.
@@ -244,56 +219,6 @@ pub struct TestOutcome {
     pub summary: TestSummary,
     /// Whether the run succeeded (no errors, nothing failed, no leak).
     pub ok: bool,
-}
-
-/// The JSON envelope for `fai test`.
-#[cfg(feature = "rust-reference")]
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TestOutput {
-    /// Whether this was a focused run.
-    pub focused: bool,
-    /// Output schema version.
-    pub schema_version: u32,
-    /// Total contracts considered.
-    pub total: usize,
-    /// Contracts that passed.
-    pub passed: usize,
-    /// Contracts that could not be run.
-    pub not_run: usize,
-    /// The PRNG seed the run used.
-    pub seed: i64,
-    /// Generator settings; trials are a configured limit, not observed executions.
-    pub config: TestConfig,
-    /// Disjoint counts and elapsed time for the run.
-    pub summary: TestSummary,
-    /// Per-contract results, in source order.
-    pub events: Vec<ContractEvent>,
-    /// The run's diagnostics, in wire form.
-    pub diagnostics: Vec<DiagnosticWire>,
-    /// Whether the run succeeded.
-    pub ok: bool,
-}
-
-#[cfg(feature = "rust-reference")]
-impl TestOutcome {
-    /// Builds the JSON wire envelope.
-    #[must_use]
-    pub fn to_output(&self, resolver: &dyn SpanResolver) -> TestOutput {
-        TestOutput {
-            schema_version: 2,
-            focused: self.focused,
-            total: self.total,
-            passed: self.passed,
-            not_run: self.not_run,
-            seed: self.seed,
-            config: self.config,
-            summary: self.summary.clone(),
-            events: self.events.clone(),
-            diagnostics: to_wire(&self.diagnostics, resolver),
-            ok: self.ok,
-        }
-    }
 }
 
 fn assertion_diagnostic(failure: &TestFailure, span: Span) -> Diagnostic {

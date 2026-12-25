@@ -75,18 +75,6 @@ impl BuildOutcome {
             ok: self.ok,
         }
     }
-
-    /// Renders the outcome for humans (diagnostics, then the artifact path).
-    #[cfg(feature = "rust-reference")]
-    #[must_use]
-    pub fn render_human(&self, resolver: &dyn SpanResolver, color: bool) -> String {
-        use std::fmt::Write as _;
-        let mut out = fai_diagnostics::render_human(&self.diagnostics, resolver, color);
-        if let Some(artifact) = &self.artifact {
-            let _ = writeln!(out, "built {artifact}");
-        }
-        out
-    }
 }
 
 /// The `-L<dir>` / `-l<name>` linker flags for the project's declared native

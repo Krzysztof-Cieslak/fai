@@ -57,7 +57,7 @@ class EditorSelectionTests(unittest.TestCase):
                          ("reporting", False, True, True))
 
     def test_compiler_changes_retain_editor_grammar_validation(self):
-        result = self.selected(["crates/fai-syntax/src/lexer.rs"])
+        result = self.selected(["compiler/src/syntax/Lex.fai"])
         self.assertEqual((result["mode"], result["compiler"], result["vscode"]), ("compiler", True, True))
 
     def test_sample_changes_retain_editor_grammar_validation(self):

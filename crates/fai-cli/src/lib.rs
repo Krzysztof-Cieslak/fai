@@ -4,9 +4,8 @@
 //! and operation selection. [`run`] uses the selected operation in the current
 //! process; [`run_process`] also honors exact project compiler pins.
 //!
-//! Build/dev/query commands route through the warm daemon by default; `--no-daemon`
-//! (and the hidden worker/daemon subcommands) run in-process. The daemon and the
-//! in-process path share `fai_driver::run_command`, so their output is identical.
+//! Workspace commands use the warm daemon by default. Both paths share
+//! `fai_driver::run_command` and the installed compiler's report renderers.
 
 mod cli;
 mod junit;
@@ -26,7 +25,7 @@ use crate::cli::{Action, BuildArgs, Cli, Command, DaemonCommand, Delivery, Globa
 /// Success: no errors.
 const EXIT_OK: i32 = 0;
 /// The operation completed but reported failures.
-#[cfg(any(test, feature = "rust-reference"))]
+#[cfg(test)]
 const EXIT_FAILURES: i32 = 1;
 /// Usage error (bad arguments/flags).
 const EXIT_USAGE: i32 = 2;
@@ -595,12 +594,6 @@ fn run_test_in_process(
         }
     };
     let options = fai_driver::TestOptions { list: args.list, deny_focused: args.deny_focused };
-    #[cfg(feature = "rust-reference")]
-    if !fai_driver::candidate::active() {
-        return reference_tests(
-            &session, &files, args, config, options, format, color, junit, out, err,
-        );
-    }
     let prepared = fai_driver::prepare_candidate_tests(
         &session,
         &files,
@@ -654,84 +647,6 @@ fn run_test_in_process(
         return EXIT_INTERNAL;
     }
     rendered.exit
-}
-
-#[cfg(feature = "rust-reference")]
-#[allow(clippy::too_many_arguments)]
-fn reference_tests(
-    session: &Session,
-    files: &[fai_driver::SourceFile],
-    args: &cli::TestArgs,
-    config: fai_driver::TestConfig,
-    options: fai_driver::TestOptions,
-    format: MessageFormat,
-    color: bool,
-    junit: &mut Option<String>,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-) -> i32 {
-    let mut plan = fai_driver::build_test_plan_with_options(
-        session.db(),
-        files,
-        args.r#match.as_deref(),
-        config,
-        options,
-    );
-    fai_driver::configure_test_plan(&mut plan, session);
-    if matches!(format, MessageFormat::Human) {
-        let _ = out.write_all(plan.render_header().as_bytes());
-        let _ = out.flush();
-    }
-    let mut on_event = |event: &fai_driver::ContractEvent| {
-        if matches!(format, MessageFormat::Human) {
-            let _ = out.write_all(fai_driver::render_test_event_line(event, color).as_bytes());
-            let _ = out.flush();
-        }
-    };
-    let execution = fai_driver::execute_tests(&plan, &mut on_event);
-    let outcome = fai_driver::assemble_execution(&plan, &execution);
-    if args.junit.is_some() {
-        *junit = Some(fai_driver::render_junit(&plan, &outcome));
-    }
-    let resolver = &plan.render_spans;
-    match format {
-        MessageFormat::Json => match serde_json::to_string_pretty(&outcome.to_output(resolver)) {
-            Ok(json) => {
-                let _ = writeln!(out, "{json}");
-            }
-            Err(error) => {
-                let _ = writeln!(err, "internal error: failed to serialize output: {error}");
-                return EXIT_INTERNAL;
-            }
-        },
-        MessageFormat::Human => {
-            let _ = write!(out, "{}", outcome.render_human(resolver, color));
-        }
-    }
-    if outcome.ok { EXIT_OK } else { EXIT_FAILURES }
-}
-
-/// The worker side of `fai test`: reads a serialized test bundle and checks its
-/// contracts from `start` in this process, writing one result frame per contract
-/// to stdout (the supervisor reads them).
-#[cfg(feature = "rust-reference")]
-fn run_test_worker(bundle_path: &Utf8Path, start: usize, err: &mut dyn Write) -> i32 {
-    let bytes = match std::fs::read(bundle_path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            let _ = writeln!(err, "error: failed to read test bundle {bundle_path}: {error}");
-            return EXIT_WORKSPACE;
-        }
-    };
-    let bundle: fai_driver::TestWireBundle = match fai_driver::test_bundle_from_slice(&bytes) {
-        Ok(bundle) => bundle,
-        Err(error) => {
-            let _ = writeln!(err, "error: malformed test bundle: {error}");
-            return EXIT_WORKSPACE;
-        }
-    };
-    let mut stdout = std::io::stdout().lock();
-    fai_driver::jit_test_bundle(&bundle, start, &mut stdout)
 }
 
 /// Builds the `build` command spec, resolving the output path to absolute.
@@ -865,7 +780,7 @@ fn run_program(
     }
 }
 
-/// Builds the run bundle in this process and runs it in an isolated worker with
+/// Prepares a JIT image locally and runs it in an isolated worker with
 /// inherited stdio (the `--no-daemon` / fallback path).
 fn run_in_process_worker(
     root: &Utf8Path,
@@ -899,12 +814,8 @@ fn run_in_process_worker(
             return EXIT_WORKSPACE;
         }
     };
-    #[cfg(feature = "rust-reference")]
-    if !fai_driver::candidate::active() {
-        return run_reference(&session, entry, program_args, err);
-    }
     match fai_driver::candidate::image(&session, entry, program_args) {
-        Ok(image) => spawn_worker(&image, program_args, &[], err),
+        Ok(image) => spawn_worker(&image, err),
         Err(problem) => {
             let _ = writeln!(err, "{}", problem.trim_end_matches('\n'));
             EXIT_COMPILE_ERROR
@@ -912,66 +823,15 @@ fn run_in_process_worker(
     }
 }
 
-#[cfg(feature = "rust-reference")]
-fn run_reference(
-    session: &Session,
-    entry: fai_driver::SourceFile,
-    program_args: &[String],
-    err: &mut dyn Write,
-) -> i32 {
-    if session.is_package_project() {
-        let checked = fai_driver::check(session.db(), &[entry]);
-        if !checked.ok {
-            let _ = write!(err, "{}", checked.render_human(&session.resolver(), false));
-            return EXIT_COMPILE_ERROR;
-        }
-    }
-
-    // Native dependencies (for user `foreign` functions) come from `fai.toml` at
-    // the workspace root; absent for a pure program.
-    let native = match session.native_dependencies(entry) {
-        Ok(deps) => deps,
-        Err(message) => {
-            let _ = writeln!(err, "error: {message}");
-            return EXIT_WORKSPACE;
-        }
-    };
-    let result = fai_driver::build_run_bundle_with_deps(session.db(), entry, &native);
-    let Some(bundle) = result.bundle else {
-        let resolver = session.resolver();
-        let _ = write!(err, "{}", fai_driver::render_diagnostics(&result.diagnostics, &resolver));
-        return EXIT_COMPILE_ERROR;
-    };
-
-    let bundle_path = match write_bundle_file(&bundle) {
-        Ok(path) => path,
-        Err(error) => {
-            let _ = writeln!(err, "error: {error}");
-            return EXIT_WORKSPACE;
-        }
-    };
-    let exit = spawn_worker(&bundle_path, program_args, &[], err);
-    let _ = std::fs::remove_file(&bundle_path);
-    exit
-}
-
-/// Run the selected JIT worker with inherited stdio and the requested limits.
-fn spawn_worker(
-    bundle_path: &std::path::Path,
-    program_args: &[String],
-    env: &[(&str, String)],
-    err: &mut dyn Write,
-) -> i32 {
-    let mut command = match fai_driver::candidate::worker_command(bundle_path, program_args) {
+/// Run the selected JIT worker with inherited stdio.
+fn spawn_worker(image: &std::path::Path, err: &mut dyn Write) -> i32 {
+    let mut command = match fai_driver::candidate::worker_command(image) {
         Ok(command) => command,
         Err(error) => {
             let _ = writeln!(err, "error: cannot select the run worker: {error}");
             return EXIT_WORKSPACE;
         }
     };
-    for (key, value) in env {
-        command.env(key, value);
-    }
     match command.status() {
         Ok(status) => status.code().unwrap_or(EXIT_CRASH),
         Err(error) => {
@@ -979,42 +839,6 @@ fn spawn_worker(
             EXIT_WORKSPACE
         }
     }
-}
-
-/// Serializes a run bundle to a unique temp file (JSON), returning its path.
-#[cfg(feature = "rust-reference")]
-fn write_bundle_file(bundle: &fai_driver::WireBundle) -> Result<PathBuf, String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "fai-run-bundle-{}-{}.json",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let json = serde_json::to_vec(bundle).map_err(|e| format!("serializing run bundle: {e}"))?;
-    std::fs::write(&path, json).map_err(|e| format!("writing run bundle: {e}"))?;
-    Ok(path)
-}
-
-/// The worker side of `fai run`: reads a serialized bundle, JIT-compiles it, and
-/// runs it in this process, returning the program's exit code.
-#[cfg(feature = "rust-reference")]
-fn run_worker(bundle_path: &Utf8Path, program_args: &[String], err: &mut dyn Write) -> i32 {
-    let bytes = match std::fs::read(bundle_path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            let _ = writeln!(err, "error: failed to read run bundle {bundle_path}: {error}");
-            return EXIT_WORKSPACE;
-        }
-    };
-    let bundle: fai_driver::WireBundle = match fai_driver::bundle_from_slice(&bytes) {
-        Ok(bundle) => bundle,
-        Err(error) => {
-            let _ = writeln!(err, "error: malformed run bundle: {error}");
-            return EXIT_WORKSPACE;
-        }
-    };
-    fai_driver::jit_run_bundle_with_args(&bundle, program_args)
 }
 
 /// Renders a hard driver error and returns the workspace exit code.
@@ -1121,17 +945,14 @@ mod tests {
     }
 
     fn activate() {
-        #[cfg(not(feature = "rust-reference"))]
-        {
-            static COMPILER: std::sync::Once = std::sync::Once::new();
-            COMPILER.call_once(|| {
-                let client = std::env::var_os("FAI_BOOTSTRAP_TEST_CLIENT").expect(
-                    "set FAI_BOOTSTRAP_TEST_CLIENT to the client from scripts/compiler.py ensure",
-                );
-                let root = std::path::Path::new(&client).parent().unwrap().parent().unwrap();
-                fai_driver::candidate::activate_at(root).expect("matching Fai installation");
-            });
-        }
+        static COMPILER: std::sync::Once = std::sync::Once::new();
+        COMPILER.call_once(|| {
+            let client = std::env::var_os("FAI_BOOTSTRAP_TEST_CLIENT").expect(
+                "set FAI_BOOTSTRAP_TEST_CLIENT to the client from scripts/compiler.py ensure",
+            );
+            let root = std::path::Path::new(&client).parent().unwrap().parent().unwrap();
+            fai_driver::candidate::activate_at(root).expect("matching Fai installation");
+        });
     }
 
     fn workspace_with(name: &str, file: &str, contents: &str) -> String {
