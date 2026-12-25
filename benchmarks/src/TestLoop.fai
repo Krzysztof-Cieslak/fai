@@ -1,7 +1,7 @@
 module TestLoop
 
-// Workspace creation, startup verification and teardown stay outside the
-// timed interval. A warm sample includes the on-disk edit and client round trip.
+// Each workspace owns its daemon for the entire series. Cold samples include
+// startup. Warm samples include the on-disk edit and client round trip.
 type Mode =
   | Cold
   | Focused
@@ -10,8 +10,10 @@ type Mode =
 type Workspace = {
   context : BenchHost.Context,
   directory : Path,
+  pid : Int,
   socket : Path,
-  spec : Corpus.Spec
+  spec : Corpus.Spec,
+  startup : Int
 }
 
 let label mode =
@@ -31,7 +33,7 @@ let create workspace =
   | Err reason -> Err reason
   | Ok _ -> Host.each (store workspace) (Corpus.generate workspace.spec)
 
-let run workspace args =
+let command workspace args =
   let context = workspace.context
   let root = workspace.directory
   let setting name value = { name = name, value = Some value }
@@ -40,8 +42,71 @@ let run workspace args =
     setting "FAI_CACHE_DIR" (HostFiles.spelling (Host.child root ".cache")),
     setting "FAI_DAEMON_IDLE_TIMEOUT" "120"
   ]
-  let spec = BenchHost.command root context.compiler.file ("--offline" :: "--no-local" :: args)
-  HostProcess.output context.app 67108864 { spec with edits = List.append spec.edits edits }
+  let spec =
+    BenchHost.command Path.empty context.compiler.file (List.append [
+      "--offline",
+      "--no-local",
+      "--color=never",
+      "-C",
+      HostFiles.spelling root
+    ] args)
+  { spec with edits = List.append spec.edits edits }
+
+let capture workspace args =
+  HostProcess.collect workspace.context.app 67108864 (command workspace args)
+
+internal clientOutput : HostProcess.Output -> Result String String
+let clientOutput output =
+  match BenchHost.text output.stderr with
+  | Err reason -> Err reason
+  | Ok errors ->
+    if output.status <> ProcessHost.Exited 0 || String.contains errors "FAI0005" then
+      Err ("benchmark client failed or fell back to local execution: " ++ errors)
+    else
+      BenchHost.text output.stdout
+
+let run workspace args = capture workspace args |> Host.bind clientOutput
+
+internal started : String -> Json.Value -> Result Int String
+let started identity report =
+  match ToolData.get "pid" report with
+  | Json.Number value ->
+    match JsonNumber.toInt value with
+    | Ok id ->
+      if id > 0 && ToolData.get "schemaVersion" report = ToolWire.number 1 && ToolData.text "compilerBuildId" report = identity then
+        Ok id
+      else
+        Err "invalid daemon startup identity"
+    | Err reason -> Err reason
+  | _ -> Err "missing daemon process id"
+
+readStartup : ProcessHost.Process -> ProcessHost.Session -> Bytes -> Result Bytes String / { ProcessHost.Process }
+let readStartup process session prior =
+  match process.next session with
+  | Err error -> Err error.message
+  | Ok None -> Err "daemon exited before startup"
+  | Ok (Some chunk) ->
+    let bytes = Bytes.concat prior chunk.bytes
+    if chunk.stderr then
+      Err (Result.withDefault "invalid daemon error" (BenchHost.text chunk.bytes))
+    else if Bytes.length bytes > 4096 then
+      Err "oversized daemon startup record"
+    else if Bytes.get (Bytes.length bytes - 1) bytes = Some 10 then
+      Ok bytes
+    else
+      readStartup process session bytes
+
+let bounded app action =
+  match Async.timeout app.concurrency app.clock 30000 action with
+  | None -> Err "benchmark daemon did not respond"
+  | Some result -> result
+
+waitExit : Host.App -> ProcessHost.Session -> Unit -> Result Unit String / { ProcessHost.Process }
+let waitExit app session u =
+  match app.process.next session with
+  | Err error -> Err error.message
+  | Ok None -> Ok ()
+  | Ok (Some _) -> Err "unexpected daemon output after startup"
 
 let target workspace = workspace.spec.modules / 2
 
@@ -49,8 +114,11 @@ let args workspace mode =
   let selected = if mode = Focused then ["src/" ++ Corpus.file (target workspace)] else []
   "test" :: List.append selected ["--count", "16", "--seed", "0"]
 
+let contracts workspace mode =
+  workspace.spec.contracts * (if mode = Focused then 1 else workspace.spec.modules)
+
 let check workspace mode =
-  let expected = workspace.spec.contracts * (if mode = Focused then 1 else workspace.spec.modules)
+  let expected = contracts workspace mode
   match run workspace ("--message-format=json" :: args workspace mode) |> Host.bind Host.json with
   | Err reason -> Err reason
   | Ok result ->
@@ -68,23 +136,36 @@ let output workspace mode sample nanos =
   ]
   ToolWire.send workspace.context.app.console data
 
+internal sameDaemon : Int -> String -> Bool
+let sameDaemon pid status =
+  let expected = "daemon running: pid " ++ Int.toString pid ++ ","
+  String.take (String.length expected) status = expected
+
+let validate workspace mode sample nanos result =
+  let expected = "test result: ok. " ++ Int.toString (contracts workspace mode) ++ " passed;"
+  if not (String.contains result expected) then
+    Err "unexpected contract count in measured test"
+  else
+    match run workspace ["daemon", "status"] with
+    | Ok text ->
+      if sameDaemon workspace.pid text then
+        let startup = if mode = Cold then workspace.startup else 0
+        Ok (output workspace mode sample (startup + nanos))
+      else
+        Err "measurement did not use the workspace daemon"
+    | Err reason -> Err reason
+
 let timed workspace mode sample edit =
+  let selected = args workspace mode
   let action u =
     let changed =
       match edit with
       | None -> Ok ()
       | Some body -> store workspace (Corpus.file (target workspace), body)
-    changed |> Host.bind (fun _ -> run workspace (args workspace mode))
+    changed |> Host.bind (fun _ -> capture workspace selected)
   match BenchHost.elapsed workspace.context.app.system action with
   | Err reason -> Err reason
-  | Ok (_, nanos) ->
-    match run workspace ["daemon", "status"] with
-    | Ok text ->
-      if String.contains text "daemon running:" then
-        Ok (output workspace mode sample nanos)
-      else
-        Err "measurement did not use the workspace daemon"
-    | Err reason -> Err reason
+  | Ok (result, nanos) -> clientOutput result |> Host.bind (validate workspace mode sample nanos)
 
 let warm workspace mode samples =
   let edits = Array.init 16 (fun i -> Corpus.edit workspace.spec (target workspace) (i + 1))
@@ -96,20 +177,55 @@ let warm workspace mode samples =
     check workspace All) |> Host.bind verify |> Host.bind (fun _ ->
     Host.each measure (List.range 0 samples))
 
-let measure workspace work =
-  match create workspace with
+measure : Workspace -> ProcessHost.Session -> (Workspace -> Result Unit String / 'e) -> Int -> Result Unit String / { Clock, Concurrency, ProcessHost.Process, SystemHost.System | 'e }
+let measure workspace session work before =
+  let app = workspace.context.app
+  let build = ToolData.text "toolBuildId" workspace.context.compiler.info
+  let ready = bounded app (fun _ -> readStartup app.process session Bytes.empty)
+  let elapsed = app.system.monotonicNanos () - before
+  match ready |> Host.bind BenchHost.text |> Host.bind Host.json |> Host.bind (started build) with
   | Err error -> Err error
-  | Ok _ ->
-    let result = work workspace
-    let stopped = run workspace ["daemon", "stop"]
+  | Ok pid ->
+    let active = { workspace with pid = pid, startup = elapsed }
+    let result = work active
+    let stopped =
+      run active ["daemon", "stop"] |> Host.bind (fun _ -> bounded app (waitExit app session))
     match (result, stopped) with
     | (Err reason, _) | (_, Err reason) -> Err reason
     | _ -> Ok ()
 
+// A daemon launched by a short-lived client would belong to that client's
+// Windows process Job. Supervise it as a sibling of all measured clients.
+supervise : Workspace -> (Workspace -> Result Unit String / 'e) -> Result Unit String / { Clock, Concurrency, FileSystem, ProcessHost.Process, SystemHost.System | 'e }
+let supervise workspace work =
+  match create workspace with
+  | Err error -> Err error
+  | Ok _ ->
+    let app = workspace.context.app
+    let server = command workspace ["__daemon-serve", "--message-format=json"]
+    let before = app.system.monotonicNanos ()
+    match HostProcess.start app 20 server HostProcess.options with
+    | Err reason -> Err reason
+    | Ok session ->
+      let result = measure workspace session work before
+      let report = app.process.close session
+      match (result, report.failure, report.cleanup, report.exits) with
+      | (Err reason, _, _, _) -> Err reason
+      | (_, Some error, _, _) | (_, _, error :: _, _) -> Err error.message
+      | (Ok _, None, [], [Some (ProcessHost.Exited 0)]) -> Ok ()
+      | _ -> Err "benchmark daemon failed to stop cleanly"
+
 let withWorkspace context spec work =
   let staged directory =
     let apply socket =
-      measure { context = context, directory = directory, socket = socket, spec = spec } work
+      supervise {
+        context = context,
+        directory = directory,
+        pid = 0,
+        socket = socket,
+        spec = spec,
+        startup = 0
+      } work
     if Host.windows then
       apply (Host.child directory "runtime")
     else

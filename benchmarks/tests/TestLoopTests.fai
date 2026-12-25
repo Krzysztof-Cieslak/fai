@@ -1,0 +1,39 @@
+module TestLoopTests
+
+let record build pid = ToolWire.object [
+  ("schemaVersion", ToolWire.number 1),
+  ("compilerBuildId", Json.String build),
+  ("pid", ToolWire.number pid)
+]
+
+let active = "daemon running: pid 123, version 0.3.0-alpha, protocol 7, uptime 2s\n"
+
+let response status diagnostic = TestLoop.clientOutput {
+  status = ProcessHost.Exited status,
+  stderr = Bytes.fromString diagnostic,
+  stdout = Bytes.fromString "result"
+}
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "edit benchmark daemon" [
+  Test.test "successful offline resolution is permitted" (fun _ ->
+    Expect.ok identity (Expect.equal identity "result") (response 0 "resolved selected dependency graphs offline")),
+  Test.test "a successful local fallback cannot supply a sample" (fun _ ->
+    Expect.isTrue "fallback" (Result.isErr (response 0 "warning [FAI0005]: daemon unavailable"))),
+  Test.test "a failed test command cannot supply a sample" (fun _ ->
+    Expect.isTrue "exit" (Result.isErr (response 1 ""))),
+  Test.test "startup identifies the selected installation" (fun _ ->
+    Expect.ok identity (Expect.equal Int.toString 123) (TestLoop.started "selected" (record "selected" 123))),
+  Test.test "a different tool build cannot supply timings" (fun _ ->
+    Expect.isTrue "identity" (Result.isErr (TestLoop.started "selected" (record "other" 123)))),
+  Test.test "an absent process cannot supply timings" (fun _ ->
+    Expect.isTrue "process" (Result.isErr (TestLoop.started "selected" (record "selected" 0)))),
+  Test.test "a readiness message must contain a process id" (fun _ ->
+    Expect.isTrue "missing" (Result.isErr (TestLoop.started "selected" Json.Null))),
+  Test.test "a measurement must reach the original daemon" (fun _ ->
+    Expect.isTrue "same process" (TestLoop.sameDaemon 123 active)),
+  Test.test "a replacement daemon invalidates the sample" (fun _ ->
+    Expect.isTrue "prefix" (not (TestLoop.sameDaemon 12 active))),
+  Test.test "a stopped daemon invalidates the sample" (fun _ ->
+    Expect.isTrue "missing" (not (TestLoop.sameDaemon 123 "no daemon running for this workspace\n")))
+]

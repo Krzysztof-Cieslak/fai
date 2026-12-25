@@ -185,6 +185,19 @@ class Daemon(Project):
         assert len(report["diagnostics"]) == 420 and len(json.dumps(report)) > 65536
         assert self.pid() == pid
 
+    def supervised(self):
+        write(self.source, HELLO)
+        build = json.loads(self.invoke("build-info").stdout)
+        with self.spawn("__daemon-serve", "--message-format=json") as server:
+            read = lines(server.stdout)
+            started = json.loads(read())
+            assert started == {"schemaVersion": 1, "pid": server.pid, "compilerBuildId": build["toolBuildId"]}
+            assert self.pid() == server.pid
+            self.invoke("check", "--no-examples")
+            assert self.pid() == server.pid
+            self.stop()
+            assert server.wait(timeout=30) == 0 and read() is None
+
     def tap(self):
         write(self.source, HELLO)
         with self.spawn("daemon", "tap") as tap:
@@ -383,7 +396,7 @@ let main r = r.console.writeLine (Int.toString (List.length (build 100000000 [])
 
 
 CASES = ("revisions", "parallel", "retire_workers", "large_report", "tap", "idle", "duplex", "timeout", "streamed_test", "disconnect",
-         "lost_run", "lost_test", "fallback", "memory_limit")
+         "lost_run", "lost_test", "fallback", "memory_limit", "supervised")
 
 
 def main():

@@ -221,8 +221,22 @@ let accept service listener nursery id =
       let task = call.app.concurrency.spawn nursery (connection service id socket)
       accept service listener nursery (id + 1)
 
-let listen service path lock listener nursery =
-  let result = accept service listener nursery 0
+// A foreground supervisor can request a single startup record on stdout.
+// The listener is bound and the workspace lock is held at this point.
+ready : ClientRequest.Invocation -> Int -> Result Unit String / { LocalHost.Local }
+let ready call pid =
+  if call.options.json then
+    let record = ToolWire.object [
+      ClientOutput.schema,
+      ("compilerBuildId", Json.String call.kit.identity),
+      ("pid", ToolWire.number pid)
+    ]
+    call.local.output false (Bytes.fromString (Json.toString record ++ "\n"))
+  else
+    Ok ()
+
+let listen service path lock listener pid nursery =
+  let result = ready service.call pid |> Host.bind (fun _ -> accept service listener nursery 0)
   let stopped = service.call.local.stop listener
   let removed =
     // Retire this endpoint while the name is still exclusively ours. Clients
@@ -257,7 +271,7 @@ let serve call path lock listener =
     state = HostCell.create app.concurrency state,
     taps = HostCell.create app.concurrency Dict.empty
   }
-  let result = app.concurrency.scope (listen service path lock listener)
+  let result = app.concurrency.scope (listen service path lock listener settings.pid)
   let released = WarmWorkspace.close app service.pool
   result
 
