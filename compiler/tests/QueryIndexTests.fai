@@ -134,8 +134,7 @@ let largeSwitch _ =
   ] && next.result = Ok 10013 && List.length next.trace.runs = 10004)
 
 // One edit introduces two new reads. They can share a priority when
-// independent. Asking for another new value, or for the reader itself,
-// must resume with the original demand stack.
+// independent. A read back into the active stack must still detect a cycle.
 project : Int -> Query.Step Int Int Int Int
 let project key =
   match key with
@@ -203,6 +202,61 @@ let capacity _ =
   let (warm, result) = Query.get 5 (Query.set 1 1 db)
   let (_, edited) = Query.get 5 (Query.set 0 11 warm)
   Expect.isTrue "an insertion at capacity uses normal eviction and verification" (Query.retained warm = 3 && result.trace.evictions > 0 && result.result = Ok 7 && edited.result = Ok 15)
+
+// A new file summary can demand a parse, which reads both the tokens
+// and their layout. The layout also needs the same tokens.
+addition : Int -> Query.Step Int Int Int Int
+let addition key =
+  if key > 0 then
+    Query.Demand (key - 1) (fun n -> Query.Done (n + 1))
+  else if key = 0 then
+    Query.Input 0 (fun entry ->
+      match entry with
+      | None -> Query.Done 6
+      | Some child -> Query.Demand child Query.Done)
+  else if key = -1 then
+    Query.Input 1 (fun value -> Query.Done (Option.withDefault 3 value))
+  else if key = -2 then
+    Query.Input 2 (fun next -> Query.Demand (Option.withDefault (-1) next) Query.Done)
+  else if key = -3 then
+    Query.Demand (-1) (fun a -> Query.Demand (-2) (fun b -> Query.Done (a + b)))
+  else
+    Query.Demand (key + 1) Query.Done
+
+let additions capacity = Query.indexed capacity addition (fun a b -> a = b)
+
+let nestedCutoff _ =
+  let (before, _) = Query.get 1000 (additions 0)
+  let (added, same) = Query.get 1000 (Query.set 0 (-4) before)
+  let (updated, next) = Query.get 1000 (Query.set 1 9 added)
+  let (_, again) = Query.get 1000 updated
+  let (_, old) = Query.get 1000 before
+  Expect.isTrue "only the new branch runs until a leaf changes" (same.result = Ok 1006 && same.trace.runs = [
+    0,
+    -4,
+    -3,
+    -1,
+    -2
+  ] && same.trace.edges <= 10 && next.result = Ok 1018 && again.result = next.result && again.trace.edges = 0 && old.result = same.result && old.trace.edges = 0)
+
+let nestedCycle child _ =
+  let (before, _) = Query.get 5 (additions 0)
+  let (broken, result) = Query.get 5 (before |> Query.set 0 (-4) |> Query.set 2 child)
+  let (repaired, after) = Query.get 5 (Query.remove 2 broken)
+  let (_, changed) = Query.get 5 (Query.set 1 5 repaired)
+  Expect.isTrue "detect the active dependency and recover without stale readers" (result.result = Err child && after.result = Ok 11 && changed.result = Ok 15)
+
+let nestedCapacity _ =
+  let (before, _) = Query.get 2 (additions 5)
+  let (added, result) = Query.get 2 (Query.set 0 (-4) before)
+  let (_, after) = Query.get 2 (Query.set 1 9 added)
+  Expect.isTrue "the last free slot can be used by a child of a new reader" (result.result = Ok 8 && Query.retained added = 5 && result.trace.evictions > 0 && after.result = Ok 20)
+
+let nestedDepth _ =
+  let (before, _) = Query.get 5 (additions 0)
+  let (added, result) = Query.get 5 (Query.set 0 (-5000) before)
+  let (_, after) = Query.get 5 (Query.set 1 9 added)
+  Expect.isTrue "nested fresh demands use an explicit stack" (result.result = Ok 11 && List.length result.trace.runs = 5001 && after.result = Ok 23)
 
 let resumed _ =
   let base = warm 0
@@ -302,6 +356,11 @@ let tests = Test.describe "indexed query revisions" [
   Test.test "a new dependency which calls the reader forms a cycle" (cycleInSlot 1),
   Test.test "a new dependency which calls itself forms a cycle" (cycleInSlot 2),
   Test.test "an insertion respects a full cache" capacity,
+  Test.test "a nested new dependency cuts off before its existing readers" nestedCutoff,
+  Test.test "a new subtree detects a cycle to its outer reader" (nestedCycle 0),
+  Test.test "a new subtree detects a cycle to an unfinished sibling's parent" (nestedCycle (-3)),
+  Test.test "a nested insertion fills the cache during the update" nestedCapacity,
+  Test.test "insert a deep new dependency chain" nestedDepth,
   Test.test "restoring inputs compares values even at equal revisions" resumed,
   Test.test "restoring inputs preserves pending updates and observes deletions" resumePending,
   Test.test "a replaced dependency no longer wakes the old reader" retired,

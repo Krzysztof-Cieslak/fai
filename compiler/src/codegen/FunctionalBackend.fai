@@ -13,7 +13,10 @@ internal type Key =
   | Lowering
   | Storage
   | References String
-  | SourceGroups
+  | ModuleEdges String
+  | ModuleGroups
+  | SourceGroups String
+  | SourceCycles (List String)
   | SourceComponent Global.Name
   | CallGroups (List Global.Name)
   | Eligible Global.Name
@@ -50,7 +53,9 @@ internal type Value =
   | Semantic FunctionalQueries.Value
   | Options FunctionalOptimize.Options
   | Definitions (List Global.Name)
-  | Edges (Dict Global.Name (List Global.Name))
+  | Edges String (Dict Global.Name (List Global.Name))
+  | Uses String (List String)
+  | Clusters (Dict String (List String))
   | Helper (Option FunctionInfo.Typed)
   | Forward (Option NativeRule.Wrapper)
   | HelpersOf FunctionalOptimize.Helpers
@@ -131,8 +136,8 @@ let settings key input =
 let references value =
   match semantic value with
   | FunctionalQueries.Collected file ->
-    Query.Done (Edges (Dict.map (fun _ body -> body.globals) file.bodies))
-  | _ -> Query.Done (Edges Dict.empty)
+    Query.Done (Edges file.name (Dict.map (fun _ body -> body.globals) file.bodies))
+  | _ -> Query.Done (Edges "" Dict.empty)
 
 // A signature can cut an inference cycle without cutting native recursion.
 // Check the full reference component before copying a non-leaf helper.
@@ -430,30 +435,66 @@ let follow id rest graph answer =
     edges (List.append loops rest) (Dict.insert id targets graph)
   | _ -> Query.Done answer
 
-// A direct call exposed by an optimization follows a path of resolved
-// references. Inlining can remove intermediate nodes, but it cannot form
-// a cycle across two components of that graph. Generated loops belong to
-// their source owner until their actual native edges are available.
-paths : List String -> Dict Global.Name (List Global.Name) -> Step
-let paths files known =
+// A cycle of definitions can only visit files in the same strongly
+// connected component. Collapse nested modules to their file roots and
+// keep the precise reference graph behind this much smaller projection.
+let moduleEdges answer =
+  match answer with
+  | Edges root entries ->
+    let add found id =
+      let target = Global.file id.scope
+      if target = root then found else Set.insert target found
+    let targets = Dict.foldl (fun _ ids found -> List.foldl add found ids) Set.empty entries
+    Query.Done (Uses root (Set.toList targets))
+  | _ -> Query.Done answer
+
+let cluster sources root members known =
+  if Dict.member root known then
+    known
+  else
+    let files = List.sort (List.concatMap (fun name -> Dict.getOr [] name sources) members)
+    List.foldl (fun groups name -> Dict.insert name files groups) known members
+
+modules : List String -> Dict String (List String) -> Dict String (List String) -> Step
+let modules files sources graph =
   match files with
-  | [] -> Query.Done (Components (Components.groups known))
+  | [] -> Query.Done (Clusters (Dict.foldl (cluster sources) Dict.empty (Components.groups graph)))
+  | path :: rest -> Query.Demand (ModuleEdges path) (addModule path rest sources graph)
+
+let addModule path rest sources graph answer =
+  match answer with
+  | Uses "" _ -> modules rest sources graph
+  | Uses root targets ->
+    let paths = Dict.insert root (path :: Dict.getOr [] root sources) sources
+    let all = List.append targets (Dict.getOr [] root graph)
+    modules rest paths (Dict.insert root all graph)
+  | _ -> Query.Done answer
+
+let sourceGroups root result =
+  match result with
+  | Clusters groups -> Query.Demand (SourceCycles (Dict.getOr [] root groups)) Query.Done
+  | _ -> Query.Done result
+
+// Inlining can remove intermediate nodes but cannot create cycles across
+// components of the resolved reference graph. Generated loops belong to
+// their source owner until their actual native edges are available.
+paths : (Dict Global.Name (List Global.Name) -> Step) -> List String -> Dict Global.Name (List Global.Name) -> Step
+let paths finish files known =
+  match files with
+  | [] -> finish known
   | path :: rest ->
     Query.Demand (References path) (fun answer ->
       match answer with
-      | Edges found -> paths rest (Dict.union found known)
+      | Edges _ found -> paths finish rest (Dict.union found known)
       | _ -> Query.Done answer)
 
-let sourceGroups setting =
+let sources finish setting =
   match setting with
-  | Some (Source (ScalarQueries.Paths files)) -> paths files Dict.empty
+  | Some (Source (ScalarQueries.Paths files)) -> finish files
   | _ -> failed "missing workspace membership"
 
 // Only whole-program audit and profiling request every lowered definition.
-let graph result =
-  match result with
-  | Components groups -> edges (Dict.keys groups) Dict.empty
-  | _ -> Query.Done result
+let graph files = paths (fun entries -> edges (Dict.keys entries) Dict.empty) files Dict.empty
 
 // Generated tests can call source definitions but are unreachable from
 // source. Keep their recursive components outside the ordinary program.
@@ -758,8 +799,14 @@ let evaluate key =
   | Frontend request -> QueryLift.lift embedding (FunctionalQueries.evaluate request)
   | Lowering | Storage -> Query.Input Controls (settings key)
   | References path -> Query.Demand (Frontend (FunctionalQueries.File path)) references
-  | SourceGroups -> Query.Input (Front ScalarQueries.Members) sourceGroups
-  | SourceComponent id -> Query.Demand SourceGroups (component id)
+  | ModuleEdges path -> Query.Demand (References path) moduleEdges
+  | ModuleGroups ->
+    Query.Input (Front ScalarQueries.Members) (sources (fun files ->
+      modules files Dict.empty Dict.empty))
+  | SourceGroups root -> Query.Demand ModuleGroups (sourceGroups root)
+  | SourceCycles files ->
+    paths (fun entries -> Query.Done (Components (Components.groups entries))) files Dict.empty
+  | SourceComponent id -> Query.Demand (SourceGroups (Global.file id.scope)) (component id)
   | CallGroups members -> edges members Dict.empty
   | Eligible id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) eligible
   | ElementTotal id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) elementTotal
@@ -779,12 +826,12 @@ let evaluate key =
       Query.Demand (Frontend (FunctionalQueries.Represented id)) (fun result ->
         Query.Demand Lowering (lower id result))
   | Calls id -> Query.Demand (Lower id) calls
-  | Graph -> Query.Demand SourceGroups graph
+  | Graph -> Query.Input (Front ScalarQueries.Members) (sources graph)
   | HarnessGraph root -> Query.Demand (Frontend (FunctionalQueries.Harness root)) harnessGraph
   | Component id ->
     match Global.harness id with
     | Some root -> Query.Demand (HarnessGraph root) (component id)
-    | None -> Query.Demand SourceGroups (actualGroup id)
+    | None -> Query.Demand (SourceGroups (Global.file id.scope)) (actualGroup id)
   | Analyze members -> analyze (Set.fromList members) members [] Set.empty Set.empty
   | Borrow id -> Query.Demand (Component id) (borrow id)
   | EscapeGroup members -> escapeGroup (Set.fromList members) members [] Set.empty

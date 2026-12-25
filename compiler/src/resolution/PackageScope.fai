@@ -93,13 +93,16 @@ let register owners path tree acc =
     index = Dict.insert root (path :: Dict.getOr [] root acc.index) acc.index
   }
 
-visible : Table -> Owner -> Dict String String
-let visible table owner =
-  let local = Dict.getOr Dict.empty (owner.package, owner.role) table.automatic
-  if owner.role = "L" || owner.package = "" then
+// All files in a target see the same automatic modules. Merge the
+// library once per target, including for import conflict checks.
+let inheritLibrary automatic (package, role) local =
+  if role = "L" || package = "" then
     local
   else
-    Dict.union local (Dict.getOr Dict.empty (owner.package, "L") table.automatic)
+    Dict.union local (Dict.getOr Dict.empty (package, "L") automatic)
+
+visible : Table -> Owner -> Dict String String
+let visible table owner = Dict.getOr Dict.empty (owner.package, owner.role) table.automatic
 
 let failure message = Err (Global.problem "FAI2022" message)
 
@@ -242,10 +245,33 @@ let scope table exported path bindings =
 internal directory : Environment -> Dict String ItemTree.Tree -> Directory
 let directory owners trees =
   let empty = { automatic = Dict.empty, headers = Dict.empty, index = Dict.empty }
-  let table = Dict.foldl (register owners) empty trees
+  let registered = Dict.foldl (register owners) empty trees
+  let table = { registered with
+    automatic = Dict.map (inheritLibrary registered.automatic) registered.automatic
+  }
   let selections = Dict.map (bindings table) table.headers
   let exported = Dict.foldl exports Dict.empty selections
   { files = Dict.map (scope table exported) selections, index = Dict.map lookup table.index }
+
+// Resolution can read only module names and re-export segments written
+// in this file. Keep conflicts and duplicate peers even for unused names.
+// Rebuild in key order so unrelated directory rotations are invisible.
+internal referenced : Set String -> Scope -> Scope
+let referenced written view =
+  let names = view.names
+  let include name modules =
+    match Dict.get name names.modules with
+    | Some target -> Dict.insert name target modules
+    | None -> modules
+  let exported key target found =
+    let (_, name) = key
+    if Set.member name written then Dict.insert key target found else found
+  { view with
+    names = { names with
+      modules = Set.foldl include Dict.empty written,
+      publicAliases = Dict.foldl exported Dict.empty names.publicAliases
+    }
+  }
 
 importSpan : Ast.Import -> String -> Syntax.Span
 let importSpan entry code =

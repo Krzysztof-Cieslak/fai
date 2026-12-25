@@ -1,0 +1,254 @@
+module MembershipEditTests
+
+let empty = FunctionalBackend.empty 8192
+
+let source path role body =
+  (path, { dependencies = Dict.empty, package = "app", role = role }, body)
+
+let lib = source "lib" "L" "module Lib\ninternal f : Int -> Int\nlet f x = x + 1"
+
+let caller = source "use" "T" "module Use\nlet answer = Lib.f 41"
+
+let extra = source "extra" "T" "module Extra\nlet answer = Lib.f 0"
+
+let load state entry =
+  let (owners, db) = state
+  let (key, owner, bytes) = entry
+  (Dict.insert key owner owners, FunctionalBackend.put key (Bytes.fromString bytes) db)
+
+let run mode files db =
+  let (owners, loaded) = List.foldl load (Dict.empty, db) files
+  FunctionalWorkspace.run mode (Dict.keys owners) (FunctionalBackend.packages owners loaded)
+
+let compile = run ScalarWorkspace.Objects
+
+let front key = FunctionalBackend.Frontend key
+
+let untouched files trace =
+  let old name = List.member name files
+  let affected key =
+    match key with
+    | FunctionalBackend.Frontend (FunctionalQueries.File path) | FunctionalBackend.Frontend (FunctionalQueries.Check path) ->
+      old path
+    | FunctionalBackend.Frontend (FunctionalQueries.Module name) | FunctionalBackend.Object { scope = name | _ } | FunctionalBackend.Component { scope = name | _ } | FunctionalBackend.SourceComponent { scope = name | _ } ->
+      name = "Papp$L$Lib" || name = "Papp$T$Use"
+    | _ -> false
+  not (List.any affected trace.runs)
+
+let independent added _ =
+  let original = [lib, caller]
+  let files = added :: original
+  let before = compile original empty
+  let after = compile files before.db
+  let clean = compile files empty
+  let again = compile (List.reverse files) after.db
+  let removed = compile original (FunctionalBackend.remove "extra" again.db)
+  let valid trace = untouched ["lib", "use"] trace
+  Expect.isTrue "unrelated files keep resolution, diagnostics and native objects" (List.isEmpty after.output.diagnostics && after.output = clean.output && before.output = removed.output && valid after.trace && valid removed.trace && again.output = clean.output && again.trace.edges = 0 && again.trace.runs = [])
+
+let provider _ =
+  let dependent = source "use" "T" "module Use\nlet answer = New.value"
+  let item value = source "new" "L" ("module New\ninternal value : Int\nlet value = " ++ value)
+  let absent = [lib, dependent]
+  let missing = compile absent empty
+  let added = compile (item "1" :: absent) missing.db
+  let removed = compile absent (FunctionalBackend.remove "new" added.db)
+  let restored = compile (item "2" :: absent) removed.db
+  let issues result =
+    List.map (fun d -> (d.path, d.issue.code, d.issue.span)) result.output.diagnostics
+  Expect.isTrue "previously unresolved module names follow additions, removals and reactivation" (issues missing = [
+    ("use", "FAI2008", Syntax.span 24 27)
+  ] && removed.output = missing.output && List.isEmpty added.output.diagnostics && added.output = (compile (item "1" :: absent) empty).output && restored.output = (compile (item "2" :: absent) empty).output && restored.output.objects <> added.output.objects)
+
+let bareModule _ =
+  let user = source "use" "T" "module Use\nlet x = More"
+  let other = source "new" "L" "module More"
+  let original = compile [user] empty
+  let after = compile [user, other] original.db
+  let removed = compile [user] (FunctionalBackend.remove "new" after.db)
+  match after.output.diagnostics with
+  | [{ issue | _ }] ->
+    Expect.isTrue "a newly visible module can change the meaning of an unqualified name" (issue.code = "FAI2017" && issue.span = Syntax.span 19 23 && after.output = (compile [
+      user,
+      other
+    ] empty).output && after.output <> original.output && removed.output = original.output)
+  | _ -> Expect.fail "expected the bare module diagnostic"
+
+let duplicate _ =
+  let same comment = source "second" "L" (comment ++ "module Lib\nlet value = 1")
+  let conflict prefix = [lib, caller, same prefix]
+  let original = compile [lib, caller] empty
+  let added = compile (conflict "") original.db
+  let moved = compile (conflict "// λ\n") added.db
+  let repaired = compile [lib, caller] (FunctionalBackend.remove "second" moved.db)
+  let location state = List.filter (fun problem -> problem.path = "lib") state.output.diagnostics
+  match location moved with
+  | [{ issue | _ }] ->
+    Expect.isTrue "duplicate diagnostics keep the current peer's span" (issue.code = "FAI2007" && issue.related = [
+      (Some "second", Syntax.span 6 16, "also declared here")
+    ] && moved.output = (compile (conflict "// λ\n") empty).output && location added <> location moved && repaired.output = original.output)
+  | _ -> Expect.fail "expected a duplicate with a related location"
+
+let work count =
+  let line i = "let v" ++ Int.toString i ++ " x = x + " ++ Int.toString i
+  let large =
+    source "large" "T" ("module Large\n" ++ String.join "\n" (List.map line (List.range 0 count)))
+  let check = run ScalarWorkspace.Check
+  let first = check [lib, large] empty
+  let after = check [lib, large, extra] first.db
+  let fresh = check [lib, large, extra] empty
+  (List.isEmpty after.output.diagnostics && after.output = fresh.output, after.trace.edges, List.length after.trace.runs)
+
+let cutoff _ =
+  let (small, edges, runs) = work 2
+  let (large, more, extraRuns) = work 100
+  Expect.isTrue ("edges: " ++ Int.toString edges ++ " -> " ++ Int.toString more) (small && large && more = edges && extraRuns = runs)
+
+let navigation db =
+  let (ready, answer) = Query.get (front (FunctionalQueries.Navigation "use" true)) db
+  match answer.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Navigated (Ok doc))) -> (ready, Some doc)
+  | _ -> (ready, None)
+
+let completions text _ =
+  let user = source "use" "T" ("module Use\n" ++ text)
+  let original = [lib, user]
+  let files = [extra, lib, user]
+  let (initial, a) = navigation (compile original empty).db
+  let added = compile files initial
+  let (ready, b) = navigation added.db
+  let (_, fresh) = navigation (compile files empty).db
+  let (_, c) = navigation (compile original (FunctionalBackend.remove "extra" ready)).db
+  match (a, b) with
+  | (Some before, Some after) ->
+    Expect.isTrue "completions see unused siblings without affecting resolution" (not (Dict.member "Extra" before.modules) && Dict.get "Extra" after.modules = Some "Papp$T$Extra" && b = fresh && a = c && untouched [
+      "lib",
+      "use"
+    ] added.trace)
+  | _ -> Expect.fail "missing navigation document"
+
+let rename _ =
+  let item = source "new" "L" "module Alt\ninternal f : Int -> Int\nlet f x = x - 1"
+  let change target = [
+    lib,
+    item,
+    source "use" "T" ("module Use\nlet answer = " ++ target ++ ".f 41")
+  ]
+  let before = compile (change "Lib") empty
+  let after = compile (change "Alt") before.db
+  let stale = compile (change "Bad") after.db
+  let back = compile (change "Lib") stale.db
+  Expect.isTrue "equal-length identifiers still change the selected module" (List.isEmpty after.output.diagnostics && after.output.objects <> before.output.objects && after.output = (compile (change "Alt") empty).output && stale.output = (compile (change "Bad") empty).output && not (List.isEmpty stale.output.diagnostics) && back.output = before.output)
+
+let imported key package dep name text =
+  (key, {
+    dependencies = Dict.singleton "dep" dep,
+    package = package,
+    role = "L"
+  }, "module " ++ name ++ "\n" ++ text)
+
+let reexport _ =
+  let implementation key number = imported key key "" "Impl" ("public n : Int\nlet n = " ++ number)
+  let client = imported "client" "app" "api" "Client" "import dep.Api as A\nlet x = A.Data.n"
+  let api location = imported "api" "api" location "Api" "public import dep.Impl as Data"
+  let inputs target = [client, api target, implementation "one" "1", implementation "two" "2"]
+  let before = compile (inputs "one") empty
+  let after = compile (inputs "two") before.db
+  let absent = compile (inputs "absent") after.db
+  let repaired = compile (inputs "two") absent.db
+  Expect.isTrue "every re-export segment observes the current dependency binding" (List.isEmpty after.output.diagnostics && before.output.objects <> after.output.objects && after.output = (compile (inputs "two") empty).output && not (List.isEmpty absent.output.diagnostics) && absent.output = (compile (inputs "absent") empty).output && repaired.output = after.output)
+
+let conflict _ =
+  let client = imported "client" "app" "api" "Client" "import dep.Api as Local\nlet x = 1"
+  let api = imported "api" "api" "" "Api" "let value = 2"
+  let files = [api, client]
+  let more = source "extra" "L" "module Local" :: files
+  let start = compile files empty
+  let changed = compile more start.db
+  let repaired = compile files (FunctionalBackend.remove "extra" changed.db)
+  match changed.output.diagnostics with
+  | [{ issue, path }] ->
+    Expect.isTrue "the unused alias still conflicts" (path = "client" && issue.code = "FAI2023" && issue.span = Syntax.span 32 37 && List.isEmpty start.output.diagnostics && changed.output = (compile more empty).output && repaired.output = start.output)
+  | _ -> Expect.fail "expected one import conflict"
+
+let role _ =
+  let provider role = source "extra" role "module More\ninternal answer : Int\nlet answer = 7"
+  let library = source "lib" "L" "module Lib\nlet answer = More.answer"
+  let files role = [provider role, library, source "use" "T" "module Use\nlet x = More.answer"]
+  let first = compile (files "L") empty
+  let changed = compile (files "T") first.db
+  let repaired = compile (files "L") changed.db
+  match changed.output.diagnostics with
+  | [{ issue, path }] ->
+    Expect.isTrue "a test module cannot satisfy a library reference" (path = "lib" && issue.code = "FAI2008" && issue.span = Syntax.span 24 28 && List.isEmpty first.output.diagnostics && changed.output = (compile (files "T") empty).output && repaired.output = first.output)
+  | _ -> Expect.fail "expected one directional visibility error"
+
+let cycle _ =
+  let member path name body =
+    source path "L" ("module " ++ name ++ "\nmodule Inner =\n  internal f : Int -> Int\n  let f n = " ++ body)
+  let a = member "a" "A" "if n <= 0 then 0 else B.Inner.f (n - 1)"
+  let b = member "b" "B" "C.Inner.f n"
+  let c body = member "c" "C" body
+  let f name = Global.name ("Papp$L$" ++ name ++ ".Inner") "f"
+  let probe db = Query.get (FunctionalBackend.Component (f "A")) db
+  let first = compile [a, b] empty
+  let closed = [a, b, c "A.Inner.f n"]
+  let open = [a, b, c "n"]
+  let joined = compile closed first.db
+  let (db, mutual) = probe joined.db
+  let broken = compile open db
+  let (next, single) = probe broken.db
+  let gone = compile [a, b] (FunctionalBackend.remove "c" next)
+  let restored = compile closed gone.db
+  Expect.isTrue "the last file closes a cross-module cycle through nested definitions" (not (List.isEmpty first.output.diagnostics) && List.isEmpty joined.output.diagnostics && mutual.result = Ok (FunctionalBackend.Definitions [
+    f "A",
+    f "B",
+    f "C"
+  ]) && single.result = Ok (FunctionalBackend.Definitions [
+    f "A"
+  ]) && joined.output = (compile closed empty).output && broken.output = (compile open empty).output && gone.output = first.output && restored.output = joined.output)
+
+let independentWithinCycle _ =
+  let a =
+    source "a" "L" "module A\ninternal f : Int -> Int\nlet f x = B.g x\ninternal h : Int -> Int\nlet h x = x + 1"
+  let b = source "b" "L" "module B\ninternal g : Int -> Int\nlet g x = A.h x"
+  let compiled = compile [a, b] empty
+  let f = Global.name "Papp$L$A" "f"
+  let (_, answer) = Query.get (FunctionalBackend.SourceComponent f) compiled.db
+  Expect.isTrue "two modules can use each other without recursive definitions" (List.isEmpty compiled.output.diagnostics && answer.result = Ok (FunctionalBackend.Definitions [
+    f
+  ]))
+
+let churn edits =
+  let step (db, valid) n =
+    let text = if Int.and n 2 = 0 then "let x = Lib.f 3" else "let x = ("
+    let name = if Int.and n 4 = 0 then "Extra" else "Use"
+    let added = source "extra" "T" ("module " ++ name ++ "\n" ++ text)
+    let (files, current) =
+      if Int.and n 1 = 0 then
+        ([lib, caller], FunctionalBackend.remove "extra" db)
+      else
+        ([lib, caller, added], db)
+    let result = compile files current
+    (result.db, valid && result.output = (compile files empty).output)
+  let (_, valid) = List.foldl step (empty, true) (List.take 12 edits)
+  Expect.isTrue "incremental diagnostics, signatures and objects agree with a fresh workspace" valid
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "incremental workspace membership" [
+  Test.test "adding a sibling test keeps existing files warm" (independent extra),
+  Test.test "adding a library keeps unrelated sources and tests warm" (independent (source "extra" "L" "module More\nlet f x = x + 1")),
+  Test.test "late library satisfies an unresolved name" provider,
+  Test.test "bare reference notices a new module" bareModule,
+  Test.test "duplicate addition, movement and removal" duplicate,
+  Test.test "new test work is independent of unrelated definitions" cutoff,
+  Test.test "navigation includes newly available names" (completions "let x = 1"),
+  Test.test "navigation includes newly available names during recovery" (completions "let x = ("),
+  Test.test "equal-width module edits change resolution" rename,
+  Test.test "re-exported aliases rebind on a manifest edit" reexport,
+  Test.test "a new module conflicts with an unused import" conflict,
+  Test.test "moving a source into tests restricts its visibility" role,
+  Test.test "a newly added file closes a three-module recursive group" cycle,
+  Test.test "file cycles do not imply function cycles" independentWithinCycle,
+  Test.property "addition, removal, duplicates and parse recovery" (Test.list Test.int) churn
+]
