@@ -1,0 +1,124 @@
+module NativeListTests
+
+// Start at source syntax so the verifier sees the ownership and destination
+// choices made by the same lowering that produces executable programs.
+let map =
+  "f : List Int -> List Int\nlet f xs = match xs with | [] -> [] | x :: rest -> (x + 1) :: f rest"
+
+let repeated =
+  "f : List String -> List (String * String)\nlet f xs = match xs with | [] -> [] | x :: rest -> (x, x) :: f rest"
+
+let subject = Global.name "M" "f"
+
+let enabled = FunctionalOptimize.enabled
+
+let lowered source options inspect =
+  let db = FunctionalBackend.configure options (DataTests.source source)
+  let (_, answer) = Query.get (FunctionalBackend.OwnershipOf subject) db
+  let linked block =
+    match block.exit with
+    | Anf.Link [_] [_] -> true
+    | _ -> false
+  match answer.result with
+  | Ok (FunctionalBackend.Function def) ->
+    match (List.filter linked def.entry.blocks, NativeBatch.emit def) with
+    | ([block], Ok _) -> inspect def block
+    | _ -> Expect.fail "expected one verified list back-edge"
+  | _ -> Expect.fail "expected a lowered function"
+
+let reject change reason =
+  let inspect def block =
+    let edit old = if old.label.id = block.label.id then change block else old
+    let entry = { def.entry with blocks = List.map edit def.entry.blocks }
+    let broken = { def with entry = entry }
+    Expect.isTrue reason (entry <> def.entry && OwnershipVerify.check broken = Err reason && NativeBatch.emit broken = Err reason)
+  lowered map enabled inspect
+
+let withoutToken step =
+  match step with
+  | Owned.Eval binding (Some _) -> Owned.Eval binding None
+  | _ -> step
+
+let duplicateDestination block =
+  match block.exit with
+  | Anf.Link [hole] args -> { block with exit = Anf.Link [hole, hole] args }
+  | _ -> block
+
+let filledDestination block =
+  match block.exit with
+  | Anf.Link [hole] args -> { block with exit = Anf.Link [{ hole with index = 0 }] args }
+  | _ -> block
+
+let retainTail block =
+  match block.exit with
+  | Anf.Link _ [tail] -> { block with steps = List.append block.steps [Owned.Dup tail] }
+  | _ -> block
+
+let control _ =
+  let compile db = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db
+  let first = compile (DataTests.source map)
+  let off = { enabled with reuse = false }
+  let changed = compile (FunctionalBackend.configure off first.db)
+  let cold = compile (FunctionalBackend.configure off (DataTests.source map))
+  let restored = compile (FunctionalBackend.configure enabled changed.db)
+  let recompiled run =
+    let ran key = List.member key run.trace.runs
+    ran (FunctionalBackend.OwnershipOf subject) && ran (FunctionalBackend.Emitted subject) && not (ran (FunctionalBackend.Lower subject))
+  let valid output = List.isEmpty output.diagnostics && Dict.size output.objects = 1
+  Expect.isTrue "reuse changes only ownership and emission" (valid first.output && valid changed.output && first.output.objects <> changed.output.objects && changed.output = cold.output && restored.output = first.output && recompiled changed && recompiled restored)
+
+let rename _ =
+  let other = String.join "input" (String.split "xs" map)
+  let before = DataTests.compile map
+  let revised = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ other)) before.db
+  let warm = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] revised
+  let cold = DataTests.compile other
+  let reused = not (List.member (FunctionalBackend.Emitted subject) warm.trace.runs)
+  Expect.isTrue "parameter spelling does not require fresh emission" (not (List.isEmpty warm.trace.runs) && reused && Dict.size before.output.objects = 1 && warm.output = cold.output && before.output.objects = warm.output.objects)
+
+let reused _ =
+  let recycles step =
+    match step with
+    | Owned.Eval { op = Anf.Make 1 [_, _] | _ } (Some (Owned.Recycled 0)) -> true
+    | _ -> false
+  lowered map enabled (fun _ block ->
+    Expect.isTrue "the matched cell supplies its replacement" (List.member (Owned.Reset 0) block.steps && List.any recycles block.steps))
+
+let fresh _ =
+  lowered map { enabled with
+    reuse = false
+  } (fun _ block ->
+    Expect.isTrue "release the original before rebuilding" (List.member (Owned.Drop 0) block.steps && List.map withoutToken block.steps = block.steps))
+
+let duplicate _ =
+  lowered repeated enabled (fun _ block ->
+    match block.steps with
+    | Owned.Eval { id, op = Anf.Field 0 0 2 | _ } _ :: rest ->
+      Expect.isTrue "one additional owner for the second field" (List.length (List.filter (fun step ->
+        step = Owned.Dup id) rest) = 1)
+    | _ -> Expect.fail "expected a projected head")
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "compiled list back-edges" [
+  Test.test "changing reuse matches a fresh compilation and restores the object" control,
+  Test.test "renamed cursors emit the same object" rename,
+  Test.test "a unique cons supplies a two-field reuse token" reused,
+  Test.test "a copy retains its normal release" fresh,
+  Test.test "duplicating the head acquires one additional owner" duplicate,
+  Test.test "every reset must have a consumer" (fun _ ->
+    reject (fun b -> { b with steps = List.map withoutToken b.steps }) "unconsumed reuse token"),
+  Test.test "a released list cannot supply a projection" (fun _ ->
+    reject (fun b -> { b with
+      steps = Owned.Drop 0 :: b.steps
+    }) "read after release or before definition"),
+  Test.test "a list owner cannot be released twice" (fun _ ->
+    reject (fun b -> { b with
+      steps = Owned.Drop 0 :: Owned.Drop 0 :: b.steps
+    }) "release without an owner"),
+  Test.test "the loop cannot leave an extra tail owner" (fun _ ->
+    reject retainTail "ownership imbalance at block exit"),
+  Test.test "two links cannot target the same destination" (fun _ ->
+    reject duplicateDestination "invalid recursive construction destination"),
+  Test.test "the head cannot be overwritten as an empty tail" (fun _ ->
+    reject filledDestination "invalid recursive construction destination")
+]
