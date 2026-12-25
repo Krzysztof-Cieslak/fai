@@ -6,7 +6,7 @@ let runtime = { env = stdEnv, local = LocalHost.native, system = SystemHost.nati
 
 let payload = Bytes.fromList [0, 255, 10, 128]
 
-transfer : LocalHost.Local -> LocalHost.Socket -> LocalHost.Socket -> Bool / { LocalHost.Local }
+transfer : LocalHost.Local -> LocalHost.Socket -> LocalHost.Socket -> Int / { LocalHost.Local }
 let transfer local peer child =
   let pending = local.read child 4 0 = Ok None
   let rejected = Result.isErr (local.write peer payload 9223372036854775807)
@@ -20,16 +20,30 @@ let transfer local peer child =
   let invalid = Result.isErr (local.read peer 1 0)
   let eof = local.read child 1 500
   let finished = local.close child
-  pending && rejected && sent = Ok 4 && reply = Ok 3 && first = Ok (Some (Bytes.slice 0 2 payload)) && last = Ok (Some (Bytes.slice 2 4 payload)) && received = Ok (Some (Bytes.slice 1 4 payload)) && invalid && eof = Ok (Some Bytes.empty)
+  if not pending then
+    10
+  else if not rejected then
+    11
+  else if sent <> Ok 4 then
+    12
+  else if first <> Ok (Some (Bytes.slice 0 2 payload)) then
+    13
+  else if last <> Ok (Some (Bytes.slice 2 4 payload)) then
+    14
+  else if reply <> Ok 3 then
+    15
+  else if received <> Ok (Some (Bytes.slice 1 4 payload)) then
+    16
+  else if not invalid then 17 else if eof <> Ok (Some Bytes.empty) then 18 else 0
 
-acceptOne : App -> LocalHost.Port -> LocalHost.Socket -> Int -> Bool / { LocalHost.Local }
+acceptOne : App -> LocalHost.Port -> LocalHost.Socket -> Int -> Int / { LocalHost.Local }
 let acceptOne app port peer count =
   match app.local.accept port 100 with
   | Ok (Some child) -> transfer app.local peer child
-  | Ok None -> if count = 0 then false else acceptOne app port peer (count - 1)
-  | Err _ -> false
+  | Ok None -> if count = 0 then 19 else acceptOne app port peer (count - 1)
+  | Err _ -> 20
 
-listen : App -> Path -> Bool / { LocalHost.Local }
+listen : App -> Path -> Int / { LocalHost.Local }
 let listen app path =
   match app.local.bind path with
   | Ok (Some port) ->
@@ -38,12 +52,16 @@ let listen app path =
     let passed =
       match app.local.connect path with
       | Ok peer -> acceptOne app port peer 9
-      | Err _ -> false
+      | Err _ -> 21
     let stopped = app.local.stop port
     let late = Result.isErr (app.local.accept port 0)
     let removed = app.local.unlink path
-    pending && invalid && passed && late && removed = Ok ()
-  | _ -> false
+    if not pending then
+      22
+    else if not invalid then
+      23
+    else if not late then 24 else if removed <> Ok () then 25 else passed
+  | _ -> 26
 
 stdin : LocalHost.Local -> Bool / { LocalHost.Local }
 let stdin local =
@@ -58,11 +76,11 @@ let main app =
   let name = Option.withDefault "" (List.head (app.env.args ()))
   let path = Result.withDefault Path.empty (Path.fromString name)
   let connected = listen app path
-  let checked = if name = "" then false else connected && app.system.monotonicNanos () >= start
+  let checked = name <> "" && connected = 0 && app.system.monotonicNanos () >= start
   let native = List.member "native" (app.env.args ())
   if checked && (not native || stdin app.local) then
     let wrote = app.local.output false payload
     ()
   else
-    let failed = app.system.setExitCode 8
+    let failed = app.system.setExitCode (if connected = 0 then 8 else connected)
     ()

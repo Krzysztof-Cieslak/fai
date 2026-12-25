@@ -44,7 +44,7 @@ def main():
         def invoke(*arguments):
             result = subprocess.run([str(relocated), "-C", str(root), *arguments], env=environment,
                                     capture_output=True, timeout=180)
-            assert result.returncode == 0, (arguments, result.stdout, result.stderr)
+            assert result.returncode == 0, (arguments, result.returncode, result.stdout, result.stderr)
             return result.stdout
 
         invoke("fmt", "--check", "Main.fai", "--no-daemon")
