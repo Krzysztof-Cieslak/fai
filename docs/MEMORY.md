@@ -689,8 +689,8 @@ Initial design decisions (summarized in the locked table in `AGENTS.md` §3):
   position-independent summaries, keep private edits local.
 
 - **D15 Runtime topology.** Keep a warm compiler workspace behind the thin client.
-  Native services provide local sockets or named pipes and length-prefixed MessagePack
-  frames. The Fai tools handle command policy and editor requests. See [the CLI
+  Native services provide local byte streams. The Fai tools handle length-prefixed
+  MessagePack framing, command policy and editor requests. See [the CLI
   protocol](CLI.md) for the handshake, versioning, lifetimes and request formats.
 
 - **D16 Execution.** Use Cranelift JIT workers for `run`, `test` and contracts.
@@ -924,46 +924,33 @@ Initial design decisions (summarized in the locked table in `AGENTS.md` §3):
   corrupt entry must be rebuilt. Mutable working files are never the authoritative
   object.
 
-- **D57 Daemon concurrency.** Read commands take independent synchronized snapshots.
-  Use cancellation and retry for superseded reads. Do not replay an effectful
-  operation whose submission outcome is uncertain.
+- **D57 Daemon concurrency.** Each request owns a synchronized snapshot and a
+  compiler worker. Overlapping reads can complete independently. A generation
+  check prevents an older completion from replacing a newer warm workspace.
+  Do not replay an effectful operation whose submission outcome is uncertain.
 
-- **D58 Transport:** the client↔daemon link uses the **`interprocess`** crate
-  (sync) for one safe cross-platform code path — Unix-domain sockets on POSIX,
-  named pipes on Windows — with our `u32`-LE + MessagePack framing layered on top
-  and the Unix socket created `0600`. The endpoint name embeds a blake3 of the
-  canonicalized root and the compiler version; binding is the spawn-race lock, and
-  a stale socket from a crash is reclaimed (probe-connect → unlink → rebind).
-  Both platforms run in CI; the Windows named-pipe path is exercised by the daemon
-  end-to-end suite on the `windows-latest` job.
+- **D58 Transport.** `LocalHost` uses Unix-domain sockets with mode `0600` or
+  Windows named pipes via `interprocess`. Windows reserves a full 64 KiB
+  write in each direction. `LocalFrames` and `MessagePack` encode the `u32`
+  little-endian length and tagged messages. Endpoint names incorporate the
+  canonical workspace root, compiler version and whole-tool build identity.
+  An advisory lock serializes endpoint creation and stale socket recovery
+  (probe, unlink, rebind). The daemon releases it after retiring the endpoint.
 - **D59 Command replies.** The Fai tools render output from coordinates resolved in
-  the matching workspace snapshot. The native client and daemon exchange rendered byte
+  the matching workspace snapshot. The Fai client and daemon exchange rendered byte
   streams and exit status. Program output and test progress have their own streaming
   frames. See [CLI](CLI.md) for framing and schemas.
 
-- **D60 Daemon detachment & lifecycle:** the client spawns a detached
-  `__daemon-serve` (null stdio; on Windows the `DETACHED_PROCESS`/
-  `CREATE_NEW_PROCESS_GROUP` flags) and the daemon calls **`nix::setsid()`** at
-  startup on Unix so a terminal hangup can't kill it. On Windows the stable
-  `Command` always spawns with `bInheritHandles = TRUE` and no handle-list
-  restriction, so before spawning, the client clears the inheritable flag on its
-  own standard handles (`SetHandleInformation`); otherwise the detached daemon
-  inherits and holds the client's stdout/stderr pipes, and a client whose output
-  is captured blocks until the daemon's idle timeout instead of returning
-  promptly. There is no safe std API to control per-handle inheritance, so this is
-  a small scoped `unsafe` block — the Windows peer of the safe `nix` Unix calls
-  (see AGENTS.md §8). The launcher and exact-version compiler forwarding use the
-  same protection before spawning: an extra inherited copy from either hop would
-  otherwise survive the daemon's standard-handle cleanup. The daemon shuts down
-  on an explicit `Shutdown` or after an idle period (`FAI_DAEMON_IDLE_TIMEOUT`,
-  default 600s), unlinking its socket on
-  the way out.
-  A full-request guard covers preparation, worker execution, streaming, and the
-  final response. The idle clock starts when the last guard is released, including
-  error/disconnect/unwind exits. Request admission and the idle-shutdown decision
-  share a lock so expiry cannot race already-admitted work. Tap subscriptions
-  release their guard after acknowledgement and remain passive observers.
-- **D61 File-state synchronization.** The native session registers additions, edits,
+- **D60 Daemon detachment & lifecycle.** The client starts `__daemon-serve`
+  with null standard streams through `SystemHost.detach`. Unix calls `setsid`
+  before execution. Windows sets `DETACHED_PROCESS` and `CREATE_NEW_PROCESS_GROUP`.
+  It clears inheritance on the parent's standard handles during forwarding and
+  detached launch so an extra writer cannot hold a captured output pipe open.
+  The daemon shuts down on `Shutdown` or after `FAI_DAEMON_IDLE_TIMEOUT`
+  (default 600 seconds). Request admission and the idle decision share a lock.
+  Preparation, execution, streaming and the final response count as active
+  work. Tap subscribers remain passive after setup.
+- **D61 File-state synchronization.** The Fai session registers additions, edits,
   removals and changes to package membership. Warm Fai workspaces can receive only
   changed source contents once the receiving side has the matching registry. A failed
   update must leave the previous snapshot valid.
@@ -979,12 +966,12 @@ Initial design decisions (summarized in the locked table in `AGENTS.md` §3):
   arguments and ordered output. Release the compiler snapshot before waiting for the
   program.
 
-- **D64 Run supervision:** the daemon spawns the worker with piped stdio, streams
-  it back as `$/output`, and enforces a wall-clock timeout (`FAI_RUN_TIMEOUT_MS`,
-  default 300s) via a `wait-timeout` waiter that kills the worker on expiry
-  (exit `124`); a crashing/runaway worker is a separate process, so the daemon
-  always survives. The `--no-daemon` path runs the same worker with inherited
-  stdio and no limits.
+- **D64 Run supervision.** The daemon starts a `ProcessHost` session with piped
+  standard streams. It sends `Output` frames and grants one input credit at a
+  time. A disconnect stops the process even after input EOF. The supervisor
+  enforces `FAI_RUN_TIMEOUT_MS` (default 300 seconds, exit `124`).
+  `--no-daemon` uses `SystemHost.runForeground` with inherited streams so an
+  interactive program retains access to the controlling terminal.
 - **D65 Worker resource limits:** the worker self-imposes a CPU-time limit
   (seconds, from `FAI_RUN_CPU_SECS` set by the daemon) at startup — robust
   runaway-CPU protection that doesn't interfere with JIT; a memory cap

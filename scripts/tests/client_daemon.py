@@ -175,6 +175,28 @@ class Daemon(Project):
         assert b"stopped" in self.stop()
         assert not any(path.exists() for path in folders), folders
 
+    def replacement(self):
+        good = "module Main\n// λ\nlet answer = 1234\n"
+        bad = good.replace("1234", "oops")
+        write(self.source, good)
+        assert self.compare("check", "--no-examples")["ok"]
+        pid = self.pid()
+        initial = self.source.stat()
+
+        def replace(text):
+            staged = self.workspace / "replacement"
+            write(staged, text)
+            os.utime(staged, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+            staged.replace(self.source)
+            current = self.source.stat()
+            assert (initial.st_size, initial.st_mtime_ns) == (current.st_size, current.st_mtime_ns)
+
+        replace(bad)
+        issue, = self.compare("check", "--no-examples", code=1)["diagnostics"]
+        assert issue["code"] == "FAI2001" and issue["primary"]["byteStart"] == bad.encode().index(b"oops")
+        replace(good)
+        assert self.compare("check", "--no-examples")["ok"] and self.pid() == pid
+
     def large_report(self):
         write(self.source, HELLO)
         self.invoke("daemon", "start")
@@ -395,8 +417,9 @@ let main r = r.console.writeLine (Int.toString (List.length (build 100000000 [])
         self.invoke("check", "--no-examples")
 
 
-CASES = ("revisions", "parallel", "retire_workers", "large_report", "tap", "idle", "duplex", "timeout", "streamed_test", "disconnect",
-         "lost_run", "lost_test", "fallback", "memory_limit", "supervised")
+CASES = ("revisions", "replacement", "parallel", "retire_workers", "large_report", "tap", "idle",
+         "duplex", "timeout", "streamed_test", "disconnect", "lost_run", "lost_test", "fallback",
+         "memory_limit", "supervised")
 
 
 def main():

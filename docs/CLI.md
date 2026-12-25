@@ -14,8 +14,8 @@ with shrinking.
 
 Development commands normally share a warm per-workspace daemon and an on-disk
 object cache. `--no-daemon` selects a one-shot session with its own compiler
-process. Programs and tests use isolated workers. Read requests use database snapshots, with
-in-flight work cancelled and retried when source changes. The daemon and worker
+process. Programs and tests use isolated workers. Concurrent reads use independent
+workspace snapshots. The daemon and worker
 support Linux, macOS, and Windows. Non-streaming daemon replies carry rendered
 stdout/stderr; test results stream as `TestEvent` frames. The command and
 protocol sections below document flags, outputs, resource limits, and failure
@@ -487,23 +487,26 @@ shape): the selected runtime builder takes no arguments, its value matches
 generated field-offset evidence. Runtime initialization runs inside the scheduler
 when initialization or the instantiated entry requires it.
 
-- **Options:** `--release` (optimize), `--out <file>` (output path).
+- **Options:** `--release` (optimize), `--out <file>` (output path). On Windows
+  an extensionless output name gains `.exe`; an explicit extension is preserved.
 - **Output (json):** `{ "schemaVersion": 1, "artifact": string, "diagnostics": [Diagnostic], "ok": bool }`
 - **Exit:** `0` on success; `1` if compilation failed.
 
 ### `fai run [path] [--bin <name>] [-- <args>...]`
-Build (via JIT) and run. Lowest edit→run latency: no linking; executed in an
-isolated worker spawned by the daemon (capabilities provided by the host).
+Compile and execute in an isolated JIT worker. The daemon supervises the worker
+by default. Use `--no-daemon` for programs that need a controlling terminal.
 
 - **Arguments:** everything after `--` is passed to the program as `Env.args ()`,
   preserving empty, spaced, Unicode, and flag-like values. With no arguments it
   returns `[]`. Worker-control arguments are excluded, in both daemon and
   `--no-daemon` modes, matching a built executable's arguments after its name.
-- **Streaming:** the program's stdout/stderr stream live; stdin bytes and EOF are
-  forwarded independently. Input uses one 8 KiB credit at a time, so a program
-  that is not reading applies backpressure. Exit, timeout, and disconnect close
-  the worker without waiting for terminal input. This is byte-pipe forwarding,
-  not PTY emulation.
+- **Daemon I/O:** the program's stdout/stderr stream live; stdin bytes and EOF
+  are forwarded independently through pipes. Input uses one 8 KiB credit at a
+  time. Exit, timeout, and disconnect close the worker without waiting for
+  terminal input. `FAI_RUN_TIMEOUT_MS` limits execution (default `300000`).
+- **Local I/O:** with `--no-daemon`, the worker inherits the standard streams
+  and stays in the foreground process group. The client waits for it to finish
+  and then removes the JIT image. The daemon's timeout applies only to daemon runs.
 - **Exit:** the program's exit code (or `124` on timeout, `4` on compile error).
 
 If the daemon is unavailable before submission, the CLI can run locally. After
@@ -828,8 +831,9 @@ with `Content-Length` framing.
 
 ### 7.2 Framing & encoding
 
-- Each frame starts with a `u32` little-endian body length, followed by MessagePack
-  serialized with `rmp_serde::to_vec_named`. Readers reject bodies over 64 MiB.
+- Each frame starts with a `u32` little-endian body length, followed by one
+  MessagePack value with named record fields. Readers reject empty bodies
+  and bodies over 64 MiB.
 - Enums are externally tagged: a payload variant is a single-key object such as
   `{"Initialize": {...}}`; a unit variant is a string such as `"Status"`.
   Record fields use snake-case names. Variant names are case-sensitive.
@@ -870,7 +874,7 @@ a capability-negotiation object.
 `offline`, `no_vendor`); omitted policy fields default to false. Each context is
 prepared independently; located manifest failures use the same result envelope
 as one-shot execution, including when opening a project fails.
-Dependency restoration runs before acquiring the compiler database lock. Prepared
+Dependency restoration runs outside the daemon's worker-pool lock. Prepared
 metadata is checked again before publication so an older restore cannot replace
 newer manifest or lock inputs.
 
@@ -886,9 +890,11 @@ shows dependency progress and failures in its status bar.
 
 - **Per invocation:** connect → initialize → issue an operation (with any dirty
   files) → read its streamed frames and terminal result → disconnect.
-- **Concurrency:** reads run concurrently (each on a cloned database snapshot,
-  off-lock). An input change bumps the salsa revision and **cancels** in-flight
-  reads, which restart on the new revision.
+- **Concurrency:** the daemon lends an idle compiler worker to a request.
+  Overlapping requests use separate workers. Each reads an immutable snapshot
+  and resolves diagnostic positions against that snapshot. Only the most recent
+  request for a configuration can return a worker to its warm slot. A slower
+  request finishing later cannot overwrite the newer revision.
 - **Cancellation:** there is no general client cancellation request or
   `$/cancelRequest` frame. A disconnected `Run` client causes its worker to be
   killed and reaped, including when the program is silent. Other operations do
@@ -900,11 +906,12 @@ shows dependency progress and failures in its status bar.
 
 ### 7.5 File-state sync
 
-The daemon keeps salsa inputs in sync with disk:
+The daemon keeps the Fai compiler's source registry in sync with disk:
 
-- For command preparation it performs an **incremental scan** — compares
-  mtime/size and re-hashes changed files — then updates inputs for what actually
-  changed.
+- During command preparation it checks file identities, modification times and
+  lengths. It re-hashes changed files and sends the worker only source contents
+  whose digests differ from the worker's retained inputs. Membership and import
+  bindings travel with the workspace description.
 - A client that knows what it edited may put a **dirty set** in its `Command`,
   `Run`, or `Test` payload. Content, when supplied, is the authoritative
   already-written text; the hash is advisory. A command frame can look like:

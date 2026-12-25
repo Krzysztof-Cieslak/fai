@@ -58,6 +58,8 @@
 
 - Host and benchmark tests run `fai fmt --check` on the assembled Fai
   programs, including the generated diagnostic catalogue and benchmark assets.
+  The CLI reference documents concurrent workspace snapshots, MessagePack
+  framing and foreground terminal access with `fai run --no-daemon`.
 - The Fai package manager preserves canonical target names across metadata
   commands, platform predicates, lockfiles and vendor snapshots. Abbreviated
   Linux targets and Apple architecture aliases reuse existing graphs.
