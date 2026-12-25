@@ -616,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "fai-clif-adapter"
-version = "0.3.0-alpha"
+version = "0.3.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "fai-runtime"
-version = "0.3.0-alpha"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "corosensei",

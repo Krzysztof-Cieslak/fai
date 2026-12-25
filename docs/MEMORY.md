@@ -3429,9 +3429,9 @@ server:
   itself, including its typed and owned IR, instructions and object files.
   Use the whole installation identity to prevent a different implementation
   from reusing a warm session. The published 0.3.0-alpha kit has a Rust host
-  for CLI, daemon, editor and package operations. Current builds use the second
-  generation to compile the Fai client against the current SDK. An older
-  stable installation remains usable alongside a prerelease.
+  for CLI, daemon, editor and package operations. Beginning with stable
+  0.3.0, the second generation compiles the Fai client against the current SDK.
+  The launcher can select earlier toolchains alongside the stable compiler.
 
 - **D176 Prerelease compiler selection.** An omitted local compiler constraint
   permits an explicitly selected prerelease. An explicit requirement, including

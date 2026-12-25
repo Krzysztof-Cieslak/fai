@@ -2,34 +2,57 @@
 
 ## [Unreleased]
 
-### Added
+## [0.3.0] - 2026-12-25
 
-- The Fai benchmark runner measures native and JIT programs, warm workers,
-  process memory, sorting, tree lookup and concurrency. Run it with
-  `python3 scripts/benchmark.py SUITE` and `FAI_BENCH_COMPILER` pointing at
-  a release installation. Cross-language runs verify a pinned independent
-  Rust reference and use the selected OCaml compiler when available. On
-  Linux, `python3 scripts/benchmark.py --integration` runs the named JIT,
-  AOT and worker-protocol checks against the installed compiler. Sorting
-  reference checksums preserve 64-bit sums on large custom inputs.
+### Highlights
+
+**Fai 0.3.0 is the first stable release in which Fai compiles itself.**
+Fai now builds its own launcher, command-line client, package manager,
+workspace daemon, language server, SDK exporter and benchmark runner.
+Only the runtime and the Cranelift adapter remain in Rust.
+
+- Prebuilt installations support Linux/glibc, macOS and Windows on x86-64 and
+  ARM64. Each release compiler must reproduce its own instructions, object
+  files and executable on its host.
+- `fai query` and the language server share a document index. Type information,
+  references and diagnostics follow the current source after edits.
+- Local functions, aliases and known partial applications can generalize over
+  different record layouts. The compiler also checks effect bounds through
+  interface method values and nested callbacks.
+
+### Upgrading from 0.2.0 or 0.3.0-alpha
+
+Update the launcher first. The 0.2.0 launcher can update itself, but it
+cannot install the new multi-file compiler.
+
+```sh
+fai installer upgrade
+fai upgrade
+fai toolchain which
+```
+
+- For a fresh installation, see the [installation guide](https://github.com/Krzysztof-Cieslak/fai/blob/v0.3.0/docs/INSTALLATION.md).
+  Keep `bin/`, `libexec/`, `candidate.json` and `sdk/` together when moving a compiler.
+- `fai upgrade` preserves project pins. Check each dependency's compiler
+  requirements before running `fai toolchain pin 0.3.0`. Neither `^0.2.0` nor
+  an exact `0.3.0-alpha` admits 0.3.0. Use `fai-version = "^0.3.0"` for
+  0.3.x, or `^0.2.0 || ^0.3.0` for projects tested on both stable lines.
+- The source packages in the [0.3.0 tree](https://github.com/Krzysztof-Cieslak/fai/tree/v0.3.0/packages)
+  admit 0.3.x. Existing package releases keep their original requirements.
+  For projects using `json` 0.1.1, keep
+  0.2.0 installed alongside 0.3.0. Use `fai +0.2.0 check` in an unpinned
+  project or `fai toolchain default 0.2.0` to restore the earlier default.
+- If a program now reports `FAI3010` or `FAI4001`, assign each record field
+  only once and use `match` for parameter patterns that can fail.
+
+### Native capabilities and execution
+
+- Native programs can opt into `SystemHost.System` for process identity,
+  normal exit status, forwarding, detached launch, nonblocking advisory
+  locks, file permissions and streaming file digests.
 - `SystemHost.childIds` returns the child process IDs of an open supervised
   session in pipeline order. Custom `SystemHost.System` instances must supply
   the new method. Closed sessions return an empty list.
-- Installed command, editor and package regression suites now run as named
-  Fai tests. Run the edit-to-test benchmark with `python3 scripts/benchmark.py
-  test_loop` and `FAI_BENCH_COMPILER` set to the installed `bin/fai`.
-  The benchmark supervises one daemon per workspace, so a Windows client
-  exiting cannot stop it. Cold samples include daemon startup. Each sample
-  checks the same process identity and rejects local fallback.
-- Fai prepares the runtime SDK and checks its source and library identities.
-  A linked probe reads the archive's actual layout, assertions and allocation
-  counters. Builds can reuse the raw runtime and adapter after Fai edits.
-- The installed `fai` client, workspace daemon, language server transport,
-  package manager and publication commands are now built from Fai sources.
-  The compiler verifies the complete SDK, preserves the existing lock formats
-  and uses the same protocol for warm builds, streamed runs and test reports.
-  Argument tests check daemon reuse with a multibyte Unix socket path at
-  the macOS byte limit.
 - Windows JIT images, object caches, link responses and executables now
   retain native separators under verbatim temporary and SDK paths.
   Git receives drive or UNC paths, extensionless build outputs gain `.exe`,
@@ -50,19 +73,15 @@
   Windows named pipes and bounded stdin reads. Pending reads are distinct
   from EOF even on an empty nonblocking pipe. `SystemHost.monotonicNanos`
   measures elapsed time. `Crypto.blake3` hashes binary data.
-- Native programs can opt into `SystemHost.System` for process identity,
-  normal exit status, forwarding, detached launch, nonblocking advisory
-  locks, file permissions and streaming file digests.
-
-### Changed
-
 - Large HTTPS downloads, including `fai toolchain install`, now handle a
   socket read that completes multiple TLS records across the receiver's
   plaintext buffer limit. Buffered bytes retain their order and EOF checks.
-- Host and benchmark tests run `fai fmt --check` on the assembled Fai
-  programs, including the generated diagnostic catalogue and benchmark assets.
-  The CLI reference documents concurrent workspace snapshots, MessagePack
-  framing and foreground terminal access with `fai run --no-daemon`.
+
+### Packages and installation
+
+- The launcher and version manager read existing inventories, project pins
+  and installation receipts. Release downloads validate every redirect and
+  verify the complete archive before registration.
 - The Fai package manager preserves canonical target names across metadata
   commands, platform predicates, lockfiles and vendor snapshots. Abbreviated
   Linux targets and Apple architecture aliases reuse existing graphs.
@@ -74,103 +93,6 @@
   canonical ordering.
   `fai add` and `fai remove` handle dependency subtables, dotted assignments
   and inline tables without changing unrelated fields or comments.
-- The Cargo workspace now contains only `fai-runtime` and `fai-clif-adapter`.
-  `check-graph` rejects targets outside their owning crate. Use
-  `python3 scripts/benchmark.py SUITE` for the former Cargo benchmarks.
-  Linux CI prepares the pinned comparison inputs even with a sparse checkout.
-- Native test selection now partitions property tests by module path.
-  The cross-platform test planner flags exclusions for removed binaries.
-- The launcher and version manager are written in Fai. They read existing
-  inventories, project pins and installation receipts. Release downloads
-  validate every redirect and verify the complete archive before registration.
-- Updated the development, testing and benchmark guides for the self-hosted
-  compiler and fixed broken links in the native API documentation.
-  Historical build instructions are available in `fai-old`.
-- The original bootstrap comparisons, test mappings and private list
-  experiment now live in the archive. Use `compiler/tests/NativeListTests.fai`
-  for list lowering and `scripts/bootstrap_sensitivity.py` for fault coverage.
-- The compiler now builds exclusively from Fai sources and the pinned Fai
-  installation. The [Rust compiler archive](https://github.com/Krzysztof-Cieslak/fai-old)
-  preserves the previous implementation. Use `python3 scripts/compiler.py
-  fetch-producer` followed by `python3 scripts/compiler.py ensure --profile ci`
-  for a complete development kit. Cargo builds the runtime and Cranelift
-  adapter; the optional Rust compiler and its worker entry points are gone.
-- The `test_loop` benchmark uses an installed `FAI_BENCH_COMPILER`, exercises
-  a package with a shared module and rejects failed or empty test selections.
-  Native list emission tests now exercise the compiler directly from Fai source.
-- `docs/ERROR_CODES.md` is now maintained directly. Tests check the catalogue
-  against compiler emissions and native tooling definitions.
-- Compiler fault checks use a reviewed list of named Fai tests and properties.
-  A missing implementation edit, changed case kind or duplicate selection fails
-  verification before any worker runs.
-- `scripts/performance.py run` now builds and verifies the self-hosted compiler
-  for a pinned `main` revision. New snapshots record the complete kits, separate
-  allocation runtime and named guard results. Use a snapshot's retained exporter
-  to render earlier measurements.
-- Performance measurements can pair the same release compiler with a separately
-  verified, counter-enabled runtime. Ownership checks use the named Fai suites
-  and independent runtime tests for allocator retention and task transfer.
-- Native workload comparisons build standalone programs with the selected
-  self-hosted `FAI_BENCH_COMPILER`. The JIT command benchmark measures a
-  complete `fai run` invocation separately from native execution.
-- The Fai runner now validates snapshots, computes comparison statistics and
-  exports report data. Set `FAI_BENCH_COMPILER` and run
-  `python3 scripts/benchmark.py --out performance-report` for a standalone
-  exporter. `bench-summary` reads captured timings and emits Markdown and JSON.
-- Retired the Rust seed, compiler comparison and replay scripts. Use
-  `scripts/compiler.py ensure` to build from the published Fai installation,
-  `fai test` for named suites and `scripts/qualify_compiler.py` for rebuilds
-  and benchmarks. Fai fault checks read the reviewed case links directly.
-  Their filter counts now include inline contracts from compiler dependencies.
-  `bootstrap/README.md` links to the historical comparison checkout.
-- Removed the old `scripts/compiler.py build-tests` command and standalone
-  Rust compiler cache format. Use `scripts/compiler.py ensure --profile ci`
-  for a complete installation. CI prepares native test archives separately.
-- Intermediate pull requests in native GitHub stacks run lint and affected
-  Linux suites. The lowest unmerged PR and the top retain macOS and Windows
-  coverage. The top and full reruns include both the immediate diff and all
-  changes since `main`, including affected source packages. Run
-  `python3 scripts/ci.py merge-point PR_NUMBER` before merging a stack;
-  it identifies any intermediate PR that needs a full rerun.
-- Retired the two manual compiler qualification workflows used for the alpha.
-  Use the Release workflow with `build_only=true` to check all six release
-  targets without publishing. Isolated and native checks remain available
-  locally through `scripts/qualify_compiler.py`.
-- Compiler CI runs native tests, Fai compiler tests and integration fixtures
-  concurrently on each host. Fai source edits can reuse the cached native
-  tools and pinned bootstrap installation. CI saves the published compiler
-  immediately after verifying it. Compiler tests overlap with execution
-  checks, and the launcher smoke test reuses the integration build. Unchanged
-  native tests can run from cached nextest archives against each new compiler.
-  The `ci` profile omits debug symbols and keeps assertions and leak checks.
-- The daemon disconnect test holds the running program at a stdin read,
-  so a slow CI runner cannot finish the program before shutdown.
-- Concurrent builds preserve an identical object already published to the
-  shared cache. On Windows the compiler briefly retries a busy file transfer
-  without replaying compilation. Damaged entries are still replaced atomically.
-- Package changes run in a separate workflow using the published Fai
-  0.3.0-alpha release pinned in `packages/ci/compiler.json`. Compiler-only
-  edits skip the package matrix. Package jobs check out only `packages/` and
-  require all selected JUnit reports. Run package integrations locally with
-  `python3 packages/ci/integrations.py PACKAGE`.
-- Compiler builds now start from the published Fai 0.3.0-alpha installation
-  on all six hosts. Run `python3 scripts/compiler.py fetch-producer` once, or
-  point `FAI_BOOTSTRAP_COMPILER` at `bin/fai` in a complete alpha installation
-  (`bin/fai.exe` on Windows). Fai 0.2.0 remains the stable release.
-- The installed compiler now parses commands, generates help, locates the
-  owning workspace and selects execution in Fai. Usage diagnostics and help
-  have new wording. Global flags, exit codes, JSON commands and application
-  arguments after `run --` keep their existing meanings. An unexpected
-  positional argument still reports a usage error before a later `--help`.
-- The Fai client builds typed package requests and renders package,
-  publication, toolchain and daemon reports. Human package changes show
-  source paths and version numbers directly. Machine output keeps its
-  existing schema and notices stay on standard error.
-- Fai now renders workspace diagnostics, `check`, `fmt` and `build` reports,
-  and `test` progress, summaries, JSON and JUnit XML. If the daemon disconnects
-  after test submission, the CLI reports `FAI0008`
-  and exits with status 3 without running the tests again. A requested
-  JUnit report records the lost result as an error.
 - Dependency resolution and lock checks now run in Fai. The solver shares
   version and source rules between fresh selections and frozen builds, and
   keeps each root's candidate cache separate. Fai selects update targets
@@ -189,6 +111,23 @@
   during preparation and report `FAI0825` before publishing stale metadata.
   Retry after checking the active configuration. `--no-local` continues to
   ignore personal overrides.
+
+### CLI, daemon and editor
+
+- The client verifies the complete SDK and preserves the existing lock
+  formats and protocol for warm builds, streamed runs and test reports.
+  The CLI reference documents concurrent snapshots and MessagePack framing.
+- Usage diagnostics and help have new wording. Global flags, exit codes,
+  JSON commands and application arguments after `run --` keep their
+  existing meanings. An unexpected positional argument still reports a
+  usage error before a later `--help`.
+- Human package reports show source paths and version numbers directly.
+  Machine output keeps its existing schema and notices stay on standard error.
+- Fai renders workspace diagnostics, `check`, `fmt` and `build` reports,
+  and `test` progress, summaries, JSON and JUnit XML. If the daemon disconnects
+  after test submission, the CLI reports `FAI0008` and exits with status 3
+  without running the tests again. A requested JUnit report records the lost
+  result as an error.
 - The language server now handles LSP requests, document edits, diagnostic
   publication, background restore generations and UTF-8/UTF-16 positions in
   Fai. Editors continue to use `fai lsp` over standard I/O.
@@ -208,8 +147,70 @@
 - The language server computes range and on-type formatting edits in Fai.
   Edits respect CR, LF and CRLF line endings and end at the actual document
   boundary when the last line has no terminator.
-- Workspace requests and source updates use native path separators, including
-  in Windows temporary directories with a verbatim path prefix.
+- Concurrent builds preserve an identical object already published to the
+  shared cache. On Windows the compiler briefly retries a busy file transfer
+  without replaying compilation. Damaged entries are still replaced atomically.
+
+### Benchmarks
+
+- Set `FAI_BENCH_COMPILER` to the `bin/fai` in a complete release installation
+  and run `python3 scripts/benchmark.py SUITE` for the former Cargo benchmarks.
+  The Fai runner measures native and JIT programs, warm workers, process
+  memory, sorting, tree lookup and concurrency. The JIT benchmark times a
+  complete `fai run` invocation separately from native execution.
+- Cross-language runs verify a pinned independent Rust reference and use
+  the selected OCaml compiler when available. Linux CI prepares these sources
+  even with a sparse checkout. Sorting checksums preserve 64-bit sums on
+  large custom inputs. `python3 scripts/benchmark.py --integration` runs the
+  installed JIT, AOT and worker protocol checks on Linux.
+- `test_loop` supervises one daemon per workspace, so exiting Windows clients
+  cannot stop it. Cold samples include daemon startup. The runner checks
+  process identity and rejects local fallback, failures and empty selections.
+- `scripts/performance.py run` verifies a pinned `main` revision, retains
+  complete compiler kits, and measures allocations with a separate
+  counter-enabled runtime. Named ownership tests and native storage tests
+  check allocator retention and task transfer.
+- The Fai runner validates snapshots, computes comparison statistics and
+  exports report data. Run `python3 scripts/benchmark.py --out performance-report`
+  for a standalone exporter. `bench-summary` emits Markdown and JSON.
+  Use the retained exporter to render a historical measurement.
+
+### Building and testing the compiler
+
+- All six hosts bootstrap from the published 0.3.0-alpha installation.
+  Run `python3 scripts/compiler.py fetch-producer` followed by
+  `python3 scripts/compiler.py ensure --profile ci` for a development kit.
+  `FAI_BOOTSTRAP_COMPILER` can point to the pinned installation's `bin/fai`
+  (`bin/fai.exe` on Windows).
+- The Cargo workspace contains only `fai-runtime` and `fai-clif-adapter`.
+  `check-graph` checks target paths. The Fai SDK exporter checks source and
+  library identities and reads the runtime layout, assertions and allocation
+  counters from the linked archive.
+- The [Rust compiler archive](https://github.com/Krzysztof-Cieslak/fai-old)
+  retains the Rust compiler, bootstrap comparison and replay tools, test
+  mappings and list experiment. The old `scripts/compiler.py build-tests`
+  command and standalone Rust compiler cache are retired. Use `fai test`
+  for named suites, `compiler/tests/NativeListTests.fai` for list emission
+  and `scripts/qualify_compiler.py` for isolated rebuilds and benchmarks.
+- Installed command, editor and package regressions run as named Fai tests.
+  They cover multibyte socket paths at the macOS byte limit and deterministic
+  daemon disconnects. Host and benchmark tests check the formatting of
+  assembled sources, including generated diagnostic and benchmark data.
+- Tests compare `docs/ERROR_CODES.md` with compiler emissions and tooling
+  definitions. Fault checks validate named test and property links before
+  execution and account for inline contracts from compiler dependencies.
+- CI runs native, compiler and integration suites concurrently. Cached native
+  tools, verified bootstrap installations and nextest archives can be reused.
+  The `ci` profile retains assertions and leak checks without debug symbols.
+  Native properties are selected by module path.
+- Package CI uses its own checkout and published compiler pin. It requires
+  all selected JUnit reports. Run `python3 packages/ci/integrations.py PACKAGE`
+  for local package integrations.
+- Intermediate stacked PRs run lint and affected Linux suites. The lowest
+  unmerged PR and the top retain macOS and Windows coverage. Run
+  `python3 scripts/ci.py merge-point PR_NUMBER` to check cumulative coverage.
+  The Release workflow's `build_only=true` option replaces the alpha
+  qualification workflows for testing all six targets without publication.
 
 ## [0.3.0-alpha] - 2026-12-23
 

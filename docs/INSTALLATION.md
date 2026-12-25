@@ -30,17 +30,17 @@ Fish's `conf.d/fai.fish`. Start a new shell or add `$FAI_HOME/bin` to the curren
 PATH. PowerShell installation updates the user environment and current PATH.
 
 To inspect the script or supply options explicitly, download an exact published
-release. These examples use `0.2.0`; choose another version from the
+release. These examples use `0.3.0`; choose another version from the
 [release list](https://github.com/Krzysztof-Cieslak/fai/releases) when needed:
 
 ```sh
-curl -fsSLO https://github.com/Krzysztof-Cieslak/fai/releases/download/v0.2.0/install.sh
-sh install.sh --version 0.2.0 --home "$HOME/tools/fai" --no-modify-path
+curl -fsSLO https://github.com/Krzysztof-Cieslak/fai/releases/download/v0.3.0/install.sh
+sh install.sh --version 0.3.0 --home "$HOME/tools/fai" --no-modify-path
 ```
 
 ```powershell
-Invoke-WebRequest https://github.com/Krzysztof-Cieslak/fai/releases/download/v0.2.0/install.ps1 -OutFile install.ps1
-./install.ps1 -Version 0.2.0 -HomeDirectory "$HOME/tools/fai" -NoModifyPath
+Invoke-WebRequest https://github.com/Krzysztof-Cieslak/fai/releases/download/v0.3.0/install.ps1 -OutFile install.ps1
+./install.ps1 -Version 0.3.0 -HomeDirectory "$HOME/tools/fai" -NoModifyPath
 ```
 
 An exact prerelease is installed in the same way. Fresh installations select the
@@ -50,22 +50,35 @@ installs one coherent stable release even if a newer release appears mid-install
 For a first prerelease, use its `/releases/download/vVERSION/install.sh` or
 `install.ps1` URL directly.
 
-### The self-hosted alpha
+### Upgrading to Fai 0.3.0
 
-Fai 0.2.0 remains the stable download. To try `0.3.0-alpha` from source,
-follow [the development instructions](DEVELOPMENT.md#building-the-self-hosted-compiler).
-For a published alpha, use the **versioned installer from that release**.
-The 0.2.0 launcher only understands single-executable compiler archives.
-`fai installer upgrade` follows the stable channel and preserves a newer
-prerelease launcher.
+Fai 0.3.0 ships the compiler, Cranelift adapter and SDK together. The 0.2.0
+launcher can update itself but cannot install this compiler format. From
+0.2.0 or 0.3.0-alpha, update the launcher first, then select the stable compiler:
 
-After installing both releases, use `fai +0.3.0-alpha build-info` to check
-the `selfHosted` component digests. Run `fai +0.3.0-alpha check` for an
-unpinned project. To keep using the Rust compiler elsewhere, leave `0.2.0`
-as the global default. Changing a project's exact toolchain pin also requires
-that every package's declared `fai-version` admits the selected compiler.
-For example, `^0.2.0 || 0.3.0-alpha` admits both. The published `json` 0.1.1
-example uses 0.2.0; its dependency was released before the alpha.
+```sh
+fai installer upgrade
+fai upgrade
+fai toolchain which
+```
+
+On Windows, let any pending launcher replacement finish before running
+`fai upgrade`. You can also rerun the installation script above and then
+run `fai toolchain default 0.3.0`. Reinstalling preserves an existing default.
+Use `fai +0.3.0 build-info` outside a pinned project to inspect the
+`selfHosted` component digests.
+
+Upgrading leaves existing project pins and compiler requirements in place.
+Check every dependency before switching a project. Neither `^0.2.0` nor an
+exact `0.3.0-alpha` admits `0.3.0`. Use `fai-version = "^0.3.0"` for 0.3.x,
+or `fai-version = "^0.2.0 || ^0.3.0"` if you support both stable lines.
+Change an exact project pin with `fai toolchain pin 0.3.0`.
+
+To keep using an older compiler, run `fai toolchain install 0.2.0` and
+`fai toolchain pin 0.2.0` in that project, or use `fai +0.2.0 check` in an
+unpinned project. `fai toolchain default 0.2.0` restores the previous global
+default. The [published JSON example](../samples/published-json/) still
+uses 0.2.0 because `json` 0.1.1 retains its published compiler requirement.
 
 ## Updates and side-by-side compilers
 
@@ -75,8 +88,8 @@ fai upgrade                    # stable compiler and global default
 fai installer upgrade          # native launcher/version manager
 fai installer --version
 
-fai toolchain install 0.2.0
-fai toolchain default 0.2.0
+fai toolchain install 0.3.0
+fai toolchain default 0.3.0
 fai toolchain list
 fai toolchain list --available
 fai toolchain which
@@ -85,8 +98,8 @@ fai toolchain which
 From a project directory, select or pin that installed compiler:
 
 ```sh
-fai +0.2.0 check
-fai toolchain pin 0.2.0
+fai +0.3.0 check
+fai toolchain pin 0.3.0
 ```
 
 To remove a different installed version that is neither selected as the default

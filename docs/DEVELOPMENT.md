@@ -305,7 +305,7 @@ The producer is the published **Fai 0.3.0-alpha** installation for the host.
 `fetch-producer` checks the pinned [release manifest](../bootstrap/producer.json),
 archive size and SHA-256, client, Fai compiler, Cranelift adapter and every
 SDK file. It checks `build-info` before placing the installation in the cache.
-This leaves the global default and the stable 0.2.0 installation untouched.
+This leaves the global default and installed toolchains untouched.
 
 To reuse a downloaded release, set `FAI_BOOTSTRAP_COMPILER` to the absolute
 path of its `bin/fai` (`bin/fai.exe` on Windows). Keep `candidate.json`,

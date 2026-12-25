@@ -4,10 +4,10 @@ A private runnable project using the published `json` library. The manifest
 requests `^0.1.1`; the committed `fai.lock` pins the `0.1.1` Git release and
 its source checksum on all six supported platforms.
 
-`json` 0.1.1 declares support for Fai 0.1.x and 0.2.x. If the self-hosted
-alpha is your default, use `fai +0.2.0 run --locked` here. To try the
-updated in-tree package on the alpha, run `fai +0.3.0-alpha test --locked
--C packages --package json` from the repository root.
+`json` 0.1.1 declares support for Fai 0.1.x and 0.2.x. If your default
+is 0.3.0, run `fai toolchain install 0.2.0` once and use `fai +0.2.0`
+in place of `fai` below. To try the in-tree package with 0.3.0, run
+`fai +0.3.0 test --locked -C packages --package json` from the repository root.
 
 Install Fai 0.1.x or 0.2.x and Git, then run from this directory:
 

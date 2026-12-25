@@ -49,13 +49,18 @@ class PublishedJsonSampleTests(unittest.TestCase):
     def test_readme_enters_the_project_before_running_commands(self):
         readme = (ROOT / "README.md").read_text()
         section = readme.split("### Use a published package", 1)[1].split("## Design ideas", 1)[0]
-        self.assertIn("fai init hello-json\ncd hello-json\nfai add https://", section)
+        self.assertIn("fai toolchain install 0.2.0\nfai +0.2.0 init hello-json\n"
+                      "cd hello-json\nfai toolchain pin 0.2.0\nfai add https://", section)
         dependency = tomllib.loads((SAMPLE / "fai.toml").read_text())["dependencies"]["json"]
         self.assertIn(f"fai add {dependency['git']} --subdir {dependency['subdir']} "
                       f"--as json --version '{dependency['version']}'", section)
         self.assertNotIn("-C hello-json", section)
         self.assertIn("Replace `src/Main.fai`", section)
         self.assertIn("Run `fai run`", section)
+
+    def test_readme_offers_a_local_json_dependency_for_the_current_compiler(self):
+        readme = (ROOT / "README.md").read_text()
+        self.assertIn("fai init hello-json\ncd hello-json\nfai add --path ../fai/packages/json", readme)
 
 
 if __name__ == "__main__":

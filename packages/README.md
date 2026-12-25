@@ -1,6 +1,11 @@
 # Source packages
 
-For **Fai 0.2.x**, use **web 0.2.0** and **0.1.1** of the other 26 libraries.
+The workspace in this checkout supports **Fai 0.3.x** and the exact
+**0.3.0-alpha** bootstrap compiler. To try the JSON library with 0.3.0,
+run `fai test -C packages --package json --locked` from the repository root.
+Published package tags retain their original compiler requirements.
+
+For **Fai 0.2.x**, use **web 0.2.x** and **0.1.1** of the other 26 libraries.
 Those 0.1.1 releases also support Fai 0.1.x. For a Fai 0.1.x project, keep
 `web` at 0.1.0. Each library's README has an installation command and a link
 to its changelog.

@@ -693,7 +693,8 @@ major/minor/patch core. Union arms are evaluated independently.
 opts a prerelease in.
 
 The same rule applies to an authored `fai-version`, including `*`.
-Write `^0.2.0 || 0.3.0-alpha` to include the exact self-hosted alpha.
+Write `^0.2.0 || ^0.3.0` for both stable lines. To also allow the exact
+bootstrap compiler, use `^0.2.0 || 0.3.0-alpha || ^0.3.0`.
 When a manifest omits `fai-version`, an explicitly selected prerelease can
 load the project. The solver uses the selected compiler as an exact match in
 that case. Publishing requires an explicit constraint. Dependency version
