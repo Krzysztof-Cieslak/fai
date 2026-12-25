@@ -16,6 +16,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The concurrency benchmark checks mixed HTTP/1.1 requests across 64
+  persistent loopback connections at several scheduler worker counts.
 - The daemon keeps compiler queries for both package builds and focused tests
   cached when you switch between them.
 - Adding a source or test file reuses unrelated name resolution and native

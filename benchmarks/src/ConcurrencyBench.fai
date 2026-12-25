@@ -19,7 +19,10 @@ let cases draws = [
   ("parallel_speedup_one_worker", "parallel", Some 1, 256000064000000),
   ("parallel_speedup_all_workers", "parallel", None, 256000064000000),
   ("tcp_echo", "tcp_echo", None, 0),
-  ("udp_echo", "udp_echo", None, 0)
+  ("udp_echo", "udp_echo", None, 0),
+  ("http_keep_alive_one_worker", "http_keep_alive", Some 1, 12288),
+  ("http_keep_alive_four_workers", "http_keep_alive", Some 4, 12288),
+  ("http_keep_alive_all_workers", "http_keep_alive", None, 12288)
 ]
 
 internal names : Unit -> List String
@@ -27,7 +30,9 @@ let names u = List.map (fun (name, _, _, _) -> name) (cases 0)
 
 let benchmark context directory options (name, file, workers, expected) =
   let app = context.app
-  let executable = Host.child directory (Host.binary name)
+  let executable =
+    // Worker counts run the same compiled program in fresh processes.
+    Host.child directory (Host.binary file)
   let original = BenchHost.command Path.empty (HostFiles.spelling executable) []
   let spec =
     match workers with
@@ -37,7 +42,8 @@ let benchmark context directory options (name, file, workers, expected) =
     }
   let source = BenchAssets.read ("concurrency/" ++ file ++ ".fai")
   let title = ProcessBench.group app.console name
-  let build body = BenchHost.build context body executable
+  let build body =
+    if Host.isFile app.fs executable then Ok () else BenchHost.build context body executable
   let verify = BenchAnswer.verify name (BenchAnswer.Integral expected)
   source |> Host.bind build |> Host.bind (fun _ ->
     ProcessBench.time app options "fai" (fun _ -> BenchHost.checked app spec) verify)

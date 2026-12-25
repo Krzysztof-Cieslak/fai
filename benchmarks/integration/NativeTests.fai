@@ -185,8 +185,22 @@ let encoding setup =
   | Err details ->
     require (String.contains details "diagnostics" && String.contains details "UTF-8") details
 
+let keepAlive setup =
+  let context = setup.context
+  let path = Host.child setup.temporary (Host.binary "keep-alive")
+  let original = BenchHost.command Path.empty (HostFiles.spelling path) []
+  let run workers =
+    let spec = { original with
+      edits = { name = "FAI_WORKERS", value = Some workers } :: original.edits
+    }
+    BenchHost.checked context.app spec |> Host.bind (verify "HTTP replies" (integral 12288))
+  BenchAssets.read "concurrency/http_keep_alive.fai" |> Host.bind (fun source ->
+    BenchHost.build context source path) |> Host.bind (fun _ ->
+    run "1") |> Host.bind (fun _ -> run "4")
+
 tests : Test.Suite Test.Context { Clock, Concurrency, Env, FileSystem, ProcessHost.Process, SystemHost.System }
 let tests = Test.describe "installed native comparisons" [
+  Test.test "one and four workers complete the same HTTP keep-alive exchanges" (PeerFixture.run keepAlive),
   PeerFixture.group "sample formatting and baked invocation" (fun registry ->
     registry.memory) sample,
   PeerFixture.group "isolated native executables" (fun registry ->
