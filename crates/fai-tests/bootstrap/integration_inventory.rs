@@ -31,8 +31,6 @@ mod corpus;
 mod cross_module;
 #[path = "../tests/diagnostics.rs"]
 mod diagnostics;
-#[path = "../tests/evaluator_parity.rs"]
-mod evaluator_parity;
 #[path = "../tests/exported_reachability.rs"]
 mod exported_reachability;
 #[path = "../tests/fixtures.rs"]
@@ -49,8 +47,6 @@ mod literal_patterns;
 mod local_inference;
 #[path = "../tests/native.rs"]
 mod native;
-#[path = "../tests/native_peers.rs"]
-mod native_peers;
 #[path = "../tests/opaque_aliases.rs"]
 mod opaque_aliases;
 #[path = "../tests/package_scopes.rs"]

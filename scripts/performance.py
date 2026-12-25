@@ -194,7 +194,7 @@ def build(run, manifest, state, role, env):
     prefix = ["cargo"]
     if role == "timing":
         commands = [prefix + ["bench", "-p", "fai-tests", "--bench", "algorithms_aot_warm", "--bench", "algorithms_aot", "--bench", "algorithms_mem", "--no-run", "--locked", "--message-format=json", "--target-dir", str(target)],
-                    prefix + ["build", "--release", "-p", "fai-tests", "--bin", "performance-report", "--locked", "--message-format=json", "--target-dir", str(target)]]
+                    prefix + ["build", "--release", "-p", "fai-bench", "--bin", "performance-report", "--locked", "--message-format=json", "--target-dir", str(target)]]
         wanted = {"algorithms_aot_warm", "algorithms_aot", "algorithms_mem", "performance-report"}
     elif role == "allocation":
         commands = [prefix + ["bench", "-p", "fai-tests", "--features", "allocation-stats", "--bench", "allocation_design", "--no-run", "--locked", "--message-format=json", "--target-dir", str(target)]]

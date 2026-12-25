@@ -104,7 +104,7 @@ fn controls() -> Result<Vec<Value>> {
         let file = source(&mut db, "Control.fai", text)?;
         for (mode, control) in [
             ("enabled", AllocationControl::Enabled),
-            (case.control_name, case.control),
+            (case.control_name, fai_tests::allocation_control(case)),
             ("restored", AllocationControl::Enabled),
         ] {
             db.set_allocation_control(control);

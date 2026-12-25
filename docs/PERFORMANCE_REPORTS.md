@@ -67,7 +67,7 @@ and measurement settings. Completed steps are retained; failed step output is
 archived before that step is repeated. A failure cannot turn an absent result
 into zero. Fully completed snapshots are immutable once published.
 
-`performance-report` is the strict Rust validator and data exporter in `fai-tests`. It
+`performance-report` is the strict Rust validator and data exporter in `fai-bench`. It
 reuses `bench-summary` parsing and comparison eligibility. It verifies:
 
 - Stored SHA-256 and logical BLAKE3 identities, including compressed artifacts.
@@ -214,5 +214,5 @@ at each repetition count; every size's paired observations remain in the archive
 
 The two presentation fixtures live under `scripts/performance_report/tests/`.
 Evidence and calculation tests live under
-`crates/fai-tests/src/bench_summary/tracking/`; publisher/retention tests are in
+`crates/fai-bench/src/bench_summary/tracking/`; publisher/retention tests are in
 `scripts/tests/test_performance.py` and run without GitHub credentials.

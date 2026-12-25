@@ -14,7 +14,7 @@
 
 use std::io::Read as _;
 
-use fai_tests::bench_summary::{LinkBase, Report};
+use fai_bench::bench_summary::{LinkBase, Report};
 
 fn main() {
     let mut args = std::env::args().skip(1);

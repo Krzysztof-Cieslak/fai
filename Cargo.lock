@@ -833,6 +833,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "fai-bench"
+version = "0.3.0-alpha"
+dependencies = [
+ "blake3",
+ "camino",
+ "fai-bench-workloads",
+ "flate2",
+ "object",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "fai-bench-workloads"
 version = "0.3.0-alpha"
 dependencies = [
@@ -1249,6 +1264,7 @@ dependencies = [
  "blake3",
  "camino",
  "divan",
+ "fai-bench",
  "fai-bench-workloads",
  "fai-cli",
  "fai-clif-adapter",

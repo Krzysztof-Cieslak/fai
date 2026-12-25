@@ -25,6 +25,7 @@ members = [
     "crates/fai-installer",
     "crates/fai-corpus",
     "crates/fai-bench-workloads",
+    "crates/fai-bench",
     "crates/fai-tests",
     "crates/fai-test-cases",
 ]
@@ -49,6 +50,7 @@ default-members = [
     "crates/fai-installer",
     "crates/fai-corpus",
     "crates/fai-bench-workloads",
+    "crates/fai-bench",
 ]
 
 [workspace.package]
@@ -201,6 +203,7 @@ fai-corpus = { path = "crates/fai-corpus" }
 fai-test-cases = { path = "crates/fai-test-cases" }
 fai-clif-adapter = { path = "crates/fai-clif-adapter" }
 fai-bench-workloads = { path = "crates/fai-bench-workloads" }
+fai-bench = { path = "crates/fai-bench" }
 
 # Lints denied workspace-wide (decision Q3: "deny in table, hard everywhere").
 # Inherited by each crate via `[lints] workspace = true`. `deny` (not `forbid`)

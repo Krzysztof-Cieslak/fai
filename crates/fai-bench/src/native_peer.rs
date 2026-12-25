@@ -206,10 +206,14 @@ pub fn verify_isolated(path: &Path) -> Result<(), String> {
         .chain(file.dynamic_symbols())
         .filter_map(|symbol| {
             let name = symbol.name().ok()?;
-            ["fai_tests", "fai_db", "fai_types", "fai_resolve", "fai_syntax", "salsa", "inventory"]
-                .iter()
-                .any(|forbidden| name.contains(forbidden))
-                .then(|| name.to_owned())
+            let harness = name.contains("fai_bench")
+                && !name.contains("fai_bench_workloads")
+                && !name.contains("fai_bench_peer");
+            (harness
+                || ["fai_db", "fai_driver", "fai_runtime", "salsa", "inventory"]
+                    .iter()
+                    .any(|forbidden| name.contains(forbidden)))
+            .then(|| name.to_owned())
         })
         .collect();
     if symbols.is_empty() {

@@ -65,7 +65,7 @@ class ClassificationTests(unittest.TestCase):
                          ("reporting", False, True, "changed"))
 
     def test_report_data_edits_still_run_compiler_checks(self):
-        result = ci.classify(["crates/fai-tests/src/bench_summary/tracking/data.rs"])
+        result = ci.classify(["crates/fai-bench/src/bench_summary/tracking/data.rs"])
         self.assertTrue(result["compiler"] and result["reporting"])
 
     def test_package_change_does_not_select_a_source_build(self):

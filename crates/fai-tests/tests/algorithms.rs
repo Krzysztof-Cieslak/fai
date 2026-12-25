@@ -332,7 +332,7 @@ fn list_sort_sample_is_valid() {
 fn registry_is_fully_covered() {
     let jit = include_str!("../benches/algorithms_jit.rs");
     let aot = include_str!("../benches/algorithms_aot.rs");
-    let ocaml = include_str!("../ocaml/baseline.ml");
+    let ocaml = include_str!("../../fai-bench/ocaml/baseline.ml");
     let worker = include_str!("../src/bin/algo-worker.rs");
     let native = include_str!("aot_benchmarks.rs");
     let here = include_str!("algorithms.rs");

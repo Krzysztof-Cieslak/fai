@@ -26,6 +26,7 @@ required-features = ["bootstrap-images"]
 # The library target carries the reusable incremental-verifier harness; the
 # golden/e2e tests live under `tests/`.
 [dependencies]
+fai-bench.workspace = true
 fai-bench-workloads.workspace = true
 fai-test-cases.workspace = true
 fai-clif-adapter = { workspace = true, optional = true, features = ["test-images"] }

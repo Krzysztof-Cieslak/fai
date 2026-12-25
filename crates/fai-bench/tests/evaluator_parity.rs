@@ -7,7 +7,7 @@ fn ocaml_calls(module: &str) {
         include_str!("../ocaml/baseline.ml")
             .replace("let eval_chain i =", "let eval_chain i =\n    incr evaluator_calls;")
     );
-    let Some(binary) = fai_tests::ocaml::build(&format!("evaluator-{module}"), &source) else {
+    let Some(binary) = fai_bench::ocaml::build(&format!("evaluator-{module}"), &source) else {
         return;
     };
     let run = std::process::Command::new(binary).args([module, "5000"]).output().unwrap();
@@ -15,7 +15,7 @@ fn ocaml_calls(module: &str) {
     assert_eq!(String::from_utf8_lossy(&run.stderr), "calls:10000\n");
     assert_eq!(
         String::from_utf8_lossy(&run.stdout).trim().parse::<i64>().unwrap(),
-        fai_tests::algorithms::option_eval(5000)
+        fai_bench::algorithms::option_eval(5000)
     );
 }
 

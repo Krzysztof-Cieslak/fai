@@ -7,17 +7,25 @@
 //! so this guards the correctness of early cutoff and invalidation as later
 //! phases add real queries.
 
+pub use fai_bench::{allocation_design, bench_summary, native_peer, ocaml};
 pub use fai_bench_workloads::{
     algorithms, benchmark_aot, benchmark_process, contracts as benchmark_contracts, footprint,
     memory_workloads, sorting, tail_components, tree_lookup,
 };
-pub mod allocation_design;
-pub mod bench_summary;
 pub mod benchmark_fixture;
 mod checker;
-pub mod native_peer;
 pub mod observed_types;
-pub mod ocaml;
+
+/// Translate a benchmark control to the reference compiler's query setting.
+pub fn allocation_control(case: &allocation_design::Case) -> fai_db::AllocationControl {
+    use fai_db::AllocationControl;
+    match case.control_name {
+        "no-reuse" => AllocationControl::NoReuse,
+        "no-fusion" => AllocationControl::NoFusion,
+        "no-scalar-replacement" => AllocationControl::NoScalarReplacement,
+        name => panic!("unsupported benchmark control {name}"),
+    }
+}
 
 pub use checker::{
     CheckOutcome, check_named, check_source, fixture_expectations, local_type, local_types,
