@@ -71,6 +71,52 @@ fn accept(listener: &Port) -> io::Result<Socket> {
 }
 
 #[cfg(unix)]
+fn receive(mut stream: &Socket, buffer: &mut [u8]) -> io::Result<usize> {
+    stream.read(buffer)
+}
+
+#[cfg(windows)]
+fn receive(mut stream: &Socket, buffer: &mut [u8]) -> io::Result<usize> {
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::Foundation::{
+        ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED,
+    };
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+    // PIPE_NOWAIT can report ERROR_NO_DATA for an open, empty pipe. The
+    // stream reader translates some pipe errors to EOF, so inspect available
+    // bytes before reading. A disconnected peer still drains buffered bytes.
+    let Socket::NamedPipe(pipe) = stream;
+    let mut available = 0;
+    // SAFETY: the stream retains the pipe handle, `available` is a writable
+    // DWORD, and no output buffer or other optional output is requested.
+    let ok = unsafe {
+        PeekNamedPipe(
+            pipe.as_handle().as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            &mut available,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error().map(|code| code as u32) {
+            Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_NO_DATA) => Ok(0),
+            _ => Err(error),
+        };
+    }
+    if available == 0 {
+        return Err(ErrorKind::WouldBlock.into());
+    }
+    let length = buffer.len().min(available as usize);
+    stream.read(&mut buffer[..length])
+}
+
+#[cfg(unix)]
 fn wait(handle: &impl std::os::fd::AsRawFd, timeout: Duration) -> io::Result<bool> {
     let mut poll = libc::pollfd { fd: handle.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     // SAFETY: the live handle owns this descriptor for the entire call. There
@@ -240,7 +286,7 @@ pub extern "C" fn fai_local_read(value: Value, limit: Value, timeout: Value) -> 
             wait?,
             #[cfg(unix)]
             &*stream,
-            || (&*stream).read(&mut buffer),
+            || receive(&stream, &mut buffer),
         )?;
         Ok(n.map(|n| {
             buffer.truncate(n);
@@ -361,6 +407,40 @@ pub extern "C" fn fai_local_output(stderr: Value, bytes: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connected_empty_stream_is_pending_until_the_writer_closes() {
+        #[cfg(unix)]
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(unix)]
+        let path = directory.path().join("io.sock");
+        #[cfg(windows)]
+        let path = PathBuf::from(format!("fai-local-test-{}", std::process::id()));
+        let port = bind(&path).unwrap();
+        assert_eq!(accept(&port).unwrap_err().kind(), ErrorKind::WouldBlock);
+        let mut peer = connect(&path).unwrap();
+        let mut child = accept(&port).unwrap();
+        let mut bytes = [0; 4];
+        assert_eq!(receive(&child, &mut bytes).unwrap_err().kind(), ErrorKind::WouldBlock);
+        assert_eq!(receive(&peer, &mut bytes).unwrap_err().kind(), ErrorKind::WouldBlock);
+        peer.write_all(b"abcd").unwrap();
+        assert_eq!(receive(&child, &mut bytes[..2]).unwrap(), 2);
+        assert_eq!(&bytes[..2], b"ab");
+        child.write_all(b"ok").unwrap();
+        assert_eq!(receive(&peer, &mut bytes).unwrap(), 2);
+        assert_eq!(&bytes[..2], b"ok");
+        drop(peer);
+        assert_eq!(receive(&child, &mut bytes).unwrap(), 2);
+        assert_eq!(&bytes[..2], b"cd");
+        let eof = read_ready(
+            Duration::from_secs(1),
+            #[cfg(unix)]
+            &child,
+            || receive(&child, &mut bytes),
+        )
+        .unwrap();
+        assert_eq!(eof, Some(0));
+    }
 
     #[test]
     fn bounded_read_does_not_narrow_full_width_counts() {
