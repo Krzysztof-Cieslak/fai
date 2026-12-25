@@ -888,11 +888,13 @@ dependencies = [
 name = "fai-runtime"
 version = "0.3.0-alpha"
 dependencies = [
+ "blake3",
  "corosensei",
  "crc32fast",
  "crossbeam-deque",
  "crossterm",
  "flate2",
+ "interprocess",
  "libc",
  "libloading",
  "libsqlite3-sys",

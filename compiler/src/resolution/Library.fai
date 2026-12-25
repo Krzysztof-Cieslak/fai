@@ -40,7 +40,7 @@ let standard = List.append modules [
   item "networking" "Tls" "ec513eb415e306165bb2bf58719378b8f1c00fe81e9479474417492345aade38",
   item "io" "FileSystem" "d31e5e111a2f7eb84b84a3086a2c1ffe3299b3c0f6b8a999fce6faa8f5654f80",
   item "io" "ProcessHost" "7e2730c26711f64209ed13bc3cc47e72e95b5a926c3028daaa716866a951cdc2",
-  item "primitives" "Crypto" "4700e4497bcd31a81bab584552b415b361be09dc9b5c985fd8d72b47c44ad183",
+  item "primitives" "Crypto" "6f71469bb0a380fbf7f061b7c68475a3aabbba658e708a95316651d8efdac3cb",
   item "networking" "Wire" "078e1dd297ebe564db779384a00a6c96b0e7a63f6ad6b3921bdaa8fb2b69f685",
   item "core" "Prelude" "475bddf466e8743ed84e52701e6c6bf248010e9795981cbbe531702bedca52bf",
   item "datetime" "Instant" "7e5c6b579c288f1c1c6c442e8c688f83d83a685648d0bddd9d2edcd2e72e5e9c",
@@ -69,7 +69,8 @@ let typesOnly name = List.member name ["Headers", "Url", "Stream", "TextPairs"]
 
 internal complete : List Module
 let complete = List.append standard [
-  item "io" "SystemHost" "ced02441c631e902e41e1117b1a83a1341547323a5ff841fc6a58801df04c281",
+  item "io" "LocalHost" "453c5d20479e57c8c31f1e769b2d443a7df3ee9d71e26d6039fa419b2f00bc48",
+  item "io" "SystemHost" "55d94ecfa8a40bb4508d22197035388a902c49ac94a54836180ec92dedecb364",
   item "primitives" "CompressionEngine" "2e4a3f21cf86e780e939b3631c68b018658dd0187aa19c3820afc040071b04e1",
   item "datetime" "DateTimeFormat" "885c6774d32e12210db325ce074651cd1559324091193e93649d51257e2c2895",
   item "io" "Directory" "e6584dadb004a983284bc6fcbbfc33e90a2483e93d6a07d8c0de6958844c0ec6",

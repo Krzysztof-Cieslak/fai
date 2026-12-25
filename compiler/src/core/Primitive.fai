@@ -79,6 +79,7 @@ let lookup name =
   | "pathOperation" -> owned "path_operation" [int, bytes, bytes] (Poly.Apply "*" [int, bytes])
   | "pathComponents" -> owned "path_components" [bytes] (array bytes)
   | "cryptoSha256" -> owned "crypto_sha256" [bytes] bytes
+  | "cryptoBlake3" -> owned "crypto_blake3" [bytes] bytes
   | "cryptoHmacSha256" -> owned "crypto_hmac_sha256" [bytes, bytes] bytes
   | "cryptoPbkdf2Sha256" -> owned "crypto_pbkdf2_sha256" [bytes, bytes, int] bytes
   | "cryptoEqual" -> owned "crypto_equal" [bytes, bytes] Poly.bool

@@ -11,6 +11,7 @@ public interface System =
   executable : Unit -> Result Path String / { System }
   forward : ProcessHost.Command -> Result Int String / { System }
   host : Unit -> String / { System }
+  monotonicNanos : Unit -> Int / { System }
   pid : Unit -> Int / { System }
   setExitCode : Int -> Result Unit String / { System }
   setPermissions : Path -> Int -> Result Unit String / { System }
@@ -24,6 +25,8 @@ foreign "fai_system_executable" executableRaw : Unit -> Result Path String / { S
 foreign "fai_system_host" hostRaw : Unit -> String / { System }
 
 foreign "fai_system_pid" pidRaw : Unit -> Int / { System }
+
+foreign "fai_system_nanos" nanosRaw : Unit -> Int / { System }
 
 foreign "fai_system_terminal" terminalRaw : Unit -> Bool / { System }
 
@@ -49,6 +52,7 @@ let native = { System with
   executable = executableRaw,
   forward = forwardRaw,
   host = hostRaw,
+  monotonicNanos = nanosRaw,
   pid = pidRaw,
   setExitCode = statusRaw,
   setPermissions = permissionsRaw,

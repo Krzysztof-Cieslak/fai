@@ -1,0 +1,61 @@
+module LocalHost
+
+/// A Unix-domain stream listener or a local Windows named-pipe listener.
+public opaque type Port =
+  | PortHandle Int
+
+/// A full-duplex byte stream. Closing expires all aliases.
+public opaque type Socket =
+  | SocketHandle Int
+
+/// Bounded local I/O. `bind` returns None for an occupied name; `unlink`
+/// removes only a Unix socket. Read and accept timeouts are 0..1000 ms.
+/// None means pending, and Some Bytes.empty means EOF. A write starts at a
+/// byte offset and returns the number of bytes accepted, possibly zero.
+public interface Local =
+  accept : Port -> Int -> Result (Option Socket) String / { Local }
+  bind : Path -> Result (Option Port) String / { Local }
+  close : Socket -> Unit / { Local }
+  connect : Path -> Result Socket String / { Local }
+  input : Int -> Int -> Result (Option Bytes) String / { Local }
+  output : Bool -> Bytes -> Result Unit String / { Local }
+  read : Socket -> Int -> Int -> Result (Option Bytes) String / { Local }
+  stop : Port -> Unit / { Local }
+  unlink : Path -> Result Unit String / { Local }
+  write : Socket -> Bytes -> Int -> Result Int String / { Local }
+
+foreign "fai_local_bind" bindRaw : Path -> Result (Option Port) String / { Local }
+
+foreign "fai_local_accept" acceptRaw : Port -> Int -> Result (Option Socket) String / { Local }
+
+foreign "fai_local_connect" connectRaw : Path -> Result Socket String / { Local }
+
+foreign "fai_local_read" readRaw : Socket -> Int -> Int -> Result (Option Bytes) String / { Local }
+
+foreign "fai_local_write" writeRaw : Socket -> Bytes -> Int -> Result Int String / { Local }
+
+foreign "fai_local_close" closeRaw : Socket -> Unit / { Local }
+
+foreign "fai_local_close" stopRaw : Port -> Unit / { Local }
+
+foreign "fai_local_unlink" unlinkRaw : Path -> Result Unit String / { Local }
+
+foreign "fai_local_input" inputRaw : Int -> Int -> Result (Option Bytes) String / { Local }
+
+foreign "fai_local_output" outputRaw : Bool -> Bytes -> Result Unit String / { Local }
+
+/// Input requests use one outstanding stdin read. A timeout leaves that read
+/// available to the next request. `output true` selects stderr.
+public native : Local
+let native = { Local with
+  accept = acceptRaw,
+  bind = bindRaw,
+  close = closeRaw,
+  connect = connectRaw,
+  input = inputRaw,
+  output = outputRaw,
+  read = readRaw,
+  stop = stopRaw,
+  unlink = unlinkRaw,
+  write = writeRaw
+}

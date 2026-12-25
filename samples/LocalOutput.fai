@@ -1,0 +1,13 @@
+module LocalOutput
+
+public type App = { local : LocalHost.Local, system : SystemHost.System }
+
+let runtime = { local = LocalHost.native, system = SystemHost.native }
+
+public main : App -> Unit / { LocalHost.Local, SystemHost.System }
+let main app =
+  match app.local.output false (Bytes.fromString "Local byte streams\n") with
+  | Ok _ -> ()
+  | Err _ ->
+    let status = app.system.setExitCode 1
+    ()

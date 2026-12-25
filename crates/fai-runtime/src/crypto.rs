@@ -8,6 +8,15 @@ use ring::{
 use std::num::NonZeroU32;
 use subtle::ConstantTimeEq;
 
+/// Return the unkeyed 32-byte BLAKE3 digest of a binary buffer.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_crypto_blake3(value: Value) -> Value {
+    // SAFETY: the primitive's input owns a live Bytes buffer through hashing.
+    let hash = blake3::hash(unsafe { crate::bytes_bytes(value) });
+    crate::fai_drop(value);
+    crate::make_bytes(hash.as_bytes())
+}
+
 fn take_bytes(value: Value) -> Vec<u8> {
     // SAFETY: the primitive signature supplies an owned Bytes value.
     let bytes = unsafe { crate::bytes_bytes(value) }.to_vec();

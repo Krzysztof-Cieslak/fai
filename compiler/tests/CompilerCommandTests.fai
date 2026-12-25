@@ -35,6 +35,22 @@ let tests = Test.describe "compiler commands" [
   Test.test "reject surplus arguments" (fun _ ->
     Expect.isTrue "surplus" (Result.isErr (CompilerCommand.parse ["identify", "extra"]))),
   Test.test "preserve ordered linker flags and sources" native,
+  Test.test "installed tools may use the entire authenticated library" (fun _ ->
+    Expect.isTrue "complete library" (Result.isOk (CompilerCommand.parse [
+      "program",
+      "build",
+      "complete-library",
+      "adapter",
+      "id",
+      "cache",
+      "work",
+      "cc",
+      "sdk",
+      "--",
+      "Main.fai"
+    ]) && NativeDriver.optimizations NativeDriver.Program "complete-library" = NativeDriver.optimizations NativeDriver.Program "default")),
+  Test.test "the data subset retains its fixed library" (fun _ ->
+    unavailable NativeDriver.Data "complete-library"),
   Test.test "standard tests select the requested native platform" (fun _ ->
     match CompilerCommand.parse [
       "program",

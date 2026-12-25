@@ -4,6 +4,9 @@
 
 ### Added
 
+- `LocalHost.Local` exposes local byte streams, including Unix-domain sockets,
+  Windows named pipes and bounded stdin reads. `SystemHost.monotonicNanos`
+  measures elapsed time. `Crypto.blake3` hashes binary data.
 - Native programs can opt into `SystemHost.System` for process identity,
   normal exit status, forwarding, detached launch, nonblocking advisory
   locks, file permissions and streaming file digests.

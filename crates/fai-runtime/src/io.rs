@@ -12,17 +12,22 @@ use crate::Value;
 use crate::scheduler::{CancellationProbe, cancellation_probe};
 
 mod directory;
+mod local;
 mod system;
 mod temporary;
 pub use directory::{
     fai_fs_close_directory, fai_fs_location, fai_fs_metadata, fai_fs_mutate, fai_fs_next_directory,
     fai_fs_open_directory, fai_fs_same_file,
 };
+pub use local::{
+    fai_local_accept, fai_local_bind, fai_local_close, fai_local_connect, fai_local_input,
+    fai_local_output, fai_local_read, fai_local_unlink, fai_local_write,
+};
 pub(crate) use system::take_exit_code;
 pub use system::{
-    fai_system_executable, fai_system_exit_code, fai_system_host, fai_system_permissions,
-    fai_system_pid, fai_system_sha256_file, fai_system_terminal, fai_system_try_lock,
-    fai_system_unlock,
+    fai_system_executable, fai_system_exit_code, fai_system_host, fai_system_nanos,
+    fai_system_permissions, fai_system_pid, fai_system_sha256_file, fai_system_terminal,
+    fai_system_try_lock, fai_system_unlock,
 };
 pub use temporary::{
     fai_fs_temp_close, fai_fs_temp_create, fai_fs_temp_path, fai_fs_temp_persist,
@@ -163,6 +168,8 @@ fn decode_path(value: Value) -> Result<PathBuf> {
 
 enum FileState {
     Lock(Option<File>),
+    Port(Option<Arc<local::Port>>),
+    Socket(Option<Arc<local::Socket>>),
     Reader(Option<BufReader<File>>),
     Writer(Option<BufWriter<File>>),
     Directory(Option<std::fs::ReadDir>),
@@ -318,6 +325,14 @@ pub extern "C" fn fai_file_write_chunk(writer: Value, bytes: Value) -> Value {
 
 fn close_state(state: &mut FileState) -> Result<()> {
     match state {
+        FileState::Port(listener) => {
+            listener.take();
+            Ok(())
+        }
+        FileState::Socket(stream) => {
+            stream.take();
+            Ok(())
+        }
         FileState::Lock(file) => {
             file.take().map_or(Ok(()), |file| file.unlock().map_err(Into::into))
         }
@@ -415,7 +430,11 @@ pub extern "C" fn fai_file_seek(handle: Value, offset: Value) -> Value {
         check(&probe)?;
         let position = SeekFrom::Start(offset_value as u64);
         let offset = match &mut *state {
-            FileState::Directory(_) | FileState::Temporary(_) | FileState::Lock(_) => {
+            FileState::Directory(_)
+            | FileState::Temporary(_)
+            | FileState::Lock(_)
+            | FileState::Port(_)
+            | FileState::Socket(_) => {
                 return Err(Error::new(Kind::InvalidArgument, "cannot seek a directory"));
             }
             FileState::Reader(reader) => reader.as_mut().ok_or_else(closed)?.seek(position)?,
