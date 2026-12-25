@@ -1,0 +1,71 @@
+module ArchiveTests
+
+let state = ArchiveMember.initial Path.empty false true
+
+let rejected path = Expect.isTrue path (Result.isErr (ArchiveMember.admit state path 1))
+
+let invalidUrl text =
+  Expect.isTrue text (Result.isErr (Url.parse text |> Host.bind ReleaseFetch.validate))
+
+let duplicate _ =
+  let second =
+    ArchiveMember.admit state "bin/fai" 1 |> Host.bind (fun (next, _) ->
+      ArchiveMember.admit next "bin/fai" 1)
+  Expect.isTrue "duplicate" (Result.isErr second)
+
+let full _ =
+  let archive = { state with seen = Set.fromList (List.map Int.toString (List.range 0 1024)) }
+  Expect.isTrue "count" (Result.isErr (ArchiveMember.admit archive "bin/fai" 0))
+
+let symlink _ =
+  let bytes = Bytes.fromList (List.map (fun i -> if i = 156 then 50 else 0) (List.range 0 512))
+  Expect.isTrue "symlink" (ReleaseArchive.tarHeader bytes = Err "release archive contains a non-regular file")
+
+let repeat _ =
+  let once = ShellSetup.update "export MY_VALUE=1\n" "value"
+  Expect.isTrue "repeat" ((once |> Host.bind (fun text -> ShellSetup.update text "value")) = once)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "release archive" [
+  Test.test "the executable may occur only once" duplicate,
+  Test.test "archive entries share one unpacked byte limit" (fun _ ->
+    Expect.ok identity (fun (next, _) ->
+      Expect.isTrue "budget" (Result.isErr (ArchiveMember.admit next "LICENSE" 1))) (ArchiveMember.admit state "bin/fai" 2147483648)),
+  Test.test "metadata has its own size limit" (fun _ ->
+    Expect.isTrue "metadata" (Result.isErr (ArchiveMember.admit state "metadata.json" 8388609))),
+  Test.test "the entry count limit is checked before opening the next file" full,
+  Test.test "legacy payloads cannot include a worker" (fun _ ->
+    Expect.isTrue "worker" (Result.isErr (ArchiveMember.admit { state with
+      hosted = false
+    } "libexec/fai-compiler" 1))),
+  Test.test "SDK subdirectories keep ordinary file names" (fun _ ->
+    Expect.isTrue "standard module" (ArchiveMember.sdkMember "sdk/std/io/ProcessHost.fai")),
+  Test.test "absolute paths are rejected" (fun _ -> rejected "/bin/fai"),
+  Test.test "parent components cannot escape the SDK" (fun _ ->
+    rejected "sdk/std/../../Outside.fai"),
+  Test.test "Windows device names are rejected on every host" (fun _ ->
+    rejected "sdk/lib/COM1.lib"),
+  Test.test "Windows devices cannot be module directories" (fun _ ->
+    rejected "sdk/std/NUL/App.fai"),
+  Test.test "alternate data streams are rejected" (fun _ ->
+    rejected "sdk/std/Prelude.fai:other.fai"),
+  Test.test "backslash components are rejected" (fun _ -> rejected "sdk/std/..\\Outside.fai"),
+  Test.test "a tar link is never extracted" symlink,
+  Test.test "short ZIP records stop before reading a field" (fun _ ->
+    Expect.isTrue "header" (Result.isErr (ReleaseArchive.central Bytes.empty))),
+  Test.test "ZIP CRC covers all bytes in order" (fun _ ->
+    Expect.equal Int.toString 0xcbf43926 (ArchiveInput.crc32 (Bytes.fromString "123456789"))),
+  Test.test "transaction paths cannot choose outside directories" (fun _ ->
+    Expect.isTrue "staging" (not (Installation.stagingName ".fai-trash-../outside"))),
+  Test.test "HTTP downloads are confined to loopback" (fun _ ->
+    invalidUrl "http://example.com/archive"),
+  Test.test "release requests cannot contain user information" (fun _ ->
+    invalidUrl "https://a@example.com/"),
+  Test.test "mirrors may use loopback HTTP" (fun _ ->
+    Expect.isTrue "loopback" (Result.isOk (Url.parse "http://127.0.0.1:1234" |> Host.bind ReleaseFetch.validate))),
+  Test.test "shell setup is idempotent" repeat,
+  Test.test "a shell block retains the preceding and following text" (fun _ ->
+    Expect.ok identity (Expect.equal identity "before\n# >>> fai installer >>>\nnew\n# <<< fai installer <<<\nafter") (ShellSetup.update "before\n# >>> fai installer >>>\nold\n# <<< fai installer <<<\nafter" "new")),
+  Test.test "an unclosed shell block cannot be replaced" (fun _ ->
+    Expect.isTrue "incomplete" (Result.isErr (ShellSetup.update "# >>> fai installer >>>" "new")))
+]

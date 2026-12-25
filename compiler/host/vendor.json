@@ -1,0 +1,30 @@
+{
+  "compression": {
+    "version": "0.1.1",
+    "commit": "0917a19969d170b8a7b9fdc8ed890148e24b3d56",
+    "files": {
+      "Compression.fai": "f6a4412f461150f046fc3c5e7d2241a95797b160ff79a9908c3f68296efe143e"
+    }
+  },
+  "glob": {
+    "version": "0.1.1",
+    "commit": "00be6525d98d4443514caee6199ce369b7bc3362",
+    "files": {
+      "Glob.fai": "746ef03caa7bdbe8a3dd700c66106365991e0e44f4c24c6721fb40a712aaa8b3"
+    }
+  },
+  "toml": {
+    "version": "0.1.1",
+    "commit": "0917a19969d170b8a7b9fdc8ed890148e24b3d56",
+    "files": {
+      "Toml.fai": "b3dac8f7f42dd9e10a6d4ad258f13c6a2d4646fb1eee2e5769e05514e47e8a41",
+      "TomlParser.fai": "3ba3384f7577ebc54e53d7e5170bc7bf45f3050d65a78aa3bccd735c4795c110",
+      "TomlText.fai": "6bdc54ace490697b6ec77c1de428dd05970e227f8af04f2b9a59db9d6e617237",
+      "TomlScalar.fai": "fe94b71713e6efdb9a115641ce20972c908ef6b4b6d6534b9d3fc57c2fbb0950",
+      "TomlTemporal.fai": "32d8213501c5a22ca40b0b0f4b2d47468abcbc30b28c11594785fb7d94c4b3f8",
+      "TomlEncode.fai": "60f63303c4c0c7b6465c1e76124e5d90cc5c9b3191f633b63b3c67c7661e5222",
+      "TomlTree.fai": "d334e37a9db5a6a646e00d7344ab8a4b07a23d97b4b89d9ac211d99d35b1cc17",
+      "TomlTypes.fai": "e95af50d384c80c0fddade5cf9abbf77b348002ffbaefe75e0dff2b13b0b5c31"
+    }
+  }
+}

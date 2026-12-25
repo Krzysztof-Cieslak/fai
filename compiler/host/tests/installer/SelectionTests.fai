@@ -1,0 +1,101 @@
+module SelectionTests
+
+let parse args check = Expect.ok identity check (Invocation.parse args)
+
+let checkPin source expected =
+  let changed =
+    ProjectFile.parse Path.empty source |> Host.bind (fun doc -> ProjectFile.pinText doc "2.0.0")
+  Expect.ok identity (Expect.equal identity expected) changed
+
+let registered =
+  let path = if Host.windows then "C:\\compiler\\fai.exe" else "/compiler/fai"
+  ToolWire.object [
+    ("version", Json.String "1.0.0"),
+    ("target", Json.String "host"),
+    ("executable", Json.String path),
+    ("buildId", Json.String "abc")
+  ]
+
+let inventory entries =
+  Inventory.decode (ToolWire.object [
+    ("version", ToolWire.number 1),
+    ("compilers", ToolWire.array identity entries)
+  ])
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "compiler selection" [
+  Test.test "an explicit release removes only the selection argument" (fun _ ->
+    parse [
+      "--color",
+      "never",
+      "+1.0.0",
+      "future",
+      "--new",
+      "value"
+    ] (fun result ->
+      Expect.isTrue "forwarded" (result.explicit = Some "1.0.0" && result.arguments = [
+        "--color",
+        "never",
+        "future",
+        "--new",
+        "value"
+      ]))),
+  Test.test "program arguments cannot change the selected project or output format" (fun _ ->
+    parse [
+      "run",
+      "App.fai",
+      "--",
+      "+1.0.0",
+      "-C",
+      "elsewhere",
+      "--message-format=json"
+    ] (fun result ->
+      Expect.isTrue "selection" (result.explicit = None && result.project = None && not result.json && result.source = Some "App.fai"))),
+  Test.test "only one explicit version is permitted" (fun _ ->
+    Expect.isTrue "two versions" (Result.isErr (Invocation.parse ["+1.0.0", "+1.0.0", "build"]))),
+  Test.test "flags before the command keep the following source" (fun _ ->
+    parse [
+      "--target",
+      "T",
+      "test",
+      "--junit",
+      "a.xml",
+      "Suite.fai"
+    ] (fun result -> Expect.isTrue "source" (result.source = Some "Suite.fai"))),
+  Test.test "project pin precedes the default" (fun _ ->
+    Expect.isTrue "pin" (Invocation.choose None None (Some "2.0.0") = Ok (Some ("2.0.0", "project")))),
+  Test.test "explicit selection cannot override an incompatible pin" (fun _ ->
+    Expect.isTrue "conflict" (Result.isErr (Invocation.choose (Some "1.0.0") None (Some "2.0.0")))),
+  Test.test "an explicit version ignores an invalid shell default" (fun _ ->
+    Expect.isTrue "explicit" (Invocation.choose (Some "1.0.0") (Some "bad") None = Ok (Some ("1.0.0", "argument")))),
+  Test.test "pinning appends a table without rewriting comments" (fun _ ->
+    checkPin "# λ\nmanifest-version = 1\n" "# λ\nmanifest-version = 1\n\n[toolchain]\nversion = \"2.0.0\"\n"),
+  Test.test "pinning replaces just the existing value at its byte span" (fun _ ->
+    checkPin "# λ\nmanifest-version=1\n[toolchain]\nversion='1.0.0' # keep\n" "# λ\nmanifest-version=1\n[toolchain]\nversion=\"2.0.0\" # keep\n"),
+  Test.test "invalid toolchain declarations cannot be updated" (fun _ ->
+    Expect.isTrue "invalid toolchain" (Result.isErr (ProjectFile.parse Path.empty "manifest-version=1\ntoolchain=12\n" |> Host.bind (fun doc ->
+      ProjectFile.pinText doc "2.0.0")))),
+  Test.test "workspace patterns can start in the current directory" (fun _ ->
+    Expect.isTrue "member" (ProjectFile.member "apps/one" "./apps/*" = Ok true)),
+  Test.test "single stars stay within a path segment" (fun _ ->
+    Expect.isTrue "depth" (ProjectFile.member "apps/one/sub" "apps/*" = Ok false)),
+  Test.test "hidden directories require an explicit leading dot" (fun _ ->
+    Expect.isTrue "hidden" (ProjectFile.member "apps/.one" "apps/*" = Ok false)),
+  Test.test "the original inventory wire format remains readable" (fun _ ->
+    Expect.ok identity (fun entries ->
+      Expect.isTrue "identity" (List.map Inventory.encode entries = [
+        registered
+      ])) (inventory [registered])),
+  Test.test "duplicate registered versions for a host are ambiguous" (fun _ ->
+    Expect.isTrue "ambiguity" (Result.isErr (inventory [registered, registered]))),
+  Test.test "unrecognized inventory fields fail closed" (fun _ ->
+    Expect.isTrue "unknown field" (Result.isErr (inventory [
+      ToolData.replace "other" Json.Null registered
+    ]))),
+  Test.test "build metadata is excluded from compiler versions" (fun _ ->
+    Expect.isTrue "metadata" (Result.isErr (HostJson.version "1.0.0+rebuild"))),
+  Test.test "canonical project releases reject leading zeros" (fun _ ->
+    Expect.isTrue "noncanonical" (Result.isErr (HostJson.version "01.0.0"))),
+  Test.test "no implicit command follows an incomplete project flag" (fun _ ->
+    Expect.isTrue "missing value" (Result.isErr (Invocation.parse ["-C"])))
+]

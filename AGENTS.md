@@ -873,7 +873,6 @@ fai/
 └── crates/
     ├── fai-cli/             # thin client and command transport
     ├── fai-toolchain/       # installed compiler inventory, pins and metadata
-    ├── fai-installer/       # public launcher, installation and upgrades
     ├── fai-span/            # byte spans, source ids and line indices
     ├── fai-diagnostics/     # native diagnostic model and wire representation
     ├── fai-package/         # package identities and source plans
@@ -2037,7 +2036,8 @@ Rust CI tests use the optimized Cargo `ci` profile without debug symbols,
 retaining debug assertions, overflow checks, runtime counters and leak guards.
 The compiler matrix prepares a verified compiler on each host. `scripts/ci_tests.py`
 runs native tests, the compiler suite, execution checks and integration fixtures
-in parallel. The launcher smoke test uses Cargo's integration-test executable,
+in parallel. The launcher smoke test uses `compiler/host/installer`, compiled
+from Fai sources with the verified installation,
 and the optimized runtime regression runs alongside the native suite.
 Each group keeps its command order and failures. The exact
 compiler, pinned producer and native build tools have separate cache keys.
@@ -2148,7 +2148,7 @@ A change is done when:
    `cargo test` workspace suite locally as a finalization gate — it is too slow
    (the AOT/native, algorithms, daemon, and LSP e2e suites alone take many
    minutes).** Locally, run only the **affected** crates and integration targets
-   (e.g. `cargo test -p fai-installer`, `fai test -C compiler tests/ReferenceCountTests.fai`) plus any
+   (e.g. `cargo test -p fai-runtime --lib io::system`, `fai test -C compiler tests/ReferenceCountTests.fai`) plus any
    suite a change plausibly touches; the **full suite is CI's job** (the
    `.github/workflows/` gates run it). Prefer fast, targeted feedback over a local
    full run.

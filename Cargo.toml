@@ -13,7 +13,6 @@ members = [
     "crates/fai-lsp",
     "crates/fai-cli",
     "crates/fai-toolchain",
-    "crates/fai-installer",
     "crates/fai-corpus",
     "crates/fai-bench-workloads",
     "crates/fai-bench",
@@ -34,8 +33,6 @@ salsa = "0.26"
 # Serialization for the stable JSON wire schema.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# CLI argument parsing.
-clap = { version = "4", features = ["derive"] }
 # Deterministic, fast hashing for internal maps (AGENTS.md §8).
 rustc-hash = "2"
 # Independent Cranelift compilation tasks.
@@ -135,9 +132,6 @@ glob = "0.3"
 roxmltree = "0.21"
 # Dynamic loading of user native libraries for the JIT run/test path.
 libloading = "0.8"
-tar = "0.4"
-zip = { version = "2.4", default-features = false, features = ["deflate"] }
-ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
 # Internal crates (path deps, versions inherited from the workspace).
 fai-span = { path = "crates/fai-span" }

@@ -26,7 +26,7 @@ RELEASE = f"https://github.com/Krzysztof-Cieslak/fai/releases/download/v{PRODUCE
 RELEASE_FILES = ("metadata.json", "LICENSE")
 NATIVE_PACKAGES = frozenset({
     "fai-span", "fai-diagnostics", "fai-db", "fai-package", "fai-package-store",
-    "fai-toolchain", "fai-installer", "fai-cli", "fai-driver", "fai-server", "fai-lsp",
+    "fai-toolchain", "fai-cli", "fai-driver", "fai-server", "fai-lsp",
     "fai-clif-adapter", "fai-runtime", "fai-corpus", "fai-bench-workloads", "fai-bench",
 })
 NATIVE_FEATURES = {
@@ -160,7 +160,7 @@ def native_tools(root, env, profile, target, *, release=False, build=True):
             "-p", "fai-clif-adapter", "--bin", "fai-clif-adapter",
             "-p", "fai-driver", "--example", "bootstrap_sdk"]
     if release:
-        args.extend(["--target", target, "-p", "fai-installer", "--bin", "fai-installer"])
+        args.extend(["--target", target])
     if release or "CARGO_BUILD_TARGET" in env:
         base /= target
     if build:

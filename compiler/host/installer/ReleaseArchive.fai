@@ -1,0 +1,184 @@
+module ReleaseArchive
+
+// The publisher emits regular USTAR members and single-disk ZIP32 archives.
+// Parse the framing before choosing a file name or opening a destination.
+let byte bytes index = Bytes.unsafeGet index bytes
+
+let short bytes index = byte bytes index + 256 * byte bytes (index + 1)
+
+let word bytes index = short bytes index + 65536 * short bytes (index + 2)
+
+let field bytes start end =
+  let stop = Option.withDefault end (Bytes.findIn start end (Bytes.fromList [0]) bytes)
+  Bytes.slice start stop bytes
+
+let octal bytes =
+  let digits =
+    Bytes.toList (Bytes.fromString (String.trim (Option.withDefault "" (Bytes.toString bytes))))
+  if List.isEmpty digits || not (List.all (fun d -> d >= 48 && d <= 55) digits) then
+    Err "invalid tar header number"
+  else
+    Ok (List.foldl (fun n d -> n * 8 + d - 48) 0 digits)
+
+let sum bytes start stop =
+  List.foldl (fun total i -> total + byte bytes i) 0 (List.range start stop)
+
+internal tarHeader : Bytes -> Result (Option (String * Int)) String
+let tarHeader header =
+  if Bytes.length header <> 512 then
+    Err "truncated tar header"
+  else if sum header 0 512 = 0 then
+    Ok None
+  else if not (List.member (byte header 156) [0, 48]) then
+    Err "release archive contains a non-regular file"
+  else if octal (field header 148 156) <> Ok (sum header 0 148 + 256 + sum header 156 512) then
+    Err "invalid tar header checksum"
+  else
+    let prefix =
+      if field header 257 263 = Bytes.fromString "ustar" then field header 345 500 else Bytes.empty
+    let leaf = field header 0 100
+    let name =
+      if Bytes.isEmpty prefix then leaf else Bytes.concatMany [prefix, Bytes.fromString "/", leaf]
+    match (Bytes.toString name, octal (field header 124 136)) with
+    | (None, _) -> Err "archive path is not UTF-8"
+    | (_, Err error) -> Err error
+    | (Some path, Ok size) -> Ok (Some (path, size))
+
+tar : Host.App -> ArchiveInput.Input -> ArchiveMember.State -> Result ArchiveMember.State String / { Concurrency, FileSystem, SystemHost.System }
+let tar app input state =
+  match ArchiveInput.exact input 512 |> Host.bind tarHeader with
+  | Err error -> Err error
+  | Ok None -> Ok state
+  | Ok (Some (name, size)) ->
+    let copied =
+      ArchiveMember.write app state name size (fun writer ->
+        ArchiveInput.copy input writer size None)
+    match copied with
+    | Err error -> Err error
+    | Ok next ->
+      match ArchiveInput.exact input ((512 - size % 512) % 512) with
+      | Err error -> Err error
+      | Ok _ -> tar app input next
+
+untar : Host.App -> ArchiveInput.Input -> Int -> ArchiveMember.State -> Temp.File -> Result ArchiveMember.State String / { Concurrency, FileSystem, SystemHost.System }
+let untar app input size state temp =
+  // Include room for at most 1024 headers and their block padding.
+  match ArchiveInput.inflate input temp.writer size 2149580800 None with
+  | Err error -> Err error
+  | Ok _ ->
+    match Host.file (app.fs.closeWriter temp.writer) with
+    | Err error -> Err error
+    | Ok _ ->
+      File.withReader app temp.path (fun reader ->
+        tar app { fs = app.fs, reader = reader } state) |> Host.scope
+
+internal type Entry = {
+  compressed : Int,
+  crc : Int,
+  extra : Int,
+  flags : Int,
+  length : Int,
+  method : Int,
+  offset : Int,
+  size : Int
+}
+
+internal central : Bytes -> Result Entry String
+let central header =
+  if Bytes.length header <> 46 || word header 0 <> 0x02014b50 || short header 34 <> 0 then
+    Err "invalid ZIP central directory"
+  else
+    let mode = Int.and (short header 40) 0o170000
+    let flags = short header 8
+    let method = short header 10
+    if (mode <> 0 && mode <> 0o100000) || Int.and (byte header 38) 16 <> 0 then
+      Err "release archive contains a non-regular file"
+    else if Int.and flags 0xf7f1 <> 0 || not (List.member method [0, 8]) then
+      Err "unsupported ZIP member encoding"
+    else
+      Ok {
+        compressed = word header 20,
+        crc = word header 16,
+        extra = short header 30 + short header 32,
+        flags = flags,
+        length = short header 28,
+        method = method,
+        offset = word header 42,
+        size = word header 24
+      }
+
+local : ArchiveInput.Input -> Entry -> Bytes -> Int -> Result String String / { FileSystem }
+let local input entry name end =
+  match ArchiveInput.at input entry.offset 30 with
+  | Err error -> Err error
+  | Ok header ->
+    let data = entry.offset + 30 + entry.length + short header 28
+    let descriptor = Int.and entry.flags 8 <> 0
+    if word header 0 <> 0x04034b50 || short header 6 <> entry.flags || short header 8 <> entry.method || short header 26 <> entry.length || data + entry.compressed > end || (not descriptor && (word header 14 <> entry.crc || word header 18 <> entry.compressed || word header 22 <> entry.size)) then
+      Err "inconsistent ZIP member header"
+    else
+      match (ArchiveInput.exact input entry.length, Bytes.toString name) with
+      | (Ok spelling, Some path) ->
+        if spelling <> name then
+          Err "inconsistent ZIP member name"
+        else
+          Result.map (fun _ -> path) (ArchiveInput.exact input (short header 28))
+      | _ -> Err "invalid ZIP member name"
+
+let extractZip input entry writer =
+  if entry.method = 8 then
+    ArchiveInput.inflate input writer entry.compressed entry.size (Some entry.crc)
+  else if entry.compressed = entry.size then
+    ArchiveInput.copy input writer entry.size (Some entry.crc)
+  else
+    Err "archive member size mismatch"
+
+zip : Host.App -> ArchiveInput.Input -> ArchiveMember.State -> Int -> Int -> Int -> Int -> Result ArchiveMember.State String / { Concurrency, FileSystem, SystemHost.System }
+let zip app input state start end index remaining =
+  if remaining = 0 then
+    if index = end then Ok state else Err "ZIP central directory size mismatch"
+  else if index + 46 > end then
+    Err "truncated ZIP directory"
+  else
+    match ArchiveInput.at input index 46 |> Host.bind central with
+    | Err error -> Err error
+    | Ok entry ->
+      let next = index + 46 + entry.length + entry.extra
+      let name =
+        ArchiveInput.exact input entry.length |> Host.bind (fun bytes ->
+          local input entry bytes start)
+      match name with
+      | Err error -> Err error
+      | Ok path ->
+        match ArchiveMember.write app state path entry.size (extractZip input entry) with
+        | Err error -> Err error
+        | Ok updated -> zip app input updated start end next (remaining - 1)
+
+unzip : Host.App -> ArchiveInput.Input -> Int -> ArchiveMember.State -> Result ArchiveMember.State String / { Concurrency, FileSystem, SystemHost.System }
+let unzip app input size state =
+  if size < 22 then
+    Err "truncated ZIP archive"
+  else
+    match ArchiveInput.at input (size - 22) 22 with
+    | Err error -> Err error
+    | Ok trailer ->
+      let count = short trailer 10
+      let start = word trailer 16
+      if word trailer 0 <> 0x06054b50 || word trailer 4 <> 0 || count <> short trailer 8 || count > 1024 || short trailer 20 <> 0 || start + word trailer 12 <> size - 22 then
+        Err "invalid ZIP directory"
+      else
+        zip app input state start (size - 22) start count
+
+let unpack app state size reader =
+  let input = { fs = app.fs, reader = reader }
+  if state.windows then
+    unzip app input size state
+  else
+    Temp.withFile app state.destination (untar app input size state) |> Host.scope
+
+internal extract : Host.App -> Path -> Path -> Bool -> Release.Artifact -> Option Json.Value -> Result Unit String / { Concurrency, FileSystem, SystemHost.System }
+let extract app archive destination windows artifact info =
+  let state = ArchiveMember.initial destination windows (Option.isSome info)
+  match File.withReader app archive (unpack app state artifact.size) |> Host.scope with
+  | Err error -> Err error
+  | Ok files -> ArchiveMember.verify app files artifact.executableSha256 info

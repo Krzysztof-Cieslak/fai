@@ -10,6 +10,9 @@
 
 ### Changed
 
+- The launcher and version manager are written in Fai. They read existing
+  inventories, project pins and installation receipts. Release downloads
+  validate every redirect and verify the complete archive before registration.
 - Updated the development, testing and benchmark guides for the self-hosted
   compiler and fixed broken links in the native API documentation.
   Historical build instructions are available in `fai-old`.

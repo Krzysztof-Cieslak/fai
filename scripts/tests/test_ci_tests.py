@@ -54,11 +54,12 @@ class SuiteSelection(unittest.TestCase):
         middle = {**normal, "CI_COVERAGE": "middle", "GITHUB_EVENT_NAME": "pull_request", "CI_PR_BASE": "parent"}
         self.assertEqual(ci_tests.suites(normal, linux=True), ci_tests.suites(middle, linux=True))
 
-    def test_smoke_test_uses_the_launcher_built_for_the_integration_tests(self):
+    def test_installed_compiler_builds_and_tests_the_launcher_used_by_both_smoke_tests(self):
         jobs = ci_tests.suites(self.selection("Cargo.lock"), linux=True)
-        smoke = next(cmd for cmd in jobs["native"] if "--launcher" in cmd)
-        target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
-        self.assertEqual(smoke[-2:], ["--launcher", str(target / "ci/fai-installer")])
+        build = next(cmd for cmd in jobs["native"] if "scripts/host_tools.py" in cmd)
+        self.assertEqual(build[2:6], ["installer", "--fai", "/compiler kit/bin/fai", "--test"])
+        smoke = [cmd for cmd in jobs["native"] if "--launcher" in cmd]
+        self.assertEqual([cmd[-2:] for cmd in smoke], [["--launcher", build[-1]]] * 2)
         self.assertNotIn(["cargo", "build"], [cmd[:2] for cmds in jobs.values() for cmd in cmds])
 
     def test_native_cache_changes_only_the_build_steps(self):
@@ -70,8 +71,8 @@ class SuiteSelection(unittest.TestCase):
         self.assertEqual([cmd[:3] for cmd in cached["native"] if cmd[0] == "cargo"],
                          [["cargo", "nextest", "run"]])
         self.assertIn("--extract-overwrite", cached["native"][0])
-        self.assertIn("--launcher", cached["native"][1])
-        self.assertEqual(cached["native"][2:], [fresh["native"][3], fresh["native"][-1]])
+        self.assertIn("scripts/host_tools.py", cached["native"][1])
+        self.assertEqual(cached["native"][1:], [*fresh["native"][2:-2], fresh["native"][-1]])
 
     def test_only_an_exact_hit_can_skip_the_test_build(self):
         env = self.selection("compiler/src/Main.fai")

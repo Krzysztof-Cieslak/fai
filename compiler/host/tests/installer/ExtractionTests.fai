@@ -1,0 +1,24 @@
+module ExtractionTests
+
+let load app windows path size folder =
+  let content =
+    Bytes.fromString (String.join "" (List.map (fun _ -> "executable") (List.range 0 6554)))
+  let item = { executableSha256 = Host.digest content, name = "", sha256 = "", size = size }
+  ReleaseArchive.extract app path folder.path windows item None
+
+let extract windows context =
+  let app = Host.native
+  let name = if windows then "payload.zip" else "payload.tar.gz"
+  let path = Result.withDefault Path.empty (Path.fromString name)
+  match Host.file (app.fs.metadata path) with
+  | Err error -> Expect.fail error
+  | Ok info ->
+    let result =
+      Temp.withDirectory app context.tempRoot (load app windows path info.length) |> Host.scope
+    Expect.ok identity (fun _ -> Expect.isTrue "verified" true) result
+
+tests : Test.Suite Test.Context { Concurrency, FileSystem, SystemHost.System }
+let tests = Test.describe "launcher extraction" [
+  Test.test "Unix gzip and tar preserve executable bytes across windows" (extract false),
+  Test.test "Windows ZIP verifies CRC and executable bytes across windows" (extract true)
+]

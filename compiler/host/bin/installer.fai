@@ -1,0 +1,6 @@
+module Main
+
+let runtime = Host.native
+
+public main : Host.App -> Unit / { Clock, Concurrency, Console, Env, FileSystem, Net, ProcessHost.Process, SystemHost.System, Tls }
+let main app = Launcher.main app

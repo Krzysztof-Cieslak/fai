@@ -26,13 +26,13 @@ def native_tests(linux, client, directory, restored):
     target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
     if not restored:
         yield archive(profile, directory)
-    # Cargo embeds the installer's absolute location in the integration tests.
-    # A cache hit restores it alongside the test executables at that location.
     extract = ["--extract-to", str(target.resolve().parent), "--extract-overwrite"] if restored else []
     yield ["cargo", "nextest", "run", "--profile", profile, "--archive-file", source, *extract, "--no-tests=fail"]
-    # The launcher integration tests already require this executable from Cargo.
+    launcher = str(directory.parent / ("fai-installer.exe" if os.name == "nt" else "fai-installer"))
+    yield [sys.executable, "scripts/host_tools.py", "installer", "--fai", client, "--test", "--out", launcher]
+    yield [sys.executable, "scripts/tests/launcher.py", "--fai", client, "--launcher", launcher]
     yield [sys.executable, "scripts/tests/smoke_compiler.py", "--fai", client,
-           "--launcher", str(target / "ci/fai-installer")]
+           "--launcher", launcher]
     if linux:
         yield ["sh", "scripts/check-nextest-partition.sh", "ci", source]
         if not restored:

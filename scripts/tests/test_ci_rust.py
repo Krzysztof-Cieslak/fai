@@ -217,8 +217,10 @@ class CiBuildConfigurationTests(unittest.TestCase):
         self.assertEqual(cross[0][-1], str(folder / "cross-os.tar.zst"))
         self.assertEqual(cross[1], ["cargo", "nextest", "run", "--profile", "cross-os", "--archive-file",
                                     cross[0][-1], "--no-tests=fail"])
-        self.assertEqual(linux[2], cross[2])
-        self.assertIn("--launcher", linux[2])
+        self.assertEqual(linux[2:5], cross[2:5])
+        self.assertIn("scripts/host_tools.py", linux[2])
+        self.assertEqual(linux[3][-2:], ["--launcher", linux[2][-1]])
+        self.assertEqual(linux[4][-2:], ["--launcher", linux[2][-1]])
 
     def test_release_verification_never_restores_native_test_executables(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()

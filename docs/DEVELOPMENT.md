@@ -503,8 +503,8 @@ Rust test jobs use Cargo's `ci` profile (`--cargo-profile ci` for nextest):
 optimization level 1 and no debug symbols, with debug assertions and
 overflow checks explicitly enabled. Runtime counters and native leak guards
 remain enabled. The nextest `unit` and optional `proptest` filters partition
-the complete native workspace. Doctests, test-partition validation and the relocation
-launcher reuse the same Cargo profile. The task-migration regression still runs
+the complete native workspace. Doctests and test-partition validation use
+the same Cargo profile. The task-migration regression still runs
 separately with `--release` to check the fully optimized runtime.
 
 Compiler jobs exclude `packages/` from their checkout. The platform matrix
@@ -521,8 +521,10 @@ four independent groups on each runner and reports elapsed time per group.
 
 Commands within each group run in order. A failure stops its group and fails
 the job. Other groups finish and keep their reports. Separate Fai runtime
-directories isolate the groups' daemon state. The launcher smoke test uses the
-executable Cargo already builds for the launcher's integration tests. The
+directories isolate the groups' daemon state. The verified compiler builds the
+launcher in `compiler/host/installer`. Run its named tests and compile it with
+`python3 scripts/host_tools.py installer --fai "$FAI_BOOTSTRAP_TEST_CLIENT"
+--test --out target/fai-installer`. The
 release-mode runtime regression uses its own profile while native tests run.
 `scripts/compiler_tests.py` runs both Fai groups by default. For targeted runs
 use `--group compiler` or `--group execution` (add `--controls` on Linux x64).

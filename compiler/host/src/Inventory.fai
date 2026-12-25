@@ -1,0 +1,203 @@
+module Inventory
+
+internal type Registry = { directory : Path, home : Path, target : String }
+
+internal type Compiler = { buildId : String, executable : Path, target : String, version : String }
+
+let absolute cwd name =
+  if name = "" then
+    Err "installation directories must not be empty"
+  else
+    Host.path name |> Result.map (Path.join cwd)
+
+internal registry : Host.App -> Path -> Result Registry String / { Env, SystemHost.System }
+let registry app cwd =
+  let directory = app.env.get "FAI_TOOLCHAIN_DIR"
+  let home =
+    match app.env.get "FAI_HOME" with
+    | Some value -> absolute cwd value
+    | None ->
+      match (app.env.get "HOME", app.env.get "USERPROFILE", directory) with
+      | (Some value, _, _) | (_, Some value, _) ->
+        Result.map (fun base -> Host.child base ".fai") (absolute cwd value)
+      | (_, _, Some path) -> Result.map Host.parent (absolute cwd path)
+      | _ -> Err "set FAI_HOME to an installation directory"
+  match home with
+  | Err error -> Err error
+  | Ok root ->
+    let target = app.system.host ()
+    let location =
+      match directory with
+      | Some path -> absolute cwd path
+      | None -> Ok (Host.child root "toolchains")
+    Result.map (fun folder -> { directory = folder, home = root, target = target }) location
+
+internal lock : Registry -> Path
+let lock registry = Host.child registry.directory "inventory.lock"
+
+let inventory registry = Host.child registry.directory "installed.json"
+
+let settings registry = Host.child registry.home "settings.json"
+
+internal encode : Compiler -> Json.Value
+let encode compiler = ToolWire.object [
+  ("version", Json.String compiler.version),
+  ("target", Json.String compiler.target),
+  ("executable", Json.String (Result.withDefault "" (Host.text compiler.executable))),
+  ("buildId", Json.String compiler.buildId)
+]
+
+let executable text =
+  match Host.path text with
+  | Ok path ->
+    if Path.isAbsolute path then
+      Ok path
+    else
+      Err "invalid or ambiguous installed compiler inventory"
+  | Err error -> Err error
+
+internal decoder : JsonDecode.Decoder Compiler
+let decoder =
+  JsonDecode.succeed (fun version target executable buildId -> {
+    buildId = buildId,
+    executable = executable,
+    target = target,
+    version = version
+  }) |> JsonDecode.andMap (JsonDecode.field "version" (HostJson.require HostJson.version)) |> JsonDecode.andMap (JsonDecode.field "target" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "executable" (HostJson.require executable)) |> JsonDecode.andMap (JsonDecode.field "buildId" JsonDecode.string) |> HostJson.closed [
+    "version",
+    "target",
+    "executable",
+    "buildId"
+  ]
+
+internal decode : Json.Value -> Result (List Compiler) String
+let decode value =
+  let entries =
+    JsonDecode.field "compilers" (JsonDecode.list decoder) |> HostJson.schema "version" |> HostJson.closed [
+      "version",
+      "compilers"
+    ]
+  match ToolWire.decode entries value with
+  | Err error -> Err error
+  | Ok items ->
+    let keys = List.map (fun item -> (item.version, item.target)) items
+    if Set.size (Set.fromList keys) = List.length items then
+      Ok items
+    else
+      Err "invalid or ambiguous installed compiler inventory"
+
+internal list : FileSystem -> Registry -> Result (List Compiler) String / { FileSystem }
+let list fs registry =
+  match Host.readOptional fs (inventory registry) with
+  | Err error -> Err error
+  | Ok None -> Ok []
+  | Ok (Some value) -> decode value
+
+let order a b =
+  let precedence = HostJson.compareVersion a.version b.version
+  if precedence = 0 then compare a.target b.target else precedence
+
+internal write : Host.App -> Registry -> List Compiler -> Result Unit String / { Concurrency, FileSystem }
+let write app registry entries =
+  Host.write app (inventory registry) (ToolWire.object [
+    ("version", ToolWire.number 1),
+    ("compilers", ToolWire.array encode (List.sortBy order entries))
+  ])
+
+internal replace : Compiler -> List Compiler -> List Compiler
+let replace compiler entries =
+  compiler :: List.filter (fun entry ->
+    entry.version <> compiler.version || entry.target <> compiler.target) entries
+
+internal probeInfo : Host.App -> Path -> Result (Compiler * Json.Value) String / { Clock, FileSystem, ProcessHost.Process }
+let probeInfo app path =
+  match Host.file (app.fs.canonicalize path) with
+  | Err error -> Err error
+  | Ok executable ->
+    match Host.text executable with
+    | Err error -> Err error
+    | Ok name ->
+      let spec = { (HostProcess.capture name ["build-info"]) with
+        edits = [{ name = "FAI_TOOLCHAIN_PROBE", value = Some "1" }]
+      }
+      match HostProcess.collect app 8388608 spec with
+      | Err error -> Err error
+      | Ok { status = ProcessHost.Exited 0, stdout | _ } ->
+        match JsonDecode.fromBytes JsonDecode.value stdout with
+        | Err error -> Err (JsonDecode.readErrorToString error)
+        | Ok info ->
+          let reported =
+            JsonDecode.succeed (fun version target buildId ->
+              ({
+                buildId = buildId,
+                executable = executable,
+                target = target,
+                version = version
+              }, info)) |> JsonDecode.andMap (JsonDecode.field "version" (HostJson.require HostJson.version)) |> JsonDecode.andMap (JsonDecode.field "target" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "toolBuildId" JsonDecode.string)
+          ToolWire.decode reported info
+      | _ -> Err (name ++ " did not report compiler build information")
+
+internal register : Host.App -> Registry -> Path -> Result Compiler String / { Clock, Concurrency, FileSystem, ProcessHost.Process, SystemHost.System }
+let register app registry path =
+  match probeInfo app path with
+  | Err error -> Err error
+  | Ok (compiler, _) ->
+    Host.withLock app (lock registry) (fun _ ->
+      match list app.fs registry with
+      | Err error -> Err error
+      | Ok entries ->
+        Result.map (fun _ -> compiler) (write app registry (replace compiler entries)))
+
+internal find : Registry -> String -> List Compiler -> Option Compiler
+let find registry version entries =
+  List.find (fun entry -> entry.version = version && entry.target = registry.target) entries
+
+internal select : Host.App -> Registry -> String -> Result Compiler String / { Clock, FileSystem, ProcessHost.Process }
+let select app registry version =
+  match list app.fs registry with
+  | Err error -> Err error
+  | Ok entries ->
+    match find registry version entries with
+    | None ->
+      Err ("Fai " ++ version ++ " for " ++ registry.target ++ " is not installed; run fai toolchain install " ++ version)
+    | Some entry ->
+      match probeInfo app entry.executable with
+      | Err error -> Err error
+      | Ok (actual, _) ->
+        if actual = entry then
+          Ok entry
+        else
+          Err "registered compiler changed; verify it and run fai toolchain register again"
+
+internal defaultVersion : FileSystem -> Registry -> Result (Option String) String / { FileSystem }
+let defaultVersion fs registry =
+  match Host.readOptional fs (settings registry) with
+  | Err error -> Err error
+  | Ok None -> Ok None
+  | Ok (Some data) ->
+    let checked =
+      JsonDecode.optionalField "defaultVersion" (JsonDecode.nullable (HostJson.require HostJson.version)) |> HostJson.schema "schemaVersion" |> HostJson.closed [
+        "schemaVersion",
+        "defaultVersion"
+      ]
+    Result.map (Option.withDefault None) (ToolWire.decode checked data)
+
+internal setDefault : Host.App -> Registry -> Bool -> String -> Result Unit String / { Clock, Concurrency, FileSystem, ProcessHost.Process, SystemHost.System }
+let setDefault app registry initialize version =
+  Host.withLock app (lock registry) (fun _ ->
+    match (if initialize then defaultVersion app.fs registry else Ok None) with
+    | Err error -> Err error
+    | Ok (Some _) -> Ok ()
+    | Ok None ->
+      (match select app registry version with
+      | Err error -> Err error
+      | Ok _ ->
+        Host.write app (settings registry) (ToolWire.object [
+          ("schemaVersion", ToolWire.number 1),
+          ("defaultVersion", Json.String version)
+        ])))
+
+internal lease : Registry -> Path -> Result Path String
+let lease registry path =
+  Result.map (fun text ->
+    Host.child (Host.child registry.directory "leases") (Host.digest (Bytes.fromString text) ++ ".lock")) (Host.text path)

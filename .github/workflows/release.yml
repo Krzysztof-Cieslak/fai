@@ -111,7 +111,7 @@ jobs:
         with:
           shared-key: release-${{ matrix.target }}
       - name: Installer and native runtime tests
-        run: cargo test --locked -p fai-toolchain -p fai-installer -p fai-runtime --lib --tests
+        run: cargo test --locked -p fai-toolchain -p fai-runtime --lib --tests
       - uses: ./.github/actions/producer
       - name: Build and package release executables
         env:

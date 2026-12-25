@@ -1,0 +1,19 @@
+module ToolchainPayload
+
+public type App = { console : Console, env : Env, fs : FileSystem, system : SystemHost.System }
+
+let runtime = { console = stdConsole, env = stdEnv, fs = stdFs, system = SystemHost.native }
+
+let parent path = Option.withDefault Path.empty (Path.parent path)
+
+public main : App -> Unit / { Console, Env, FileSystem, SystemHost.System }
+let main app =
+  match app.env.args () with
+  | ["build-info"] ->
+    let executable = Result.withDefault Path.empty (app.system.executable ())
+    let name = Result.withDefault Path.empty (Path.fromString "metadata.json")
+    let info = app.fs.readFile (Path.join (parent (parent executable)) name)
+    app.console.writeLine (Result.withDefault "" info)
+  | args ->
+    let selected = Option.withDefault "unknown" (app.env.get "FAI_TOOLCHAIN_DISPATCHED")
+    app.console.writeLine (String.join "|" (selected :: args))
