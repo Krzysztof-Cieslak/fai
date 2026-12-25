@@ -1,0 +1,65 @@
+module ManifestChecks
+
+// Associate every collision with its own declaration and the earliest
+// overlapping site. A later field can still be checked after a bad sibling.
+let collisions lookup explain entries =
+  let visit (seen, issues) item =
+    let key = lookup item
+    let previous = Dict.getOr [] key seen
+    let found =
+      List.find (fun earlier -> Option.isSome (explain item earlier)) (List.reverse previous)
+    let next =
+      match Option.andThen (explain item) found with
+      | None -> issues
+      | Some problem -> problem :: issues
+    (Dict.insert key (item :: previous) seen, next)
+  let (_, issues) = List.foldl visit (Dict.empty, []) entries
+  List.reverse issues
+
+let overlap left right =
+  match (left, right) with
+  | (Some a, Some b) -> PackageTarget.overlaps a b
+  | _ -> true
+
+let alias (current, a) (earlier, b) =
+  if current.alias = "" || not (overlap a b) then
+    None
+  else
+    Some (ManifestField.related current.field "FAI0818" ("dependency alias `" ++ current.alias ++ "` can be active more than once") earlier.field "other active declaration")
+
+let root (current, a) (earlier, b) =
+  if current.path = "" || not (overlap a b) then
+    None
+  else
+    Some (ManifestField.related current.site "FAI0819" ("source directory `" ++ current.path ++ "` has multiple active owners") earlier.site "other source root")
+
+let replacement current earlier =
+  let shared =
+    match (current.members, earlier.members) with
+    | (Some a, Some b) -> not (Set.isEmpty (Set.intersection a b))
+    | _ -> true
+  if shared then
+    Some (ManifestField.related current.site "FAI0816" "overrides for this package have overlapping member scopes" earlier.site "earlier replacement")
+  else
+    None
+
+let duplicate current earlier =
+  if current.name = "" then
+    None
+  else
+    Some (ManifestField.related current.site "FAI0819" ("duplicate executable name `" ++ current.name ++ "`") earlier.site "earlier executable")
+
+internal validate : PackageModel.Manifest -> List Json.Value
+let validate manifest =
+  let sections =
+    (manifest.common, None) :: List.map (fun row ->
+      (row.config, Some row.predicate)) manifest.platforms
+  let aliases (config, selector) =
+    List.map (fun dep -> (dep, selector)) (List.append config.dependencies config.development)
+  let roots (config, selector) = List.map (fun path -> (path, selector)) config.roots
+  List.concat [
+    collisions (fun rule -> rule.replace) replacement manifest.overrides,
+    collisions (fun (dep, _) -> dep.alias) alias (List.concatMap aliases sections),
+    collisions (fun item -> item.name) duplicate manifest.binaries,
+    collisions (fun (item, _) -> item.path) root (List.concatMap roots sections)
+  ]

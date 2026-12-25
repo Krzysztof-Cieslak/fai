@@ -1,0 +1,38 @@
+module ProjectIssue
+
+internal type Problems = List Json.Value
+
+internal fail : String -> String -> Result 'a Problems
+let fail code reason = Err [Issues.failure code reason]
+
+internal at : ManifestField.Field -> String -> String -> Result 'a Problems
+let at field code reason = Err [ManifestField.error field code reason]
+
+internal wrap : String -> Result 'a String -> Result 'a Problems
+let wrap code result = Result.mapError (fun message -> [Issues.failure code message]) result
+
+internal io : Result 'a FileSystem.Error -> Result 'a Problems
+let io result = wrap "FAI0811" (Host.file result)
+
+internal lock : Host.App -> Path -> (Unit -> Result 'a Problems / 'e) -> Result 'a Problems / { Clock, FileSystem, SystemHost.System | 'e }
+let lock app file run =
+  match Host.acquire app file false true with
+  | Err error -> fail "FAI0811" error
+  | Ok lease ->
+    let result = run ()
+    let released = app.system.unlock lease
+    match (result, released) with
+    | (Ok _, Err error) -> fail "FAI0811" error
+    | _ -> result
+
+internal scope : Result 'a (FileSystem.ScopeError Problems) -> Result 'a Problems
+let scope value =
+  match value with
+  | Ok result -> Ok result
+  | Err (FileSystem.OpenError error) | Err (FileSystem.CloseError error) ->
+    fail "FAI0811" (FileSystem.errorToString error)
+  | Err (FileSystem.OpenAndCloseError first last) ->
+    fail "FAI0811" (FileSystem.errorToString first ++ "; " ++ FileSystem.errorToString last)
+  | Err (FileSystem.BodyError errors) -> Err errors
+  | Err (FileSystem.BodyAndCloseError errors last) ->
+    Err (List.append errors [Issues.failure "FAI0811" (FileSystem.errorToString last)])

@@ -1,0 +1,285 @@
+module PackageManager
+
+// PackageCommand selects the operation and the dependency preview. Retain
+// exactly the observed input set until the journaled edit is published.
+type Conversation = {
+  errors : ProjectIssue.Problems,
+  prepared : Option ProjectLoad.ResultSet,
+  preview : Option ProjectLoad.ResultSet,
+  selected : Option ProjectFiles.Root
+}
+
+type Context = {
+  app : Host.App,
+  command : Json.Value,
+  host : String,
+  options : ProjectFiles.Options,
+  root : Path,
+  state : HostCell.Cell Conversation
+}
+
+let text = ToolData.text
+
+let get = ToolData.get
+
+let strings name data = List.map ToolData.string (ToolData.list (get name data))
+
+let array = ToolWire.array Json.String
+
+let bad reason = ProjectIssue.fail "FAI0800" reason
+
+let select context =
+  match ProjectLoad.start context.app context.options Dict.empty context.root None with
+  | Err errors -> Err errors
+  | Ok scope ->
+    match scope.roots with
+    | [selected] ->
+      let config = selected.manifest.common
+      let aliases =
+        List.map (fun dep -> dep.alias) (List.append config.dependencies config.development)
+      let remembered =
+        HostCell.update context.state (fun state -> { state with selected = Some selected })
+      Ok (array aliases)
+    | _ -> bad "add/remove requires one selected package; use --package"
+
+let prepare context options mode edits =
+  let start = ProjectLoad.start context.app options edits context.root None
+  start |> Host.bind (fun scope -> ProjectLoad.prepare scope context.host mode)
+
+let edited context root alias requirement mode =
+  let doc = root.manifest.doc
+  match ManifestEdit.change doc context.command alias requirement with
+  | Err errors -> Err errors
+  | Ok after ->
+    let observed = Dict.singleton doc.path (Some (Metadata.digest doc.source))
+    match ProjectLoad.start context.app context.options (Dict.singleton doc.path after) context.root None with
+    | Err error -> Err error
+    | Ok scope ->
+      let actual = (HostCell.read scope.inputs.cache).observed
+      if Dict.get doc.path actual <> Dict.get doc.path observed then
+        ProjectIssue.fail "FAI0825" "manifest changed while its edit was being prepared"
+      else
+        ProjectLoad.prepare scope context.host mode
+
+let preview context args =
+  match (HostCell.read context.state).selected with
+  | None -> bad "missing dependency selection"
+  | Some member ->
+    let mode = { ProjectLoad.normal with
+      metadata = true,
+      targets = strings "targets" args,
+      write = false
+    }
+    match edited context member (text "alias" args) None mode with
+    | Err errors -> Err errors
+    | Ok result ->
+      let saved = HostCell.update context.state (fun state -> { state with preview = Some result })
+      Ok (ToolData.replace "root" (Json.String member.member) (LockRecord.encode result.lock))
+
+let sourceName result package =
+  let scope = result.scope
+  let source = package.source
+  let directory =
+    match (source.key, source.revision) with
+    | (PackageGraph.Local path, _) -> Ok (Host.child scope.directory path)
+    | (PackageGraph.Git repository subdir, Some revision) ->
+      let tree =
+        ProjectFiles.tree scope.inputs {
+          repository = repository,
+          revision = revision,
+          subdir = subdir
+        } package.checksum
+      Result.map (fun snapshot -> snapshot.directory) tree
+    | _ -> bad "invalid dependency preview source"
+  match directory |> Host.bind (ProjectFiles.load scope.inputs) with
+  | Err errors -> Err errors
+  | Ok manifest ->
+    match manifest.package with
+    | None -> bad "added source is not a package"
+    | Some info -> Ok (Json.String info.name)
+
+let readName context id =
+  match (HostCell.read context.state).preview with
+  | None -> bad "missing dependency preview"
+  | Some result ->
+    match Dict.get id result.lock.packages with
+    | None -> bad "dependency preview has no selected source"
+    | Some package -> sourceName result package
+
+let snapshot state result =
+  let edited = Option.map (fun member -> member.member) state.selected
+  ToolWire.object [
+    ("roots", array result.roots),
+    ("targets", array result.targets),
+    ("lock", LockRecord.encode result.lock),
+    ("previous", LockRecord.encode result.previous),
+    ("stale", array result.stale),
+    ("edited", ToolWire.option Json.String edited),
+    ("shared", LockRecord.encode result.shared),
+    ("vendor", ToolWire.option Json.String result.scope.configuration.vendor)
+  ]
+
+let prior project = {
+  directory = project.scope.directory,
+  lock = project.lock,
+  observed = project.observed
+}
+
+let request context args =
+  let state = HostCell.read context.state
+  let (name, raw) = ClientOutput.branch context.command
+  let intent =
+    match ClientOutput.branch (get "policy" args) with
+    | ("Resolve", _) -> PackagePolicy.Resolve
+    | ("Update", items) -> PackagePolicy.Update (List.map ToolData.string (ToolData.list items))
+    | _ -> PackagePolicy.Conservative
+  let action = text "mode" args
+  let mode = { ProjectLoad.normal with
+    inspect = action = "Inspect",
+    metadata = true,
+    operation = intent,
+    preview = Option.map prior state.preview,
+    targets = strings "targets" args,
+    write = action = "Commit"
+  }
+  let prepared =
+    match state.selected with
+    | None ->
+      let options = { context.options with
+        noVendor = action = "Snapshot" || context.options.noVendor
+      }
+      prepare context options mode Dict.empty
+    | Some root ->
+      if name = "Remove" then
+        edited context root (text "alias" raw) None mode
+      else
+        let edit = get "edit" args
+        edited context root (text "alias" edit) (ClientOutput.optional "requirement" edit) mode
+  match prepared with
+  | Err errors -> Err errors
+  | Ok outcome ->
+    let saved = HostCell.update context.state (fun state -> { state with prepared = Some outcome })
+    Ok (snapshot state outcome)
+
+let provide context action =
+  let result =
+    match ClientOutput.branch action with
+    | ("Select", _) -> select context
+    | ("Preview", args) -> preview context args
+    | ("ReadName", Json.String id) -> readName context id
+    | ("Prepare", args) -> request context args
+    | _ -> bad "unexpected package operation"
+  match result with
+  | Ok response -> Ok response
+  | Err issues ->
+    let saved = HostCell.update context.state (fun state -> { state with errors = issues })
+    Err "package operation failed"
+
+let updateVendor result path lock =
+  let scope = result.scope
+  let app = scope.inputs.app
+  let doc = scope.configuration.doc
+  let relative = path ++ "/fai-vendor.toml"
+  let writes = List.map (fun (name, before, after) -> Metadata.edit name before after)
+  let write index =
+    let name = Host.child scope.directory path
+    let before = Metadata.content app.fs index
+    match before with
+    | Err error -> Err error
+    | Ok original ->
+      match (VendorStore.prepare scope.inputs name lock original, ManifestEdit.vendor doc path) with
+      | (Err error, _) | (_, Err error) -> Err error
+      | (Ok text, Ok updated) ->
+        let manifest = if updated = doc.source then [] else [("fai.toml", Some doc.source, updated)]
+        let edits = (relative, original, text) :: manifest
+        let all =
+          if result.changed then
+            match LockFile.render result.lock with
+            | Err reason -> bad reason
+            | Ok file -> Ok (List.append edits [(result.lockName, result.original, file)])
+          else
+            Ok edits
+        match all with
+        | Err errors -> Err errors
+        | Ok items -> Metadata.commit app scope.directory {
+          edits = writes items,
+          observed = result.observed
+        }
+  Metadata.destination app.fs scope.directory relative |> Host.bind write
+
+vendor : ProjectLoad.ResultSet -> String -> Json.Value -> Result Unit ProjectIssue.Problems / { Clock, Concurrency, FileSystem, ProcessHost.Process, SystemHost.System }
+let vendor result requested graph =
+  let scope = result.scope
+  let inside package =
+    match package.source.key with
+    | PackageGraph.Git _ _ -> true
+    | PackageGraph.Local name ->
+      let path = Host.child scope.directory name
+      match scope.inputs.app.fs.canonicalize path with
+      | Err _ -> false
+      | Ok actual -> actual = scope.directory || HostFiles.inside scope.directory actual
+  match (PackageNames.path requested, LockFile.decode graph) with
+  | (Err error, _) | (_, Err error) -> bad error
+  | (Ok path, Ok lock) ->
+    if path = "." then
+      bad "vendor directory must be a project subdirectory"
+    else if not (List.all inside (Dict.values lock.packages)) then
+      ProjectIssue.fail "FAI0820" "vendor snapshots cannot include mutable paths outside the active project; use a shared in-project source or immutable Git dependency"
+    else
+      let guard = Host.child (Host.child scope.directory ".fai") "vendor.lock"
+      ProjectIssue.lock scope.inputs.app guard (fun _ -> updateVendor result path lock)
+
+let report result details =
+  let notice = ClientOutput.optional "notice" details
+  let notices =
+    List.append result.notices (Option.withDefault [] (Option.map (fun item -> [item]) notice))
+  let snapshot =
+    match ClientOutput.optional "directory" details with
+    | None -> Ok (get "graph" details)
+    | Some path -> Result.map (fun _ -> Json.Null) (vendor result path (get "graph" details))
+  Result.map (fun graph -> EditorJson.fields [
+    ClientOutput.schema,
+    ("command", get "command" details),
+    ("ok", Json.Boolean true),
+    ("context", Json.String result.lock.context),
+    ("lockfile", Json.String result.lockName),
+    ("roots", array result.roots),
+    ("targets", array result.targets),
+    ("changes", get "changes" details),
+    ("staleGraphs", get "stale" details),
+    ("diagnostics", Json.Array [||]),
+    ("graph", graph),
+    ("why", get "why" details),
+    ("notices", array notices)
+  ]) snapshot
+
+internal execute : Host.App -> Path -> ProjectFiles.Options -> String -> List String -> Json.Value -> Result Json.Value ProjectIssue.Problems / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process, SystemHost.System }
+let execute app root options host targets command =
+  let raw = ToolWire.object [
+    ("host", Json.String host),
+    ("targets", array targets),
+    ("command", command)
+  ]
+  match ToolWire.decode PackageCommand.request raw with
+  | Err error -> bad error
+  | Ok input ->
+    let state = HostCell.create app.concurrency {
+      errors = [],
+      prepared = None,
+      preview = None,
+      selected = None
+    }
+    let context = {
+      app = app,
+      command = command,
+      host = host,
+      options = options,
+      root = root,
+      state = state
+    }
+    let action = PackageCommand.execute (provide context) input
+    let last = HostCell.read state
+    match (action, last.prepared) with
+    | (Err reason, _) -> if List.isEmpty last.errors then bad reason else Err last.errors
+    | (Ok result, Some prepared) -> report prepared (get "Done" result)
+    | _ -> bad "incomplete package operation"

@@ -1,0 +1,275 @@
+module ProjectLoad
+
+internal type Preview = { directory : Path, lock : LockRecord.File, observed : Metadata.Observed }
+
+internal type Mode = {
+  alias : Option PackageGraph.Key,
+  inspect : Bool,
+  isolated : Bool,
+  metadata : Bool,
+  operation : PackagePolicy.Operation,
+  overlays : SourceView.Overlays,
+  preview : Option Preview,
+  targets : List String,
+  write : Bool
+}
+
+internal normal : Mode
+let normal = {
+  alias = None,
+  inspect = false,
+  isolated = false,
+  metadata = false,
+  operation = PackagePolicy.Conservative,
+  overlays = Dict.empty,
+  preview = None,
+  targets = [],
+  write = true
+}
+
+internal type ResultSet = {
+  changed : Bool,
+  lock : LockRecord.File,
+  lockName : String,
+  notices : List String,
+  observed : Metadata.Observed,
+  original : Option String,
+  plan : SourceView.Plan,
+  previous : LockRecord.File,
+  roots : List String,
+  scope : ProjectFiles.Scope,
+  shared : LockRecord.File,
+  stale : List String,
+  targets : List String
+}
+
+type Locks = {
+  active : LockRecord.File,
+  name : String,
+  original : Option String,
+  previous : LockRecord.File,
+  shared : LockRecord.File
+}
+
+type State = {
+  changed : Bool,
+  lock : LockRecord.File,
+  notices : Set String,
+  plan : ProjectPlan.State,
+  seen : Set String,
+  stale : Set String
+}
+
+let stale message = ProjectIssue.fail "FAI0806" message
+
+let changed message = ProjectIssue.fail "FAI0825" message
+
+let preview scope mode name original previous =
+  match mode.preview with
+  | None -> Ok previous
+  | Some prepared ->
+    let path = Host.child scope.directory name
+    let earlier = Dict.get path prepared.observed
+    if prepared.directory <> scope.directory || prepared.lock.context <> previous.context || earlier <> Some (Option.map Metadata.digest original) then
+      changed "the active lock changed after the dependency edit preview"
+    else
+      Ok prepared.lock
+
+let locks scope mode =
+  let local = Option.isSome scope.personal
+  let context = if local then "local" else "shared"
+  let name = if local then "fai.local.lock" else "fai.lock"
+  let inputs = scope.inputs
+  let read name =
+    if mode.isolated then
+      Ok None
+    else
+      ProjectFiles.optional inputs (Host.child scope.directory name)
+  let shared =
+    if local then
+      read "fai.lock" |> Host.bind (LockFile.read "shared")
+    else
+      Ok (LockRecord.empty "shared")
+  let update =
+    match mode.operation with
+    | PackagePolicy.Update _ -> true
+    | _ -> false
+  if inputs.options.locked && (update || not (Dict.isEmpty inputs.edits)) then
+    stale "this metadata operation requires lock mutation and cannot use --locked"
+  else
+    match (read name, shared) with
+    | (Err problems, _) | (_, Err problems) -> Err problems
+    | (Ok original, Ok base) ->
+      match LockFile.read context original with
+      | Err problems -> Err problems
+      | Ok previous ->
+        Result.map (fun active -> {
+          active = active,
+          name = name,
+          original = original,
+          previous = previous,
+          shared = base
+        }) (preview scope mode name original previous)
+
+let resolve scope mode shared strict state (target, root) =
+  let label = root.member ++ "@" ++ target.name
+  let applicable = PackageModel.supports target root.package
+  if not applicable then
+    if strict then
+      let site =
+        ManifestField.child (ManifestField.child root.manifest.field "package") "supported-platforms"
+      ProjectIssue.at site "FAI0810" (root.package.name ++ " does not support " ++ target.name)
+    else
+      let notice = root.package.name ++ " is not applicable on " ++ target.name
+      Ok { state with notices = Set.insert notice state.notices }
+  else
+    let provider = PackageProvider.create scope root target
+    match PackageSolution.solve provider state.lock shared mode.operation mode.inspect mode.alias with
+    | Err problems -> Err problems
+    | Ok selected ->
+      let plan =
+        match selected.solution with
+        | Some graph ->
+          if mode.metadata then
+            Ok state.plan
+          else
+            ProjectPlan.install scope target mode.overlays graph state.plan
+        | None -> Ok state.plan
+      let next = { state with
+        changed = state.changed || selected.changed,
+        lock = selected.lock,
+        notices = Set.union state.notices (Set.fromList selected.notices),
+        seen = Set.insert root.member state.seen,
+        stale = if selected.stale then Set.insert label state.stale else state.stale
+      }
+      Result.map (fun files -> { next with plan = files }) plan
+
+let mergePreview mode observed =
+  match mode.preview with
+  | None -> Ok observed
+  | Some prepared ->
+    let differs (path, previous) =
+      match Dict.get path observed with
+      | None -> false
+      | Some value -> value <> previous
+    match List.find differs (Dict.toList prepared.observed) with
+    | Some (file, _) ->
+      changed ("metadata " ++ HostFiles.spelling file ++ " changed after the dependency edit preview")
+    | None -> Ok (Dict.union observed prepared.observed)
+
+let edits scope locks observed state =
+  let edit (path, text) =
+    let name = ProjectFiles.pathKey scope.directory path
+    if not (Metadata.allowed name) then
+      ProjectIssue.fail "FAI0802" "edited manifest is outside the active project"
+    else
+      Ok { after = text, before = Dict.getOr None path observed, path = name }
+  let selected = Host.traverse edit (Dict.toList scope.inputs.edits)
+  match selected with
+  | Err errors -> Err errors
+  | Ok list ->
+    if state.changed || not (List.isEmpty list) then
+      match LockFile.render state.lock with
+      | Err reason -> ProjectIssue.fail "FAI0808" reason
+      | Ok text -> Ok (List.append list [Metadata.edit locks.name locks.original text])
+    else
+      Ok []
+
+let finish scope mode locks targets state =
+  let inputs = scope.inputs
+  let notices =
+    if state.changed && inputs.options.offline then
+      Set.insert "resolved selected dependency graphs offline" state.notices
+    else
+      state.notices
+  let observations = (HostCell.read inputs.cache).observed
+  match mergePreview mode observations with
+  | Err error -> Err error
+  | Ok observed ->
+    let list = Set.toList notices
+    let publish =
+      if not mode.write || mode.isolated then
+        Ok ()
+      else
+        match edits scope locks observed state with
+        | Err problems -> Err problems
+        | Ok [] -> Metadata.check inputs.app.fs scope.directory observed
+        | Ok changes -> Metadata.commit inputs.app scope.directory {
+          edits = changes,
+          observed = observed
+        }
+    Result.map (fun _ -> {
+      changed = state.changed,
+      lock = state.lock,
+      lockName = locks.name,
+      notices = list,
+      observed = observed,
+      original = locks.original,
+      plan = ProjectPlan.finish scope state.plan list observed,
+      previous = locks.previous,
+      roots = Set.toList state.seen,
+      scope = scope,
+      shared = locks.shared,
+      stale = Set.toList state.stale,
+      targets = targets
+    }) publish
+
+internal prepare : ProjectFiles.Scope -> String -> Mode -> Result ResultSet ProjectIssue.Problems / { Clock, Concurrency, FileSystem, ProcessHost.Process, SystemHost.System }
+let prepare scope host mode =
+  let recovered = if mode.isolated then Ok () else Metadata.recover scope.inputs.app scope.directory
+  let (targets, strict) =
+    PackageRoots.matrix mode.metadata (List.length scope.roots = 1) host scope.configuration.targets mode.targets
+  let parse text = ProjectIssue.wrap "FAI0810" (PackageTarget.parse text)
+  match (recovered |> Host.bind (fun _ -> locks scope mode), Host.traverse parse targets) with
+  | (Err problems, _) | (_, Err problems) -> Err problems
+  | (Ok inputs, Ok platforms) ->
+    let initial = {
+      changed = false,
+      lock = inputs.active,
+      notices = Set.empty,
+      plan = ProjectPlan.empty,
+      seen = Set.empty,
+      stale = Set.empty
+    }
+    let matrix =
+      List.concatMap (fun target -> List.map (fun root -> (target, root)) scope.roots) platforms
+    let visit result pair =
+      result |> Host.bind (fun state -> resolve scope mode inputs.shared strict state pair)
+    List.foldl visit (Ok initial) matrix |> Host.bind (finish scope mode inputs targets)
+
+internal start : Host.App -> ProjectFiles.Options -> Dict Path String -> Path -> Option String -> Result ProjectFiles.Scope ProjectIssue.Problems / { Concurrency, Env, FileSystem }
+let start app options edits root choice =
+  match (ProjectFiles.start app options edits, ProjectIssue.io (app.fs.canonicalize root)) with
+  | (Err errors, _) | (_, Err errors) -> Err errors
+  | (Ok started, Ok base) ->
+    let inputs = { started with base = base }
+    match ProjectFiles.load inputs base with
+    | Err errors -> Err errors
+    | Ok manifest ->
+      if manifest.legacy then
+        ProjectIssue.fail "FAI0800" "expected a versioned package or workspace manifest"
+      else
+        ProjectFiles.scope inputs base manifest choice false
+
+internal plan : Host.App -> Kit.Installation -> Path -> Option Path -> ProjectFiles.Options -> SourceView.Overlays -> Result SourceView.Plan ProjectIssue.Problems / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process, SystemHost.System }
+let plan app kit root single options overlays =
+  let legacy base native =
+    ProjectIssue.wrap "FAI0002" (SourceView.legacy app base single overlays native)
+  if single <> None || not (Host.isFile app.fs (Host.child root "fai.toml")) then
+    legacy root NativeDeps.empty
+  else
+    match (ProjectFiles.start app options Dict.empty, ProjectIssue.io (app.fs.canonicalize root)) with
+    | (Err errors, _) | (_, Err errors) -> Err errors
+    | (Ok started, Ok base) ->
+      let inputs = { started with base = base }
+      match ProjectFiles.load inputs base with
+      | Err errors -> Err errors
+      | Ok manifest ->
+        if manifest.legacy then
+          legacy base (PackageModel.native base manifest.common.native)
+        else
+          match ProjectFiles.scope inputs base manifest None false with
+          | Err errors -> Err errors
+          | Ok scope ->
+            Result.map (fun project ->
+              project.plan) (prepare scope kit.target { normal with overlays = overlays })

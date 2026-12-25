@@ -1,0 +1,292 @@
+module Commands
+
+internal type Context = {
+  app : Host.App,
+  kit : Kit.Installation,
+  options : ClientOutput.Settings,
+  view : SourceView.Snapshot
+}
+
+internal type Output = WorkspacePipe.Worker * ClientOutput.Rendered
+
+let get = ToolData.get
+
+let text = ToolData.text
+
+let flag = EditorJson.enabled
+
+let optional = ClientOutput.optional
+
+let command context worker request = WorkspacePipe.perform context.app worker context.view request
+
+let registry context = SourceView.registry context.view
+
+let invalid context worker reason = Ok (worker, ClientOutput.workspace context.options reason)
+
+let native context kind files =
+  NativeDeps.fields context.app.fs context.kit.target kind (SourceView.native context.view files)
+
+let check context worker args files =
+  let examples = flag "examples" args
+  let job = WorkspacePipe.job (if examples then "tests" else "check") files
+  let request =
+    if examples then
+      let limit = ClientOutput.deadline context.app.env "FAI_CHECK_TIMEOUT_MS" 10000
+      { job with
+        args = ["--examples", "--timeout-ms", Int.toString limit],
+        native = native context "tests" files
+      }
+    else
+      job
+  match command context worker request with
+  | Err problem -> Err problem
+  | Ok reply ->
+    let issues = Issues.check (registry context) examples reply.data
+    Result.map (fun entries ->
+      (reply.worker, ClientOutput.render context.options "check" (ClientOutput.batch entries))) issues
+
+let formatting selected issues row =
+  let path = text "path" row
+  match Dict.get path selected with
+  | None -> Err "unexpected formatting source"
+  | Some file ->
+    match get "formatted" row with
+    | Json.String formatted -> Ok (file, Bytes.fromString formatted)
+    | Json.Null ->
+      if List.isEmpty issues then Err "missing formatted text" else Ok (file, file.bytes)
+    | _ -> Err "invalid formatted text"
+
+let validateFiles files issues rows =
+  let selected = Dict.fromList (List.map (fun source -> (source.key, source)) files)
+  let keys = Set.fromList (List.map (text "path") rows)
+  if Set.size keys <> List.length rows || List.length rows <> Dict.size selected then
+    Err "incomplete or duplicate formatting response"
+  else
+    Host.traverse (formatting selected issues) rows |> Result.map (List.filter (fun (file, bytes) ->
+      file.bytes <> bytes))
+
+writeFile : Host.App -> (SourceView.Source * Bytes) -> Result Unit String / { Concurrency, FileSystem }
+let writeFile app (file, bytes) =
+  let destination = file.input.path
+  if file.input.readOnly then
+    Err ("read-only source: " ++ file.input.label)
+  else
+    match Host.file (app.fs.readBytes destination 16777216) with
+    | Err reason -> Err reason
+    | Ok actual ->
+      if actual <> file.bytes then
+        Err ("file changed during formatting: " ++ file.input.label)
+      else
+        Host.atomic app destination bytes
+
+let format context worker args files =
+  let only = flag "check" args
+  match command context worker (WorkspacePipe.job "format" files) with
+  | Err problem -> Err problem
+  | Ok reply ->
+    match Issues.compilation (registry context) reply.data with
+    | Err error -> Err error
+    | Ok issues ->
+      match validateFiles files issues (ToolData.list (get "files" reply.data)) with
+      | Err error -> Err error
+      | Ok changes ->
+        let saved = if only then Ok () else Host.each (writeFile context.app) changes
+        let output = ToolWire.object [
+          ClientOutput.schema,
+          ("changed", ToolWire.array (fun (file, _) -> Json.String file.input.label) changes),
+          ("diagnostics", ToolWire.array identity issues)
+        ]
+        let name = if only then "format-check" else "format"
+        let rendered = ClientOutput.render context.options name output
+        match saved with
+        | Err error ->
+          Ok (reply.worker, ClientOutput.done 3 rendered.stdout ("error: " ++ error ++ "\n"))
+        | Ok _ -> Ok (reply.worker, rendered)
+
+let query context worker operation =
+  let request = WorkspacePipe.inspect context.view operation
+  match command context worker request with
+  | Err error -> Err error
+  | Ok reply ->
+    match get "rendered" reply.data with
+    | Json.String result ->
+      let exit = if flag "ok" reply.data then 0 else 1
+      Ok (reply.worker, ClientOutput.done exit (result ++ "\n") "")
+    | _ -> Err "missing rendered query response"
+
+let defaultName context entry release =
+  let root = context.view.plan.root
+  if context.view.plan.package then
+    let name =
+      match entry.input.role with
+      | SourceView.Executable name -> name
+      | _ -> "program"
+    let namespace = String.take 16 (SourceView.hash entry.input.owner)
+    List.foldl Host.child root [
+      ".fai",
+      "build",
+      context.kit.target,
+      if release then "release" else "debug",
+      namespace,
+      Host.binary name
+    ]
+  else
+    let stem = Option.map HostFiles.spelling (Path.stem entry.input.path)
+    Host.child root (Host.binary (Option.withDefault "a.out" stem))
+
+let destination context entry args =
+  match text "out" args with
+  | "" -> Ok (defaultName context entry (flag "release" args))
+  | name -> HostFiles.byName context.view.plan.root name
+
+let executable context worker kind file args =
+  let request = { (WorkspacePipe.job kind [file]) with
+    args = args,
+    entry = file.key,
+    native = native context kind [file]
+  }
+  match command context worker request with
+  | Err error -> Err error
+  | Ok reply ->
+    Result.map (fun diagnostics ->
+      (reply, diagnostics)) (Issues.compilation (registry context) reply.data)
+
+let buildEntry context worker args entry =
+  match destination context entry args with
+  | Err error -> Err error
+  | Ok path ->
+    match executable context worker "build" entry [] with
+    | Err error -> Err error
+    | Ok (reply, issues) ->
+      let failed reason = Ok (reply.worker, [Issues.failure "FAI0003" reason], None)
+      if Issues.failed issues then
+        Ok (reply.worker, issues, None)
+      else
+        match reply.product with
+        | None -> failed "missing compiler executable"
+        | Some bytes ->
+          match HostFiles.publish context.app path bytes true with
+          | Err reason -> failed reason
+          | Ok _ -> Ok (reply.worker, issues, Some (HostFiles.spelling path))
+
+let projectEntries context worker args entries diagnostics artifacts =
+  match entries with
+  | [] ->
+    let paths = List.reverse artifacts
+    let one = if List.length paths = 1 then List.head paths else None
+    let report =
+      ClientOutput.batch (Issues.sorted diagnostics) |> ToolData.replace "artifact" (ToolWire.option Json.String one) |> ToolData.replace "artifacts" (ToolWire.array Json.String paths) |> HostJson.canonical
+    Ok (worker, ClientOutput.render context.options "project" report)
+  | entry :: rest ->
+    match buildEntry context worker args entry with
+    | Err error -> Err error
+    | Ok (next, issues, path) ->
+      let paths =
+        match path with
+        | None -> artifacts
+        | Some file -> file :: artifacts
+      projectEntries context next args rest (List.append diagnostics issues) paths
+
+let buildProject context worker args =
+  let files =
+    List.filter (fun file -> file.input.role <> SourceView.Test) (SourceView.user context.view)
+  let isExecutable file =
+    match file.input.role with
+    | SourceView.Executable _ -> true
+    | _ -> false
+  let entries = List.filter isExecutable files
+  if text "out" args <> "" && List.length entries <> 1 then
+    invalid context worker (SourceView.invalid "--out requires exactly one selected executable")
+  else
+    match command context worker (WorkspacePipe.job "objects" files) with
+    | Err error -> Err error
+    | Ok reply ->
+      match Issues.compilation (registry context) reply.data with
+      | Err error -> Err error
+      | Ok problems -> projectEntries context reply.worker args (if Issues.failed problems then
+        []
+      else
+        entries) problems []
+
+let build context worker args =
+  let name = text "path" args
+  let bin = optional "bin" args
+  if name = "" && bin = None && context.view.plan.package then
+    buildProject context worker args
+  else
+    match SourceView.entry context.app.fs context.view name bin with
+    | Err reason -> invalid context worker reason
+    | Ok selected ->
+      match buildEntry context worker args selected with
+      | Err reason -> Err reason
+      | Ok (next, diagnostics, path) ->
+        let report = ToolWire.object [
+          ClientOutput.schema,
+          ("artifact", ToolWire.option Json.String path),
+          ("diagnostics", ToolWire.array identity diagnostics),
+          ("ok", Json.Boolean (not (Issues.failed diagnostics)))
+        ]
+        Ok (next, ClientOutput.render context.options "build" report)
+
+internal notice : SourceView.Snapshot -> String
+let notice view = String.join "" (List.map (fun line -> line ++ "\n") view.plan.notices)
+
+internal execute : Context -> WorkspacePipe.Worker -> Json.Value -> Result Output String / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process, SystemHost.System }
+let execute context worker spec =
+  let (kind, args) = ClientOutput.branch spec
+  let result =
+    match kind with
+    | "Check" | "Fmt" ->
+      match SourceView.select context.app.fs context.view (optional "path" args) with
+      | Err reason -> invalid context worker reason
+      | Ok files ->
+        if kind = "Check" then check context worker args files else format context worker args files
+    | "Build" -> build context worker args
+    | "Query" -> query context worker args
+    | _ -> Err ("invalid command: " ++ kind)
+  Result.map (fun (next, report) ->
+    (next, { report with stderr = notice context.view ++ report.stderr })) result
+
+internal image : Context -> WorkspacePipe.Worker -> Json.Value -> Result (WorkspacePipe.Worker * Result Bytes ClientOutput.Rendered) String / { Clock, Concurrency, FileSystem, ProcessHost.Process }
+let image context worker args =
+  match SourceView.entry context.app.fs context.view (text "path" args) (optional "bin" args) with
+  | Err error -> Ok (worker, Err (ClientOutput.done 3 "" ("error: " ++ error ++ "\n")))
+  | Ok file ->
+    let arguments = List.map ToolData.string (ToolData.list (get "args" args))
+    match executable context worker "image" file arguments with
+    | Err error -> Err error
+    | Ok (reply, issues) ->
+      if Issues.failed issues then
+        Ok (reply.worker, Err (ClientOutput.done 4 "" (CliDiagnostics.diagnostics false issues)))
+      else
+        match reply.product with
+        | None -> Err "missing worker image"
+        | Some bytes -> Ok (reply.worker, Ok bytes)
+
+internal withImage : Host.App -> Kit.Installation -> Bytes -> (ProcessHost.Command -> Result 'a String / 'e) -> Result 'a String / { Concurrency, FileSystem | 'e }
+let withImage app kit image work =
+  let stage file =
+    match Host.file (app.fs.writeChunk file.writer image) |> Host.bind (fun _ ->
+      Host.file (app.fs.closeWriter file.writer)) with
+    | Err error -> Err error
+    | Ok _ -> work (HostProcess.command kit.adapter ["--jit", HostFiles.spelling file.path] 1)
+  match Host.file (app.fs.temporaryDirectory ()) with
+  | Err error -> Err error
+  | Ok root -> Temp.withFile app root stage |> Host.scope
+
+internal run : Context -> WorkspacePipe.Worker -> Json.Value -> Result Output String / { Clock, Concurrency, Console, FileSystem, ProcessHost.Process }
+let run context worker args =
+  let app = context.app
+  let notified = List.map app.console.writeError context.view.plan.notices
+  match image context worker args with
+  | Err error -> Err error
+  | Ok (next, Err result) -> Ok (next, result)
+  | Ok (next, Ok bytes) ->
+    let result = withImage app context.kit bytes (HostProcess.collect app 0)
+    let report =
+      match result with
+      | Err reason ->
+        ClientOutput.done 3 "" ("error: failed to start the run worker: " ++ reason ++ "\n")
+      | Ok { status = ProcessHost.Exited code | _ } -> ClientOutput.done code "" ""
+      | Ok _ -> ClientOutput.done 134 "" ""
+    Ok (next, report)

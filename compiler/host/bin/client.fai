@@ -1,0 +1,8 @@
+module Main
+
+public type ClientRuntime = { app : Host.App, local : LocalHost.Local }
+
+let runtime = { app = Host.native, local = LocalHost.native }
+
+public main : ClientRuntime -> Unit / { Clock, Concurrency, Console, Env, FileSystem, LocalHost.Local, ProcessHost.Process, SystemHost.System }
+let main runtime = Client.main runtime.app runtime.local

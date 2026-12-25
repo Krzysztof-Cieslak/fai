@@ -1,0 +1,244 @@
+module VendorStore
+
+internal type Entry = {
+  checksum : String,
+  directory : String,
+  entries : List PackageTree.Entry,
+  id : String,
+  logical : PackageGraph.Key,
+  source : PackageGraph.Pin
+}
+
+internal type Coverage = {
+  context : String,
+  hash : String,
+  packages : List String,
+  root : String,
+  target : String
+}
+
+internal type Index = { coverage : List Coverage, packages : List Entry }
+
+internal type Store = { directory : Path, index : Index }
+
+let unavailable reason = ProjectIssue.fail "FAI0820" reason
+
+let wrap answer = ProjectIssue.wrap "FAI0820" answer
+
+let field = JsonDecode.field
+
+let string key = field key JsonDecode.string
+
+let add = JsonDecode.andMap
+
+let digest = HostJson.require LockRecord.hash
+
+let entry =
+  JsonDecode.succeed (fun id logical source checksum directory entries -> {
+    checksum = checksum,
+    directory = directory,
+    entries = entries,
+    id = id,
+    logical = logical,
+    source = source
+  }) |> add (string "id") |> add (field "logical" LockFile.logical) |> add LockFile.source |> add (field "checksum" digest) |> add (field "directory" (HostJson.require PackageNames.path)) |> add (field "entries" (JsonDecode.list PackageTree.decoder)) |> HostJson.closed [
+    "id",
+    "logical",
+    "source",
+    "version",
+    "checksum",
+    "directory",
+    "entries"
+  ]
+
+let coverage =
+  JsonDecode.succeed (fun context root target hash packages -> {
+    context = context,
+    hash = hash,
+    packages = packages,
+    root = root,
+    target = target
+  }) |> add (string "context") |> add (string "root") |> add (field "target" (HostJson.require (fun text ->
+    Result.map (fun value ->
+      value.name) (PackageTarget.parse text)))) |> add (field "graph-hash" digest) |> add (field "packages" (JsonDecode.list JsonDecode.string)) |> HostJson.closed [
+    "context",
+    "root",
+    "target",
+    "graph-hash",
+    "packages"
+  ]
+
+let decoder =
+  JsonDecode.map2 (fun packages coverage -> {
+    coverage = coverage,
+    packages = packages
+  }) (field "packages" (JsonDecode.list entry)) (field "coverage" (JsonDecode.list coverage)) |> HostJson.schema "vendor-version" |> HostJson.closed [
+    "vendor-version",
+    "packages",
+    "coverage"
+  ]
+
+internal parse : String -> Result Index String
+let parse text =
+  match Toml.parseWith { Toml.options with maxBytes = 67108864, maxNodes = 2000000 } text with
+  | Err problem -> Err problem.message
+  | Ok document ->
+    match ToolWire.decode decoder (LockFile.json (Toml.value document)) with
+    | Err error -> Err error
+    | Ok index ->
+      let ids = Set.fromList (List.map (fun row -> row.id) index.packages)
+      if Set.size ids <> List.length index.packages || List.any (fun row ->
+        not (List.member row.context ["shared", "local"])) index.coverage then
+        Err "invalid vendor index"
+      else
+        Ok index
+
+let line name value = name ++ " = " ++ LockFile.quote value ++ "\n"
+
+let boolean flag = if flag then "true" else "false"
+
+let fileEntry row =
+  "\n[[packages.entries]]\n" ++ line "path" row.path ++ "executable = " ++ boolean row.executable ++ "\nsymlink = " ++ boolean row.symlink ++ "\n"
+
+let package row =
+  let rev =
+    Option.withDefault "" (Option.map (fun text ->
+      line "rev" (LockRecord.revision text)) row.source.revision)
+  "\n[[packages]]\n" ++ line "id" row.id ++ line "version" (Semver.toString row.source.version) ++ line "checksum" row.checksum ++ line "directory" row.directory ++ (if List.isEmpty row.entries then
+    "entries = []\n"
+  else
+    "") ++ "\n[packages.logical]\n" ++ LockFile.identityFields row.logical ++ "\n[packages.source]\n" ++ LockFile.identityFields row.source.key ++ rev ++ String.join "" (List.map fileEntry row.entries)
+
+let summary row =
+  "\n[[coverage]]\n" ++ line "context" row.context ++ line "root" row.root ++ line "target" row.target ++ line "graph-hash" row.hash ++ "packages = [" ++ String.join ", " (List.map LockFile.quote row.packages) ++ "]\n"
+
+let key row = (row.context, row.root, row.target)
+
+internal render : Index -> String
+let render index =
+  let packages = List.sortBy (fun left right -> compare left.id right.id) index.packages
+  let coverage = List.sortBy (fun left right -> compare (key left) (key right)) index.coverage
+  "vendor-version = 1\n" ++ (if List.isEmpty packages then
+    "packages = []\n"
+  else
+    "") ++ (if List.isEmpty coverage then
+    "coverage = []\n"
+  else
+    "") ++ String.join "" (List.map package packages) ++ String.join "" (List.map summary coverage)
+
+internal open : FileSystem -> Path -> Result Store ProjectIssue.Problems / { FileSystem }
+let open fs directory =
+  match Host.file (fs.readFile (Host.child directory "fai-vendor.toml")) |> Host.bind parse with
+  | Err error -> unavailable ("cannot read vendor index: " ++ error)
+  | Ok index -> Ok { directory = directory, index = index }
+
+internal materialize : Host.App -> Store -> LockRecord.Package -> Result PackageTree.Tree ProjectIssue.Problems / { Concurrency, FileSystem, SystemHost.System }
+let materialize app store record =
+  let matches entry =
+    entry.id = record.id && entry.logical = record.logical && entry.source = record.source && Some entry.checksum = record.checksum
+  match List.find matches store.index.packages with
+  | None -> unavailable ("vendor index has no exact entry for " ++ record.id)
+  | Some entry ->
+    let directory = Host.child store.directory entry.directory
+    match (app.fs.canonicalize store.directory, app.fs.canonicalize directory) with
+    | (Ok root, Ok real) ->
+      if not (HostFiles.inside root real) || HostFiles.kind app.fs directory <> Ok FileSystem.Directory then
+        unavailable "vendor package directory escapes its configured root"
+      else
+        match PackageTree.verify app directory entry.entries entry.checksum with
+        | Ok tree -> Ok tree
+        | Err _ -> unavailable ("vendored package " ++ record.id ++ " has been modified")
+    | _ -> unavailable ("vendored package " ++ record.id ++ " is missing")
+
+changed : PackageTree.Tree -> Path -> PackageTree.Files -> Host.App -> Temp.Directory -> Result Unit ProjectIssue.Problems / { Concurrency, FileSystem, SystemHost.System }
+let changed tree destination files app stage =
+  let backup = Host.child stage.path "previous"
+  let directory = Host.child stage.path "tree"
+  let copy =
+    ProjectIssue.io (app.fs.createDirectory directory) |> Host.bind (fun _ ->
+      PackageTree.write app directory files)
+  match copy |> Host.bind (fun _ ->
+    PackageTree.verify app directory tree.entries tree.checksum) with
+  | Err error -> Err error
+  | Ok _ ->
+    let original = Host.isDirectory app.fs destination
+    let moved = if original then ProjectIssue.io (app.fs.rename destination backup) else Ok ()
+    match moved with
+    | Err errors -> Err errors
+    | Ok _ ->
+      match ProjectIssue.io (app.fs.rename directory destination) with
+      | Ok _ -> Ok ()
+      | Err errors ->
+        let recovered = if original then app.fs.rename backup destination else Ok ()
+        Err errors
+
+let copy app sources tree destination =
+  match PackageTree.verify app destination tree.entries tree.checksum with
+  | Ok _ -> Ok ()
+  | Err _ ->
+    match PackageTree.read app tree.directory tree.entries with
+    | Err errors -> Err errors
+    | Ok files ->
+      Temp.withDirectory app sources (changed tree destination files app) |> ProjectIssue.scope
+
+let stage inputs root record =
+  match (record.source.key, record.source.revision) with
+  | (PackageGraph.Git repo subdir, Some rev) ->
+    let key = { repository = repo, revision = rev, subdir = subdir }
+    match ProjectFiles.tree inputs key record.checksum with
+    | Err error -> Err error
+    | Ok tree ->
+      let directory = "sources/" ++ String.drop 7 tree.checksum
+      let destination = Host.child root directory
+      match copy inputs.app (Host.child root "sources") tree destination with
+      | Err error -> Err error
+      | Ok _ -> Ok [
+        {
+          checksum = tree.checksum,
+          directory = directory,
+          entries = tree.entries,
+          id = record.id,
+          logical = record.logical,
+          source = record.source
+        }
+      ]
+  | _ -> Ok []
+
+let replace key prior added =
+  let changed = Set.fromList (List.map key added)
+  List.append added (List.filter (fun row -> not (Set.member (key row) changed)) prior)
+
+internal prepare : ProjectFiles.Inputs -> Path -> LockRecord.File -> Option String -> Result String ProjectIssue.Problems / { Clock, Concurrency, FileSystem, ProcessHost.Process, SystemHost.System }
+let prepare inputs root lock previous =
+  let sources = Host.child root "sources"
+  let fs = inputs.app.fs
+  let original =
+    match previous with
+    | None -> Ok { coverage = [], packages = [] }
+    | Some text -> wrap (parse text)
+  if HostFiles.kind fs sources = Ok FileSystem.SymbolicLink then
+    unavailable "vendor source storage cannot be a symbolic link"
+  else
+    match original with
+    | Err error -> Err error
+    | Ok prior ->
+      let create = ProjectIssue.io (fs.createDirectories sources)
+      match create |> Host.bind (fun _ ->
+        Host.traverse (stage inputs root) (Dict.values lock.packages)) with
+      | Err errors -> Err errors
+      | Ok lists ->
+        let entries = List.concat lists
+        let ids = Set.fromList (List.map (fun row -> row.id) entries)
+        let cover graph = {
+          context = lock.context,
+          hash = LockRecord.semantic graph,
+          packages = List.filter (fun id -> Set.member id ids) graph.packages,
+          root = graph.root,
+          target = graph.target
+        }
+        let next = {
+          coverage = replace key prior.coverage (List.map cover (LockRecord.ordered lock)),
+          packages = replace (fun row -> row.id) prior.packages entries
+        }
+        let output = render next
+        Result.map (fun _ -> output) (wrap (parse output))

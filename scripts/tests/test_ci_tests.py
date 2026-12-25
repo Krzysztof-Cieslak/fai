@@ -62,6 +62,14 @@ class SuiteSelection(unittest.TestCase):
         self.assertEqual([cmd[-2:] for cmd in smoke], [["--launcher", build[-1]]] * 2)
         self.assertNotIn(["cargo", "build"], [cmd[:2] for cmds in jobs.values() for cmd in cmds])
 
+    def test_fai_client_runs_its_named_suites_and_installed_protocol_checks(self):
+        jobs = ci_tests.suites(self.selection("compiler/host/client/Client.fai"), linux=False)
+        client = "/compiler kit/bin/fai"
+        self.assertIn([sys.executable, "scripts/host_tools.py", "client", "--fai", client, "--test"],
+                      jobs["integrations"])
+        for name in ("client_packages", "client_publish", "client_editor", "client_daemon", "client_native"):
+            self.assertIn([sys.executable, f"scripts/tests/{name}.py", "--fai", client], jobs["integrations"])
+
     def test_native_cache_changes_only_the_build_steps(self):
         env = self.selection("compiler/src/Main.fai")
         fresh = ci_tests.suites(env, linux=True)

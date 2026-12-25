@@ -80,3 +80,47 @@ let output app limit spec =
     | Some output -> Ok output
     | None -> Err "process output is not UTF-8"
   | Ok result -> Err (Option.withDefault "process failed" (Bytes.toString result.stderr))
+
+internal write : ProcessHost.Process -> ProcessHost.Session -> Bytes -> Int -> Result Unit String / { ProcessHost.Process }
+let write process session input index =
+  if index = Bytes.length input then
+    Ok ()
+  else
+    match process.write session (Bytes.slice index (index + 65536) input) with
+    | Err error -> Err error.message
+    | Ok count ->
+      if count > 0 && count <= Bytes.length input - index then
+        write process session input (index + count)
+      else
+        Err "incomplete child input"
+
+let send process session input =
+  let sent = write process session input 0
+  let closed = Result.mapError (fun error -> error.message) (process.endInput session)
+  if Result.isOk sent then closed else sent
+
+transfer : Host.App -> ProcessHost.Session -> Bytes -> Int -> Nursery -> Result (Bytes * Bytes) String / { Concurrency, ProcessHost.Process }
+let transfer app session input limit nursery =
+  let writer = app.concurrency.spawn nursery (fun _ -> send app.process session input)
+  let received = drain app.process session limit [] []
+  let stop = if Result.isErr received then app.process.stop session else ()
+  match (received, app.concurrency.await writer) with
+  | (Err problem, _) | (_, Err problem) -> Err problem
+  | (Ok streams, _) -> Ok streams
+
+internal withInput : Host.App -> Int -> ProcessHost.Command -> Bytes -> Result Output String / { Clock, Concurrency, ProcessHost.Process }
+let withInput app limit spec bytes =
+  match start app 20 { spec with stdinMode = 0 } options with
+  | Err error -> Err error
+  | Ok session ->
+    let streams = app.concurrency.scope (transfer app session bytes limit)
+    let report = app.process.close session
+    match (streams, report.failure, report.cleanup, report.exits) with
+    | (Err error, _, _, _) -> Err error
+    | (_, Some error, _, _) | (_, _, error :: _, _) -> Err error.message
+    | (Ok (stdout, stderr), None, [], [Some status]) -> Ok {
+      status = status,
+      stderr = stderr,
+      stdout = stdout
+    }
+    | _ -> Err "missing child exit status"

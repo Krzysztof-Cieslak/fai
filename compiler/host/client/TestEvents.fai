@@ -1,0 +1,247 @@
+module TestEvents
+
+// A completed row is interpreted using the exact registry from discovery.
+// Named cases have both a suite-root identity and a leaf assertion location.
+internal type Settings = { maxSize : Int, seed : Int, trials : Int }
+
+internal type Sources = { files : Issues.Registry, locations : Dict String Json.Value }
+
+internal type Case = {
+  event : Option Json.Value,
+  issues : List Json.Value,
+  metadata : Option Json.Value
+}
+
+let get = ToolData.get
+
+let text = ToolData.text
+
+let num = EditorJson.number
+
+let rows field data = ToolData.list (get field data)
+
+let strings field data = List.map ToolData.string (rows field data)
+
+internal config : Settings -> Json.Value
+let config settings = ToolWire.object [
+  ("seed", ToolWire.number settings.seed),
+  ("trials", ToolWire.number settings.trials),
+  ("maxSize", ToolWire.number settings.maxSize)
+]
+
+internal status : Json.Value -> Result String String
+let status row =
+  let state = text "status" row
+  let code = text "code" row
+  match (get "termination" row, state, code) with
+  | (Json.String "timeout", "failed", ("FAI6003" | "FAI6010")) -> Ok "timedOut"
+  | (Json.String "crash", "failed", ("FAI6003" | "FAI6010")) -> Ok "crashed"
+  | (Json.Null, ("passed" | "listed" | "skipped"), "") -> Ok state
+  | (Json.Null, "failed", ("FAI6001" | "FAI6009")) -> Ok "failed"
+  | (Json.Null, "failed", ("FAI6002" | "FAI6005" | "FAI6006")) -> Ok "notRun"
+  | (Json.Null, "failed", "FAI6003") -> Ok "crashed"
+  | (Json.Null, "failed", "FAI6010") -> Ok "errored"
+  | _ -> Err ("incompatible test outcome: " ++ state ++ " " ++ code)
+
+internal key : Json.Value -> String
+let key span =
+  Json.toString (ToolWire.array identity [
+    get "file" span,
+    get "byteStart" span,
+    get "byteEnd" span
+  ])
+
+let source span = ToolWire.object [
+  ("file", Json.String (HostFiles.slash (text "file" span))),
+  ("origin", Json.String "user")
+]
+
+let root sources row = Issues.span sources.files (text "path" row) (get "span" row)
+
+let site sources fallback name =
+  if name = "" then
+    Ok fallback
+  else
+    match Dict.get name sources.locations with
+    | None -> Err "unknown test location"
+    | Some value ->
+      match ToolData.list value with
+      | [Json.String file, offsets] -> Issues.span sources.files file offsets
+      | _ -> Err "invalid test location"
+
+let meta row span = ToolWire.object [
+  ("source", source span),
+  ("location", get "start" span),
+  ("kind", get "kind" row),
+  ("ordinal", get "ordinal" row),
+  ("span", Json.String (key span)),
+  ("symbol", get "symbol" row)
+]
+
+internal declaration : Sources -> Json.Value -> Result Json.Value String
+let declaration sources row =
+  if List.member (text "kind" row) ["example", "forall"] then
+    Result.map (meta row) (root sources row)
+  else
+    Err "unexpected contract declaration"
+
+let termination row =
+  let reason = if text "termination" row = "timeout" then "timed out" else "crashed"
+  ToolWire.object [
+    ("kind", Json.String "operation"),
+    ("message", Json.String ("test worker " ++ reason ++ ": " ++ text "message" row)),
+    ("expected", Json.String ""),
+    ("actual", Json.String ""),
+    ("context", Json.Array [||]),
+    ("source", get "source" row)
+  ]
+
+let details sources fallback issue =
+  match site sources fallback (text "source" issue) with
+  | Err error -> Err error
+  | Ok span ->
+    let kind = text "kind" issue
+    let code = if kind = "assertion" then "FAI6009" else "FAI6010"
+    let expected = text "expected" issue
+    let actual = text "actual" issue
+    let context = String.join "\n" (strings "context" issue)
+    let help =
+      if expected = "" && actual = "" then
+        context
+      else
+        context ++ "\nexpected: " ++ expected ++ "\nactual: " ++ actual
+    let tip = if help = "" then None else Some help
+    let diagnostic = Issues.create "error" code (text "message" issue) span [] tip []
+    let failure = ToolWire.object [
+      ("kind", get "kind" issue),
+      ("message", get "message" issue),
+      ("expected", Json.String expected),
+      ("actual", Json.String actual),
+      ("context", get "context" issue),
+      ("file", get "file" (source span)),
+      ("location", get "start" span)
+    ]
+    Ok (failure, diagnostic)
+
+let event settings row span state named symbol counter extra =
+  let output = if text "stdout" row = "" then Json.Null else get "stdout" row
+  let fields = [
+    ("source", source span),
+    ("ordinal", if named then ToolWire.number 0 else get "ordinal" row),
+    ("location", get "start" span),
+    ("symbol", symbol),
+    ("kind", if named then Json.String "test" else get "kind" row),
+    ("status", Json.String state),
+    ("counterexample", counter),
+    ("seed", ToolWire.number settings.seed),
+    ("trials", ToolWire.number settings.trials),
+    ("maxSize", ToolWire.number settings.maxSize)
+  ]
+  EditorJson.fields (List.concat [fields, extra, [("output", output)]])
+
+let named settings sources fallback row span state =
+  let failures = rows "failures" row
+  let issues =
+    if get "termination" row = Json.Null then failures else List.append failures [termination row]
+  let names = strings "names" row
+  if List.isEmpty names || List.member "" names then
+    Err "empty named test path"
+  else
+    match Host.traverse (details sources fallback) issues with
+    | Err error -> Err error
+    | Ok pairs ->
+      let id = ToolWire.array identity [
+        source fallback,
+        get "suite" row,
+        Json.String "tests",
+        get "names" row
+      ]
+      let problem = text "code" row
+      let diagnostics =
+        if problem <> "" && List.isEmpty pairs then
+          [Issues.error problem (text "message" row) span]
+        else
+          List.map (fun (_, issue) -> issue) pairs
+      let reason =
+        if List.member state ["skipped", "listed"] && text "message" row <> "" then
+          get "message" row
+        else
+          Json.Null
+      let extra = [
+        ("id", Json.String (Json.toString id)),
+        ("suite", get "suite" row),
+        ("path", get "names" row),
+        ("failures", if List.isEmpty pairs then
+          Json.Null
+        else
+          ToolWire.array (fun (failure, _) -> failure) pairs),
+        ("reason", reason)
+      ]
+      let record =
+        event settings row span state true (Json.String (String.join "::" names)) Json.Null extra
+      Ok { event = Some record, issues = diagnostics, metadata = None }
+
+let counterexample row =
+  let names = strings "binders" row
+  let name =
+    match names with
+    | [one] -> one
+    | _ -> "(" ++ String.join ", " names ++ ")"
+  name ++ " = " ++ text "message" row
+
+let contract settings row span state =
+  let kind = text "kind" row
+  let problem = text "code" row
+  let issue message help = Issues.create "error" problem message span [] (Some help) []
+  let (counter, issues) =
+    match state with
+    | "failed" ->
+      if kind = "example" then
+        (Json.Null, [Issues.error problem "this example does not hold" span])
+      else
+        let value = counterexample row
+        (Json.String value, [issue "this property does not hold" ("counterexample: " ++ value)])
+    | "crashed" ->
+      (Json.Null, [
+        issue ("this " ++ kind ++ " aborted while running") "a generated input drove the body into a runtime trap (e.g. integer division by zero); each contract runs in isolation, so the rest of the run continued"
+      ])
+    | "timedOut" ->
+      (Json.Null, [
+        issue ("this " ++ kind ++ " did not finish within the time limit") "it may loop forever on a generated input; each contract runs in isolation, so the rest of the run continued"
+      ])
+    | "notRun" ->
+      (Json.Null, [
+        Issues.error problem ("this " ++ kind ++ " cannot be run: " ++ text "message" row) span
+      ])
+    | _ -> (Json.Null, [])
+  if not (List.member kind ["example", "forall"]) then
+    Err "unexpected contract kind"
+  else
+    let record = event settings row span state false (get "symbol" row) counter []
+    Ok { event = Some record, issues = issues, metadata = Some (meta row span) }
+
+let discovery row fallback =
+  let message = text "message" row
+  let cause = Json.toString (Json.String message)
+  let why =
+    match text "termination" row with
+    | "timeout" -> "could not discover test suite: TimedOut(" ++ cause ++ ", [])"
+    | "crash" -> "could not discover test suite: Crashed(" ++ cause ++ ")"
+    | _ -> message
+  Ok { event = None, issues = [Issues.error (text "code" row) why fallback], metadata = None }
+
+internal decode : Settings -> Sources -> Json.Value -> Result Case String
+let decode settings sources row =
+  match root sources row with
+  | Err error -> Err error
+  | Ok fallback ->
+    if List.member (text "code" row) ["FAI6007", "FAI6008"] then
+      discovery row fallback
+    else
+      match (status row, site sources fallback (text "source" row)) with
+      | (Err error, _) | (_, Err error) -> Err error
+      | (Ok state, Ok span) ->
+        if text "kind" row = "case" then
+          named settings sources fallback row span state
+        else
+          contract settings row span state

@@ -1,0 +1,104 @@
+module ClientOutput
+
+internal type Settings = { color : Bool, json : Bool }
+
+internal type Rendered = { exit : Int, stderr : String, stdout : String }
+
+internal type Answer = Result Rendered String
+
+internal done : Int -> String -> String -> Rendered
+let done exit stdout stderr = { exit = exit, stderr = stderr, stdout = stdout }
+
+internal internalError : String -> Rendered
+let internalError reason = done 4 "" ("fai: " ++ reason ++ "\n")
+
+internal schema : String * Json.Value
+let schema = ("schemaVersion", ToolWire.number 1)
+
+internal optional : String -> Json.Value -> Option String
+let optional key obj =
+  match ToolData.get key obj with
+  | Json.String value -> Some value
+  | _ -> None
+
+internal branch : Json.Value -> String * Json.Value
+let branch value =
+  match value with
+  | Json.String key -> (key, Json.Null)
+  | Json.Object pairs ->
+    match Array.toList pairs with
+    | [single] -> single
+    | _ -> ("", Json.Null)
+  | _ -> ("", Json.Null)
+
+internal settings : Json.Value -> Settings
+let settings global = {
+  color = EditorJson.enabled "color" global,
+  json = ToolData.text "message_format" global = "Json" || ToolData.text "format" global = "Json"
+}
+
+internal opts : Settings -> Json.Value
+let opts options = ToolWire.object [
+  ("format", Json.String (if options.json then "Json" else "Human")),
+  ("color", Json.Boolean options.color)
+]
+
+internal encode : Rendered -> Json.Value
+let encode output = ToolWire.object [
+  ("stdout", Json.String output.stdout),
+  ("stderr", Json.String output.stderr),
+  ("exit", ToolWire.number output.exit)
+]
+
+internal decode : Json.Value -> Answer
+let decode value =
+  let decoder =
+    JsonDecode.succeed done |> JsonDecode.andMap (JsonDecode.field "exit" JsonDecode.int) |> JsonDecode.andMap (JsonDecode.field "stdout" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "stderr" JsonDecode.string)
+  ToolWire.decode decoder value
+
+internal batch : List Json.Value -> Json.Value
+let batch issues = ToolWire.object [
+  schema,
+  ("diagnostics", ToolWire.array identity issues),
+  ("ok", Json.Boolean (not (Issues.failed issues)))
+]
+
+internal render : Settings -> String -> Json.Value -> Rendered
+let render options name data =
+  match CliDiagnostics.render name options.json options.color data |> Host.bind decode with
+  | Ok output -> output
+  | Err reason -> internalError ("cannot render " ++ name ++ " result: " ++ reason)
+
+internal errors : Settings -> List Json.Value -> Rendered
+let errors options issues = { (render options "check" (batch issues)) with exit = 3 }
+
+internal problem : Settings -> String -> String -> Rendered
+let problem options code message = errors options [Issues.failure code message]
+
+internal workspace : Settings -> String -> Rendered
+let workspace options message = problem options "FAI0002" message
+
+internal report : Option (CliOutput.Report * Bool) -> Json.Value -> Rendered
+let report selected data =
+  match selected with
+  | None -> internalError "missing command controller"
+  | Some (kind, json) ->
+    let (stdout, stderr) = CliOutput.render kind json data
+    done 0 stdout stderr
+
+internal emit : LocalHost.Local -> Rendered -> Int / { LocalHost.Local }
+let emit local result =
+  let wrote =
+    if result.stdout = "" then Ok () else local.output false (Bytes.fromString result.stdout)
+  let logged =
+    if result.stderr = "" then Ok () else local.output true (Bytes.fromString result.stderr)
+  if wrote = Ok () && logged = Ok () then result.exit else 4
+
+internal deadline : Env -> String -> Int -> Int / { Env }
+let deadline env name fallback =
+  match Option.andThen Int.fromString (env.get name) with
+  | None -> fallback
+  | Some limit ->
+    if limit < 0 then
+      fallback
+    else if limit = 0 then 1 else if limit > 2147483647 then 2147483647 else limit

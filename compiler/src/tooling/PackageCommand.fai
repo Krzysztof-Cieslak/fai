@@ -39,6 +39,7 @@ let intent =
       Remove) (JsonDecode.field "alias" JsonDecode.string))
   ]
 
+internal request : JsonDecode.Decoder Request
 let request =
   JsonDecode.succeed (fun host intent targets -> {
     host = host,

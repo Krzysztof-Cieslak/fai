@@ -40,6 +40,9 @@ let field pair =
 internal boolean : Bool -> String
 let boolean value = if value then "true" else "false"
 
+internal failure : String -> String
+let failure message = object [("schemaVersion", "1"), ("error", string message)]
+
 internal option : ('a -> String) -> Option 'a -> String
 let option render value =
   match value with

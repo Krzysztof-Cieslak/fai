@@ -1,0 +1,137 @@
+module EditorAnalysis
+
+// The compiler owns the checked snapshot. Document URIs and the text of
+// referenced locations come from the exact registry submitted with the read.
+let get = ToolData.get
+
+let text = ToolData.text
+
+perform : EditorProject.State -> WorkspacePipe.Request -> EditorProject.State * Result Json.Value String / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process }
+let perform state request =
+  let call = state.call
+  let opened =
+    match state.worker with
+    | Some worker -> Ok worker
+    | None -> WorkspacePipe.open call.app call.kit call.root
+  match opened with
+  | Err reason -> (state, Err reason)
+  | Ok worker ->
+    match WorkspacePipe.perform call.app worker state.view request with
+    | Err reason ->
+      let retired = WorkspacePipe.discard call.app worker
+      ({ state with worker = None }, Err reason)
+    | Ok reply -> ({ state with worker = Some reply.worker }, Ok reply.data)
+
+let rows source issues =
+  let matches item = text "file" (get "primary" item) = source.input.label
+  ToolWire.array EditorFiles.diagnostic (List.filter matches issues)
+
+let diagnostics state uris =
+  let request =
+    WorkspacePipe.inspect state.view (ToolWire.tagged "Diagnostics" (ToolWire.object []))
+  let (updated, result) = perform state request
+  let issues = result |> Host.bind (Issues.compilation (SourceView.registry state.view))
+  let one item =
+    let uri = ToolData.string item
+    match EditorProject.source state uri with
+    | None -> []
+    | Some source ->
+      match issues with
+      | Err error -> [(uri, Json.Array [| ToolWire.tagged "message" (Json.String error) |])]
+      | Ok list -> [(uri, rows source list)]
+  (updated, ToolWire.object (List.concatMap one uris))
+
+let examples state source =
+  let app = state.call.app
+  let files = [source]
+  let limit = ClientOutput.deadline app.env "FAI_CHECK_TIMEOUT_MS" 10000
+  let request = { (WorkspacePipe.job "tests" files) with
+    args = ["--examples", "--timeout-ms", Int.toString limit],
+    native = NativeDeps.fields app.fs state.call.kit.target "tests" (SourceView.native state.view files)
+  }
+  let (updated, result) = perform state request
+  let issues = result |> Host.bind (Issues.check (SourceView.registry state.view) true)
+  let contracts =
+    List.filter (fun issue ->
+      String.take 4 (text "code" issue) = "FAI6") (Result.withDefault [] issues)
+  (updated, rows source contracts)
+
+internal answer : Json.Value -> Result Json.Value String
+let answer response =
+  let has key =
+    match response with
+    | Json.Object fields -> Array.any (fun (name, _) -> name = key) fields
+    | _ -> false
+  match (get "ok" response, has "problem", has "value", get "problem" response) with
+  | (Json.Boolean true, false, true, _) -> Ok (get "value" response)
+  | (Json.Boolean false, true, false, Json.String reason) -> Err reason
+  | _ -> Err "invalid editor response"
+
+let inspect state source query =
+  let search =
+    ToolWire.tagged "Editor" (ToolWire.object [
+      ("source", ToolWire.option (fun file -> ToolWire.number file.id) source),
+      ("standard", Json.Boolean (Option.withDefault false (Option.map (fun file ->
+        file.standard) source))),
+      ("query", query)
+    ])
+  let (updated, result) = perform state (WorkspacePipe.inspect state.view search)
+  (updated, result |> Host.bind answer)
+
+let format state file =
+  if file.input.readOnly then
+    (state, Ok Json.Null)
+  else
+    let (updated, result) = perform state (WorkspacePipe.job "format" [file])
+    let single response =
+      match ToolData.list (get "files" response) with
+      | [row] -> if text "path" row = file.key then get "formatted" row else Json.Null
+      | _ -> Json.Null
+    (updated, Result.map single result)
+
+let packet state source query =
+  let kind = text "kind" query
+  let (updated, result) =
+    match (kind, source) with
+    | ("Format", Some file) -> format state file
+    | _ -> inspect state source query
+  let value =
+    match result with
+    | Err error -> ToolWire.tagged "error" (Json.String error)
+    | Ok data ->
+      let locations = [
+        "Definition",
+        "References",
+        "Prepare",
+        "Rename",
+        "Actions",
+        "Outline",
+        "Symbols"
+      ]
+      let files =
+        if List.member kind locations then
+          EditorFiles.snapshots state.call.root state.view state.documents data
+        else
+          []
+      ToolWire.object [("files", ToolWire.array identity files), ("value", data)]
+  (updated, value)
+
+internal handle : EditorProject.State -> Json.Value -> EditorProject.State * Json.Value / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process, SystemHost.System }
+let handle state action =
+  let name = text "op" action
+  let query field = ToolWire.object [("kind", Json.String name), (field, get field action)]
+  match name with
+  | "Diagnostics" -> diagnostics state (ToolData.list (get "uris" action))
+  | "Examples" | "Inspect" ->
+    match EditorProject.source state (text "uri" action) with
+    | None -> (state, Json.Null)
+    | Some file ->
+      if name = "Examples" then
+        examples state file
+      else
+        packet state (Some file) (get "query" action)
+  | "Symbols" -> packet state None (query "search")
+  | "CompletionDocs" ->
+    let (updated, answer) = inspect state None (query "data")
+    (updated, Result.withDefault Json.Null answer)
+  | _ -> EditorProject.perform state action

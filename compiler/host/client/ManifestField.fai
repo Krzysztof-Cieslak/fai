@@ -1,0 +1,191 @@
+module ManifestField
+
+// Keep positions attached while collecting independently checked fields.
+// Filtering a malformed array element must not renumber later diagnostics.
+internal type Field = {
+  file : String,
+  lines : SourceLines.Index,
+  name : String,
+  node : Option TomlTypes.Node,
+  parent : TomlTypes.Span,
+  path : String
+}
+
+internal type Checked 'a = { issues : List Json.Value, value : 'a }
+
+internal checked : 'a -> List Json.Value -> Checked 'a
+let checked value issues = { issues = issues, value = value }
+
+internal pure : 'a -> Checked 'a
+let pure value = checked value []
+
+internal map : ('a -> 'b) -> Checked 'a -> Checked 'b
+let map f input = checked (f input.value) input.issues
+
+internal collect : ('a -> Checked 'b) -> List 'a -> Checked (List 'b)
+let collect f entries =
+  let rows = List.map f entries
+  checked (List.map (fun row -> row.value) rows) (List.concatMap (fun row -> row.issues) rows)
+
+internal root : ProjectFile.Document -> Field
+let root doc = {
+  file = HostFiles.spelling doc.path,
+  lines = SourceLines.index (Bytes.fromString doc.source),
+  name = "",
+  node = Some (Toml.root doc.data),
+  parent = { endByte = 0, startByte = 0 },
+  path = ""
+}
+
+internal present : Field -> Bool
+let present field = Option.isSome field.node
+
+let extent field =
+  if field.path = "" then
+    field.parent
+  else
+    Option.withDefault field.parent (Option.map TomlTypes.span field.node)
+
+let at field range =
+  Result.withDefault Issues.unknown (Issues.range field.file field.lines range.startByte range.endByte)
+
+internal span : Field -> Json.Value
+let span field = at field (extent field)
+
+internal key : Field -> Json.Value
+let key field =
+  at field (Option.withDefault (extent field) (Option.andThen TomlTypes.keySpan field.node))
+
+internal error : Field -> String -> String -> Json.Value
+let error field code message = Issues.error code message (span field)
+
+internal related : Field -> String -> String -> Field -> String -> Json.Value
+let related field code message other label =
+  let note = ToolWire.object [("span", span other), ("label", Json.String label)]
+  Issues.create "error" code message (span field) [note] None []
+
+internal reject : Field -> String -> String -> 'a -> Checked 'a
+let reject field code reason value = checked value [error field code reason]
+
+internal children : Field -> Dict String TomlTypes.Node
+let children field =
+  match Option.map TomlTypes.body field.node with
+  | Some (TomlTypes.Mapping _ entries) -> entries
+  | _ -> Dict.empty
+
+internal child : Field -> String -> Field
+let child parent name = {
+  file = parent.file,
+  lines = parent.lines,
+  name = name,
+  node = Dict.get name (children parent),
+  parent = extent parent,
+  path = if parent.path = "" then name else parent.path ++ "." ++ name
+}
+
+internal fields : Field -> List Field
+let fields field = List.map (child field) (Dict.keys (children field))
+
+internal has : Field -> String -> Bool
+let has field name = Dict.member name (children field)
+
+internal value : Field -> Option Toml.Value
+let value field = Option.map TomlTypes.value field.node
+
+internal allowed : Field -> List String -> List Json.Value
+let allowed field names =
+  let check site =
+    if List.member site.name names then
+      []
+    else
+      [Issues.error "FAI0800" ("unknown field `" ++ site.name ++ "`") (key site)]
+  List.concatMap check (fields field)
+
+internal table : Field -> Bool -> List Json.Value
+let table field required =
+  match Option.map TomlTypes.body field.node with
+  | Some (TomlTypes.Mapping _ _) -> []
+  | Some _ -> [error field "FAI0800" ("`" ++ field.name ++ "` must be a table")]
+  | None ->
+    if required then
+      [error field "FAI0800" ("missing required table `" ++ field.name ++ "`")]
+    else
+      []
+
+internal convert : Field -> String -> ('a -> Result 'b String) -> 'a -> 'b -> Checked 'b
+let convert field code parse input fallback =
+  match parse input with
+  | Ok item -> pure item
+  | Err reason -> reject field code reason fallback
+
+internal string : Field -> Bool -> String -> (String -> Result String String) -> String -> Checked String
+let string field required code parser fallback =
+  match value field with
+  | None ->
+    if required then
+      reject field "FAI0800" ("missing required field `" ++ field.name ++ "`") fallback
+    else
+      pure fallback
+  | Some (TomlTypes.String text) -> convert field code parser text fallback
+  | Some _ -> reject field "FAI0800" ("`" ++ field.name ++ "` must be a string") fallback
+
+internal text : Field -> String -> Checked String
+let text parent name = string (child parent name) false "FAI0800" Ok ""
+
+internal optional : Field -> String -> (String -> Result String String) -> Checked (Option String)
+let optional field code parse =
+  if present field then map Some (string field false code parse "") else pure None
+
+internal boolean : Field -> String -> Bool -> Checked Bool
+let boolean parent name fallback =
+  let field = child parent name
+  match value field with
+  | None -> pure fallback
+  | Some (TomlTypes.Boolean result) -> pure result
+  | Some _ -> reject field "FAI0800" ("`" ++ field.name ++ "` must be a boolean") fallback
+
+let indexed parent (i, item) =
+  let suffix = "[" ++ Int.toString i ++ "]"
+  { parent with
+    name = parent.name ++ suffix,
+    node = Some item,
+    parent = extent parent,
+    path = parent.path ++ suffix
+  }
+
+internal elements : Field -> String -> Checked (List Field)
+let elements field kind =
+  match Option.map TomlTypes.body field.node with
+  | None -> pure []
+  | Some (TomlTypes.Items items) | Some (TomlTypes.Tables items) ->
+    let entries = List.zip (List.range 0 (Array.length items)) (Array.toList items)
+    pure (List.map (indexed field) entries)
+  | _ -> reject field "FAI0800" ("`" ++ field.name ++ "` must be an array of " ++ kind ++ "s") []
+
+internal array : Field -> String -> (Field -> Checked 'a) -> Checked (List 'a)
+let array field kind parse =
+  let items = elements field kind
+  let check item =
+    match Option.map TomlTypes.body item.node with
+    | Some (TomlTypes.Mapping _ _) -> kind = "table"
+    | Some (TomlTypes.Scalar (TomlTypes.String _)) -> kind = "string"
+    | _ -> false
+  let wrong = List.filter (fun item -> not (check item)) items.value
+  let invalid =
+    List.map (fun item -> error item "FAI0800" ("expected a " ++ kind ++ " array element")) wrong
+  let parsed = collect parse (List.filter check items.value)
+  checked parsed.value (List.concat [items.issues, invalid, parsed.issues])
+
+internal strings : Field -> String -> (String -> Result String String) -> Checked (List String)
+let strings field code parse = array field "string" (fun site -> string site true code parse "")
+
+internal parse : Path -> String -> Result ProjectFile.Document (List Json.Value)
+let parse path source =
+  match Toml.parse source with
+  | Ok data -> Ok { data = data, path = path, source = source }
+  | Err problem ->
+    let lines = SourceLines.index (Bytes.fromString source)
+    let at = problem.primary
+    let primary =
+      Result.withDefault Issues.unknown (Issues.range (HostFiles.spelling path) lines at.startByte at.endByte)
+    Err [Issues.error "FAI0800" problem.message primary]

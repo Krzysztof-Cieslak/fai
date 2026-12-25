@@ -1,0 +1,98 @@
+module LspTransport
+
+// A body length counts UTF-8 bytes. Retain the start of the following
+// message after a coalesced read, even when the header delimiter was split.
+let separator = Bytes.fromString "\r\n\r\n"
+
+let maximum = 134217728
+
+let header rows current =
+  match rows with
+  | [] ->
+    match current with
+    | None -> Err "missing LSP content length"
+    | Some length -> Ok length
+  | row :: rest ->
+    match String.splitOnce ":" row with
+    | None -> Err "invalid LSP header"
+    | Some (name, raw) ->
+      if String.toLower name <> "content-length" then
+        header rest current
+      else
+        let value = String.trim raw
+        match Int.fromString value with
+        | None -> Err "invalid LSP content length"
+        | Some count ->
+          if current <> None || count <= 0 || count > maximum || String.length value > 10 then
+            Err "invalid LSP content length"
+          else
+            header rest (Some count)
+
+internal length : Bytes -> Result Int String
+let length bytes =
+  match Bytes.toString bytes with
+  | None -> Err "invalid LSP header encoding"
+  | Some text -> header (String.split "\r\n" text) None
+
+chunk : LocalHost.Local -> Result Bytes String / { LocalHost.Local }
+let chunk local =
+  match local.input 65536 50 with
+  | Err error -> Err error
+  | Ok None -> chunk local
+  | Ok (Some bytes) -> Ok bytes
+
+body : LocalHost.Local -> Int -> List Bytes -> Bytes -> Result (Option (Json.Value * Bytes)) String / { LocalHost.Local }
+let body local size prior bytes =
+  if Bytes.length bytes >= size then
+    let data = Bytes.concatMany (List.reverse (Bytes.slice 0 size bytes :: prior))
+    let tail = Bytes.slice size (Bytes.length bytes) bytes
+    match Json.parseBytes data with
+    | Err problem -> Err (Json.errorToString problem)
+    | Ok value -> Ok (Some (value, tail))
+  else
+    match chunk local with
+    | Err error -> Err error
+    | Ok next ->
+      if Bytes.isEmpty next then
+        Err "truncated LSP message"
+      else
+        body local (size - Bytes.length bytes) (bytes :: prior) next
+
+internal read : LocalHost.Local -> Bytes -> Result (Option (Json.Value * Bytes)) String / { LocalHost.Local }
+let read local pending =
+  match Bytes.find separator pending with
+  | Some end ->
+    if end > 8192 then
+      Err "oversized LSP header"
+    else
+      match length (Bytes.slice 0 end pending) with
+      | Err reason -> Err reason
+      | Ok size -> body local size [] (Bytes.slice (end + 4) (Bytes.length pending) pending)
+  | None ->
+    if Bytes.length pending > 8195 then
+      Err "oversized LSP header"
+    else
+      match chunk local with
+      | Err problem -> Err problem
+      | Ok bytes ->
+        if Bytes.isEmpty bytes then
+          if Bytes.isEmpty pending then Ok None else Err "truncated LSP header"
+        else
+          read local (Bytes.concat pending bytes)
+
+internal frame : List (String * Json.Value) -> Bytes
+let frame fields =
+  let payload =
+    Bytes.fromString (Json.toString (ToolWire.object (("jsonrpc", Json.String "2.0") :: fields)))
+  Bytes.concat (Bytes.fromString ("Content-Length: " ++ Int.toString (Bytes.length payload) ++ "\r\n\r\n")) payload
+
+internal send : LocalHost.Local -> List (String * Json.Value) -> Result Unit String / { LocalHost.Local }
+let send local fields = local.output false (frame fields)
+
+internal result : LocalHost.Local -> Json.Value -> Json.Value -> Result Unit String / { LocalHost.Local }
+let result local id data = send local [("id", id), ("result", data)]
+
+internal error : LocalHost.Local -> Json.Value -> Int -> String -> Result Unit String / { LocalHost.Local }
+let error local id code reason =
+  let details = ToolWire.object [("code", ToolWire.number code), ("message", Json.String reason)]
+  send local [("id", id), ("error", details)]

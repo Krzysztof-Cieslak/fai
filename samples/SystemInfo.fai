@@ -8,9 +8,12 @@ let runtime = { console = stdConsole, system = SystemHost.native }
 public main : App -> Unit / { Console, SystemHost.System }
 let main app =
   let started = app.system.monotonicNanos ()
+  let arguments = app.system.arguments ()
   let printed = app.console.writeLine (app.system.host ())
   match app.system.executable () with
-  | Ok program -> app.console.writeLine (Path.display program)
+  | Ok program ->
+    let mode = app.system.permissions program
+    app.console.writeLine (Path.display program)
   | Err message ->
     let status = app.system.setExitCode 1
     app.console.writeError message

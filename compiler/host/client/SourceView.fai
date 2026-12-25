@@ -1,0 +1,430 @@
+module SourceView
+
+// Names in the compiler's private protocol are independent of source IDs.
+// Source IDs are stable within a session, including across deletion and repair.
+internal type Role =
+  | Library
+  | Test
+  | Executable String
+
+internal type Owner = {
+  dependencies : Dict String String,
+  development : Dict String String,
+  key : String,
+  native : NativeDeps.Inputs
+}
+
+internal type Input = {
+  label : String,
+  owner : String,
+  path : Path,
+  readOnly : Bool,
+  role : Role,
+  selected : Bool
+}
+
+internal type Plan = {
+  defaultEntry : Option Path,
+  files : List Input,
+  metadata : List Path,
+  notices : List String,
+  owners : Dict String Owner,
+  package : Bool,
+  root : Path
+}
+
+internal type Source = {
+  bindings : List (String * String),
+  bytes : Bytes,
+  digest : Bytes,
+  id : Int,
+  input : Input,
+  key : String,
+  lines : SourceLines.Index,
+  package : String,
+  prefix : String,
+  role : String,
+  standard : Bool
+}
+
+internal type Registry = {
+  files : List Source,
+  ids : Dict String Int,
+  next : Int,
+  standard : List Source,
+  stats : Dict Path (FileSystem.Metadata * Source)
+}
+
+internal type Snapshot = { plan : Plan, registry : Registry }
+
+internal empty : Registry
+let empty = { files = [], ids = Dict.empty, next = 0, standard = [], stats = Dict.empty }
+
+internal type Overlays = Dict Path String
+
+internal hash : String -> String
+let hash value = Host.hex (Crypto.blake3 (Bytes.fromString value))
+
+internal little : Int -> Bytes
+let little value =
+  Bytes.fromList (List.map (fun i ->
+    Int.and 255 (Int.shiftRightLogical value (8 * i))) (List.range 0 8))
+
+internal prefix : String -> Role -> String
+let prefix owner role =
+  if owner = "" && role = Library then
+    ""
+  else
+    let package = Bytes.fromString (if owner = "" then "legacy" else owner)
+    let scope =
+      match role with
+      | Library -> "library"
+      | Test -> "test"
+      | Executable name -> "executable:" ++ name
+    let key = Bytes.concatMany [
+      Bytes.fromString "fai.package-symbol.v1\0",
+      little (Bytes.length package),
+      package,
+      Bytes.fromString scope
+    ]
+    "package:" ++ Host.hex (Crypto.blake3 key) ++ ":"
+
+let roleKey role =
+  match role with
+  | Library -> "L"
+  | Test -> "T"
+  | Executable name -> "E" ++ hash name
+
+let bindings owners input =
+  match Dict.get input.owner owners with
+  | None -> []
+  | Some owner ->
+    let deps =
+      if input.role = Test then
+        Dict.union owner.dependencies owner.development
+      else
+        owner.dependencies
+    List.map (fun (name, target) -> (name, hash target)) (Dict.toList deps)
+
+let create old owners input standard bytes =
+  let origin = if input.owner = "" then "" else hash input.owner
+  let role = if input.owner = "" then "" else roleKey input.role
+  let key =
+    if standard then
+      "\0standard:" ++ HostFiles.spelling (Option.withDefault Path.empty (Path.stem input.path))
+    else
+      hash (origin ++ "\0" ++ role ++ "\0" ++ input.label)
+  let id = Dict.getOr old.next key old.ids
+  {
+    bindings = bindings owners input,
+    bytes = bytes,
+    digest = Crypto.blake3 bytes,
+    id = id,
+    input = input,
+    key = key,
+    lines = SourceLines.index bytes,
+    package = if standard then "std" else origin,
+    prefix = prefix input.owner input.role,
+    role = role,
+    standard = standard
+  }
+
+let remember source state =
+  if source.id <> state.next then
+    state
+  else
+    { state with ids = Dict.insert source.key source.id state.ids, next = state.next + 1 }
+
+let plain label path = {
+  label = label,
+  owner = "",
+  path = path,
+  readOnly = false,
+  role = Library,
+  selected = true
+}
+
+internal standard : FileSystem -> Kit.Installation -> Registry -> Result Registry String / { FileSystem }
+let standard fs kit registry =
+  if List.isEmpty registry.standard then
+    loadStandard fs kit.sdk registry kit.standard
+  else
+    Ok registry
+
+loadStandard : FileSystem -> Path -> Registry -> List String -> Result Registry String / { FileSystem }
+let loadStandard fs root state names =
+  match names with
+  | [] -> Ok { state with standard = List.reverse state.standard }
+  | name :: rest ->
+    let file = Host.child root name
+    match Host.file (fs.readBytes file 16777216) with
+    | Err error -> Err error
+    | Ok bytes ->
+      let input = { (plain ("<std>/" ++ String.drop 4 name) file) with
+        readOnly = true,
+        selected = false
+      }
+      let source = create state Dict.empty input true bytes
+      loadStandard fs root (remember source { state with standard = source :: state.standard }) rest
+
+let sameStat before after =
+  before.length = after.length && before.identity = after.identity && before.modified <> None && before.modified = after.modified
+
+let fromBytes state owners input bytes =
+  if not (Bytes.isValidUtf8 bytes) then
+    Err ("invalid UTF-8 in " ++ input.label)
+  else
+    Ok (create state owners input false bytes)
+
+read : FileSystem -> Registry -> Dict String Owner -> Registry -> Overlays -> Input -> Result (Source * Option FileSystem.Metadata) String / { FileSystem }
+let read fs old owners registry overlays input =
+  match Dict.get input.path overlays with
+  | Some text ->
+    Result.map (fun source ->
+      (source, None)) (fromBytes registry owners input (Bytes.fromString text))
+  | None ->
+    match Host.file (fs.metadata input.path) with
+    | Err error -> Err error
+    | Ok stat ->
+      let previous =
+        match Dict.get input.path old.stats with
+        | Some (before, source) ->
+          if source.input = input && sameStat before stat then Some source else None
+        | None -> None
+      let content =
+        match previous with
+        | Some source -> Ok { source with bindings = bindings owners input }
+        | None ->
+          Host.file (fs.readBytes input.path 16777216) |> Host.bind (fromBytes registry owners input)
+      Result.map (fun source -> (source, Some stat)) content
+
+loadFrom : FileSystem -> Registry -> Plan -> Overlays -> Registry -> List Input -> Result Snapshot String / { FileSystem }
+let loadFrom fs old plan overlays state remaining =
+  match remaining with
+  | [] -> Ok { plan = plan, registry = { state with files = List.reverse state.files } }
+  | input :: rest ->
+    match read fs old plan.owners state overlays input with
+    | Err error -> Err error
+    | Ok (source, stat) ->
+      let stats =
+        match stat with
+        | None -> state.stats
+        | Some info -> Dict.insert input.path (info, source) state.stats
+      let next = remember source { state with files = source :: state.files, stats = stats }
+      loadFrom fs old plan overlays next rest
+
+internal load : FileSystem -> Registry -> Plan -> Overlays -> Result Snapshot String / { FileSystem }
+let load fs old plan overlays =
+  let ordered =
+    List.sortBy (fun a b ->
+      compare (a.label, a.owner, a.role) (b.label, b.owner, b.role)) plan.files
+  loadFrom fs old plan overlays { old with files = [], stats = Dict.empty } ordered
+
+let absolute root path = Path.normalize (Path.join root path)
+
+scan : Host.App -> Path -> List Path -> List Input -> Result (List Input) String / { Concurrency, FileSystem }
+let scan app root pending found =
+  match pending with
+  | [] -> Ok found
+  | relative :: rest ->
+    match HostFiles.list app (absolute root relative) with
+    | Err error -> Err error
+    | Ok entries ->
+      let include (folders, files) entry =
+        let name = HostFiles.spelling entry.name
+        let label = if relative = Path.empty then entry.name else Path.join relative entry.name
+        if String.take 1 name = "." || name = "target" then
+          (folders, files)
+        else if entry.hint = Some FileSystem.Directory then
+          (label :: folders, files)
+        else if HostFiles.suffix ".fai" name && entry.hint <> Some FileSystem.SymbolicLink then
+          (folders, plain (HostFiles.spelling label) entry.path :: files)
+        else
+          (folders, files)
+      let (folders, files) = List.foldl include (rest, found) entries
+      scan app root folders files
+
+internal legacy : Host.App -> Path -> Option Path -> Overlays -> NativeDeps.Inputs -> Result Plan String / { Concurrency, FileSystem }
+let legacy app root single overlays native =
+  let collected =
+    match single with
+    | None -> scan app root [Path.empty] []
+    | Some path -> Ok [
+      plain (HostFiles.spelling (Option.withDefault Path.empty (Path.fileName path))) path
+    ]
+  match collected with
+  | Err error -> Err error
+  | Ok files ->
+    let present = Set.fromList (List.map (fun input -> input.path) files)
+    let extra path =
+      if single <> None || Set.member path present || not (HostFiles.inside root path) || not (HostFiles.suffix ".fai" (HostFiles.spelling path)) then
+        []
+      else
+        let relative = Result.withDefault path (Path.relativeTo root path)
+        [plain (HostFiles.spelling relative) path]
+    let owner = { dependencies = Dict.empty, development = Dict.empty, key = "", native = native }
+    Ok {
+      defaultEntry = None,
+      files = List.append files (List.concatMap extra (Dict.keys overlays)),
+      metadata = [],
+      notices = [],
+      owners = Dict.singleton "" owner,
+      package = false,
+      root = root
+    }
+
+internal user : Snapshot -> List Source
+let user view = List.filter (fun source -> source.input.selected) view.registry.files
+
+internal registry : Snapshot -> Dict String Source
+let registry view =
+  Dict.fromList (List.map (fun source ->
+    (source.key, source)) (List.append view.registry.files view.registry.standard))
+
+internal overlay : Snapshot -> Path -> String -> Snapshot
+let overlay view path text =
+  let bytes = Bytes.fromString text
+  let digest = Crypto.blake3 bytes
+  let lines = SourceLines.index bytes
+  let edit source =
+    if source.input.path = path && not source.input.readOnly then
+      { source with bytes = bytes, digest = digest, lines = lines }
+    else
+      source
+  let registry = view.registry
+  let changed = { registry with
+    files = List.map edit registry.files,
+    stats = Dict.remove path registry.stats
+  }
+  { view with registry = changed }
+
+internal invalid : String -> String
+let invalid name = "no such Fai file or directory in workspace: " ++ name
+
+internal select : FileSystem -> Snapshot -> Option String -> Result (List Source) String / { FileSystem }
+let select fs view selected =
+  let files = user view
+  let root = view.plan.root
+  match selected with
+  | None -> Ok files
+  | Some name ->
+    match Host.path name with
+    | Err message -> Err message
+    | Ok path ->
+      let target = absolute root path
+      let under = target = root || HostFiles.inside root target
+      let location = if under then target else Result.withDefault target (fs.canonicalize target)
+      let canonical = if under then root else Result.withDefault root (fs.canonicalize root)
+      let matching file =
+        let source =
+          if under then
+            file.input.path
+          else
+            absolute canonical (Result.withDefault Path.empty (Path.fromString file.input.label))
+        source = location || HostFiles.inside location source
+      let filtered = List.filter matching files
+      if location <> canonical && not (HostFiles.inside canonical location) then
+        Err (invalid name)
+      else if List.isEmpty filtered && not (Host.isDirectory fs location) then
+        Err (invalid name)
+      else
+        Ok filtered
+
+internal entry : FileSystem -> Snapshot -> String -> Option String -> Result Source String / { FileSystem }
+let entry fs view path bin =
+  let files = user view
+  match bin with
+  | Some name ->
+    match List.filter (fun source -> source.input.role = Executable name) files with
+    | [source] -> Ok source
+    | _ -> Err (invalid name)
+  | None ->
+    if path = "" then
+      match List.find (fun source -> Some source.input.path = view.plan.defaultEntry) files with
+      | None -> Err (invalid "<default executable: select an entry file or configure default-run>")
+      | Some source -> Ok source
+    else
+      match select fs view (Some path) with
+      | Err error -> Err error
+      | Ok [source] ->
+        if Host.isDirectory fs (Host.child view.plan.root path) then
+          Err (invalid path)
+        else
+          Ok source
+      | Ok _ -> Err (invalid path)
+
+let closure owners tests pending seen =
+  match pending with
+  | [] -> seen
+  | key :: rest ->
+    if Set.member key seen then
+      closure owners tests rest seen
+    else
+      match Dict.get key owners with
+      | None -> closure owners tests rest seen
+      | Some owner ->
+        let normal = Dict.values owner.dependencies
+        let extra = if Set.member key tests then Dict.values owner.development else []
+        closure owners tests (List.concat [normal, extra, rest]) (Set.insert key seen)
+
+let reachable owners selected =
+  let all = List.map (fun source -> source.input.owner) selected
+  let tests = List.filter (fun source -> source.input.role = Test) selected
+  let extra = Set.fromList (List.map (fun source -> source.input.owner) tests)
+  closure owners extra all Set.empty
+
+// Keep each direct native dependency before its own providers. Break ties
+// using the package key, independent of the directory enumeration order.
+let linkOrder owners pending result =
+  if Set.isEmpty pending then
+    result
+  else
+    let children key =
+      match Dict.get key owners with
+      | None -> []
+      | Some owner -> Dict.values owner.dependencies
+    let keys = Set.toList pending
+    let dependencies = Set.fromList (List.concatMap children keys)
+    match List.find (fun key -> not (Set.member key dependencies)) keys with
+    | None -> result
+    | Some key ->
+      let next =
+        match Dict.get key owners with
+        | None -> result
+        | Some owner -> NativeDeps.append result owner.native
+      linkOrder owners (Set.remove key pending) next
+
+internal native : Snapshot -> List Source -> NativeDeps.Inputs
+let native view selected =
+  let owners = view.plan.owners
+  let add (seen, result) source =
+    let key = (source.input.owner, source.input.role = Test)
+    if Set.member key seen then
+      (seen, result)
+    else
+      let native = linkOrder owners (reachable owners [source]) NativeDeps.empty
+      (Set.insert key seen, NativeDeps.append result native)
+  let (_, inputs) = List.foldl add (Set.empty, NativeDeps.empty) selected
+  inputs
+
+internal inputs : Snapshot -> List Source -> List Source
+let inputs view selected =
+  if not view.plan.package then
+    view.registry.files
+  else
+    let roles =
+      Set.fromList (List.map (fun source -> (source.input.owner, source.input.role)) selected)
+    let packages = reachable view.plan.owners selected
+    List.filter (fun file ->
+      (file.input.role = Library && Set.member file.input.owner packages) || Set.member (file.input.owner, file.input.role) roles) view.registry.files
+
+internal register : Set String -> Source -> Json.Value
+let register selection file = ToolWire.object [
+  ("path", Json.String file.key),
+  ("id", ToolWire.number file.id),
+  ("label", Json.String file.input.label),
+  ("origin", Json.String file.package),
+  ("readOnly", Json.Boolean file.input.readOnly),
+  ("selected", Json.Boolean (Set.member file.key selection)),
+  ("standard", Json.Boolean file.standard)
+]

@@ -229,9 +229,12 @@ let errorText message = ToolWire.object [
 
 internal main : Host.App -> Unit / { Clock, Concurrency, Console, Env, FileSystem, Net, ProcessHost.Process, SystemHost.System, Tls }
 let main app =
-  let words = app.env.args ()
+  let arguments = app.system.arguments ()
+  let words = Result.withDefault [] arguments
   let result =
-    if Option.isSome (app.env.get "FAI_TOOLCHAIN_PROBE") then
+    if Result.isErr arguments then
+      Err "compiler arguments must be UTF-8"
+    else if Option.isSome (app.env.get "FAI_TOOLCHAIN_PROBE") then
       Err "register a compiler payload, not the fai launcher"
     else
       match Host.file (app.fs.currentDirectory ()) with
@@ -248,7 +251,7 @@ let main app =
       if jsonRequested words then
         ToolWire.send app.console (errorText message)
       else
-        app.console.writeError ((if code = 3 then "fai: " else "") ++ message ++ "\n")
+        app.console.writeError ((if code = 3 then "fai: " else "") ++ message)
     else
       app.console.writeLine message
   Host.setStatus app.system code

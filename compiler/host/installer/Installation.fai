@@ -345,7 +345,7 @@ let installLocked app registry source release target destination =
           registerExisting app registry receipt.compiler)
   | Ok None ->
     let announced =
-      app.console.writeError ("Downloading Fai " ++ release.version ++ " for " ++ registry.target ++ "\n")
+      app.console.writeError ("Downloading Fai " ++ release.version ++ " for " ++ registry.target)
     Temp.withDirectory app registry.directory (installNew app registry source release target destination) |> Host.scope
 
 let installRelease app registry source release =

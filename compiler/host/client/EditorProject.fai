@@ -1,0 +1,274 @@
+module EditorProject
+
+// Disk preparation can wait for Git or the metadata lock. The foreground
+// loop continues to serve the last revision and overlays while it runs.
+internal type Prepared = {
+  guard : Metadata.Observed,
+  plan : SourceView.Plan,
+  reservation : Option Metadata.Reservation
+}
+
+internal type Restoration = Result Prepared ProjectIssue.Problems
+
+internal type Message =
+  | Input Json.Value
+  | Restored Int Restoration
+  | Closed
+  | Failed String
+
+internal type State = {
+  call : ClientRequest.Invocation,
+  documents : EditorFiles.Documents,
+  inbox : Channel Message,
+  nursery : Nursery,
+  overlays : SourceView.Overlays,
+  pending : Option (Int * Restoration),
+  restoration : Option (Task Unit),
+  view : SourceView.Snapshot,
+  worker : Option WorkspacePipe.Worker
+}
+
+let get = ToolData.get
+
+let text = ToolData.text
+
+let options call = ProjectFiles.options (get "options" call.global)
+
+let project call = Host.isFile call.app.fs (Host.child call.root "fai.toml")
+
+let emptyPlan root = {
+  defaultEntry = None,
+  files = [],
+  metadata = [],
+  notices = [],
+  owners = Dict.empty,
+  package = false,
+  root = root
+}
+
+let blank call registry nursery inbox documents = {
+  call = call,
+  documents = documents,
+  inbox = inbox,
+  nursery = nursery,
+  overlays = Dict.empty,
+  pending = None,
+  restoration = None,
+  view = { plan = emptyPlan call.root, registry = registry },
+  worker = None
+}
+
+let read fs registry overlays plan =
+  ProjectIssue.wrap "FAI0002" (SourceView.load fs registry plan overlays)
+
+let reload state =
+  let call = state.call
+  let plan = ProjectLoad.plan call.app call.kit call.root None (options call) state.overlays
+  match plan |> Host.bind (read call.app.fs state.view.registry state.overlays) with
+  | Err _ -> state
+  | Ok view -> { state with view = view }
+
+internal open : ClientRequest.Invocation -> Nursery -> Channel Message -> Result State String / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process, SystemHost.System }
+let open call nursery inbox =
+  match SourceView.standard call.app.fs call.kit SourceView.empty with
+  | Err error -> Err error
+  | Ok registry ->
+    match EditorFiles.standard call.app registry.standard with
+    | Err reason -> Err reason
+    | Ok documents ->
+      let state = blank call registry nursery inbox documents
+      if project call then
+        let root = Result.withDefault call.root (call.app.fs.canonicalize call.root)
+        Ok { state with view = { state.view with plan = emptyPlan root } }
+      else
+        Ok (reload state)
+
+internal ready : State -> Json.Value / { FileSystem }
+let ready state = ToolWire.object [
+  ("event", Json.String "ready"),
+  ("project", Json.Boolean (project state.call)),
+  ("notices", ToolWire.array Json.String state.view.plan.notices)
+]
+
+internal path : State -> String -> Option Path / { FileSystem }
+let path state uri = EditorFiles.path state.call.app.fs state.call.root state.view uri
+
+internal source : State -> String -> Option SourceView.Source / { FileSystem }
+let source state uri =
+  EditorFiles.source state.call.app.fs state.call.root state.view state.documents uri
+
+let leaf file = Option.withDefault "" (Option.map HostFiles.spelling (Path.fileName file))
+
+let metadata file = List.member (leaf file) ["fai.toml", "fai.local.toml"]
+
+let status name = ToolWire.tagged "state" (Json.String name)
+
+let completed app result =
+  let prepared reservation = {
+    guard = result.observed,
+    plan = result.plan,
+    reservation = reservation
+  }
+  if not result.changed then
+    Ok (prepared None)
+  else
+    match LockFile.render result.lock with
+    | Err reason -> ProjectIssue.fail "FAI0808" reason
+    | Ok wire ->
+      let transaction = {
+        edits = [Metadata.edit result.lockName result.original wire],
+        observed = result.observed
+      }
+      Metadata.reserve app result.scope.directory transaction |> Result.map (fun lease ->
+        prepared (Some lease))
+
+prepare : ClientRequest.Invocation -> SourceView.Overlays -> Restoration / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process, SystemHost.System }
+let prepare call overlays =
+  let app = call.app
+  let fallback u =
+    let plan = ProjectLoad.plan app call.kit call.root None (options call) overlays
+    Result.map (fun value -> { guard = Dict.empty, plan = value, reservation = None }) plan
+  if not (project call) then
+    fallback ()
+  else
+    match (ProjectIssue.io (app.fs.canonicalize call.root), ProjectFiles.start app (options call) Dict.empty) with
+    | (Err error, _) | (_, Err error) -> Err error
+    | (Ok base, Ok started) ->
+      let inputs = { started with base = base }
+      match ProjectFiles.load inputs base with
+      | Err issue -> Err issue
+      | Ok manifest ->
+        if manifest.legacy then
+          fallback ()
+        else
+          let mode = { ProjectLoad.normal with overlays = overlays, write = false }
+          ProjectFiles.scope inputs base manifest None false |> Host.bind (fun scope ->
+            ProjectLoad.prepare scope call.kit.target mode) |> Host.bind (completed app)
+
+restore : ClientRequest.Invocation -> SourceView.Overlays -> Channel Message -> Int -> Unit -> Unit / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process, SystemHost.System }
+let restore call overlays inbox generation u =
+  let result = prepare call overlays
+  call.app.concurrency.send inbox (Restored generation result)
+
+begin : State -> Int -> State * Json.Value / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process, SystemHost.System }
+let begin state generation =
+  let task =
+    state.call.app.concurrency.spawn state.nursery (restore state.call state.overlays state.inbox generation)
+  ({ state with pending = None, restoration = Some task }, Json.Boolean true)
+
+let apply state generation =
+  let app = state.call.app
+  let refresh data =
+    let publish view =
+      let current =
+        match data.reservation with
+        | None -> Metadata.check app.fs data.plan.root data.guard
+        | Some reservation -> Metadata.publish app reservation
+      Result.map (fun _ -> view) current
+    read app.fs state.view.registry state.overlays data.plan |> Host.bind publish
+  let cleared = { state with pending = None, restoration = None }
+  match state.pending with
+  | None -> (cleared, status "retry")
+  | Some (number, result) ->
+    if generation <> number then
+      (cleared, status "retry")
+    else
+      match result |> Host.bind refresh with
+      | Err problems ->
+        let stale = List.any (fun issue -> text "code" issue = "FAI0825") problems
+        let reply =
+          if stale then status "retry" else EditorFiles.errors app.fs state.call.root problems
+        (cleared, reply)
+      | Ok view ->
+        let ready =
+          ToolData.replace "notices" (ToolWire.array Json.String view.plan.notices) (status "ready")
+        ({ cleared with view = view }, ready)
+
+let describe state uri =
+  let standard = Dict.member uri state.documents.byUri
+  let manifest = Option.withDefault false (Option.map metadata (path state uri))
+  ToolWire.object [
+    ("standard", Json.Boolean standard),
+    ("manifest", Json.Boolean manifest),
+    ("project", Json.Boolean (manifest && project state.call))
+  ]
+
+let manifest state uri source =
+  match path state uri with
+  | None -> Json.Array [||]
+  | Some file ->
+    match Manifest.parse (leaf file = "fai.local.toml") file source with
+    | Ok _ -> Json.Array [||]
+    | Err issues -> ToolWire.array EditorFiles.diagnostic issues
+
+let overlay state uri value packaged =
+  match path state uri with
+  | None -> (state, Json.Null)
+  | Some file ->
+    let previous = source state uri
+    let immutable = Option.withDefault false (Option.map (fun row -> row.input.readOnly) previous)
+    if immutable || not (HostFiles.suffix ".fai" (HostFiles.spelling file)) then
+      (state, Json.Null)
+    else
+      let known = Option.isSome previous
+      let same = Option.map (fun row -> row.bytes) previous = Some (Bytes.fromString value)
+      let updated = { state with overlays = Dict.insert file value state.overlays }
+      let next =
+        if known then
+          { updated with view = SourceView.overlay state.view file value }
+        else if packaged then updated else reload updated
+      (next, ToolWire.object [("known", Json.Boolean known), ("changed", Json.Boolean (not same))])
+
+let close state uri packaged =
+  match path state uri with
+  | None -> (state, Json.Boolean false)
+  | Some file ->
+    let old = Dict.member file state.overlays
+    let updated = { state with overlays = Dict.remove file state.overlays }
+    if packaged then (updated, Json.Boolean false) else (reload updated, Json.Boolean old)
+
+let watched state uris packaged =
+  let relevant file =
+    metadata file || List.member (leaf file) [
+      "fai.lock",
+      "fai.local.lock"
+    ] || HostFiles.suffix ".fai" (leaf file)
+  let lookup uri =
+    match path state (ToolData.string uri) with
+    | Some file -> if relevant file then [file] else []
+    | None -> []
+  let paths = List.concatMap lookup uris
+  if List.isEmpty paths then
+    (state, Json.Null)
+  else
+    let old = state.view.registry
+    let refreshed = { old with
+      stats = List.foldl (fun table name -> Dict.remove name table) old.stats paths
+    }
+    let next = { state with view = { state.view with registry = refreshed } }
+    if packaged || project state.call then
+      (next, ToolWire.tagged "restore" (Json.Boolean true))
+    else
+      let updated = reload next
+      let observed registry = List.map (fun row -> (row.key, row.digest)) registry.files
+      let changed = observed old <> observed updated.view.registry
+      (updated, ToolWire.object [("changed", Json.Boolean changed), ("notices", Json.Array [||])])
+
+internal perform : State -> Json.Value -> State * Json.Value / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process, SystemHost.System }
+let perform state action =
+  let uri = text "uri" action
+  let packaged = EditorJson.enabled "project" action
+  let generation = EditorJson.number "generation" action
+  match text "op" action with
+  | "Restore" -> begin state generation
+  | "Apply" -> apply state generation
+  | "Describe" -> (state, describe state uri)
+  | "Standard" ->
+    let contents =
+      Option.andThen (fun file -> Bytes.toString file.bytes) (Dict.get uri state.documents.byUri)
+    (state, ToolWire.option Json.String contents)
+  | "Manifest" -> (state, manifest state uri (text "text" action))
+  | "Overlay" -> overlay state uri (text "text" action) packaged
+  | "Close" -> close state uri packaged
+  | "Watched" -> watched state (ToolData.list (get "uris" action)) packaged
+  | _ -> (state, Json.Null)

@@ -1,0 +1,35 @@
+module LockTests
+
+read : Test.Context -> String -> Result String String / { FileSystem }
+let read ctx name = Host.file (ctx.runtime.fs.readFile (Host.child Path.empty name))
+
+let fixture name check ctx = Expect.ok identity check (read ctx name)
+
+let canonical text =
+  Expect.ok identity (Expect.equal identity text) (LockFile.parse text |> Host.bind LockFile.render)
+
+let metadata ctx =
+  match (read ctx "compiler.toml", PackageTarget.parse "x86_64-unknown-linux-gnu") with
+  | (Ok text, Ok target) ->
+    match Manifest.parse false Path.empty text with
+    | Ok ({ package = Some pkg | _ } as manifest) ->
+      Expect.equal identity "blake3:562d74c4cbf1780718fec6656e44f0ab1bb008cee00457b0d7fd93ae7df1ead0" (PackageModel.metadata pkg manifest.binaries (PackageModel.active target manifest))
+    | _ -> Expect.fail "compiler manifest did not parse"
+  | _ -> Expect.fail "missing compiler fixture"
+
+let changed original replacement text =
+  let modified = String.join replacement (String.split original text)
+  Expect.isTrue "changed lock" (modified <> text && Result.isErr (LockFile.parse modified))
+
+tests : Test.Suite Test.Context { FileSystem }
+let tests = Test.describe "portable lock metadata" [
+  Test.test "compiler metadata matches the published content identity" metadata,
+  Test.test "compiler lock round trips byte for byte" (fixture "compiler.lock" canonical),
+  Test.test "git lock preserves immutable checksums" (fixture "published.lock" canonical),
+  Test.test "graph IDs depend on the platform" (fun _ ->
+    Expect.equal identity "g-78efb6e1988eed7fde4ccf9d7907974fdf909173a58775a157e282007b4fe39c" (LockRecord.graphId "." "aarch64-apple-darwin")),
+  Test.test "changing a package version invalidates its record" (fixture "compiler.lock" (changed "version = \"0.1.0\"" "version = \"0.1.1\"")),
+  Test.test "unknown fields are rejected" (fixture "compiler.lock" (changed "context = " "unknown = 1\ncontext = ")),
+  Test.test "future lock formats fail closed" (fixture "compiler.lock" (changed "lock-version = 1" "lock-version = 2")),
+  Test.test "a changed edge cannot point outside the graph" (fixture "published.lock" (changed "to = \"p-" "to = \"missing-"))
+]

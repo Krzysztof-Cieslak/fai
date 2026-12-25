@@ -1,0 +1,310 @@
+module PackageSolution
+
+internal type Solution = {
+  graph : PackageGraph.Graph,
+  nodes : Dict PackageGraph.Key PackageProvider.Node,
+  root : PackageGraph.Key
+}
+
+internal type ResultGraph = {
+  changed : Bool,
+  lock : LockRecord.File,
+  notices : List String,
+  solution : Option Solution,
+  stale : Bool
+}
+
+type Prior = {
+  base : Option LockRecord.Graph,
+  current : Bool,
+  graph : Option LockRecord.Graph,
+  previous : Dict PackageGraph.Key PackageProvider.Pin,
+  shared : Dict PackageGraph.Key PackageProvider.Pin
+}
+
+let fromId lock id = Option.map (fun record -> record.logical) (Dict.get id lock.packages)
+
+let byId lock graph =
+  Dict.fromList (List.map (fun record ->
+    (record.id, record.logical)) (LockRecord.selected lock graph))
+
+let pins lock graph =
+  match graph with
+  | None -> Dict.empty
+  | Some solution ->
+    let entry record =
+      let selected = List.filter (fun binding -> binding.package = record.id) solution.branches
+      let branches = Dict.fromList (List.map (fun row -> (row.branch, row.revision)) selected)
+      (record.logical, { branches = branches, record = record })
+    Dict.fromList (List.map entry (LockRecord.selected lock solution))
+
+let sources known = Dict.map (fun _ pin -> pin.record.source) known
+
+let keys table = Set.fromList (Dict.keys table)
+
+let prior lock shared member target request metadata =
+  let id = LockRecord.graphId member target
+  let graph = Dict.get id lock.graphs
+  let base = Dict.get id shared.graphs
+  let previous = pins lock graph
+  let fingerprint = LockRecord.inputs request target metadata (keys previous)
+  let valid row =
+    row.fingerprint = fingerprint && row.baseHash = Option.map LockRecord.semantic base
+  {
+    base = base,
+    current = Option.withDefault false (Option.map valid graph),
+    graph = graph,
+    previous = previous,
+    shared = pins shared base
+  }
+
+let policy operation locked request lock old =
+  let normal = List.append request.candidate.dependencies request.development
+  let aliases = List.map (fun req -> (req.alias, req.key)) normal
+  let existing edge =
+    match fromId lock edge.to with
+    | None -> []
+    | Some key -> [(edge.alias, key)]
+  let extra =
+    Option.withDefault [] (Option.map (fun graph -> List.concatMap existing graph.edges) old.graph)
+  let observed =
+    match old.graph with
+    | None -> Dict.empty
+    | Some graph ->
+      Dict.fromList (List.map (fun entry -> (entry.logical, entry.source)) graph.baseline)
+  let snapshot = {
+    aliases = List.append aliases extra,
+    current = old.current,
+    keys = Dict.keys old.previous,
+    locked = locked,
+    operation = operation,
+    previous = observed,
+    shared = sources old.shared
+  }
+  match PackagePolicy.choose snapshot with
+  | Err reason -> ProjectIssue.fail "FAI0804" reason
+  | Ok choice ->
+    let merge table key =
+      match Dict.get key old.shared with
+      | None -> table
+      | Some pin -> Dict.insert key pin table
+    let known = List.foldl merge old.previous choice.shared
+    let next = { request with pins = sources known, policy = choice.policy }
+    Ok (choice, known, next)
+
+let invalid reason = ProjectIssue.fail "FAI0808" reason
+
+let verifyLocked request graph nodes =
+  match PackageLocked.validate request graph with
+  | Ok _ -> Ok (Some { graph = graph, nodes = nodes, root = request.root })
+  | Err PackageLocked.Aliases ->
+    ProjectIssue.fail "FAI0804" "multiple logical identities replace the selected root"
+  | Err PackageLocked.Absent -> invalid "required logical package is absent from the lock"
+  | Err PackageLocked.Edges -> invalid "locked edges disagree with selected package manifests"
+  | Err (PackageLocked.Mismatch _) ->
+    invalid "locked selection violates an authored dependency selector"
+  | Err (PackageLocked.Compiler id) ->
+    match List.find (fun node -> node.candidate.id = id) (Dict.values nodes) with
+    | None -> invalid "missing locked candidate"
+    | Some node ->
+      ProjectIssue.fail "FAI0809" ("valid locked package " ++ node.package.name ++ " requires Fai " ++ SemverRange.toString node.candidate.compiler ++ "; selected compiler is " ++ Build.version)
+
+let lockedGraph request lock graph nodes =
+  let logical = byId lock graph
+  let edge item = {
+    alias = item.alias,
+    from = Dict.get item.from logical,
+    to = Dict.getOr request.root item.to logical
+  }
+  let add table item =
+    let key = Dict.getOr request.root item.package logical
+    let bindings = Dict.insert item.branch item.revision (Dict.getOr Dict.empty key table)
+    Dict.insert key bindings table
+  let packages = Dict.map (fun _ node -> node.candidate) nodes
+  let restored = {
+    branches = List.foldl add Dict.empty graph.branches,
+    edges = List.map edge graph.edges,
+    packages = packages
+  }
+  let root = Option.map (fun row -> row.source) (Dict.get request.root packages)
+  if Dict.get graph.rootPackage logical <> Some request.root || root <> Some request.candidate.source then
+    invalid "locked root identity does not match the selected package"
+  else
+    verifyLocked request restored nodes
+
+let restoreNodes env request lock graph pending nodes =
+  match pending with
+  | [] -> lockedGraph request lock graph nodes
+  | record :: rest ->
+    match PackageProvider.restore env record with
+    | Err issues -> Err issues
+    | Ok node ->
+      if node.fingerprint <> record.fingerprint || node.candidate.source.version <> record.source.version then
+        if record.source.revision = None then
+          Ok None
+        else
+          ProjectIssue.fail "FAI0814" "locked Git metadata does not match its package record"
+      else
+        restoreNodes env request lock graph rest (Dict.insert record.logical node nodes)
+
+let restore env request lock choice previous =
+  match previous.graph with
+  | None -> Ok None
+  | Some graph ->
+    if previous.current && choice.restore then
+      let result = restoreNodes env request lock graph (LockRecord.selected lock graph) Dict.empty
+      match result with
+      | Err problems ->
+        if choice.reselectCompiler && List.any (fun issue ->
+          ToolData.text "code" issue = "FAI0809") problems then
+          Ok None
+        else
+          result
+      | _ -> result
+    else
+      Ok None
+
+let accept env candidate =
+  let pin = candidate.source
+  match (candidate.released, pin.key, pin.revision) with
+  | (true, PackageGraph.Git repo subdir, Some revision) ->
+    let tag = PackageNames.tag subdir (Semver.toString pin.version)
+    ProjectIssue.wrap "FAI0811" tag |> Host.bind (fun name ->
+      Repository.accept env.scope.inputs.store repo name revision)
+  | _ -> Ok ()
+
+let selected env state (logical, candidate) =
+  match Dict.get candidate.id state.nodes with
+  | None -> invalid "unknown selected candidate"
+  | Some node ->
+    let selected = { node with candidate = candidate }
+    match accept env candidate with
+    | Err issues -> Err issues
+    | Ok _ ->
+      Result.map (fun value -> (logical, value)) (PackageProvider.materialize env logical selected)
+
+let record lock prior member target request metadata solution =
+  let make (logical, node) =
+    let candidate = node.candidate
+    let record =
+      LockRecord.package logical candidate.source node.fingerprint node.checksum candidate.released
+    (logical, record)
+  let packages = Dict.fromList (List.map make (Dict.toList solution.nodes))
+  let id key = Option.withDefault "" (Option.map (fun record -> record.id) (Dict.get key packages))
+  let edge item = {
+    alias = item.alias,
+    development = item.from = None,
+    from = Option.withDefault "$root" (Option.map id item.from),
+    to = id item.to
+  }
+  let branches (key, bindings) =
+    List.map (fun (branch, rev) -> {
+      branch = branch,
+      package = id key,
+      revision = rev
+    }) (Dict.toList bindings)
+  let baseline (key, pin) = { logical = key, source = pin.record.source }
+  let updated = {
+    baseHash = Option.map LockRecord.semantic prior.base,
+    baseline = List.map baseline (Dict.toList prior.shared),
+    branches = LockRecord.sortBranches (List.concatMap branches (Dict.toList solution.graph.branches)),
+    compiler = Build.version,
+    edges = LockRecord.sortEdges (List.map edge solution.graph.edges),
+    fingerprint = LockRecord.inputs request target metadata (keys packages),
+    id = LockRecord.graphId member target,
+    packages = List.sort (List.map (fun row -> row.id) (Dict.values packages)),
+    root = member,
+    rootPackage = id solution.root,
+    target = target
+  }
+  let next = LockRecord.record lock updated (Dict.values packages)
+  match LockChecks.validateGraph next updated with
+  | Err error -> invalid error
+  | Ok _ -> Ok next
+
+let result env lock solution changed stale =
+  let notices = (HostCell.read env.state).notices
+  Ok { changed = changed, lock = lock, notices = notices, solution = solution, stale = stale }
+
+let resolve env lock prior request metadata pins =
+  let member = env.root.member
+  let target = env.target.name
+  if env.scope.inputs.options.locked then
+    ProjectIssue.fail "FAI0806" ("selected graph " ++ member ++ " on " ++ target ++ " is missing or stale; run fai resolve")
+  else
+    match PackageSearch.resolve (PackageProvider.provide env pins) request with
+    | Err failure -> Err (PackageProvider.reason env failure)
+    | Ok graph ->
+      let state = HostCell.read env.state
+      match Host.traverse (selected env state) (Dict.toList graph.packages) with
+      | Err errors -> Err errors
+      | Ok items ->
+        let solution = { graph = graph, nodes = Dict.fromList items, root = request.root }
+        match record lock prior member target request metadata solution with
+        | Err errors -> Err errors
+        | Ok updated -> result env updated (Some solution) true false
+
+let inspect env lock old =
+  let valid pin =
+    match pin.record.source.key with
+    | PackageGraph.Git _ _ -> true
+    | PackageGraph.Local path ->
+      match PackageProvider.local env path with
+      | Err _ -> false
+      | Ok record -> pin.record.fingerprint = record.fingerprint
+  let current = old.current && List.all valid (Dict.values old.previous)
+  result env lock None false (not current)
+
+let run env lock shared request metadata operation readOnly =
+  let previous = prior lock shared env.root.member env.target.name request metadata
+  if readOnly then
+    inspect env lock previous
+  else
+    match policy operation env.scope.inputs.options.locked request lock previous with
+    | Err error -> Err error
+    | Ok (choice, pins, actual) ->
+      match restore env actual lock choice previous with
+      | Err errors -> Err errors
+      | Ok (Some solution) -> result env lock (Some solution) false false
+      | Ok None -> resolve env lock previous actual metadata pins
+
+internal solve : PackageProvider.Environment -> LockRecord.File -> LockRecord.File -> PackagePolicy.Operation -> Bool -> Option PackageGraph.Key -> Result ResultGraph ProjectIssue.Problems / { Clock, Concurrency, FileSystem, ProcessHost.Process, SystemHost.System }
+let solve env lock shared operation readOnly rootAlias =
+  let root = env.root
+  let site = ManifestField.child (ManifestField.child root.manifest.field "package") "fai-version"
+  match (PackageProvider.local env root.member, PackageModel.version Build.version) with
+  | (_, Err message) -> invalid message
+  | (Err errors, _) ->
+    if not readOnly then
+      Err errors
+    else
+      Ok {
+        changed = false,
+        lock = lock,
+        notices = [CliDiagnostics.diagnostics false errors],
+        solution = None,
+        stale = true
+      }
+  | (Ok node, Ok compiler) ->
+    if not readOnly && not (SemverRange.matches node.candidate.compiler compiler) then
+      ProjectIssue.at site "FAI0809" ("package " ++ node.package.name ++ " requires Fai " ++ SemverRange.toString node.candidate.compiler ++ "; selected compiler is " ++ Build.version)
+    else
+      match PackageProvider.overrides env with
+      | Err errors -> Err errors
+      | Ok rules ->
+        let key = PackageGraph.Local root.member
+        let local = { alias = "", key = key, origin = -1, selector = PackageGraph.Path None }
+        let overrides =
+          match rootAlias with
+          | None -> rules
+          | Some name -> Dict.insert name local rules
+        let request = {
+          candidate = node.candidate,
+          compiler = compiler,
+          development = node.development,
+          overrides = overrides,
+          pins = Dict.empty,
+          policy = PackageGraph.Conservative,
+          root = key
+        }
+        run env lock shared request node.fingerprint operation readOnly

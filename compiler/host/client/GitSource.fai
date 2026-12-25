@@ -1,0 +1,163 @@
+module GitSource
+
+internal type Key = { repository : String, revision : String, subdir : String }
+
+let wrap = ProjectIssue.wrap "FAI0811"
+
+let malformed reason = ProjectIssue.fail "FAI0827" reason
+
+let integrity reason = ProjectIssue.fail "FAI0814" reason
+
+let descriptor key =
+  Json.toString (Json.Array [|
+    PackageModel.git key.repository key.subdir,
+    Json.String key.revision
+  |])
+
+let treeEntry line =
+  match String.splitOnce "\t" line with
+  | None -> malformed "invalid Git tree record"
+  | Some (header, path) ->
+    match String.split " " header with
+    | [mode, "blob", object] ->
+      if not (List.member mode ["100644", "100755", "120000"]) then
+        malformed "unsupported Git file mode"
+      else if path = "." || PackageNames.path path <> Ok path then
+        malformed "a Git tree entry must name a canonical relative file"
+      else
+        let entry = { executable = mode = "100755", path = path, symlink = mode = "120000" }
+        Result.map (fun hash -> (entry, hash)) (wrap (PackageNames.revision object))
+    | _ -> malformed "submodules and non-blob Git package entries are unsupported"
+
+internal inventory : Bytes -> Result (List (PackageTree.Entry * String)) ProjectIssue.Problems
+let inventory bytes =
+  match Bytes.toString bytes with
+  | None -> malformed "package filename is not UTF-8"
+  | Some text ->
+    Host.traverse treeEntry (List.filter (fun item -> item <> "") (String.split "\0" text))
+
+let newline = Bytes.fromList [10]
+
+let decode bytes offset items reversed =
+  match items with
+  | [] ->
+    if offset = Bytes.length bytes then
+      Ok (List.reverse reversed)
+    else
+      malformed "unexpected trailing Git blob data"
+  | (entry, hash) :: rest ->
+    match Bytes.findIn offset (Bytes.length bytes) newline bytes with
+    | None -> malformed "missing Git blob header"
+    | Some end ->
+      let header = IndexDocument.slice bytes offset end
+      let prefix = hash ++ " blob "
+      let size = String.drop (String.length prefix) header
+      match Int.fromString size with
+      | None -> malformed "invalid Git blob length"
+      | Some n ->
+        let start = end + 1
+        if header <> prefix ++ Int.toString n || n < 0 || n >= Bytes.length bytes - start || Bytes.unsafeGet (start + n) bytes <> 10 then
+          malformed "incomplete Git blob content"
+        else
+          let data = Bytes.slice start (start + n) bytes
+          decode bytes (start + n + 1) rest ((entry, data) :: reversed)
+
+let blobs store directory items =
+  let input = Bytes.fromString (String.join "" (List.map (fun (_, hash) -> hash ++ "\n") items))
+  let command = Repository.command directory ["cat-file", "--batch"]
+  match wrap (HostProcess.withInput store.app 2147483648 command input) |> Host.bind (Repository.result "read package blobs") with
+  | Err error -> Err error
+  | Ok bytes -> decode bytes 0 items []
+
+let snapshot store key directory =
+  let tree = if key.subdir = "." then key.revision else key.revision ++ ":" ++ key.subdir
+  Repository.git store directory [
+    "ls-tree",
+    "-rz",
+    "--full-tree",
+    tree
+  ] |> Host.bind inventory |> Host.bind (blobs store directory)
+
+let receipt key digest entries = ToolWire.object [
+  ("version", ToolWire.number 1),
+  ("repository", Json.String key.repository),
+  ("subdir", Json.String key.subdir),
+  ("revision", Json.String key.revision),
+  ("checksum", Json.String digest),
+  ("entries", ToolWire.array PackageTree.encode entries)
+]
+
+let cached app key destination expected =
+  match Host.read app.fs (Host.child destination "receipt.json") with
+  | Err reason -> integrity reason
+  | Ok raw ->
+    let checked =
+      JsonDecode.field "entries" (JsonDecode.list PackageTree.decoder) |> HostJson.schema "version" |> HostJson.closed [
+        "version",
+        "repository",
+        "subdir",
+        "revision",
+        "checksum",
+        "entries"
+      ]
+    let digest = ToolData.text "checksum" raw
+    if ToolData.text "repository" raw <> key.repository || ToolData.text "subdir" raw <> key.subdir || ToolData.text "revision" raw <> key.revision || (expected <> None && expected <> Some digest) then
+      integrity "immutable source receipt has the wrong identity"
+    else
+      match ToolWire.decode checked raw with
+      | Err reason -> integrity reason
+      | Ok entries -> PackageTree.verify app (Host.child destination "tree") entries digest
+
+publish : Host.App -> Key -> Path -> String -> PackageTree.Files -> Temp.Directory -> Result PackageTree.Tree ProjectIssue.Problems / { Concurrency, FileSystem, SystemHost.System }
+let publish app key destination digest files stage =
+  let root = Host.child stage.path "tree"
+  let entries = List.map (fun (entry, _) -> entry) files
+  let manifest = Host.child stage.path "receipt.json"
+  let write =
+    ProjectIssue.io (app.fs.createDirectory root) |> Host.bind (fun _ ->
+      PackageTree.write app root files)
+  match write |> Host.bind (fun _ ->
+    wrap (Host.write app manifest (receipt key digest entries))) with
+  | Err error -> Err error
+  | Ok _ ->
+    match ProjectIssue.io (Temp.persist app.fs stage.resource destination false) with
+    | Err error -> Err error
+    | Ok _ -> cached app key destination (Some digest)
+
+let fetch store key destination expected =
+  match Repository.withRevision store key.repository key.revision (snapshot store key) with
+  | Err error -> Err error
+  | Ok input ->
+    let files = List.sortBy (fun (left, _) (right, _) -> compare left.path right.path) input
+    let digest = PackageTree.checksum files
+    if expected <> None && expected <> Some digest then
+      integrity "Git source does not match the locked package checksum"
+    else
+      Temp.withDirectory store.app (Host.parent destination) (publish store.app key destination digest files) |> ProjectIssue.scope
+
+locked : Repository.Store -> Key -> Path -> Option String -> Result PackageTree.Tree ProjectIssue.Problems / { Clock, Concurrency, FileSystem, ProcessHost.Process, SystemHost.System }
+let locked store key destination expected =
+  let app = store.app
+  match Host.optional (app.fs.linkMetadata destination) with
+  | Err reason -> integrity reason
+  | Ok None -> fetch store key destination expected
+  | Ok (Some metadata) ->
+    if metadata.kind <> FileSystem.Directory then
+      integrity "immutable source root is not a directory"
+    else
+      match cached app key destination expected with
+      | Ok tree -> Ok tree
+      | Err errors ->
+        if store.offline then
+          Err errors
+        else
+          ProjectIssue.io (app.fs.removeTree destination) |> Host.bind (fun _ ->
+            fetch store key destination expected)
+
+internal materialize : Repository.Store -> Key -> Option String -> Result PackageTree.Tree ProjectIssue.Problems / { Clock, Concurrency, FileSystem, ProcessHost.Process, SystemHost.System }
+let materialize store key expected =
+  let name = SourceView.hash (descriptor key)
+  let parent = Host.child store.cache "sources"
+  let destination = Host.child parent name
+  ProjectIssue.lock store.app (Host.child parent (name ++ ".lock")) (fun _ ->
+    locked store key destination expected)

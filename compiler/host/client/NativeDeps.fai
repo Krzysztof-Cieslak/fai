@@ -1,0 +1,103 @@
+module NativeDeps
+
+internal type Inputs = {
+  directories : List Path,
+  frameworks : List String,
+  libraries : List String,
+  objects : List Path
+}
+
+internal empty : Inputs
+let empty = { directories = [], frameworks = [], libraries = [], objects = [] }
+
+internal append : Inputs -> Inputs -> Inputs
+let append first last = {
+  directories = List.append first.directories last.directories,
+  frameworks = List.append first.frameworks last.frameworks,
+  libraries = List.append first.libraries last.libraries,
+  objects = List.append first.objects last.objects
+}
+
+internal names : List String -> ProjectFile.Document -> Result (List String) String
+let names path doc =
+  let error = Err ("expected a string array at " ++ String.join "." path)
+  let item value =
+    match value with
+    | TomlTypes.String name ->
+      if String.contains name "\0" then Err "invalid native name" else Ok name
+    | _ -> Err ("expected a string in " ++ String.join "." path)
+  match ProjectFile.get path doc with
+  | None -> Ok []
+  | Some (TomlTypes.Array values) -> Host.traverse item (Array.toList values)
+  | _ -> error
+
+internal read : List String -> ProjectFile.Document -> Result Inputs String
+let read keys doc =
+  let root = Host.parent doc.path
+  let strings field = names (List.append keys [field]) doc
+  let paths field = strings field |> Host.bind (Host.traverse (HostFiles.byName root))
+  match (paths "library-dirs", strings "libraries", paths "objects", strings "frameworks") with
+  | (Ok dirs, Ok libs, Ok files, Ok frameworks) -> Ok {
+    directories = dirs,
+    frameworks = frameworks,
+    libraries = libs,
+    objects = files
+  }
+  | (Err reason, _, _, _) | (_, Err reason, _, _) | (_, _, Err reason, _) | (_, _, _, Err reason) ->
+    Err reason
+
+internal linker : Host.App -> String -> String / { Env, FileSystem }
+let linker app target =
+  if not Host.windows then
+    Option.withDefault "cc" (app.env.get "CC")
+  else
+    match (app.env.get "FAI_LINKER", app.env.get "VCToolsInstallDir") with
+    | (Some explicit, _) -> explicit
+    | (None, None) -> "link.exe"
+    | (_, Some directory) ->
+      let arch = if String.take 7 target = "aarch64" then "arm64" else "x64"
+      let host = Option.withDefault arch (app.env.get "VSCMD_ARG_HOST_ARCH")
+      let tools = Result.withDefault Path.empty (Host.path directory)
+      let path name = Host.child tools ("bin/Host" ++ name ++ "/" ++ arch ++ "/link.exe")
+      match List.find (Host.isFile app.fs) (List.map path [host, arch, "x64"]) with
+      | Some found -> HostFiles.spelling found
+      | None -> "link.exe"
+
+let pair key value = [key, value]
+
+internal flags : String -> Inputs -> List String
+let flags target inputs =
+  let windows = String.contains target "windows"
+  let apple = String.contains target "darwin"
+  let directory path =
+    let text = HostFiles.spelling path
+    if windows then
+      ["/LIBPATH:" ++ text]
+    else if apple then ["-L" ++ text, "-F" ++ text] else ["-L" ++ text]
+  let lib name = if windows then name ++ ".lib" else "-l" ++ name
+  let frameworks = if windows then [] else List.concatMap (pair "-framework") inputs.frameworks
+  List.concat [
+    List.map HostFiles.spelling inputs.objects,
+    List.concatMap directory inputs.directories,
+    List.map lib inputs.libraries,
+    frameworks
+  ]
+
+internal fields : FileSystem -> String -> String -> Inputs -> List String / { FileSystem }
+let fields fs target action inputs =
+  if action = "build" then
+    List.concatMap (pair "flag") (flags target inputs)
+  else
+    let apple = String.contains target "darwin"
+    let file name =
+      if Host.windows then name ++ ".dll" else "lib" ++ name ++ (if apple then ".dylib" else ".so")
+    let locate defaultName name =
+      let options = List.map (fun path -> Host.child path name) inputs.directories
+      match List.find (Host.isFile fs) options with
+      | Some path -> HostFiles.spelling path
+      | None -> defaultName
+    let framework name =
+      let relative = name ++ ".framework/" ++ name
+      locate ("/System/Library/Frameworks/" ++ relative) relative
+    let libraries = List.map (fun name -> locate (file name) (file name)) inputs.libraries
+    List.concatMap (pair "library") (List.append libraries (List.map framework inputs.frameworks))

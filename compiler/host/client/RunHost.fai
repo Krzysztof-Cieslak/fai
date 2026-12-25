@@ -1,0 +1,97 @@
+module RunHost
+
+// The input and output pumps run independently. One credit permits one
+// bounded write. After EOF the input pump still observes client disconnects
+// so a silent worker cannot outlive its requesting process.
+let receive = LocalFrames.receive
+
+let readInput stream session value =
+  let process = stream.app.process
+  match MessagePack.buffer value with
+  | Err error -> Err error
+  | Ok bytes ->
+    if Bytes.isEmpty bytes || Bytes.length bytes > 8192 then
+      Err "invalid daemon input chunk"
+    else
+      HostProcess.write process session bytes 0
+
+input : LocalFrames.Stream -> ProcessHost.Session -> Bool -> Unit / { Clock, Concurrency, FileSystem, LocalHost.Local, ProcessHost.Process }
+let input stream session eof =
+  let process = stream.app.process
+  let credit = if eof then Ok () else LocalFrames.send stream (Json.String "InputReady")
+  let message = credit |> Host.bind (fun _ -> receive stream)
+  match message with
+  | Err _ -> process.stop session
+  | Ok data ->
+    match ClientOutput.branch data with
+    | ("InputEof", _) ->
+      let closed = process.endInput session
+      input stream session true
+    | ("Input", payload) ->
+      if eof then
+        process.stop session
+      else
+        match readInput stream session payload with
+        | Err _ -> process.stop session
+        | Ok _ -> input stream session false
+    | _ -> process.stop session
+
+output : LocalFrames.Stream -> ProcessHost.Session -> Result Unit String / { Clock, Concurrency, FileSystem, LocalHost.Local, ProcessHost.Process }
+let output stream session =
+  match stream.app.process.next session with
+  | Err error -> if error.kind = 6 then Err "deadline" else Err error.message
+  | Ok None -> Ok ()
+  | Ok (Some chunk) ->
+    match LocalFrames.output stream chunk.stderr chunk.bytes with
+    | Err error -> Err error
+    | Ok _ -> output stream session
+
+pumps : LocalFrames.Stream -> ProcessHost.Session -> Nursery -> Int / { Clock, Concurrency, FileSystem, LocalHost.Local, ProcessHost.Process }
+let pumps stream session nursery =
+  let app = stream.app
+  let reader = app.concurrency.spawn nursery (fun _ -> input stream session false)
+  let sent = output stream session
+  let stopped = app.concurrency.cancel reader
+  let joined = app.concurrency.await reader
+  let report = app.process.close session
+  match (report.failure, report.exits, sent) with
+  | (Some { kind = 6 | _ }, _, _) | (_, _, Err "deadline") -> 124
+  | (_, [Some (ProcessHost.Exited status)], Ok _) -> status
+  | _ -> 134
+
+supervise : LocalFrames.Stream -> ProcessHost.Command -> Result Int String / { Clock, Concurrency, Env, FileSystem, LocalHost.Local, ProcessHost.Process }
+let supervise stream command =
+  let app = stream.app
+  let limit = ClientOutput.deadline app.env "FAI_RUN_TIMEOUT_MS" 300000
+  let seconds = if limit < 1000 then 1 else limit / 1000
+  let spec = { command with
+    edits = [{ name = "FAI_RUN_CPU_SECS", value = Some (Int.toString seconds) }],
+    stderrMode = 0,
+    stdinMode = 0,
+    stdoutMode = 0
+  }
+  let options = { HostProcess.options with graceMs = 0, timeoutMs = Some limit }
+  match HostProcess.start app 20 spec options with
+  | Err reason -> Err reason
+  | Ok session -> Ok (app.concurrency.scope (pumps stream session))
+
+let exit stream status = LocalFrames.reply stream "RunExit" (ToolWire.number status)
+
+internal failed : LocalFrames.Stream -> String -> Result Unit String / { Clock, Concurrency, FileSystem, LocalHost.Local }
+let failed stream message =
+  LocalFrames.output stream true (Bytes.fromString message) |> Host.bind (fun _ -> exit stream 4)
+
+internal execute : LocalFrames.Stream -> WarmWorkspace.Job -> Json.Value -> Result Unit String / { Clock, Concurrency, Env, FileSystem, LocalHost.Local, ProcessHost.Process }
+let execute stream job args =
+  let context = job.context
+  match WarmWorkspace.finish job (Commands.image context job.worker args) with
+  | Err error -> failed stream (error ++ "\n")
+  | Ok (Err report) -> failed stream (report.stdout ++ report.stderr)
+  | Ok (Ok bytes) ->
+    let notices = LocalFrames.output stream true (Bytes.fromString (Commands.notice context.view))
+    match notices with
+    | Err error -> Err error
+    | Ok _ ->
+      match Commands.withImage context.app context.kit bytes (supervise stream) with
+      | Err reason -> failed stream ("error: " ++ reason ++ "\n")
+      | Ok code -> exit stream code

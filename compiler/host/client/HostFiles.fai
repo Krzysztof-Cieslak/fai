@@ -1,0 +1,99 @@
+module HostFiles
+
+internal spelling : Path -> String
+let spelling path = Result.withDefault "" (Host.text path)
+
+internal slash : String -> String
+let slash text = if Host.windows then String.join "/" (String.split "\\" text) else text
+
+internal label : Path -> String
+let label path = slash (spelling path)
+
+internal suffix : String -> String -> Bool
+let suffix needle text =
+  let start = String.length text - String.length needle
+  start >= 0 && String.drop start text = needle
+
+internal safeRelative : String -> Bool
+let safeRelative name =
+  name <> "" && not (String.contains name "\\") && not (String.contains name ":") && not (String.contains name "\0") && List.all (fun part ->
+    not (List.member part ["", ".", ".."])) (String.split "/" name)
+
+internal inside : Path -> Path -> Bool
+let inside root path =
+  match Path.relativeTo root path with
+  | Ok child -> safeRelative (label child)
+  | Err _ -> false
+
+internal byName : Path -> String -> Result Path String
+let byName root name = Host.path name |> Result.map (Path.join root)
+
+internal kind : FileSystem -> Path -> Result FileSystem.EntryKind String / { FileSystem }
+let kind fs path = Host.file (fs.linkMetadata path) |> Result.map (fun metadata -> metadata.kind)
+
+internal list : Host.App -> Path -> Result (List FileSystem.Entry) String / { Concurrency, FileSystem }
+let list app path =
+  match Directory.list app 1048576 path with
+  | Ok entries -> Ok entries
+  | Err (FileSystem.BodyError error) | Err (FileSystem.CloseError error) | Err (FileSystem.OpenError error) ->
+    Err (FileSystem.errorToString error)
+  | Err (FileSystem.OpenAndCloseError first last) | Err (FileSystem.BodyAndCloseError first last) ->
+    Err (FileSystem.errorToString first ++ "; " ++ FileSystem.errorToString last)
+
+internal cache : Env -> Option Path / { Env }
+let cache env =
+  let setting name = Option.andThen (fun value -> Result.toOption (Host.path value)) (env.get name)
+  match setting "FAI_CACHE_DIR" with
+  | Some root -> Some root
+  | None ->
+    let base =
+      if Host.windows then
+        setting "LOCALAPPDATA"
+      else
+        match setting "XDG_CACHE_HOME" with
+        | Some path ->
+          if Path.isAbsolute path then
+            Some path
+          else
+            Option.map (fun home -> Host.child home ".cache") (setting "HOME")
+        | None -> Option.map (fun home -> Host.child home ".cache") (setting "HOME")
+    Option.map (fun path -> Host.child path "fai") base
+
+internal temporary : FileSystem -> Result Temp.Directory String / { FileSystem }
+let temporary fs =
+  match Host.file (fs.temporaryDirectory ()) with
+  | Err error -> Err error
+  | Ok base ->
+    match Host.file (fs.createTemporary base true) with
+    | Err error -> Err error
+    | Ok resource ->
+      Host.file (fs.temporaryPath resource) |> Result.map (fun path -> {
+        path = path,
+        resource = resource
+      })
+
+internal verify : Host.App -> Path -> String -> Result Unit String / { FileSystem, SystemHost.System }
+let verify app path expected =
+  if kind app.fs path <> Ok FileSystem.RegularFile then
+    Err ("missing regular file " ++ spelling path)
+  else
+    match Host.hashFile app.system path with
+    | Err reason -> Err reason
+    | Ok hash -> if hash = expected then Ok () else Err ("checksum mismatch for " ++ spelling path)
+
+internal publish : Host.App -> Path -> Bytes -> Bool -> Result Unit String / { Concurrency, FileSystem, SystemHost.System }
+let publish app destination bytes executable =
+  let parent = Host.parent destination
+  let commit temp =
+    let written = Host.file (app.fs.writeChunk temp.writer bytes)
+    let flushed = written |> Host.bind (fun _ -> Host.file (app.fs.syncWriter temp.writer true))
+    let ready =
+      if executable && not Host.windows then
+        flushed |> Host.bind (fun _ -> app.system.setPermissions temp.path 0o755)
+      else
+        flushed
+    ready |> Host.bind (fun _ ->
+      Host.file (Temp.persist app.fs temp.resource destination true)) |> Result.map (fun _ -> ())
+  match Host.file (app.fs.createDirectories parent) with
+  | Err error -> Err error
+  | Ok _ -> Temp.withFile app parent commit |> Host.scope

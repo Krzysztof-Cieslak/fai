@@ -1,0 +1,182 @@
+module LanguageServer
+
+// Only this event loop writes protocol messages or advances the compiler
+// session. File restoration and standard input deliver independent events.
+let get = ToolData.get
+
+let text = ToolData.text
+
+read : Concurrency -> LocalHost.Local -> Channel EditorProject.Message -> Bytes -> Unit / { Concurrency, LocalHost.Local }
+let read concurrency local inbox pending =
+  match LspTransport.read local pending with
+  | Err error -> concurrency.send inbox (EditorProject.Failed error)
+  | Ok None -> concurrency.send inbox EditorProject.Closed
+  | Ok (Some (value, tail)) ->
+    let sent = concurrency.send inbox (EditorProject.Input value)
+    read concurrency local inbox tail
+
+let service state action =
+  let notify fields =
+    let sent =
+      LspTransport.send state.call.local (List.append fields [("params", get "params" action)])
+    Result.map (fun _ -> (state, Json.Null)) sent
+  match text "op" action with
+  | "Notify" -> notify [("method", get "method" action)]
+  | "Register" -> notify [
+    ("id", Json.String "fai/watch-files"),
+    ("method", Json.String "client/registerCapability")
+  ]
+  | _ -> Ok (EditorAnalysis.handle state action)
+
+let fail local id message =
+  let sent = if id = Json.Null then Ok () else LspTransport.error local id (-32603) message
+  Err message
+
+turn : EditorProject.State -> CompilerPipe.Link -> Json.Value -> Json.Value -> Result (EditorProject.State * CompilerPipe.Link) String / { Clock, Concurrency, Env, FileSystem, LocalHost.Local, ProcessHost.Process, SystemHost.System }
+let turn state tool id input =
+  let local = state.call.local
+  match CompilerPipe.exchange state.call.app tool input with
+  | Err reason -> fail local id reason
+  | Ok (next, step) ->
+    let complete sent = Result.map (fun _ -> (state, next)) sent
+    match ClientOutput.branch step with
+    | ("Call", action) ->
+      match service state action with
+      | Err reason -> fail local id reason
+      | Ok (updated, reply) -> turn updated next id reply
+    | ("Done", _) ->
+      if id = Json.Null then Ok (state, next) else fail local id "missing editor response"
+    | ("Answer", value) -> complete (LspTransport.result local id value)
+    | ("Reject", error) ->
+      complete (LspTransport.error local id (EditorJson.number "code" error) (text "message" error))
+    | _ -> fail local id "invalid editor response"
+
+let event method params id = ToolWire.object [
+  ("event", Json.String (if id = Json.Null then "notification" else "request")),
+  ("method", Json.String method),
+  ("params", params)
+]
+
+finish : EditorProject.State -> CompilerPipe.Link -> Result Unit String -> Result Unit String / { Clock, Concurrency, FileSystem, ProcessHost.Process }
+let finish state tool outcome =
+  let app = state.call.app
+  let stopped = Option.map app.concurrency.cancel state.restoration
+  let closed = Option.map (WorkspacePipe.close app) state.worker
+  match outcome with
+  | Ok _ -> CompilerPipe.finish app tool
+  | Err reason ->
+    let discarded = CompilerPipe.discard app.process tool
+    Err reason
+
+loop : EditorProject.State -> CompilerPipe.Link -> Bool -> Result Unit String / { Clock, Concurrency, Env, FileSystem, LocalHost.Local, ProcessHost.Process, SystemHost.System }
+let loop state tool stopping =
+  let local = state.call.local
+  let message = state.call.app.concurrency.recv state.inbox
+  let result =
+    match message with
+    | Some (EditorProject.Failed error) -> Err error
+    | None | Some EditorProject.Closed -> Ok None
+    | Some (EditorProject.Restored generation update) ->
+      if stopping then
+        Ok (Some (state, tool, true))
+      else
+        let changed = { state with pending = Some (generation, update), restoration = None }
+        let data = ToolWire.object [
+          ("event", Json.String "restored"),
+          ("generation", ToolWire.number generation)
+        ]
+        Result.map (fun (updated, link) ->
+          Some ({ updated with pending = None }, link, false)) (turn changed tool Json.Null data)
+    | Some (EditorProject.Input input) ->
+      let id = get "id" input
+      let method = text "method" input
+      let params = get "params" input
+      if method = "exit" && id = Json.Null then
+        Ok None
+      else if method = "" then
+        Ok (Some (state, tool, stopping))
+      else if stopping then
+        let sent =
+          if id = Json.Null then
+            Ok ()
+          else
+            LspTransport.error local id (-32600) "server is shutting down"
+        Result.map (fun _ -> Some (state, tool, true)) sent
+      else if method = "shutdown" && params = Json.Null && id <> Json.Null then
+        Result.map (fun _ -> Some (state, tool, true)) (LspTransport.result local id Json.Null)
+      else
+        Result.map (fun (updated, link) ->
+          Some (updated, link, false)) (turn state tool id (event method params id))
+  match result with
+  | Err error -> finish state tool (Err error)
+  | Ok None -> finish state tool (Ok ())
+  | Ok (Some (next, link, stop)) -> loop next link stop
+
+initialize : ClientRequest.Invocation -> Channel EditorProject.Message -> Result CompilerPipe.Link String / { Clock, Concurrency, LocalHost.Local, ProcessHost.Process }
+let initialize call inbox =
+  let app = call.app
+  match app.concurrency.recv inbox with
+  | Some (EditorProject.Input message) ->
+    let id = get "id" message
+    if text "method" message = "initialize" && id <> Json.Null then
+      match CompilerPipe.tool app call.kit "lsp" with
+      | Err reason -> fail call.local id reason
+      | Ok tool ->
+        let first = ToolWire.tagged "params" (get "params" message)
+        match CompilerPipe.exchange app tool first with
+        | Err error ->
+          let closed = CompilerPipe.discard app.process tool
+          fail call.local id error
+        | Ok (next, capabilities) ->
+          match LspTransport.result call.local id capabilities with
+          | Ok _ -> Ok next
+          | Err reason ->
+            let closed = CompilerPipe.discard app.process next
+            Err reason
+    else if text "method" message = "exit" then
+      Err "language server exited before initialization"
+    else
+      let sent =
+        if id = Json.Null then
+          Ok ()
+        else
+          LspTransport.error call.local id (-32002) "server not initialized"
+      initialize call inbox
+  | Some (EditorProject.Failed reason) -> Err reason
+  | _ -> Err "missing language server initialization"
+
+serve : ClientRequest.Invocation -> Nursery -> Channel EditorProject.Message -> CompilerPipe.Link -> Result Unit String / { Clock, Concurrency, Env, FileSystem, LocalHost.Local, ProcessHost.Process, SystemHost.System }
+let serve call nursery inbox tool =
+  match call.app.concurrency.recv inbox with
+  | Some (EditorProject.Input input) ->
+    if text "method" input <> "initialized" then
+      let closed = CompilerPipe.discard call.app.process tool
+      Err "missing initialized notification"
+    else
+      match EditorProject.open call nursery inbox with
+      | Err reason ->
+        let closed = CompilerPipe.discard call.app.process tool
+        Err reason
+      | Ok state ->
+        match turn state tool Json.Null (EditorProject.ready state) with
+        | Err error -> finish state tool (Err error)
+        | Ok (next, link) -> loop next link false
+  | _ ->
+    let closed = CompilerPipe.discard call.app.process tool
+    Err "language server input closed before initialization"
+
+session : ClientRequest.Invocation -> Nursery -> Result Unit String / { Clock, Concurrency, Env, FileSystem, LocalHost.Local, ProcessHost.Process, SystemHost.System }
+let session call nursery =
+  let concurrency = call.app.concurrency
+  let inbox = concurrency.channel 16
+  let reader = concurrency.spawn nursery (fun _ -> read concurrency call.local inbox Bytes.empty)
+  let result = initialize call inbox |> Host.bind (serve call nursery inbox)
+  let closed = concurrency.close inbox
+  let cancelled = concurrency.cancel reader
+  result
+
+internal run : ClientRequest.Invocation -> ClientOutput.Rendered / { Clock, Concurrency, Env, FileSystem, LocalHost.Local, ProcessHost.Process, SystemHost.System }
+let run call =
+  match call.app.concurrency.scope (session call) with
+  | Ok _ -> ClientOutput.done 0 "" ""
+  | Err reason -> ClientOutput.done 1 "" ("fai lsp: " ++ reason ++ "\n")

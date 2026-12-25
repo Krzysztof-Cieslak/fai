@@ -7,6 +7,7 @@
     "rust-toolchain.toml",
     "scripts/compiler-inputs.json",
     "scripts/compiler.py",
+    "scripts/host_tools.py",
     "scripts/self_hosted.py",
     "scripts/bootstrap_portable.py",
     "scripts/bootstrap_rebuild.py",
@@ -20,7 +21,7 @@
     "crates/fai-package", "crates/fai-package-store", "crates/fai-toolchain",
     "crates/fai-cli", "crates/fai-driver", "crates/fai-server", "crates/fai-lsp",
     "crates/fai-clif-adapter", "crates/fai-runtime",
-    "std", ".cargo"
+    "compiler/host", "std", ".cargo"
   ],
   "ignoredDirectories": ["target", "node_modules", "__pycache__", ".git"],
   "ignoredSuffixes": [".pyc", ".snap.new", ".rs.bk"]

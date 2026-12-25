@@ -1,0 +1,246 @@
+module Repository
+
+// Git owns object storage and its authentication configuration. Cache
+// locations use logical repository identities, independent of aliases and
+// of any temporary transport used to validate a publication.
+internal type Store = {
+  app : Host.App,
+  cache : Path,
+  offline : Bool,
+  transports : Dict String String
+}
+
+internal type Inventory = { branches : Dict String String, releases : Dict String String }
+
+internal empty : Inventory
+let empty = { branches = Dict.empty, releases = Dict.empty }
+
+let wrap value = ProjectIssue.wrap "FAI0811" value
+
+let missing reason = ProjectIssue.fail "FAI0811" reason
+
+let offline reason = ProjectIssue.fail "FAI0813" reason
+
+let folder store repo = Host.child (Host.child store.cache "git") (SourceView.hash repo)
+
+let lock store repo = Host.child (Host.child store.cache "git") (SourceView.hash repo ++ ".lock")
+
+let environment =
+  let remove key = { name = key, value = None }
+  let set key value = { name = key, value = Some value }
+  List.append (List.map remove [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+  ]) [set "GIT_NO_REPLACE_OBJECTS" "1", set "GIT_NO_LAZY_FETCH" "1", set "GIT_TERMINAL_PROMPT" "0"]
+
+internal command : Path -> List String -> ProcessHost.Command
+let command directory args =
+  let words =
+    if directory = Path.empty then args else "--git-dir" :: HostFiles.spelling directory :: args
+  { (HostProcess.capture "git" words) with edits = environment }
+
+internal result : String -> HostProcess.Output -> Result Bytes ProjectIssue.Problems
+let result operation output =
+  if output.status = ProcessHost.Exited 0 then
+    Ok output.stdout
+  else
+    let message = String.toLower (Option.withDefault "" (Bytes.toString output.stderr))
+    let auth = List.any (String.contains message) [
+      "authentication",
+      "permission denied",
+      "could not read username"
+    ]
+    let help =
+      if auth then
+        "check Git credentials and repository access"
+      else
+        "check the repository, requested revision, and connectivity"
+    ProjectIssue.fail (if auth then
+      "FAI0812"
+    else
+      "FAI0811") ("Git " ++ operation ++ " failed; " ++ help)
+
+let run store directory args =
+  wrap (HostProcess.collect store.app 134217728 (command directory args))
+
+internal git : Store -> Path -> List String -> Result Bytes ProjectIssue.Problems / { Clock, ProcessHost.Process }
+let git store directory args =
+  run store directory args |> Host.bind (result (Option.withDefault "command" (List.head args)))
+
+let clone store repo path stage =
+  let transport = Dict.getOr repo repo store.transports
+  let args = ["clone", "--mirror", "--no-hardlinks", "--", transport, HostFiles.spelling stage.path]
+  match git store Path.empty args with
+  | Err error -> Err error
+  | Ok _ -> ProjectIssue.io (Temp.persist store.app.fs stage.resource path false)
+
+ensure : Store -> String -> Result Path ProjectIssue.Problems / { Clock, Concurrency, FileSystem, ProcessHost.Process }
+let ensure store repo =
+  let path = folder store repo
+  if Host.isFile store.app.fs (Host.child path "HEAD") then
+    if not store.offline then
+      Ok path
+    else
+      match run store path [
+        "config",
+        "--get-regexp",
+        "^(extensions[.]partialclone|remote[.].*[.]promisor)$"
+      ] with
+      | Err error -> Err error
+      | Ok output ->
+        if output.status = ProcessHost.Exited 1 || (output.status = ProcessHost.Exited 0 && Bytes.isEmpty output.stdout) then
+          Ok path
+        else
+          offline "partial-clone metadata cannot trigger lazy fetching in offline mode"
+  else if store.offline then
+    offline "repository metadata is not cached"
+  else
+    Temp.withDirectory store.app (Host.parent path) (clone store repo path) |> ProjectIssue.scope
+
+let parseRef line =
+  match String.splitOnce " " line with
+  | None -> Err "invalid Git ref inventory"
+  | Some (hash, name) -> Result.map (fun rev -> (name, rev)) (PackageNames.revision hash)
+
+internal refs : String -> Result (Dict String String) String
+let refs text =
+  let names = List.filter (fun line -> line <> "") (List.map String.trim (String.split "\n" text))
+  let peel table (name, rev) =
+    if HostFiles.suffix "^{}" name then
+      Dict.insert (String.take (String.length name - 3) name) rev table
+    else
+      table
+  match Host.traverse parseRef names with
+  | Err error -> Err error
+  | Ok entries -> Ok (List.foldl peel (Dict.fromList entries) entries)
+
+let fetch store path =
+  let updated =
+    if store.offline then
+      Ok Bytes.empty
+    else
+      git store path [
+        "fetch",
+        "--force",
+        "--prune",
+        "--prune-tags",
+        "--no-recurse-submodules",
+        "origin",
+        "+refs/heads/*:refs/heads/*",
+        "+refs/tags/*:refs/tags/*"
+      ]
+  match updated |> Host.bind (fun _ -> run store path ["show-ref", "--dereference"]) with
+  | Err error -> Err error
+  | Ok output ->
+    let contents =
+      if output.status = ProcessHost.Exited 1 then Ok Bytes.empty else result "read refs" output
+    match contents |> Host.bind (fun data ->
+      if Bytes.isValidUtf8 data then Ok data else missing "invalid Git reference name") with
+    | Err error -> Err error
+    | Ok bytes -> wrap (refs (Option.withDefault "" (Bytes.toString bytes)))
+
+internal snapshot : Store -> String -> Result (Dict String String) ProjectIssue.Problems / { Clock, Concurrency, FileSystem, ProcessHost.Process, SystemHost.System }
+let snapshot store repo =
+  ProjectIssue.lock store.app (lock store repo) (fun _ ->
+    ensure store repo |> Host.bind (fetch store))
+
+internal inventory : String -> Dict String String -> Inventory
+let inventory subdir refs =
+  let visit name rev output =
+    if String.take 10 name = "refs/tags/" then
+      match PackageNames.tagged subdir (String.drop 10 name) with
+      | None -> output
+      | Some version -> { output with releases = Dict.insert version rev output.releases }
+    else if String.take 11 name = "refs/heads/" then
+      match PackageNames.branch (String.drop 11 name) with
+      | Err _ -> output
+      | Ok branch -> { output with branches = Dict.insert branch rev output.branches }
+    else
+      output
+  Dict.foldl visit empty refs
+
+let acceptAt app repo tag revision path =
+  let file = Host.child path "fai-releases.json"
+  let existing =
+    match Host.readOptional app.fs file with
+    | Err error -> Err error
+    | Ok None -> Ok Dict.empty
+    | Ok (Some data) ->
+      ToolWire.decode (JsonDecode.keyValuePairs (HostJson.require PackageNames.revision)) data |> Result.map Dict.fromList
+  match existing with
+  | Err error -> missing error
+  | Ok table ->
+    match Dict.get tag table with
+    | Some previous ->
+      if previous = revision then
+        Ok ()
+      else
+        ProjectIssue.fail "FAI0815" ("release " ++ tag ++ " in " ++ repo ++ " moved from " ++ previous ++ " to " ++ revision)
+    | None ->
+      let entries = Dict.toList (Dict.insert tag revision table)
+      wrap (Host.write app file (ToolWire.object (List.map (fun (key, value) ->
+        (key, Json.String value)) entries)))
+
+internal accept : Store -> String -> String -> String -> Result Unit ProjectIssue.Problems / { Clock, Concurrency, FileSystem, ProcessHost.Process, SystemHost.System }
+let accept store repo tag revision =
+  ProjectIssue.lock store.app (lock store repo) (fun _ ->
+    ensure store repo |> Host.bind (acceptAt store.app repo tag revision))
+
+let checkRevision store revision path =
+  let inspect u = run store path ["cat-file", "-t", revision]
+  let commit = Bytes.fromString "commit\n"
+  match inspect () with
+  | Err error -> Err error
+  | Ok output ->
+    if output.status = ProcessHost.Exited 0 then
+      if output.stdout = commit then
+        Ok path
+      else
+        ProjectIssue.fail "FAI0827" "a full revision must identify a commit, not a tag or tree"
+    else if store.offline then
+      offline ("commit " ++ revision ++ " is not cached")
+    else
+      let fetched = git store path [
+        "fetch",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "origin",
+        revision
+      ]
+      match fetched with
+      | Err error -> Err error
+      | Ok _ ->
+        match inspect () with
+        | Ok check ->
+          if check.status = ProcessHost.Exited 0 && check.stdout = commit then
+            Ok path
+          else
+            missing ("Git did not supply requested commit " ++ revision)
+        | Err error -> Err error
+
+internal withRevision : Store -> String -> String -> (Path -> Result 'a ProjectIssue.Problems / 'e) -> Result 'a ProjectIssue.Problems / { Clock, Concurrency, FileSystem, ProcessHost.Process, SystemHost.System | 'e }
+let withRevision store repository revision work =
+  ProjectIssue.lock store.app (lock store repository) (fun _ ->
+    ensure store repository |> Host.bind (checkRevision store revision) |> Host.bind work)
+
+let manifestAt store object directory =
+  match run store directory ["cat-file", "-e", object] with
+  | Err error -> Err error
+  | Ok output ->
+    if output.status <> ProcessHost.Exited 0 then
+      ProjectIssue.fail "FAI0800" "selected Git package has no package manifest"
+    else
+      match git store directory ["show", object] with
+      | Err error -> Err error
+      | Ok bytes ->
+        match Bytes.toString bytes with
+        | Some text -> Ok text
+        | None -> ProjectIssue.fail "FAI0800" "Git package manifest is not valid UTF-8"
+
+internal manifest : Store -> String -> String -> String -> Result String ProjectIssue.Problems / { Clock, Concurrency, FileSystem, ProcessHost.Process, SystemHost.System }
+let manifest store repository subdir revision =
+  let name = revision ++ ":" ++ PackageNames.join subdir "fai.toml"
+  withRevision store repository revision (manifestAt store name)

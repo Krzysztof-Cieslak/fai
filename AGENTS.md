@@ -12,8 +12,9 @@
 > Fai owns language analysis, optimization, ownership, instruction selection,
 > the query engine and contract synthesis. `compiler/src/tooling` owns the
 > CLI grammar and reports, package policy, editor service and daemon control.
-> Native services provide the runtime, Cranelift adapter, installation, process,
-> storage, transport and workspace support. See §5 for source locations,
+> `compiler/host` owns the launcher, client, daemon, editor transport, package
+> store and workspace snapshots. Native services provide the runtime, Cranelift
+> adapter and OS capabilities. See §5 for source locations,
 > §7 for build commands and §12–13 for verification requirements.
 
 This document is the orientation guide for anyone — human or AI agent — working
@@ -888,9 +889,9 @@ fai/
     └── fai-bench-workloads/ # independent workload contracts and reference answers
 ```
 
-The native client in `fai-cli` selects the verified installation. `fai-driver`
-owns the bridge to Fai, `fai-db` retains source inputs, and `fai-clif-adapter`
-translates low-level instructions to machine code. CLI and language-server
+The installed client in `compiler/host/client` selects the verified installation.
+`WorkspacePipe` owns the private compiler connection, `SourceView` retains source
+inputs, and `fai-clif-adapter` translates low-level instructions to machine code. CLI and language-server
 reads share `ProjectInspection` and the per-document `Navigation` query in
 Fai.
 
@@ -1083,6 +1084,9 @@ an open lock.
 provides local-domain sockets or named pipes and byte-oriented standard streams.
 Accept and read operations use bounded timeouts; pending and EOF are distinct.
 `Crypto.blake3` uses the standard unkeyed 32-byte digest for content identities.
+`SystemHost.arguments` rejects unrepresentable native application arguments;
+`Env.args` uses replacement characters for those units. `SystemHost.permissions`
+reads a regular file's permission bits without following symbolic links.
 
 The optional `packages/process` package adds pure command/environment builders,
 concurrent finite-input capture, typed failures with partial output, explicit exit
@@ -1611,10 +1615,10 @@ further invalidation. Separate signature and optimization summaries keep
 private body edits local. Keep source positions out of semantic inputs.
 Resolve spans in the current revision before displaying results.
 
-The native host synchronizes source membership and content with Salsa and
-takes snapshots for concurrent reads. The installed compiler retains its
-own query state in warm workspaces. A change can cancel outstanding reads;
-retry on a fresh snapshot. CLI and editor navigation share typed document
+The Fai host synchronizes source membership and content by revision and
+takes snapshots for concurrent reads. A worker retains its own query state
+in warm workspaces. Concurrent commands use independent workers; the most
+recently requested revision owns the retained slot. CLI and editor navigation share typed document
 facts. Preserve the previous valid revision when applying an update fails.
 Never replay an effectful command after an indeterminate outcome.
 

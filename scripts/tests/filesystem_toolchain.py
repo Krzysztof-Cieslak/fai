@@ -74,6 +74,9 @@ def main():
         assert source.read_bytes() == "λ".encode()
         forwarded = subprocess.run([system, "forward", system], env=environment, capture_output=True, timeout=30)
         assert forwarded.returncode == 19 and forwarded.stdout == b"child\n", forwarded
+        if os.name != "nt":
+            invalid = subprocess.run([system, b"\xff"], env=environment, capture_output=True, timeout=30)
+            assert invalid.returncode == 3 and not invalid.stderr, invalid
         shutil.copy2(Path(__file__).parent / "fixtures" / "LocalChecks.fai", root / "Main.fai")
         address = f"fai-local-{os.getpid()}" if os.name == "nt" else str(root / "local.sock")
         payload = bytes((0, 255, 10, 128))

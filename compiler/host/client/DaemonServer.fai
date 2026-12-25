@@ -1,0 +1,314 @@
+module DaemonServer
+
+type State = {
+  control : DaemonControl.State,
+  count : Int,
+  peak : Int,
+  sockets : Dict Int LocalHost.Socket,
+  stopping : Bool
+}
+
+type Service = {
+  call : ClientRequest.Invocation,
+  origin : Int,
+  pool : WarmWorkspace.Pool,
+  state : HostCell.Cell State,
+  taps : LocalFrames.Taps
+}
+
+let get = ToolData.get
+
+let text = ToolData.text
+
+let errors stream why = LocalFrames.reply stream "Error" (Json.String why)
+
+let request name data =
+  match name with
+  | "Initialize" ->
+    Some (DaemonControl.Initialize {
+      build = text "compiler_build_id" data,
+      protocol = EditorJson.number "protocol_version" data,
+      version = text "compiler_version" data
+    })
+  | "Command" -> Some DaemonControl.Command
+  | "Run" -> Some DaemonControl.Run
+  | "Test" -> Some DaemonControl.Test
+  | "Input" | "InputEof" -> Some DaemonControl.Input
+  | "Tap" -> Some DaemonControl.Tap
+  | "Status" -> Some DaemonControl.Status
+  | "Shutdown" -> Some DaemonControl.Shutdown
+  | "Exit" -> Some DaemonControl.Exit
+  | _ -> None
+
+let step event state =
+  match DaemonControl.step state.control event with
+  | Err error -> (state, Err error)
+  | Ok (control, action) -> ({ state with control = control }, Ok action)
+
+let record service event = HostCell.modify service.state (step event)
+
+let begin id now operation state =
+  let count =
+    match operation with
+    | DaemonControl.Command | DaemonControl.Run | DaemonControl.Test -> state.count + 1
+    | _ -> state.count
+  let next = { state with count = count, peak = if count > state.peak then count else state.peak }
+  step (DaemonControl.Begin id now next.peak operation) next
+
+let complete id now operation state =
+  let count =
+    match operation with
+    | DaemonControl.Command | DaemonControl.Run | DaemonControl.Test -> state.count - 1
+    | _ -> state.count
+  step (DaemonControl.End id now) { state with count = count }
+
+micros : Service -> Int / { SystemHost.System }
+let micros service = (service.call.app.system.monotonicNanos () - service.origin) / 1000
+
+let update stream settings change =
+  match change with
+  | TestRun.Header header ->
+    if settings.json then Ok () else LocalFrames.output stream false (Bytes.fromString header)
+  | TestRun.Event json -> LocalFrames.send stream (ToolWire.tagged "TestEvent" json)
+
+let testing stream junit result =
+  let published =
+    match result.junit with
+    | Some xml ->
+      if junit then
+        LocalFrames.send stream (ToolWire.tagged "JunitReport" (Json.String xml))
+      else
+        Ok ()
+    | None -> Ok ()
+  published |> Host.bind (fun _ ->
+    LocalFrames.reply stream "Test" (ClientOutput.encode result.output))
+
+let test stream args job =
+  let context = job.context
+  let junit = EditorJson.enabled "junit" args
+  let render = testing stream junit
+  match LocalFrames.output stream true (Bytes.fromString (Commands.notice context.view)) with
+  | Err error ->
+    let released = WarmWorkspace.finish job (Ok (job.worker, ()))
+    Err error
+  | Ok _ ->
+    let run = TestRun.execute context job.worker args junit (update stream context.options)
+    match WarmWorkspace.finish job run with
+    | Err error ->
+      render (TestRun.preparation (ClientOutput.done 3 "" ("error: " ++ error ++ "\n")))
+    | Ok result -> render result
+
+let compile service stream started args job =
+  let command = get "spec" args
+  let result = WarmWorkspace.finish job (Commands.execute job.context job.worker command)
+  let recorded = record service (DaemonControl.Record (micros service - started))
+  match result with
+  | Err error -> errors stream error
+  | Ok report -> LocalFrames.reply stream "Command" (ClientOutput.encode report)
+
+let rejected stream operation args issues =
+  let options = ClientOutput.settings (get "opts" args)
+  let output = ClientOutput.errors options issues
+  match operation with
+  | "Compile" -> LocalFrames.reply stream "Command" (ClientOutput.encode output)
+  | "Test" -> testing stream (EditorJson.enabled "junit" args) (TestRun.preparation output)
+  | _ -> RunHost.failed stream ("error: " ++ CliDiagnostics.diagnostics false issues)
+
+work : Service -> LocalFrames.Stream -> Int -> String -> Json.Value -> Result Unit String / { Clock, Concurrency, Env, FileSystem, LocalHost.Local, ProcessHost.Process, SystemHost.System }
+let work service stream started operation args =
+  let call = service.call
+  let delay =
+    Option.withDefault 0 (Option.andThen Int.fromString (call.app.env.get "FAI_DAEMON_TEST_HOLD_MS"))
+  let held = if delay > 0 then call.app.clock.sleep delay else ()
+  match WarmWorkspace.acquire call.app call.kit call.root service.pool args with
+  | Err issues -> rejected stream operation args issues
+  | Ok job ->
+    match operation with
+    | "Compile" -> compile service stream started args job
+    | "Test" -> test stream args job
+    | _ -> RunHost.execute stream job args
+
+let dispatch service stream started args action =
+  match action with
+  | Json.String "Close" -> Ok false
+  | Json.String "Discard" -> Ok true
+  | Json.String "Shutdown" ->
+    let sent = LocalFrames.terminal stream (Json.String "Ok")
+    let stopped = HostCell.update service.state (fun state -> { state with stopping = true })
+    Ok false
+  | Json.String name ->
+    if List.member name ["Run", "Compile", "Test"] then
+      Result.map (fun _ -> true) (work service stream started name args)
+    else
+      Err "invalid request"
+  | _ -> Result.map (fun _ -> true) (LocalFrames.terminal stream (get "Reply" action))
+
+let drain queue = (LocalFrames.empty, List.reverse queue.pending)
+
+pump : LocalFrames.Stream -> HostCell.Cell LocalFrames.Queue -> Unit / { Clock, Concurrency, FileSystem, LocalHost.Local }
+let pump stream queue =
+  let entries = HostCell.modify queue drain
+  match Host.each (LocalFrames.send stream) entries with
+  | Err _ -> ()
+  | Ok _ ->
+    match stream.local.read stream.socket 1 15 with
+    | Ok None -> pump stream queue
+    | _ -> ()
+
+let subscribe service id stream =
+  let queue = HostCell.create service.call.app.concurrency LocalFrames.empty
+  let registered = HostCell.update service.taps (Dict.insert id queue)
+  let silent = { stream with trace = LocalFrames.Disabled }
+  let tapped =
+    match LocalFrames.terminal silent (Json.String "Ok") with
+    | Err _ -> ()
+    | Ok _ -> pump silent queue
+  HostCell.update service.taps (Dict.remove id)
+
+handle : Service -> Int -> LocalFrames.Stream -> Unit / { Clock, Concurrency, Env, FileSystem, LocalHost.Local, ProcessHost.Process, SystemHost.System }
+let handle service id stream =
+  match LocalFrames.receive stream with
+  | Err _ -> ()
+  | Ok frame ->
+    let (name, args) = ClientOutput.branch frame
+    let now = micros service
+    match request name args with
+    | None ->
+      let rejected = errors stream "unknown daemon request"
+      ()
+    | Some operation ->
+      match HostCell.modify service.state (begin id now operation) with
+      | Err _ -> ()
+      | Ok action ->
+        let tap = action = Json.String "Subscribe"
+        let sent = if tap then Ok false else dispatch service stream now args action
+        let ended = HostCell.modify service.state (complete id (micros service) operation)
+        if tap then
+          subscribe service id stream
+        else if sent = Ok true && Result.isOk ended then handle service id stream else ()
+
+let connection service id socket u =
+  let call = service.call
+  let stream = LocalFrames.open call.app call.local socket (LocalFrames.Broadcast id service.taps)
+  let completed = handle service id stream
+  let expired = LocalFrames.close stream
+  let disconnected = record service (DaemonControl.Disconnect id)
+  HostCell.update service.state (fun state -> { state with sockets = Dict.remove id state.sockets })
+
+let expire now state =
+  match DaemonControl.step state.control (DaemonControl.Tick now) with
+  | Ok (_, Json.Boolean true) -> ({ state with stopping = true }, true)
+  | _ -> (state, state.stopping)
+
+accept : Service -> LocalHost.Port -> Nursery -> Int -> Result Unit String / { Clock, Concurrency, Env, FileSystem, LocalHost.Local, ProcessHost.Process, SystemHost.System }
+let accept service listener nursery id =
+  let call = service.call
+  if HostCell.modify service.state (expire (micros service)) then
+    Ok ()
+  else
+    match call.local.accept listener 25 with
+    | Err reason -> Err reason
+    | Ok None -> accept service listener nursery id
+    | Ok (Some socket) ->
+      let added =
+        HostCell.update service.state (fun state -> { state with
+          sockets = Dict.insert id socket state.sockets
+        })
+      let task = call.app.concurrency.spawn nursery (connection service id socket)
+      accept service listener nursery (id + 1)
+
+let listen service path lock listener nursery =
+  let result = accept service listener nursery 0
+  let stopped = service.call.local.stop listener
+  let removed =
+    // Retire this endpoint while the name is still exclusively ours. Clients
+    // may start its replacement as soon as the listener becomes unreachable;
+    // retiring workers can take much longer to finish.
+    service.call.local.unlink path
+  let released = service.call.app.system.unlock lock
+  let sockets = Dict.values (HostCell.read service.state).sockets
+  let closed = List.map service.call.local.close sockets
+  result
+
+serve : ClientRequest.Invocation -> Path -> SystemHost.Lock -> LocalHost.Port -> Result Unit String / { Clock, Concurrency, Env, FileSystem, LocalHost.Local, ProcessHost.Process, SystemHost.System }
+let serve call path lock listener =
+  let app = call.app
+  let seconds = ClientOutput.deadline app.env "FAI_DAEMON_IDLE_TIMEOUT" 600
+  let settings = {
+    host = { build = call.kit.identity, protocol = LocalFrames.protocol, version = Build.version },
+    idleMicros = seconds * 1000000,
+    pid = app.system.pid ()
+  }
+  let state = {
+    control = DaemonControl.initial settings,
+    count = 0,
+    peak = 0,
+    sockets = Dict.empty,
+    stopping = false
+  }
+  let service = {
+    call = call,
+    origin = app.system.monotonicNanos (),
+    pool = WarmWorkspace.create app.concurrency,
+    state = HostCell.create app.concurrency state,
+    taps = HostCell.create app.concurrency Dict.empty
+  }
+  let result = app.concurrency.scope (listen service path lock listener)
+  let released = WarmWorkspace.close app service.pool
+  result
+
+bind : LocalHost.Local -> Path -> Result (Option LocalHost.Port) String / { LocalHost.Local }
+let bind local path =
+  match local.bind path with
+  | Err reason -> Err reason
+  | Ok (Some listener) -> Ok (Some listener)
+  | Ok None ->
+    match local.connect path with
+    | Ok existing ->
+      let closed = local.close existing
+      Ok None
+    | Err _ -> local.unlink path |> Host.bind (fun _ -> local.bind path)
+
+claim : ClientRequest.Invocation -> Path -> Path -> Int -> Result Unit String / { Clock, Concurrency, Env, FileSystem, LocalHost.Local, ProcessHost.Process, SystemHost.System }
+let claim call path guard attempts =
+  match Host.acquire call.app guard false false with
+  | Err "lock is in use" ->
+    match call.local.connect path with
+    | Ok running -> Ok (call.local.close running)
+    | Err error ->
+      if attempts = 0 then
+        Err error
+      else
+        let paused = call.app.clock.sleep 10
+        claim call path guard (attempts - 1)
+  | Err reason -> Err reason
+  | Ok lock ->
+    match bind call.local path with
+    | Err reason ->
+      let released = call.app.system.unlock lock
+      Err reason
+    | Ok None -> call.app.system.unlock lock
+    | Ok (Some listener) -> serve call path lock listener
+
+start : ClientRequest.Invocation -> Path -> Result Unit String / { Clock, Concurrency, Env, FileSystem, LocalHost.Local, ProcessHost.Process, SystemHost.System }
+let start call path =
+  // The lock serializes stale-name recovery and is released on process death.
+  let name = SourceView.hash (HostFiles.spelling path) ++ ".lock"
+  let directory =
+    if Host.windows then
+      Host.file (call.app.fs.temporaryDirectory ()) |> Result.map (fun path ->
+        Host.child path "fai")
+    else
+      Ok (Host.parent path)
+  directory |> Host.bind (fun folder -> claim call path (Host.child folder name) 100)
+
+internal run : ClientRequest.Invocation -> ClientOutput.Rendered / { Clock, Concurrency, Env, FileSystem, LocalHost.Local, ProcessHost.Process, SystemHost.System }
+let run call =
+  let result =
+    if not (Host.isDirectory call.app.fs call.root) then
+      Err "workspace root is not a directory"
+    else
+      LocalFrames.endpoint call.app call.kit call.root |> Host.bind (start call)
+  match result with
+  | Err error -> ClientOutput.done 3 "" ("error: " ++ error ++ "\n")
+  | Ok _ -> ClientOutput.done 0 "" ""

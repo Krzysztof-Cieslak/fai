@@ -1,0 +1,334 @@
+module WorkspacePipe
+
+// A worker owns its input revision and emitted objects. Only commit the new
+// retained keys after receiving a complete, valid reply. A failed exchange
+// expires the worker; its submitted command is never submitted a second time.
+internal type Worker = {
+  folder : Temp.Directory,
+  inspection : Option Bytes,
+  link : CompilerPipe.Link,
+  objects : Set Path,
+  retained : Dict String Bytes,
+  work : Path
+}
+
+internal type Request = {
+  args : List String,
+  entry : String,
+  events : Bool,
+  kind : String,
+  native : List String,
+  selection : List SourceView.Source
+}
+
+internal type Response = { data : Json.Value, product : Option Bytes, worker : Worker }
+
+internal job : String -> List SourceView.Source -> Request
+let job kind selection = {
+  args = [],
+  entry = "",
+  events = false,
+  kind = kind,
+  native = [],
+  selection = selection
+}
+
+internal close : Host.App -> Worker -> Unit / { Clock, Concurrency, FileSystem, ProcessHost.Process }
+let close app worker =
+  let ended = CompilerPipe.finish app worker.link
+  let released = app.fs.closeTemporary worker.folder.resource
+  ()
+
+internal discard : Host.App -> Worker -> Unit / { FileSystem, ProcessHost.Process }
+let discard app worker =
+  let closed = CompilerPipe.discard app.process worker.link
+  let released = app.fs.closeTemporary worker.folder.resource
+  ()
+
+internal frame : List String -> Result String String
+let frame fields =
+  if List.any (fun text -> String.contains text "\0") fields then
+    Err "embedded NUL in workspace metadata"
+  else
+    Ok (String.join "\0" fields)
+
+let roundTrip process link command =
+  CompilerPipe.write process link command |> Host.bind (fun _ -> CompilerPipe.receive process link)
+
+let start app kit root folder =
+  let work = Host.child folder.path "work"
+  let base = Option.withDefault folder.path (HostFiles.cache app.env)
+  let cache = Host.child (Host.child base "candidate") kit.identity
+  let args =
+    List.append [
+      "program",
+      "--target",
+      kit.target,
+      "workspace",
+      "default",
+      kit.adapter,
+      kit.identity,
+      HostFiles.spelling cache,
+      HostFiles.spelling work,
+      NativeDeps.linker app kit.target,
+      HostFiles.spelling kit.sdk
+    ] kit.flags
+  match CompilerPipe.start app kit.compiler root args with
+  | Err error -> Err error
+  | Ok link ->
+    let ready = CompilerPipe.timed app 60000 (fun _ -> roundTrip app.process link "cancel")
+    match ready with
+    | Err error ->
+      let closed = CompilerPipe.discard app.process link
+      Err error
+    | Ok (next, response) ->
+      if EditorJson.enabled "ok" response && ToolData.get "cancelled" response = Json.Boolean false then
+        Ok {
+          folder = folder,
+          inspection = None,
+          link = next,
+          objects = Set.empty,
+          retained = Dict.empty,
+          work = work
+        }
+      else
+        let closed = CompilerPipe.discard app.process next
+        Err "compiler did not initialize the workspace"
+
+internal open : Host.App -> Kit.Installation -> Path -> Result Worker String / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process }
+let open app kit root =
+  match HostFiles.temporary app.fs with
+  | Err error -> Err error
+  | Ok folder ->
+    match start app kit root folder with
+    | Ok worker -> Ok worker
+    | Err error ->
+      let released = app.fs.closeTemporary folder.resource
+      Err error
+
+internal inspect : SourceView.Snapshot -> Json.Value -> Request
+let inspect view operation =
+  let selected = SourceView.user view
+  let keys = Set.fromList (List.map (fun source -> source.key) selected)
+  let all = List.append (SourceView.inputs view selected) view.registry.standard
+  let registry = ToolWire.array (SourceView.register keys) all
+  { (job "inspect" selected) with args = [Json.toString operation, Json.toString registry] }
+
+// Only an unchanged registry and import table may reuse the previous
+// navigation index. The bytes of changed documents still travel separately.
+internal navigation : Request -> List SourceView.Source -> Option (String * Bytes)
+let navigation request inputs =
+  match (request.kind, request.args) with
+  | ("inspect", [operation, registry]) ->
+    if List.any (String.contains operation) [
+      "\n",
+      "\r",
+      "\t",
+      "\0"
+    ] || Bytes.length (Bytes.fromString operation) + 65 * List.length inputs > 262144 then
+      None
+    else
+      let bindings source =
+        List.concatMap (fun (alias, owner) -> [source.key, alias, owner]) source.bindings
+      let text = String.join "\0" (registry :: List.concatMap bindings inputs)
+      Some (operation, Crypto.blake3 (Bytes.fromString text))
+  | _ -> None
+
+let record selection changed input =
+  let use (alias, target) = ["use", input.key, alias, target]
+  List.concat [
+    [
+      "source",
+      input.key,
+      if Set.member input.key changed then "read" else "keep",
+      input.package,
+      input.role,
+      if Set.member input.key selection then "selected" else "dependency"
+    ],
+    List.concatMap use input.bindings,
+    ["name", input.key, HostFiles.slash input.input.label, input.prefix]
+  ]
+
+let describe request inputs changed =
+  let keys = Set.fromList (List.map (fun source -> source.key) request.selection)
+  let names = List.concatMap (record keys changed) inputs
+  let args = List.concatMap (fun arg -> ["argument", arg]) request.args
+  frame (List.concat [
+    ["fai-workspace-1", request.kind, request.entry],
+    names,
+    request.native,
+    if request.events then ["events"] else [],
+    args,
+    ["end"]
+  ])
+
+let sourcePath worker key = Host.child worker.work (key ++ ".fai")
+
+type Staged = {
+  changed : List String,
+  command : String,
+  inspection : Option Bytes,
+  retained : Dict String Bytes
+}
+
+stage : FileSystem -> Worker -> SourceView.Snapshot -> Request -> Result Staged String / { FileSystem }
+let stage fs worker view request =
+  let inputs = SourceView.inputs view request.selection
+  let nav = navigation request inputs
+  let changed =
+    List.filter (fun source -> Dict.get source.key worker.retained <> Some source.digest) inputs
+  let keys = List.map (fun source -> source.key) changed
+  let retained = Dict.fromList (List.map (fun source -> (source.key, source.digest)) inputs)
+  let save source = Host.file (fs.writeBytes (sourcePath worker source.key) source.bytes)
+  let control =
+    match nav with
+    | Some (query, hash) ->
+      if worker.inspection = Some hash then
+        Some (String.join "\t" ("navigate" :: query :: keys))
+      else
+        None
+    | None -> None
+  match Host.each save changed with
+  | Err error -> Err error
+  | Ok _ ->
+    let command =
+      match control with
+      | Some value -> Ok value
+      | None ->
+        describe request inputs (Set.fromList keys) |> Host.bind (fun text ->
+          Host.file (fs.writeFile (Host.child worker.work "request") text)) |> Result.map (fun _ ->
+          "request")
+    Result.map (fun value -> {
+      changed = keys,
+      command = value,
+      inspection = Option.map (fun (_, hash) -> hash) nav,
+      retained = retained
+    }) command
+
+internal progress : Json.Value -> Result (Option Json.Value) String
+let progress value =
+  match value with
+  | Json.Object fields ->
+    match Array.find (fun (key, _) -> key = "progress") fields with
+    | None ->
+      match ToolData.get "ok" value with
+      | Json.Boolean _ -> Ok None
+      | _ -> Err "missing compiler status"
+    | Some (_, event) ->
+      if Array.length fields = 2 && ToolData.get "schemaVersion" value = ToolWire.number 1 then
+        Ok (Some event)
+      else
+        Err "invalid compiler event envelope"
+  | _ -> Err "invalid compiler response"
+
+let receive process link events notify state =
+  match CompilerPipe.receive process link with
+  | Err reason -> Err reason
+  | Ok (next, data) ->
+    match progress data with
+    | Err reason -> Err reason
+    | Ok None -> Ok (next, data, state)
+    | Ok (Some event) ->
+      if not events then
+        Err "unexpected compiler event"
+      else
+        match notify state event with
+        | Err error -> Err error
+        | Ok updated -> receive process next events notify updated
+
+output : FileSystem -> Worker -> Json.Value -> Result Path String / { FileSystem }
+let output fs worker value =
+  match Host.path (ToolData.string value) with
+  | Err error -> Err error
+  | Ok path ->
+    let bad = Array.any (fun part -> HostFiles.spelling part = "..") (Path.components path)
+    if bad || not (HostFiles.inside worker.work path) || HostFiles.kind fs path <> Ok FileSystem.RegularFile then
+      Err "invalid compiler output path"
+    else
+      Ok path
+
+object : FileSystem -> Worker -> Json.Value -> Result Path String / { FileSystem }
+let object fs worker item =
+  match output fs worker (ToolData.get "file" item) with
+  | Err error -> Err error
+  | Ok path ->
+    let removed =
+      if EditorJson.enabled "memory" item then
+        Ok ()
+      else
+        fs.removeFile (Host.child (Host.parent path) "batch.json")
+    Ok path
+
+removeObject : FileSystem -> Path -> Unit / { FileSystem }
+let removeObject fs path =
+  let file = fs.removeFile path
+  let folder = fs.removeDirectory (Host.parent path)
+  let request = fs.removeDirectory (Host.parent (Host.parent path))
+  ()
+
+objects : FileSystem -> Worker -> Json.Value -> Result (Set Path) String / { FileSystem }
+let objects fs worker data =
+  match ToolData.list (ToolData.get "objects" data) with
+  | [] -> Ok worker.objects
+  | entries ->
+    match Host.traverse (object fs worker) entries with
+    | Err error -> Err error
+    | Ok paths ->
+      let live = Set.fromList paths
+      let released = List.map (removeObject fs) (Set.toList (Set.difference worker.objects live))
+      Ok live
+
+product : FileSystem -> Worker -> Json.Value -> Result (Option Bytes) String / { FileSystem }
+let product fs worker data =
+  let program = ToolData.get "program" data
+  let item = if program = Json.Null then ToolData.get "image" data else program
+  if item = Json.Null then
+    Ok None
+  else
+    match output fs worker item with
+    | Err reason -> Err reason
+    | Ok path ->
+      match Host.file (fs.readBytes path 2147483648) with
+      | Err error -> Err error
+      | Ok bytes ->
+        match Host.file (fs.removeFile path) with
+        | Err error -> Err error
+        | Ok _ ->
+          let parent = Host.parent path
+          let response =
+            if parent = worker.work then Ok () else fs.removeFile (Host.child parent "link.rsp")
+          let cleaned = if parent = worker.work then Ok () else fs.removeDirectory parent
+          Ok (Some bytes)
+
+collect : FileSystem -> Worker -> Staged -> (CompilerPipe.Link * Json.Value * 'state) -> Result (Response * 'state) String / { FileSystem }
+let collect fs worker staged (link, data, state) =
+  let remaining =
+    Host.each (fun key -> Host.file (fs.removeFile (sourcePath worker key))) staged.changed
+  match remaining |> Host.bind (fun _ -> objects fs worker data) with
+  | Err error -> Err error
+  | Ok live ->
+    let updated = { worker with
+      inspection = staged.inspection,
+      link = link,
+      objects = live,
+      retained = staged.retained
+    }
+    Result.map (fun bytes ->
+      ({ data = data, product = bytes, worker = updated }, state)) (product fs worker data)
+
+internal stream : Host.App -> Worker -> SourceView.Snapshot -> Request -> 'state -> ('state -> Json.Value -> Result 'state String / 'e) -> Result (Response * 'state) String / { Clock, Concurrency, FileSystem, ProcessHost.Process | 'e }
+let stream app worker view request state notify =
+  match stage app.fs worker view request with
+  | Err error -> Err error
+  | Ok staged ->
+    let timeout = if request.kind = "tests" then 5400000 else 900000
+    let submit u =
+      match CompilerPipe.write app.process worker.link staged.command with
+      | Err error -> Err error
+      | Ok _ -> receive app.process worker.link request.events notify state
+    CompilerPipe.timed app timeout submit |> Host.bind (collect app.fs worker staged)
+
+internal perform : Host.App -> Worker -> SourceView.Snapshot -> Request -> Result Response String / { Clock, Concurrency, FileSystem, ProcessHost.Process }
+let perform app worker view request =
+  Result.map (fun (answer, _) ->
+    answer) (stream app worker view request () (fun _ _ -> Err "unexpected compiler event"))

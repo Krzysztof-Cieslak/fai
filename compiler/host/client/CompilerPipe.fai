@@ -1,0 +1,133 @@
+module CompilerPipe
+
+// One owner threads the unread suffix between replies. A child can stream
+// multiple progress frames in a single write, or split any UTF-8 character.
+internal type Link = { pending : Bytes, session : ProcessHost.Session }
+
+internal start : Host.App -> String -> Path -> List String -> Result Link String / { Clock, ProcessHost.Process }
+let start app program directory args =
+  let spec = { (HostProcess.command program args 0) with
+    directory = HostFiles.spelling directory,
+    stderrMode = 1
+  }
+  HostProcess.start app 20 spec HostProcess.options |> Result.map (fun session -> {
+    pending = Bytes.empty,
+    session = session
+  })
+
+internal tool : Host.App -> Kit.Installation -> String -> Result Link String / { Clock, ProcessHost.Process }
+let tool app kit name = start app kit.compiler Path.empty ["tool", name]
+
+internal discard : ProcessHost.Process -> Link -> Unit / { ProcessHost.Process }
+let discard process link =
+  let closed = process.close link.session
+  ()
+
+internal write : ProcessHost.Process -> Link -> String -> Result Unit String / { ProcessHost.Process }
+let write process link message =
+  if String.contains message "\n" || String.contains message "\r" then
+    Err "line delimiter in a compiler request"
+  else
+    HostProcess.write process link.session (Bytes.fromString (message ++ "\n")) 0
+
+let limit = 134217728
+
+let newline = Bytes.fromList [10]
+
+next : ProcessHost.Process -> Link -> List Bytes -> Int -> Result (Link * Bytes) String / { ProcessHost.Process }
+let next process link chunks size =
+  match Bytes.find newline link.pending with
+  | Some offset ->
+    if size + offset > limit then
+      Err "compiler response exceeds the size limit"
+    else
+      let prefix = Bytes.slice 0 offset link.pending
+      let pending = Bytes.slice (offset + 1) (Bytes.length link.pending) link.pending
+      let bytes = Bytes.concatMany (List.reverse (prefix :: chunks))
+      Ok ({ link with pending = pending }, bytes)
+  | None ->
+    let used = size + Bytes.length link.pending
+    if used > limit then
+      Err "compiler response exceeds the size limit"
+    else
+      match process.next link.session with
+      | Err error -> Err error.message
+      | Ok None ->
+        Err (if used = 0 then "compiler closed its output" else "incomplete compiler response")
+      | Ok (Some chunk) ->
+        if chunk.stderr then
+          Err "unexpected compiler diagnostic stream"
+        else
+          next process { link with pending = chunk.bytes } (link.pending :: chunks) used
+
+let decoded (link, bytes) =
+  match Json.parseBytes bytes with
+  | Err error -> Err (Json.errorToString error)
+  | Ok value ->
+    if ToolData.get "schemaVersion" value <> ToolWire.number 1 then
+      Err "incompatible compiler reply"
+    else
+      match ToolData.get "error" value with
+      | Json.String reason -> Err reason
+      | _ -> Ok (link, value)
+
+internal receive : ProcessHost.Process -> Link -> Result (Link * Json.Value) String / { ProcessHost.Process }
+let receive process link = next process link [] 0 |> Host.bind decoded
+
+internal timed : Host.App -> Int -> (Unit -> Result 'a String / 'e) -> Result 'a String / { Clock, Concurrency | 'e }
+let timed app milliseconds work =
+  match Async.timeout app.concurrency app.clock milliseconds work with
+  | None -> Err "compiler deadline expired"
+  | Some answer -> answer
+
+let message process link request =
+  match write process link (Json.toString request) with
+  | Err reason -> Err reason
+  | Ok _ ->
+    match receive process link with
+    | Err reason -> Err reason
+    | Ok (next, value) ->
+      match value with
+      | Json.Object fields ->
+        match Array.find (fun (key, _) -> key = "result") fields with
+        | Some (_, result) -> Ok (next, result)
+        | None -> Err "missing tool result"
+      | _ -> Err "invalid tooling response"
+
+internal exchange : Host.App -> Link -> Json.Value -> Result (Link * Json.Value) String / { Clock, Concurrency, ProcessHost.Process }
+let exchange app link request = timed app 60000 (fun _ -> message app.process link request)
+
+endStream : ProcessHost.Process -> Link -> Result Unit String / { ProcessHost.Process }
+let endStream process link =
+  if not (Bytes.isEmpty link.pending) then
+    Err "unexpected trailing compiler response"
+  else
+    match process.endInput link.session with
+    | Err error -> Err error.message
+    | Ok _ ->
+      match process.next link.session with
+      | Err error -> Err error.message
+      | Ok (Some _) -> Err "unexpected trailing compiler response"
+      | Ok None -> Ok ()
+
+internal finish : Host.App -> Link -> Result Unit String / { Clock, Concurrency, ProcessHost.Process }
+let finish app link =
+  let answer = timed app 10000 (fun _ -> endStream app.process link)
+  let report = app.process.close link.session
+  match (answer, report.failure, report.cleanup, report.exits) with
+  | (Err error, _, _, _) -> Err error
+  | (_, Some error, _, _) | (_, _, error :: _, _) -> Err error.message
+  | (_, _, _, [Some (ProcessHost.Exited 0)]) -> Ok ()
+  | _ -> Err "compiler exited unsuccessfully"
+
+internal complete : Host.App -> Link -> Json.Value -> Result Json.Value String / { Clock, Concurrency, ProcessHost.Process }
+let complete app link request =
+  match exchange app link request with
+  | Err error ->
+    let closed = discard app.process link
+    Err error
+  | Ok (last, result) -> Result.map (fun _ -> result) (finish app last)
+
+internal once : Host.App -> Kit.Installation -> String -> Json.Value -> Result Json.Value String / { Clock, Concurrency, ProcessHost.Process }
+let once app kit name request =
+  tool app kit name |> Host.bind (fun link -> complete app link request)

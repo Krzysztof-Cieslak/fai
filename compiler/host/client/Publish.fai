@@ -1,0 +1,69 @@
+module Publish
+
+let encode item = ToolWire.object [
+  ("name", Json.String item.name),
+  ("path", Json.String item.path),
+  ("before", Json.String item.before),
+  ("version", Json.String item.version),
+  ("tag", Json.String item.tag)
+]
+
+let report kit planOnly targets candidate changes =
+  let plan = candidate.plan
+  let notices =
+    "development lockfiles retain their existing records; prepare affected graphs after publication" :: changes.notices
+  ToolWire.object [
+    ClientOutput.schema,
+    ("ok", Json.Boolean true),
+    ("status", Json.String (if planOnly then "planned" else "prepared")),
+    ("commit", Json.String candidate.commit),
+    ("tree", Json.String candidate.tree),
+    ("remote", Json.String plan.remote),
+    ("branch", Json.String plan.branch),
+    ("packages", ToolWire.array encode plan.packages),
+    ("apiChanges", ToolWire.array identity changes.entries),
+    ("apiComplete", Json.Boolean changes.complete),
+    ("validatedHost", Json.String kit.target),
+    ("metadataTargets", ToolWire.array Json.String targets),
+    ("notices", ToolWire.array Json.String notices)
+  ]
+
+let validate kit options targets args scope plan =
+  let (matrix, _) =
+    PackageRoots.matrix true (List.length scope.roots = 1) kit.target scope.configuration.targets targets
+  let others = List.filter (fun name -> name <> kit.target) matrix
+  match PublishGit.candidate plan options.offline with
+  | Err problems -> Err problems
+  | Ok candidate ->
+    match PublishChecks.validate kit candidate others options.offline with
+    | Err problems -> Err problems
+    | Ok changes ->
+      let planOnly = EditorJson.enabled "plan" args
+      let output = report kit planOnly others candidate changes
+      if planOnly then Ok output else PublishReceipt.publish plan output
+
+let run app kit directory root options targets args stage =
+  if EditorJson.enabled "resume" args then
+    PublishReceipt.resume app root stage.path args
+  else if Host.isFile app.fs (PublishReceipt.path root) then
+    ProjectIssue.fail "FAI0824" "a prepared release needs --resume before another version intent"
+  else
+    match ProjectLoad.start app { options with noLocal = true } Dict.empty directory None with
+    | Err problems -> Err problems
+    | Ok scope ->
+      PublishGit.plan app root scope stage.path args |> Host.bind (validate kit options targets args scope)
+
+internal execute : Host.App -> Kit.Installation -> Path -> ProjectFiles.Options -> List String -> Json.Value -> Result Json.Value ProjectIssue.Problems / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process, SystemHost.System }
+let execute app kit directory options targets args =
+  if options.locked then
+    PublishGit.fail "publication validates fresh candidate graphs and cannot use --locked"
+  else if options.offline && not (EditorJson.enabled "plan" args) then
+    PublishGit.fail "publication pushes Git refs and cannot run offline"
+  else
+    match (PublishGit.repository app directory, ProjectIssue.io (app.fs.temporaryDirectory ())) with
+    | (Err error, _) | (_, Err error) -> Err error
+    | (Ok root, Ok temp) ->
+      let guard = Host.child (Host.child root ".fai") "publish.lock"
+      let prepare u =
+        Temp.withDirectory app temp (run app kit directory root options targets args) |> ProjectIssue.scope
+      ProjectIssue.lock app guard prepare

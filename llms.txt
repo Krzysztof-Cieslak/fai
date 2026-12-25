@@ -922,7 +922,10 @@ count. `Crypto.blake3` computes a 32-byte content digest without effects.
 
 To write a launcher, add `system = SystemHost.native` to a custom runtime
 record and declare `{ SystemHost.System }` on calls. `setExitCode` chooses the
-normal exit code (0..255) while allowing cleanup. `forward` requires inherited
+normal exit code. Use `arguments ()` to reject invalid Unicode in the native
+argument list. `Env.args ()` replaces unrepresentable units with U+FFFD.
+The supported range for `setExitCode` is 0..255. It allows cleanup to finish.
+`forward` requires inherited
 stdio modes (1); it replaces the Unix process or waits on Windows. `detach`
 requires discarded stdio modes (2) and returns the new process ID. Give these
 operations only to code trusted to start independent programs.
@@ -1478,7 +1481,8 @@ value and focus commands. `Form.view` or individual `Form.field`s create the UI.
 `TuiMarkdown.append` incrementally updates a document; feed its indexed `source`
 to `Ui.transcript`, and reflow via `resize` when the viewport changes.
 
-`SystemHost.System` supplies `executable : Unit -> Result Path String`,
+`SystemHost.System` supplies `arguments : Unit -> Result (List String) String`,
+`executable : Unit -> Result Path String`, `permissions : Path -> Result Int String`,
 `host : Unit -> String`, `pid : Unit -> Int`, `stdoutIsTerminal : Unit -> Bool`,
 `monotonicNanos : Unit -> Int` (process-relative elapsed nanoseconds),
 `setExitCode : Int -> Result Unit String`, `forward` and `detach` (both

@@ -1,0 +1,122 @@
+module WarmWorkspace
+
+// The daemon leases an idle worker for each request. A simultaneous request
+// takes an independent worker and the same immutable input snapshot. Only
+// the latest successful revision may replace the retained worker.
+internal type Slot = {
+  generation : Int,
+  registry : SourceView.Registry,
+  worker : Option WorkspacePipe.Worker
+}
+
+internal type Pool = HostCell.Cell (Dict Bool Slot)
+
+internal type Job = {
+  context : Commands.Context,
+  generation : Int,
+  key : Bool,
+  pool : Pool,
+  worker : WorkspacePipe.Worker
+}
+
+let empty = { generation = 0, registry = SourceView.empty, worker = None }
+
+internal create : Concurrency -> Pool / { Concurrency }
+let create concurrency = HostCell.create concurrency Dict.empty
+
+let borrow key slots =
+  let previous = Dict.getOr empty key slots
+  let next = { previous with generation = previous.generation + 1, worker = None }
+  (Dict.insert key next slots, (next.generation, previous))
+
+let restore key generation updated slots =
+  let current = Dict.getOr empty key slots
+  if current.generation = generation then
+    (Dict.insert key { updated with generation = generation } slots, current.worker)
+  else
+    (slots, updated.worker)
+
+let release app pool key generation slot =
+  let old = HostCell.modify pool (restore key generation slot)
+  let closed = Option.map (WorkspacePipe.close app) old
+  ()
+
+internal close : Host.App -> Pool -> Unit / { Clock, Concurrency, FileSystem, ProcessHost.Process }
+let close app pool =
+  let slots = HostCell.modify pool (fun current -> (Dict.empty, Dict.values current))
+  let closed = List.map (fun slot -> Option.map (WorkspacePipe.close app) slot.worker) slots
+  ()
+
+let dirty root values =
+  let entry (overlays, forced) item =
+    let name = ToolData.text "path" item
+    let path = Path.normalize (Host.child root name)
+    match ClientOutput.optional "content" item with
+    | None -> (overlays, Set.insert path forced)
+    | Some text -> (Dict.insert path text overlays, Set.insert path forced)
+  List.foldl entry (Dict.empty, Set.empty) values
+
+internal snapshot : Host.App -> Kit.Installation -> Path -> ProjectFiles.Options -> SourceView.Registry -> List Json.Value -> Result SourceView.Snapshot ProjectIssue.Problems / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process, SystemHost.System }
+let snapshot app kit root options previous updates =
+  let (overlays, forced) = dirty root updates
+  let stats =
+    if Set.isEmpty forced then
+      previous.stats
+    else
+      Dict.filter (fun path _ -> not (Set.member path forced)) previous.stats
+  match ProjectLoad.plan app kit root None options overlays with
+  | Err issues -> Err issues
+  | Ok plan ->
+    let readOnly input = input.readOnly && Dict.member input.path overlays
+    match List.find readOnly plan.files with
+    | Some input -> ProjectIssue.fail "FAI0002" (SourceView.invalid input.label)
+    | None ->
+      SourceView.standard app.fs kit { previous with
+        stats = stats
+      } |> Host.bind (fun registry ->
+        SourceView.load app.fs registry plan overlays) |> ProjectIssue.wrap "FAI0002"
+
+internal acquire : Host.App -> Kit.Installation -> Path -> Pool -> Json.Value -> Result Job ProjectIssue.Problems / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process, SystemHost.System }
+let acquire app kit root pool request =
+  let options = ProjectFiles.options (ToolData.get "project" request)
+  let key = options.noLocal
+  let (generation, slot) = HostCell.modify pool (borrow key)
+  let updates = ToolData.list (ToolData.get "dirty" request)
+  match snapshot app kit root options slot.registry updates with
+  | Err errors ->
+    let returned = release app pool key generation slot
+    Err errors
+  | Ok view ->
+    let settings = ClientOutput.settings (ToolData.get "opts" request)
+    let context = { app = app, kit = kit, options = settings, view = view }
+    let worker =
+      match slot.worker with
+      | None -> WorkspacePipe.open app kit view.plan.root
+      | Some retained -> Ok retained
+    match worker with
+    | Err reason ->
+      let returned = release app pool key generation slot
+      ProjectIssue.fail "FAI0002" reason
+    | Ok current -> Ok {
+      context = context,
+      generation = generation,
+      key = key,
+      pool = pool,
+      worker = current
+    }
+
+internal finish : Job -> Result (WorkspacePipe.Worker * 'a) String -> Result 'a String / { Clock, Concurrency, FileSystem, ProcessHost.Process }
+let finish job response =
+  let context = job.context
+  match response with
+  | Err error ->
+    let closed = WorkspacePipe.discard context.app job.worker
+    Err error
+  | Ok (worker, value) ->
+    let slot = {
+      generation = job.generation,
+      registry = context.view.registry,
+      worker = Some worker
+    }
+    let returned = release context.app job.pool job.key job.generation slot
+    Ok value

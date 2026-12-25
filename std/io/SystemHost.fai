@@ -7,11 +7,13 @@ public opaque type Lock =
 /// Process and file primitives for native applications. Supply this
 /// capability explicitly to the code that needs it.
 public interface System =
+  arguments : Unit -> Result (List String) String / { System }
   detach : ProcessHost.Command -> Result Int String / { System }
   executable : Unit -> Result Path String / { System }
   forward : ProcessHost.Command -> Result Int String / { System }
   host : Unit -> String / { System }
   monotonicNanos : Unit -> Int / { System }
+  permissions : Path -> Result Int String / { System }
   pid : Unit -> Int / { System }
   setExitCode : Int -> Result Unit String / { System }
   setPermissions : Path -> Int -> Result Unit String / { System }
@@ -19,6 +21,8 @@ public interface System =
   stdoutIsTerminal : Unit -> Bool / { System }
   tryLock : Path -> Bool -> Result (Option Lock) String / { System }
   unlock : Lock -> Result Unit String / { System }
+
+foreign "fai_system_arguments" argumentsRaw : Unit -> Result (List String) String / { System }
 
 foreign "fai_system_executable" executableRaw : Unit -> Result Path String / { System }
 
@@ -40,6 +44,8 @@ foreign "fai_system_sha256_file" digestRaw : Path -> Result Bytes String / { Sys
 
 foreign "fai_system_permissions" permissionsRaw : Path -> Int -> Result Unit String / { System }
 
+foreign "fai_system_mode" modeRaw : Path -> Result Int String / { System }
+
 foreign "fai_system_forward" forwardRaw : ProcessHost.Command -> Result Int String / { System }
 
 foreign "fai_system_detach" detachRaw : ProcessHost.Command -> Result Int String / { System }
@@ -48,11 +54,13 @@ foreign "fai_system_detach" detachRaw : ProcessHost.Command -> Result Int String
 /// them. A busy lock returns Ok None; true requests shared access.
 public native : System
 let native = { System with
+  arguments = argumentsRaw,
   detach = detachRaw,
   executable = executableRaw,
   forward = forwardRaw,
   host = hostRaw,
   monotonicNanos = nanosRaw,
+  permissions = modeRaw,
   pid = pidRaw,
   setExitCode = statusRaw,
   setPermissions = permissionsRaw,

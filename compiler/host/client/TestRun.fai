@@ -1,0 +1,285 @@
+module TestRun
+
+internal type Update =
+  | Header String
+  | Event Json.Value
+
+internal type ResultData = { junit : Option String, output : ClientOutput.Rendered }
+
+type State = {
+  config : TestEvents.Settings,
+  header : Option Json.Value,
+  published : List Json.Value,
+  sources : TestEvents.Sources
+}
+
+let get = ToolData.get
+
+let text = ToolData.text
+
+let flag = EditorJson.enabled
+
+let num = EditorJson.number
+
+let rows field data = ToolData.list (get field data)
+
+let number = ToolWire.number
+
+let option name fallback args =
+  match get name args with
+  | Json.Number value -> Result.withDefault fallback (JsonNumber.toInt value)
+  | _ -> fallback
+
+let configuration args = {
+  maxSize = option "max_size" 100 args,
+  seed = option "seed" 0 args,
+  trials = option "count" 100 args
+}
+
+let strings config args env =
+  let timeout name fallback = Int.toString (ClientOutput.deadline env name fallback)
+  let filter =
+    match ClientOutput.optional "match" args with
+    | None -> []
+    | Some name -> ["--filter", name]
+  let cleanup =
+    if env.get "FAI_TEST_CLEANUP_TIMEOUT_MS" = Some "0" then
+      "0"
+    else
+      timeout "FAI_TEST_CLEANUP_TIMEOUT_MS" 5000
+  List.concat [
+    [
+      "--seed",
+      Int.toString config.seed,
+      "--trials",
+      Int.toString config.trials,
+      "--size",
+      Int.toString config.maxSize,
+      "--timeout-ms",
+      timeout "FAI_TEST_TIMEOUT_MS" 300000,
+      "--discovery-ms",
+      timeout "FAI_TEST_DISCOVERY_TIMEOUT_MS" 10000,
+      "--cleanup-ms",
+      cleanup
+    ],
+    filter,
+    if flag "list" args then ["--list"] else [],
+    if flag "deny_focused" args then ["--deny-focused"] else []
+  ]
+
+let begin notify state header =
+  let declarations = rows "declarations" header
+  let examples = List.length (List.filter (fun item -> text "kind" item = "example") declarations)
+  if Option.isSome state.header || num "total" header <> List.length declarations || num "examples" header <> examples then
+    Err "inconsistent test header"
+  else
+    match get "locations" header with
+    | Json.Object table ->
+      let locations = Dict.fromList (Array.toList table)
+      let updated = { state with
+        header = Some header,
+        sources = { state.sources with locations = locations }
+      }
+      Result.map (fun _ -> updated) (notify (Header (text "text" header)))
+    | _ -> Err "missing test location table"
+
+let update notify state value =
+  match ClientOutput.branch value with
+  | ("header", header) -> begin notify state header
+  | ("event", raw) ->
+    if Option.isNone state.header then
+      Err "test event before header"
+    else
+      match TestEvents.decode state.config state.sources raw with
+      | Err error -> Err error
+      | Ok { event = None | _ } -> Err "missing streamed event"
+      | Ok { event = Some event | _ } ->
+        Result.map (fun _ -> { state with
+          published = event :: state.published
+        }) (notify (Event event))
+  | _ -> Err "unknown test progress frame"
+
+let values project rows =
+  List.concatMap (fun row ->
+    Option.withDefault [] (Option.map (fun item -> [item]) (project row))) rows
+
+let count field name events =
+  List.length (List.filter (fun event -> text field event = name) events)
+
+let totals header response events blocked elapsed =
+  let total = if blocked then num "total" header else List.length events
+  let examples = if blocked then num "examples" header else count "kind" "example" events
+  let properties = if blocked then total - examples else count "kind" "forall" events
+  let filtered = num "filtered" (if flag "blocked" header then header else response)
+  let observed name = (name, number (count "status" name events))
+  ToolWire.object [
+    ("named", number (count "kind" "test" events)),
+    observed "errored",
+    observed "skipped",
+    observed "listed",
+    ("total", number total),
+    ("examples", number examples),
+    ("properties", number properties),
+    observed "passed",
+    observed "failed",
+    observed "crashed",
+    observed "timedOut",
+    observed "notRun",
+    ("blocked", number (if blocked then total else 0)),
+    ("filteredOut", number filtered),
+    ("elapsedMs", number elapsed)
+  ]
+
+let forJunit issue =
+  let span = get "primary" issue
+  let name = text "file" span
+  let path = if name = "<unknown>" then "" else name
+  ToolWire.object [
+    ("error", Json.Boolean (text "severity" issue = "error")),
+    ("code", get "code" issue),
+    ("message", get "message" issue),
+    ("span", Json.String (TestEvents.key span)),
+    ("location", if path = "" then Json.Null else get "start" span),
+    ("path", Json.String path),
+    ("start", get "byteStart" span),
+    ("file", Json.String (HostFiles.slash path)),
+    ("diagnostic", issue)
+  ]
+
+let render options junit data metadata =
+  let output =
+    if options.json then
+      Result.map ToolData.string (TestConsole.machine data)
+    else
+      Ok (TestConsole.summary options.color data)
+  let xml =
+    if junit then
+      data |> ToolData.replace "metadata" (ToolWire.array identity metadata) |> ToolData.replace "diagnostics" (ToolWire.array forJunit (rows "diagnostics" data)) |> TestJunit.document |> Result.map Some
+    else
+      Ok None
+  match (output, xml) with
+  | (Err error, _) | (_, Err error) -> Err error
+  | (Ok stdout, Ok report) ->
+    let code = if flag "ok" data then 0 else 1
+    Ok { junit = report, output = ClientOutput.done code stdout "" }
+
+let results settings junit elapsed state header response problems cases =
+  let events = values (fun item -> item.event) cases
+  let blocked = flag "blocked" header || List.any (fun item -> item.event = None) cases
+  let diagnostics =
+    Issues.sorted (List.append problems (List.concatMap (fun item -> item.issues) cases))
+  let metadata =
+    if blocked then
+      Host.traverse (TestEvents.declaration state.sources) (rows "declarations" header)
+    else
+      Ok (values (fun item -> item.metadata) cases)
+  if events <> List.reverse state.published then
+    Err "streamed events differ from the final test report"
+  else if blocked && not (List.isEmpty events) then
+    Err "blocked suite published a test result"
+  else if flag "ok" response = Issues.failed diagnostics then
+    Err "compiler and test report disagree"
+  else
+    match metadata with
+    | Err error -> Err error
+    | Ok declarations ->
+      if not (flag "focused" response) && List.length declarations <> num "total" header then
+        Err "incomplete contract execution"
+      else
+        let data = ToolWire.object [
+          ("focused", get "focused" response),
+          ("config", TestEvents.config state.config),
+          ("summary", totals header response events blocked elapsed),
+          ("events", ToolWire.array identity events),
+          ("diagnostics", ToolWire.array identity diagnostics),
+          ("ok", get "ok" response)
+        ]
+        render settings junit data declarations
+
+let validate options junit elapsed state response =
+  match state.header with
+  | None -> Err "no test header"
+  | Some header ->
+    let same = List.all (fun key ->
+      get key response = get key (TestEvents.config state.config)) ["seed", "trials", "maxSize"]
+    let compiled = flag "ok" (get "compilation" response)
+    let items = rows "results" response
+    if not same || compiled = flag "blocked" header || get "locations" header <> get "locations" response || (not compiled && not (List.isEmpty items)) then
+      Err "inconsistent candidate test settings or execution"
+    else
+      match Issues.compilation state.sources.files response with
+      | Err error -> Err error
+      | Ok problems ->
+        Host.traverse (TestEvents.decode state.config state.sources) items |> Host.bind (results options junit elapsed state header response problems)
+
+internal preparation : ClientOutput.Rendered -> ResultData
+let preparation output =
+  let message = output.stdout ++ output.stderr
+  let report = TestJunit.document (ToolWire.tagged "preparation" (Json.String message))
+  { junit = Result.toOption report, output = output }
+
+internal execute : Commands.Context -> WorkspacePipe.Worker -> Json.Value -> Bool -> (Update -> Result Unit String / 'e) -> Result (WorkspacePipe.Worker * ResultData) String / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process, SystemHost.System | 'e }
+let execute context worker args junit notify =
+  let app = context.app
+  let start = app.system.monotonicNanos ()
+  match SourceView.select app.fs context.view (ClientOutput.optional "path" args) with
+  | Err reason -> Ok (worker, preparation (ClientOutput.workspace context.options reason))
+  | Ok files ->
+    let config = configuration args
+    let state = {
+      config = config,
+      header = None,
+      published = [],
+      sources = { files = SourceView.registry context.view, locations = Dict.empty }
+    }
+    let request = { (WorkspacePipe.job "tests" files) with
+      args = strings config args app.env,
+      events = true,
+      native = NativeDeps.fields app.fs context.kit.target "tests" (SourceView.native context.view files)
+    }
+    match WorkspacePipe.stream app worker context.view request state (update notify) with
+    | Err error -> Err error
+    | Ok (reply, final) ->
+      let elapsed = (app.system.monotonicNanos () - start) / 1000000
+      Result.map (fun run ->
+        (reply.worker, run)) (validate context.options junit elapsed final reply.data)
+
+internal write : Host.App -> Path -> Json.Value -> ResultData -> ClientOutput.Rendered / { Concurrency, FileSystem }
+let write app root args run =
+  match ClientOutput.optional "junit" args with
+  | None -> run.output
+  | Some name ->
+    let destination = Host.child root name
+    let contents =
+      match run.junit with
+      | Some report -> Ok report
+      | None ->
+        TestJunit.document (ToolWire.tagged "preparation" (Json.String "test execution ended before a report was available; see compiler diagnostics"))
+    match contents |> Host.bind (fun xml -> Host.atomic app destination (Bytes.fromString xml)) with
+    | Ok _ ->
+      if run.junit = None && run.output.exit = 0 then { run.output with exit = 4 } else run.output
+    | Err error ->
+      let reason =
+        "error [FAI0002]: failed to write JUnit report " ++ HostFiles.spelling destination ++ ": " ++ error ++ "\n"
+      { run.output with exit = 3, stderr = run.output.stderr ++ reason }
+
+internal show : Console -> ClientOutput.Settings -> Update -> Result Unit String / { Console }
+let show console settings update =
+  if settings.json then
+    Ok ()
+  else
+    match update with
+    | Header line -> Ok (console.write line)
+    | Event value -> Ok (console.write (TestConsole.line settings.color value))
+
+internal local : Commands.Context -> WorkspacePipe.Worker -> Json.Value -> Result Commands.Output String / { Clock, Concurrency, Console, Env, FileSystem, ProcessHost.Process, SystemHost.System }
+let local context worker args =
+  let app = context.app
+  let notified = List.map app.console.writeError context.view.plan.notices
+  let junit = Option.isSome (ClientOutput.optional "junit" args)
+  match execute context worker args junit (show app.console context.options) with
+  | Ok (next, result) -> Ok (next, write app context.view.plan.root args result)
+  | Err error ->
+    let output = ClientOutput.done 3 "" ("error: " ++ error ++ "\n")
+    let reply = write app context.view.plan.root args (preparation output)
+    Ok (worker, reply)

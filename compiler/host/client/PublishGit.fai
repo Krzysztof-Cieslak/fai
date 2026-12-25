@@ -1,0 +1,324 @@
+module PublishGit
+
+internal type Package = {
+  before : String,
+  edit : Metadata.Edit,
+  name : String,
+  path : String,
+  tag : String,
+  version : String
+}
+
+internal type Plan = {
+  app : Host.App,
+  base : String,
+  branch : String,
+  destination : String,
+  local : String,
+  packages : List Package,
+  remote : String,
+  root : Path,
+  scratch : Path
+}
+
+internal type Candidate = { commit : String, plan : Plan, transport : String, tree : String }
+
+internal fail : String -> Result 'a ProjectIssue.Problems
+let fail message = ProjectIssue.fail "FAI0821" message
+
+internal wrap : Result 'a String -> Result 'a ProjectIssue.Problems
+let wrap result = ProjectIssue.wrap "FAI0821" result
+
+internal git : Host.App -> Path -> List String -> Option Path -> Option String -> Result String ProjectIssue.Problems / { Clock, Concurrency, ProcessHost.Process }
+let git app directory args index input =
+  let base = Repository.command Path.empty args
+  let edits =
+    match index with
+    | None -> base.edits
+    | Some path -> List.append base.edits [
+      { name = "GIT_INDEX_FILE", value = Some (HostFiles.spelling path) }
+    ]
+  let spec = { base with directory = HostFiles.spelling directory, edits = edits }
+  let result =
+    match input with
+    | Some contents -> HostProcess.withInput app 67108864 spec (Bytes.fromString contents)
+    | None -> HostProcess.collect app 67108864 spec
+  match result with
+  | Err error -> fail error
+  | Ok { status = ProcessHost.Exited 0, stdout | _ } ->
+    match Bytes.toString stdout with
+    | None -> fail "Git output is not UTF-8"
+    | Some text -> Ok text
+  | Ok _ ->
+    fail ("Git " ++ Option.withDefault "operation" (List.head args) ++ " failed; check repository state, access, and destination rules")
+
+internal read : Host.App -> Path -> List String -> Result String ProjectIssue.Problems / { Clock, Concurrency, ProcessHost.Process }
+let read app root args = Result.map String.trim (git app root args None None)
+
+internal run : Host.App -> Path -> List String -> Result Unit ProjectIssue.Problems / { Clock, Concurrency, ProcessHost.Process }
+let run app root args = Result.map (fun _ -> ()) (read app root args)
+
+internal revision : Host.App -> Path -> String -> Result String ProjectIssue.Problems / { Clock, Concurrency, ProcessHost.Process }
+let revision app directory name =
+  read app directory [
+    "rev-parse",
+    "--verify",
+    name
+  ] |> Host.bind (fun oid -> wrap (PackageNames.revision oid))
+
+internal branch : Host.App -> Path -> Result String ProjectIssue.Problems / { Clock, Concurrency, ProcessHost.Process }
+let branch app root = read app root ["symbolic-ref", "--quiet", "--short", "HEAD"]
+
+internal repository : Host.App -> Path -> Result Path ProjectIssue.Problems / { Clock, Concurrency, FileSystem, ProcessHost.Process }
+let repository app root =
+  read app root [
+    "rev-parse",
+    "--show-toplevel"
+  ] |> Host.bind (fun name ->
+    wrap (Host.path name)) |> Host.bind (fun path -> ProjectIssue.io (app.fs.canonicalize path))
+
+internal lines : String -> List String
+let lines value =
+  List.filter (fun line -> line <> "") (List.map String.trim (String.split "\n" value))
+
+internal fileUrl : Path -> String
+let fileUrl path =
+  let label = HostFiles.label path
+  let absolute = if Host.windows && String.take 4 label = "//?/" then String.drop 4 label else label
+  let component name =
+    if Host.windows && String.length name = 2 && String.drop 1 name = ":" then
+      name
+    else
+      Url.encodeComponent name
+  let value = String.join "/" (List.map component (String.split "/" absolute))
+  if String.take 2 value = "//" then
+    "file:" ++ value
+  else
+    (if Host.windows then "file:///" else "file://") ++ value
+
+let destination app root config current =
+  let optional key =
+    Result.toOption (read app root ["config", "--get", "branch." ++ current ++ "." ++ key])
+  match read app root ["remote"] with
+  | Err error -> Err error
+  | Ok remotes ->
+    let settings = {
+      branch = ClientOutput.optional "branch" config,
+      configured = optional "remote",
+      current = current,
+      remote = ClientOutput.optional "remote" config,
+      remotes = lines remotes,
+      upstream = optional "merge"
+    }
+    match wrap (PackagePublication.destination settings) with
+    | Err error -> Err error
+    | Ok (remote, target) ->
+      if String.take 1 remote = "-" then
+        fail "invalid publication remote"
+      else
+        let valid = run app root ["check-ref-format", "refs/heads/" ++ target]
+        match valid |> Host.bind (fun _ -> read app root [
+          "config",
+          "--get",
+          "remote." ++ remote ++ ".url"
+        ]) with
+        | Err error -> Err error
+        | Ok url ->
+          let logical =
+            match PackageNames.repository url with
+            | Ok repo -> Ok repo
+            | Err reason ->
+              if String.contains url "://" then
+                Err reason
+              else
+                HostFiles.byName root url |> Result.map (fun path ->
+                  fileUrl (Path.normalize path)) |> Host.bind PackageNames.repository
+          Result.map (fun repo -> (remote, target, repo)) (wrap logical)
+
+internal clean : Host.App -> Path -> List String -> Result Unit ProjectIssue.Problems / { Clock, Concurrency, ProcessHost.Process }
+let clean app root packages =
+  let check entry =
+    let path = String.drop 3 entry
+    let relevant name = PackageNames.within name path
+    if entry = "" then
+      Ok ()
+    else if String.take 3 entry <> "?? " then
+      fail "publication requires a clean committed worktree and index"
+    else if String.take 5 path = ".fai/" then
+      Ok ()
+    else if List.any relevant packages && (path = "fai.toml" || HostFiles.suffix ".fai" path || HostFiles.suffix "/fai.toml" path) then
+      fail ("untracked release source " ++ path ++ " must be committed first")
+    else
+      Ok ()
+  let status = git app root ["status", "--porcelain=v1", "-z", "--untracked-files=all"] None None
+  status |> Host.bind (fun wire -> Host.each check (String.split "\0" wire))
+
+let dependency item =
+  match item.key with
+  | PackageGraph.Local _ -> "path"
+  | PackageGraph.Git repository _ ->
+    if String.take 5 repository = "file:" then "local" else "remote"
+
+let select root logical members (id, intent) =
+  match List.head (List.drop id members) with
+  | None -> fail "unknown selected publication member"
+  | Some member ->
+    let path = ProjectFiles.pathKey root member.directory
+    let manifest = member.manifest
+    let pkg = member.package
+    let sections = manifest.common :: List.map (fun item -> item.config) manifest.platforms
+    let deps section = List.map dependency (List.append section.dependencies section.development)
+    let info = {
+      dependencies = List.concatMap deps sections,
+      explicit = Option.isSome pkg.compiler,
+      local = String.take 5 logical = "file:",
+      name = pkg.name,
+      publish = pkg.publish
+    }
+    if PackageNames.path path <> Ok path then
+      fail "all published packages must belong to one Git repository"
+    else
+      match wrap (PackagePublication.version info pkg.version intent) with
+      | Err errors -> Err errors
+      | Ok version ->
+        match (wrap (PackageNames.tag path version), ManifestEdit.version manifest.doc version) with
+        | (Err errors, _) | (_, Err errors) -> Err errors
+        | (Ok tag, Ok source) ->
+          let edit =
+            Metadata.edit (PackageNames.join path "fai.toml") (Some manifest.doc.source) source
+          Ok {
+            before = pkg.version,
+            edit = edit,
+            name = pkg.name,
+            path = path,
+            tag = tag,
+            version = version
+          }
+
+internal plan : Host.App -> Path -> ProjectFiles.Scope -> Path -> Json.Value -> Result Plan ProjectIssue.Problems / { Clock, Concurrency, ProcessHost.Process }
+let plan app root scope scratch args =
+  let members =
+    List.map (fun item -> (item.package.name, HostFiles.spelling item.directory)) scope.roots
+  let intents = List.map ToolData.string (ToolData.list (ToolData.get "intents" args))
+  let chosen = wrap (PackagePublication.select members intents)
+  match (chosen, revision app root "HEAD", branch app root) with
+  | (Err errors, _, _) | (_, Err errors, _) | (_, _, Err errors) -> Err errors
+  | (Ok selected, Ok base, Ok current) ->
+    match destination app root args current with
+    | Err errors -> Err errors
+    | Ok (remote, target, logical) ->
+      match Host.traverse (select root logical scope.roots) selected with
+      | Err errors -> Err errors
+      | Ok items ->
+        let packages = List.sortBy (fun a b -> compare a.path b.path) items
+        let ready = clean app root (List.map (fun package -> package.path) packages)
+        Result.map (fun _ -> {
+          app = app,
+          base = base,
+          branch = target,
+          destination = logical,
+          local = current,
+          packages = packages,
+          remote = remote,
+          root = root,
+          scratch = scratch
+        }) ready
+
+let stage plan index item =
+  let app = plan.app
+  let root = plan.root
+  let path = item.edit.path
+  // Build the committed blob from the tree's spelling. The working copy
+  // may have a different newline convention due to checkout conversion.
+  match git app root ["show", plan.base ++ ":" ++ path] None None with
+  | Err errors -> Err errors
+  | Ok original ->
+    let document = ManifestField.parse (Host.child root path) original
+    let content = document |> Host.bind (fun doc -> ManifestEdit.version doc item.version)
+    let write text = git app root ["hash-object", "--no-filters", "-w", "--stdin"] None (Some text)
+    match (content |> Host.bind write, read app root ["ls-tree", plan.base, "--", path]) with
+    | (Err errors, _) | (_, Err errors) -> Err errors
+    | (Ok hash, Ok entry) ->
+      let mode = Option.withDefault "" (List.head (String.split " " entry))
+      if not (List.member mode ["100644", "100755"]) then
+        fail "published manifest must already be committed"
+      else
+        let record = mode ++ "," ++ String.trim hash ++ "," ++ path
+        Result.map (fun _ ->
+          ()) (git app root ["update-index", "--add", "--cacheinfo", record] (Some index) None)
+
+let createCommit plan =
+  let index = Host.child plan.scratch "candidate.index"
+  let readTree = git plan.app plan.root ["read-tree", plan.base] (Some index) None
+  let staged = readTree |> Host.bind (fun _ -> Host.each (stage plan index) plan.packages)
+  let writeTree u = git plan.app plan.root ["write-tree"] (Some index) None
+  match (staged |> Host.bind writeTree, revision plan.app plan.root (plan.base ++ "^{tree}")) with
+  | (Err error, _) | (_, Err error) -> Err error
+  | (Ok wire, Ok baseTree) ->
+    let tree = String.trim wire
+    if tree = baseTree then
+      Ok (plan.base, tree)
+    else
+      let message =
+        "Release " ++ String.join ", " (List.map (fun item ->
+          item.name ++ " " ++ item.version) plan.packages)
+      let commit = read plan.app plan.root ["commit-tree", tree, "-p", plan.base, "-m", message]
+      Result.map (fun hash -> (hash, tree)) commit
+
+internal tag : Host.App -> Path -> Bool -> String -> String -> Result Unit ProjectIssue.Problems / { Clock, Concurrency, ProcessHost.Process }
+let tag app root write commit name =
+  let reference = "refs/tags/" ++ name
+  let existing = read app root ["rev-parse", "--verify", "--quiet", reference ++ "^{commit}"]
+  match existing with
+  | Ok old ->
+    if old = commit then
+      Ok ()
+    else
+      ProjectIssue.fail "FAI0823" ("release tag " ++ name ++ " already identifies another commit")
+  | Err _ ->
+    if write then
+      run app root ["update-ref", reference, commit, String.padStart (String.length commit) "0" ""]
+    else
+      Ok ()
+
+internal candidate : Plan -> Bool -> Result Candidate ProjectIssue.Problems / { Clock, Concurrency, ProcessHost.Process }
+let candidate plan offline =
+  match createCommit plan with
+  | Err error -> Err error
+  | Ok (commit, tree) ->
+    let app = plan.app
+    let bare = Host.child plan.scratch "candidate.git"
+    let check = Host.each (fun item -> tag app plan.root false commit item.tag) plan.packages
+    let clone u = run app plan.root [
+      "clone",
+      "--bare",
+      "--shared",
+      "--no-hardlinks",
+      "--",
+      ".",
+      HostFiles.spelling bare
+    ]
+    let remote u =
+      if offline then
+        Ok ()
+      else
+        run app bare [
+          "remote",
+          "add",
+          "upstream",
+          plan.destination
+        ] |> Host.bind (fun _ -> run app bare [
+          "fetch",
+          "--tags",
+          "--no-recurse-submodules",
+          "upstream",
+          "+refs/heads/*:refs/remotes/upstream/*"
+        ])
+    let set u = run app bare ["update-ref", "refs/heads/fai-release-candidate", commit]
+    let references u = Host.each (fun item -> tag app bare true commit item.tag) plan.packages
+    check |> Host.bind clone |> Host.bind remote |> Host.bind set |> Host.bind references |> Result.map (fun _ -> {
+      commit = commit,
+      plan = plan,
+      transport = fileUrl bare,
+      tree = tree
+    })

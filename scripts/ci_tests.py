@@ -45,6 +45,12 @@ def integrations(client, full, tooling, linux):
         yield [sys.executable, "scripts/tests/tooling_packaging.py", "--fai", client]
     if full:
         yield [sys.executable, "scripts/tests/filesystem_toolchain.py", "--fai", client]
+        yield [sys.executable, "scripts/host_tools.py", "client", "--fai", client, "--test"]
+        yield [sys.executable, "scripts/tests/client_packages.py", "--fai", client]
+        yield [sys.executable, "scripts/tests/client_publish.py", "--fai", client]
+        yield [sys.executable, "scripts/tests/client_editor.py", "--fai", client]
+        yield [sys.executable, "scripts/tests/client_daemon.py", "--fai", client]
+        yield [sys.executable, "scripts/tests/client_native.py", "--fai", client]
         yield ["cargo", "test", "--locked", "--release", "-p", "fai-runtime", "--lib",
                "migrated_task_reads_the_resuming_threads_context"]
         if linux:

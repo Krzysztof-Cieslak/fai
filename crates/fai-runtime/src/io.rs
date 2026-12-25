@@ -25,9 +25,9 @@ pub use local::{
 };
 pub(crate) use system::take_exit_code;
 pub use system::{
-    fai_system_executable, fai_system_exit_code, fai_system_host, fai_system_nanos,
-    fai_system_permissions, fai_system_pid, fai_system_sha256_file, fai_system_terminal,
-    fai_system_try_lock, fai_system_unlock,
+    fai_system_executable, fai_system_exit_code, fai_system_host, fai_system_mode,
+    fai_system_nanos, fai_system_permissions, fai_system_pid, fai_system_sha256_file,
+    fai_system_terminal, fai_system_try_lock, fai_system_unlock,
 };
 pub use temporary::{
     fai_fs_temp_close, fai_fs_temp_create, fai_fs_temp_path, fai_fs_temp_persist,
