@@ -353,6 +353,11 @@ python3 scripts/benchmark.py --fai "$FAI_BOOTSTRAP_TEST_CLIENT" --test
 python3 scripts/benchmark.py --fai "$FAI_BOOTSTRAP_TEST_CLIENT" --integration  # Linux
 ```
 
+Each `--test` and `--integration` command checks formatting in its temporary
+project before running the suite. This includes the generated build metadata
+and benchmark asset modules. A formatting error names the staged file; edit
+the corresponding source or generator in the checkout.
+
 The [installed tools](../compiler/README.md#installed-tools) are compiled
 with the compiler. Test the command grammar and dispatch decisions with
 `fai --no-local --frozen -C compiler test tests/ToolCommandTests.fai`.
