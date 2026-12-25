@@ -13,7 +13,7 @@
 //! marshalled between threads.
 //!
 //! A socket operation runs as a retry loop: attempt the syscall; on `WouldBlock`,
-//! [`try_io`] parks the task until the reactor signals
+//! `try_io` parks the task until the reactor signals
 //! readiness, then the loop retries. A per-direction readiness latch closes the
 //! lost-wake race — the reactor records readiness even when no task is waiting
 //! yet, so a readiness edge that arrives between the failed syscall and the park

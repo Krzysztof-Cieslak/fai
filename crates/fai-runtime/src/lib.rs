@@ -4,18 +4,17 @@
 
 //! The Fai native runtime.
 //!
-//! Every Fai value is a single 64-bit word ([`Value`], an `i64`) using **LSB
+//! A uniform Fai value is a single 64-bit word ([`Value`], an `i64`) using **LSB
 //! pointer tagging**: an *immediate* has its low bit set (`payload << 1 | 1`);
 //! a *boxed* value is an 8-aligned pointer (low bit clear). `Int` is immediate
 //! when it fits 63 bits and boxed otherwise (preserving the full 64-bit range);
-//! `Bool`/`Unit`/`Runtime` are immediates; `String` and closures are always
-//! boxed.
+//! `Bool` and `Unit` are immediates; `String` and closures are always boxed.
+//! The compiler also passes raw scalar values directly between typed entries.
 //!
-//! Heap objects begin with a [`Header`] (`{ rc, descriptor, size }`); the
-//! descriptor identifies the object's kind (by address), from which [`fai_drop`]
-//! recovers and releases the object's reference-counted children. A dead object's
-//! descendants are released with an explicit worklist rather than native
-//! recursion, so freeing an arbitrarily deep structure never overflows the stack.
+//! Compact data cells share one word between the reference count and shape
+//! metadata. Extended objects have a count, [`Descriptor`] pointer and size.
+//! [`fai_drop`] uses that layout to release children iteratively, keeping the
+//! native stack bounded even for deeply nested values.
 //! [`fai_dup`]/[`fai_drop`] are tag-checked, so immediates are no-ops and
 //! polymorphic code reference-counts correctly with no type information.
 //!
@@ -31,9 +30,9 @@
 //! descriptor identifies. [`fai_dup`]/[`fai_drop`] remain for the first-class
 //! application path and as the fallback for values of unknown (polymorphic) type.
 //!
-//! Functions are closures `{ header, code, arity, env_count, env… }`; every
-//! application goes through [`fai_apply_n`], which matches the argument count to
-//! the arity (exact call / partial-application closure / over-application).
+//! First-class functions are closures `{ header, code, arity, env_count, env… }`.
+//! [`fai_apply_n`] compares argument count with arity to handle saturated,
+//! partial and over-applied calls.
 
 use std::alloc::Layout;
 use std::cell::Cell;
@@ -182,9 +181,8 @@ fn checked_buffer_size(header: usize, count: usize, element_size: usize) -> Opti
 /// generated code). A value's kind is recovered from the descriptor's [`kind`]
 /// tag (not its address), so generated code may emit *per-shape* data descriptors
 /// — each carrying a [`scalar_bitmap`] of which data slots hold an unboxed `f64`
-/// rather than a uniform word — without breaking kind dispatch. Releasing an
-/// object's reference-counted children is driven by kind in [`scan_push`] (see
-/// [`fai_drop`]).
+/// rather than a uniform word — without breaking kind dispatch. [`fai_drop`]
+/// uses the kind and bitmap to identify reference-counted children.
 ///
 /// [`kind`]: Descriptor::kind
 /// [`scalar_bitmap`]: Descriptor::scalar_bitmap
@@ -247,8 +245,7 @@ pub const KIND_STACK_CLOSURE: u64 = 9;
 pub const KIND_STACK_PAP: u64 = 10;
 /// A spawned task's handle (the `Task 'a` value). A leaf to the Fai reference-count
 /// walk: its single slot holds a raw `Arc<Handle>` pointer, not a Fai child, so it
-/// is freed via [`scheduler`]'s cleanup (which drops that `Arc`) rather than the
-/// child scan.
+/// is freed by dropping the scheduler's reference to the handle.
 pub const KIND_TASK: u64 = 11;
 /// A channel handle (the `Channel 'a` value). Like [`KIND_TASK`]: its slot holds a
 /// raw `Arc<Chan>` pointer dropped when the cell dies.
@@ -313,9 +310,8 @@ struct ObjHeader {
 
 /// A wrapper making the writable niche `None` sentinel static [`Sync`].
 ///
-/// The inner [`ObjHeader`] is in an [`UnsafeCell`](std::cell::UnsafeCell) so the
-/// static lands in writable memory: the generic reference-count operations write
-/// its count, which would fault a read-only static.
+/// The header uses [`UnsafeCell`](std::cell::UnsafeCell) for writable static
+/// storage. The sentinel's immortal count makes reference updates a no-op.
 #[repr(transparent)]
 pub struct NoneSentinel(std::cell::UnsafeCell<ObjHeader>);
 
@@ -1127,17 +1123,13 @@ pub fn reset_allocations() {
 // unmapped after its final cell/cursor owner leaves.
 
 /// The byte granularity of a size class. Every heap object is 8-aligned and a
-/// multiple of 8 bytes, so each distinct size is its own class. Public so code
-/// generation can mirror [`size_class`] when it inlines the pooled fast path of
-/// [`alloc_obj`] (the head slot of a `size`-byte cell's class is at byte `size`
-/// of the [`fai_pool_heads`] base, since `class * SIZE_STEP == size`).
+/// multiple of 8 bytes, so each distinct size is its own class. Generated code
+/// accesses the free-list head for a pooled `size`-byte cell at byte `size`
+/// from the [`fai_pool_heads`] base, since `class * SIZE_STEP == size`.
 pub const SIZE_STEP: usize = ALIGN;
 
-/// The largest object served from the recycling pool; larger allocations go
-/// straight to the system allocator. Covers the small objects that dominate
-/// allocation traffic (boxes, cons cells, typical records/closures/PAPs). Public
-/// so the inlined allocation fast path can gate on a pooled size (taking the
-/// runtime fallback above it), matching [`size_class`].
+/// The largest object served from the recycling pool. Generated code uses this
+/// same cutoff and delegates larger allocations to the runtime.
 pub const MAX_POOLED_SIZE: usize = 512;
 
 /// The number of size-class free lists. Class `c` (`= size.div_ceil(8)`) holds
@@ -1300,20 +1292,14 @@ fn pool_pop(c: usize) -> *mut u8 {
     POOL.with(|pool| pool.take(c))
 }
 
-/// The base address of the current thread's size-class free-list heads array, so
-/// generated code can inline the pooled fast path of [`alloc_obj`] (and the
-/// matching free path of [`free_obj`]) instead of calling the runtime: a class-`c`
-/// head slot is one pointer at byte `c * SIZE_STEP` from the base, i.e. at byte
-/// `size` for a `size`-byte cell (since `c * SIZE_STEP == size` for the 8-multiple
-/// sizes the runtime emits). The inlined code loads/stores those slots and the
-/// freed cells' intrusive next-pointers exactly as [`pool_pop`]/[`pool_push`] do.
+/// The base address of the current thread's size-class free-list heads. A
+/// class-`c` head is one pointer at byte `c * SIZE_STEP` from the base. The
+/// generated allocation and release paths update these slots and the intrusive
+/// next pointers of free cells using the runtime's list layout.
 ///
-/// The returned address is stable for the thread's lifetime (the [`Pool`] lives in
-/// thread-local storage until the thread exits), so it is sound to hold and reuse
-/// across a function body. Each cell's head slot is a [`Cell`], so the external
-/// reads and writes generated code performs through this pointer are sound — `Cell`
-/// is built on `UnsafeCell`, which permits aliased mutation — and Fai execution is
-/// single-threaded, so no other thread touches this thread's lists concurrently.
+/// Each head is a [`Cell`] in thread-local storage. Only the owning thread may
+/// use this address. A scheduled task can resume on a different thread after
+/// suspension and must never carry this pointer across that boundary.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_pool_heads() -> *mut u8 {
     POOL.with(|pool| pool.heads.as_ptr().cast::<u8>().cast_mut())
@@ -1463,7 +1449,7 @@ pub extern "C" fn fai_allocation_size_panic() -> ! {
 // ---------------------------------------------------------------------------
 
 /// Increments a value's reference count, returning it. No-op for immediates.
-/// Atomic when the value is shared across tasks, plain otherwise (see [`rc_inc`]).
+/// Shared values use atomic increments. Immortal counts are unchanged.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_dup(v: Value) -> Value {
     if is_boxed(v) {
@@ -1476,7 +1462,7 @@ pub extern "C" fn fai_dup(v: Value) -> Value {
 /// Decrements a value's reference count, releasing it (and its children) at
 /// zero. No-op for immediates.
 ///
-/// Releasing a dead object walks its descendants with an explicit [`DropWork`]
+/// Releasing a dead object walks its descendants with an explicit
 /// worklist rather than native recursion, so dropping an arbitrarily deep
 /// structure (e.g. a long list) never overflows the native stack. The common
 /// case — decrementing a still-shared value — touches no worklist.
@@ -3207,7 +3193,7 @@ pub unsafe extern "C" fn fai_reuse_scalar(
 /// consume — reclaiming the held cell's memory — or a no-op on the null token
 /// (the cell was shared, so nothing was reset). A non-null token is a reset cell's
 /// memory: reference count zero with its children already released by
-/// [`fai_drop_reuse`], which is exactly [`free_obj`]'s precondition.
+/// [`fai_drop_reuse`].
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_free_reuse(token: Value) {
     if token != NO_REUSE {
@@ -4925,7 +4911,7 @@ pub static FAI_INT_SUB_CLOSURE: IntrinsicClosure = IntrinsicClosure {
 ///
 /// # Safety
 /// `env` must point to `env_count` owned values, whose ownership transfers into
-/// the closure. `code` must be a valid [`CodeFn`] of the given `arity`.
+/// the closure. `code` must implement the uniform closure ABI for the given `arity`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fai_make_closure(
     code: *const u8,
@@ -5739,8 +5725,8 @@ fn read_stdin_line() -> Result<Option<String>, String> {
 }
 
 /// `Console.readLine`: reads one line from stdin. Returns an `(Int * String)`
-/// status pair (see [`status_string_pair`]). Offloaded to the blocking pool inside
-/// a task, run inline otherwise. Consumes its `Unit` argument.
+/// pair: status 0 with a line, 1 at EOF, or 2 with an error message. Runs on the
+/// blocking pool inside a task and inline otherwise. Consumes its `Unit` argument.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_console_read_line(unit: Value) -> Value {
     fai_drop(unit);
@@ -5962,10 +5948,8 @@ pub fn run_entry_cancellable(
 /// leaks — the shared tail of [`run_entry`]/[`run_entry_concurrent`].
 fn finish_run(result: Value) -> i32 {
     fai_drop(result);
-    // Opt-in peak-memory self-report for the Fai-vs-Rust memory comparison: the
-    // benchmark harness sets `FAI_REPORT_RSS` in the spawned binary's environment
-    // and parses this line from stderr. Off by default, so a normal run (and the
-    // in-process JIT path, which never sets it) is unaffected.
+    // Optional process diagnostics. The benchmark harness measures the
+    // child's RSS externally while it is paused at the observation points.
     if std::env::var_os("FAI_REPORT_RSS").is_some()
         && let Some(kib) = peak_rss_kib()
     {

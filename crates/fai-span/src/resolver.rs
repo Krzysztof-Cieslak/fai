@@ -1,11 +1,8 @@
 //! Resolving a [`Span`] to human/machine coordinates.
 //!
-//! Renderers (in `fai-diagnostics`) need each [`Span`] turned into a file path
-//! plus line/column and byte offsets, but the authoritative source text lives in
-//! the salsa database — which `fai-diagnostics` must not depend on. The
-//! [`SpanResolver`] trait is the seam: implementors include [`SourceMap`] (for
-//! tests / one-shot runs) and a salsa-backed resolver in `fai-db`. Renderers
-//! take `&dyn SpanResolver` and stay engine-agnostic.
+//! [`SpanResolver`] supplies the file path, line, column and byte offsets
+//! for a diagnostic. Implementations include [`crate::SourceMap`] for
+//! captured sources and the workspace snapshot resolver in `fai-db`.
 
 use camino::Utf8PathBuf;
 

@@ -3,7 +3,7 @@
 //! These serializable types are a versioned public API (see
 //! [`crate::SCHEMA_VERSION`]). They are produced from the in-memory
 //! [`Diagnostic`] model by resolving spans through a
-//! [`SpanResolver`](fai_span::SpanResolver), so positions carry both
+//! [`SpanResolver`], so positions carry both
 //! line/column and byte offsets. Paths are reported exactly as the resolver
 //! yields them (relativization to the workspace root is the resolver's job).
 //! `serde_json` itself is invoked by `fai-cli`; this crate only

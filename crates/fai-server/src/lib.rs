@@ -1,12 +1,10 @@
 //! The per-workspace daemon and its thin client.
 //!
-//! The daemon ([`serve`]) holds one warm [`fai_driver::Session`] and serves
-//! framed MessagePack JSON-RPC requests over a per-workspace endpoint
-//! ([`mod@transport`]). The [`Client`] connects to (or spawns) it and exchanges
-//! [`mod@protocol`] messages. The free functions here are the high-level surface
-//! the CLI's routing layer uses: run a command warm, or manage the daemon's
-//! lifecycle. Every entry point degrades gracefully — callers fall back to
-//! in-process execution when the daemon is unreachable.
+//! The daemon ([`serve`]) retains warm [`fai_driver::Session`] values and
+//! serves framed MessagePack requests at a per-workspace endpoint. [`Client`]
+//! connects to the daemon, starting it if needed, and exchanges [`mod@protocol`]
+//! messages. The CLI can fall back to local execution before submission. A
+//! lost reply to an effectful request must never trigger automatic replay.
 
 mod client;
 mod control;
