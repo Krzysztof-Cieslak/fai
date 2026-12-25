@@ -16,6 +16,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Completed `Clock.sleep` calls no longer scan pending timers. Cancellation
+  removes one registration, and only a new earliest deadline wakes the poll.
 - The concurrency benchmark checks mixed HTTP/1.1 requests across 64
   persistent loopback connections at several scheduler worker counts.
 - The daemon keeps compiler queries for both package builds and focused tests

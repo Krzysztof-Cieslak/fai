@@ -85,6 +85,9 @@ struct Task {
     /// claims this registration under the channel lock, or the resumed task
     /// removes it under that lock before it can start another wait.
     channel_waiting: AtomicBool,
+    /// A task owns at most one sleep registration. The reactor clears this
+    /// before scheduling it, so ordinary completion needs no queue lookup.
+    timer_waiting: AtomicBool,
     /// The tasks this one spawned (weakly held, pruned on use), forming the
     /// cancellation tree: cancelling a task cancels its whole descendant subtree, so
     /// a timeout or a server shutdown tears down everything the cancelled work
@@ -184,6 +187,23 @@ pub fn in_task() -> bool {
 pub struct Parked(Arc<Task>);
 
 impl Parked {
+    /// The queue keeps its own reference until expiry or cancellation.
+    pub(crate) fn arm_timer(&self) -> Self {
+        debug_assert!(!self.timer_waiting());
+        self.0.timer_waiting.store(true, Ordering::Relaxed);
+        Self(Arc::clone(&self.0))
+    }
+
+    /// Only a pending registration needs to re-enter the timer queue.
+    pub(crate) fn timer_waiting(&self) -> bool {
+        self.0.timer_waiting.load(Ordering::Acquire)
+    }
+
+    /// Clear under the queue lock, before handing off the wake.
+    pub(crate) fn disarm_timer(&self) {
+        self.0.timer_waiting.store(false, Ordering::Release);
+    }
+
     /// Whether this registration belongs to the currently executing task.
     /// Both references keep the task alive, including across worker migration.
     pub(crate) fn is_current(&self) -> bool {
@@ -600,6 +620,7 @@ fn make_task(
         cancelled: AtomicBool::new(false),
         cleanup_depth: AtomicUsize::new(0),
         channel_waiting: AtomicBool::new(false),
+        timer_waiting: AtomicBool::new(false),
         children: Mutex::new(Children::default()),
     })
 }
@@ -1382,19 +1403,26 @@ pub extern "C" fn fai_block_on(main_thunk: Value) -> Value {
     }))
 }
 
+/// An inert waiter for testing queue operations without starting workers.
+#[cfg(test)]
+pub(crate) fn idle_waiter() -> Parked {
+    Parked(Arc::new(Task {
+        coro: Mutex::new(None),
+        yielder: AtomicPtr::new(std::ptr::null_mut()),
+        cancelled: AtomicBool::new(false),
+        cleanup_depth: AtomicUsize::new(0),
+        channel_waiting: AtomicBool::new(false),
+        timer_waiting: AtomicBool::new(false),
+        children: Mutex::new(Children::default()),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn idle_child() -> Arc<Task> {
-        Arc::new(Task {
-            coro: Mutex::new(None),
-            yielder: AtomicPtr::new(std::ptr::null_mut()),
-            cancelled: AtomicBool::new(false),
-            cleanup_depth: AtomicUsize::new(0),
-            channel_waiting: AtomicBool::new(false),
-            children: Mutex::new(Children::default()),
-        })
+        idle_waiter().0
     }
 
     #[test]

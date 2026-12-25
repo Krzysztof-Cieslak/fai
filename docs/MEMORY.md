@@ -2699,8 +2699,11 @@ server:
 
 - **D148 Timers, cancellation, TLS, and an HTTP stack.** Added in dependency order
   on the existing scheduler/reactor and `Net`:
-  - **Timer & cancellation (runtime).** The `mio` reactor gains a deadline min-heap
-    and a `Waker`; `Clock.sleep` parks a task on it (or sleeps the thread when run
+  - **Timer & cancellation (runtime).** The `mio` reactor orders timers by
+    deadline and registration sequence. A new earliest deadline wakes the
+    poll. Expiry clears the task's pending bit under the queue lock before
+    scheduling it. Normal completion needs no second lookup, while cancellation
+    can remove one key in logarithmic time. `Clock.sleep` parks a task (or sleeps the thread when run
     inline, so a non-scheduler program still works). A sleep checks sticky
     cancellation before registering and after every wake, keeping its timer
     across unrelated wakes until the actual deadline. Each registration is
