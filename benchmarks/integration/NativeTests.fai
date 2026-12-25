@@ -223,7 +223,12 @@ let tests = Test.describe "installed native comparisons" [
     "-1",
     "1",
     "run"
-  ] "prepare\n" "error: memory arguments out of range\n"),
+  ] "" "error: memory arguments out of range\n"),
+  Test.test "out of range memory repetitions" (reject "MemoryArrayInt" footprint [
+    "16",
+    "1048577",
+    "run"
+  ] "" "error: memory arguments out of range\n"),
   Test.test "extra request after sampling" (reject "MemoryArrayInt" footprint [
     "16",
     "1",
