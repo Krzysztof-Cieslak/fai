@@ -48,6 +48,10 @@ let main app =
     match app.system.forward (command executable 1) with
     | Ok code -> status app.system code
     | Err message -> app.console.writeError message
+  | ["foreground", executable] ->
+    match app.system.runForeground (command executable 1) with
+    | Ok (ProcessHost.Exited 19) -> app.console.writeLine "returned"
+    | _ -> status app.system 5
   | [path] ->
     match Path.fromString path with
     | Ok file ->

@@ -225,7 +225,7 @@ let library fs sdk entries keys db =
   match entries with
   | [] -> Ok (WithLibrary (List.reverse keys) db)
   | moduleInfo :: rest ->
-    match SourceDriver.load fs (sdk ++ "/" ++ moduleInfo.path) with
+    match SourceDriver.loadChild fs sdk moduleInfo.path with
     | Err error -> Err error
     | Ok bytes ->
       if Library.authenticate moduleInfo bytes then
@@ -355,7 +355,7 @@ let stage fs tools root pending index reversed =
   match pending with
   | [] -> Ok (List.reverse reversed)
   | first :: rest ->
-    let work = root ++ "/" ++ Int.toString index
+    let work = NativeTarget.child tools.native.target root (Int.toString index)
     let result =
       match first.data with
       | Cached file -> Ok (ObjectStore.Hit file)
@@ -416,7 +416,7 @@ let link host tools root artifacts =
 
 publish : Host -> Tools -> ScalarWorkspace.Mode -> Run -> SessionState -> SessionState * String / { Clock, FileSystem, ProcessHost.Process }
 let publish host tools mode run state =
-  let root = tools.work ++ "/" ++ Int.toString state.request
+  let root = NativeTarget.child tools.native.target tools.work (Int.toString state.request)
   let next = { state with db = run.db, request = state.request + 1 }
   if Dict.isEmpty run.objects then
     (next, run.render [] None ScalarReport.empty)

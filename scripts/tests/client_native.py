@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import subprocess
 import sys
@@ -89,6 +90,37 @@ def arguments(test):
         assert checked([binary, b"\xff"], location, test.env) == "1:�\n".encode()
 
 
+def foreground(test):
+    if os.name == "nt":
+        return
+    location = test.root / "interactive"
+    write(location / "Main.fai", """module Main
+public type App = { console : Console, system : SystemHost.System }
+let runtime = { console = stdConsole, system = SystemHost.native }
+public main : App -> Unit / { Console, SystemHost.System }
+let main app =
+  let _ = app.console.writeLine (Int.toString (app.system.pid ()))
+  match app.console.readLine () with
+  | Ok (Some line) -> app.console.writeLine line
+  | _ -> app.console.writeLine "missing input"
+""")
+    # Observe the actual worker while it waits for keyboard input. A new
+    # process group here would be stopped by a controlling terminal.
+    with subprocess.Popen([test.client, "--no-daemon", "run", "Main.fai"], cwd=location, env=test.env,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          start_new_session=True) as child:
+        try:
+            assert select.select([child.stdout], [], [], 90)[0], "missing interactive worker"
+            worker = int(child.stdout.readline())
+            group = os.getpgid(worker)
+            stdout, stderr = child.communicate(b"hello\n", timeout=30)
+            assert group == child.pid, (child.pid, worker, group)
+            assert (child.returncode, stdout, stderr) == (0, b"hello\n", b""), (child.returncode, stdout, stderr)
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
 def projects(test):
     location = test.root / "projects"
     write(location / "fai.toml", package("library"))
@@ -159,7 +191,7 @@ def main():
             remaining = 103 - len(os.fsencode(prefix + "/fai/" + "0" * 32 + ".sock"))
             assert remaining >= 0
             test.env["FAI_RUNTIME_DIR"] = prefix + "x" * remaining
-        for case in (foreign, arguments, projects, reports):
+        for case in (foreign, arguments, foreground, projects, reports):
             case(test)
             print("Native integration:", case.__name__, "passed", flush=True)
 

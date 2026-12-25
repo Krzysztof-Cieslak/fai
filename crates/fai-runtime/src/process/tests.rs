@@ -30,6 +30,41 @@ fn fixture(mode: &str) -> Spec {
     }
 }
 
+fn foreground_fixture(mode: &str) -> Spec {
+    Spec { stdin: 1, stdout: 1, stderr: 1, ..fixture(mode) }
+}
+
+#[test]
+fn foreground_wait_preserves_nonzero_exit_code() {
+    assert_eq!(wire::foreground(foreground_fixture("exit")).unwrap(), Exit::Code(37));
+}
+
+#[test]
+fn foreground_wait_rejects_piped_input() {
+    let spec = Spec { stdin: 0, ..foreground_fixture("exit") };
+    assert_eq!(wire::foreground(spec).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+}
+
+#[cfg(unix)]
+#[test]
+fn foreground_wait_shares_the_callers_process_group() {
+    let mut spec = foreground_fixture("group");
+    // SAFETY: getpgrp has no arguments and reads only this process's group ID.
+    spec.edits.push(("FAI_EXPECT_GROUP".into(), Some(unsafe { libc::getpgrp() }.to_string())));
+    assert_eq!(wire::foreground(spec).unwrap(), Exit::Code(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn foreground_wait_reports_termination_by_signal() {
+    let spec = Spec {
+        executable: "/bin/sh".into(),
+        arguments: vec!["-c".into(), "kill -TERM $$".into()],
+        ..foreground_fixture("exit")
+    };
+    assert_eq!(wire::foreground(spec).unwrap(), Exit::Signal(i64::from(libc::SIGTERM), false));
+}
+
 #[test]
 fn host_capture_read_is_nonblocking_with_an_open_writer() {
     let (mut reader, writer) = host_output().unwrap();
@@ -77,6 +112,12 @@ fn child_fixture() {
             std::thread::park();
         },
         "exit" => std::process::exit(37),
+        #[cfg(unix)]
+        "group" => {
+            // SAFETY: getpgrp has no arguments and reads only this process's group ID.
+            let actual = unsafe { libc::getpgrp() };
+            assert_eq!(std::env::var("FAI_EXPECT_GROUP").unwrap(), actual.to_string());
+        }
         "exitwide" => std::process::exit(-1),
         "echo" => {
             std::io::copy(&mut std::io::stdin(), &mut std::io::stdout()).unwrap();

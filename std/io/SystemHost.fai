@@ -15,6 +15,7 @@ public interface System =
   monotonicNanos : Unit -> Int / { System }
   permissions : Path -> Result Int String / { System }
   pid : Unit -> Int / { System }
+  runForeground : ProcessHost.Command -> Result ProcessHost.Exit String / { System }
   setExitCode : Int -> Result Unit String / { System }
   setPermissions : Path -> Int -> Result Unit String / { System }
   sha256File : Path -> Result Bytes String / { System }
@@ -50,8 +51,11 @@ foreign "fai_system_forward" forwardRaw : ProcessHost.Command -> Result Int Stri
 
 foreign "fai_system_detach" detachRaw : ProcessHost.Command -> Result Int String / { System }
 
+foreign "fai_system_run_foreground" foregroundRaw : ProcessHost.Command -> Result ProcessHost.Exit String / { System }
+
 /// Process forwarding inherits all three streams. Detached children discard
-/// them. A busy lock returns Ok None; true requests shared access.
+/// them. runForeground waits for a child sharing the caller's standard
+/// streams and Unix process group. A busy lock returns Ok None; true requests shared access.
 public native : System
 let native = { System with
   arguments = argumentsRaw,
@@ -62,6 +66,7 @@ let native = { System with
   monotonicNanos = nanosRaw,
   permissions = modeRaw,
   pid = pidRaw,
+  runForeground = foregroundRaw,
   setExitCode = statusRaw,
   setPermissions = permissionsRaw,
   sha256File = digestRaw,

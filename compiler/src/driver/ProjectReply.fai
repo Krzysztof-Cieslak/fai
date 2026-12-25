@@ -100,7 +100,7 @@ let image fs tools args run =
   if not (List.isEmpty run.output.diagnostics) then
     checked run
   else
-    let target = tools.work ++ "/image.json"
+    let target = NativeTarget.child tools.target tools.work "image.json"
     match (Path.fromString target, MachineJson.image tools.target run.output.objects tools.libraries args) with
     | (Ok path, Ok bytes) ->
       match fs.writeFile path bytes with

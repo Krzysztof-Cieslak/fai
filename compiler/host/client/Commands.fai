@@ -274,7 +274,7 @@ let withImage app kit image work =
   | Err error -> Err error
   | Ok root -> Temp.withFile app root stage |> Host.scope
 
-internal run : Context -> WorkspacePipe.Worker -> Json.Value -> Result Output String / { Clock, Concurrency, Console, FileSystem, ProcessHost.Process }
+internal run : Context -> WorkspacePipe.Worker -> Json.Value -> Result Output String / { Clock, Concurrency, Console, FileSystem, ProcessHost.Process, SystemHost.System }
 let run context worker args =
   let app = context.app
   let notified = List.map app.console.writeError context.view.plan.notices
@@ -282,11 +282,11 @@ let run context worker args =
   | Err error -> Err error
   | Ok (next, Err result) -> Ok (next, result)
   | Ok (next, Ok bytes) ->
-    let result = withImage app context.kit bytes (HostProcess.collect app 0)
+    let result = withImage app context.kit bytes app.system.runForeground
     let report =
       match result with
       | Err reason ->
         ClientOutput.done 3 "" ("error: failed to start the run worker: " ++ reason ++ "\n")
-      | Ok { status = ProcessHost.Exited code | _ } -> ClientOutput.done code "" ""
+      | Ok (ProcessHost.Exited code) -> ClientOutput.done code "" ""
       | Ok _ -> ClientOutput.done 134 "" ""
     Ok (next, report)

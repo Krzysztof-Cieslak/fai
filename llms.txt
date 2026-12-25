@@ -929,6 +929,10 @@ The supported range for `setExitCode` is 0..255. It allows cleanup to finish.
 stdio modes (1); it replaces the Unix process or waits on Windows. `detach`
 requires discarded stdio modes (2) and returns the new process ID. Give these
 operations only to code trusted to start independent programs.
+Use `system.runForeground command` to wait for an interactive child and
+continue in the parent. All three stream modes must be inherited (1). The
+child shares the caller's Unix process group and runs until it exits.
+Use `ProcessHost` for cancellable pipelines and deadlines.
 
 `ProcessHost.Process` is the native subprocess capability. Add
 `process = ProcessHost.native` to a custom runtime record. `start` takes a nonempty
@@ -1485,6 +1489,7 @@ to `Ui.transcript`, and reflow via `resize` when the viewport changes.
 `executable : Unit -> Result Path String`, `permissions : Path -> Result Int String`,
 `host : Unit -> String`, `pid : Unit -> Int`, `stdoutIsTerminal : Unit -> Bool`,
 `monotonicNanos : Unit -> Int` (process-relative elapsed nanoseconds),
+`runForeground : ProcessHost.Command -> Result ProcessHost.Exit String`,
 `setExitCode : Int -> Result Unit String`, `forward` and `detach` (both
 `ProcessHost.Command -> Result Int String`), `sha256File : Path -> Result Bytes
 String`, `setPermissions : Path -> Int -> Result Unit String` (0..0o777; Windows
