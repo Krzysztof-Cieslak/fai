@@ -21,6 +21,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Native code can check a `String` against a byte class directly when a
   forward scan of `Bytes.fromString` tests whether every byte matches.
   A successful check avoids the temporary byte buffer.
+- Native code can decode `Bytes.toString (Bytes.slice start end bytes)`
+  directly, avoiding a temporary buffer and validating just the chosen range.
 - On Unix, consecutive tasks can reuse up to 32 completed coroutine stacks.
   The scheduler releases all spare stacks when the last task finishes.
 - The network reactor batches worker notifications for ready sockets and

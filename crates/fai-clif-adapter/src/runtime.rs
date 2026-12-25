@@ -151,6 +151,8 @@ pub(crate) fn functions() -> Addresses {
         fai_bytes_slice,
         fai_bytes_slice_raw,
         fai_bytes_slice_raw_borrowed,
+        fai_bytes_text_raw,
+        fai_bytes_text_raw_borrowed,
         fai_bytes_from_list,
         fai_bytes_to_list,
         fai_bytes_from_string,

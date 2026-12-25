@@ -106,6 +106,9 @@ def group(op, args, result, types):
     elif op[0] == "native" and op[1][0] in {"slice", "sliceOwned"}:
         check(result == "word" and [types[i] for i in args] == ["int", "int", "word"],
               "byte slices require raw bounds and a uniform buffer")
+    elif op[0] == "native" and op[1][0] in {"textSlice", "textSliceOwned"}:
+        check(result == "pointerOption" and [types[i] for i in args] == ["int", "int", "word"],
+              "UTF-8 slices require raw bounds and a pointer option result")
     elif op[0] == "native" and op[1][0] in {"payloadBit", "payloadInt"}:
         check(result == "int" and [types[i] for i in args] == ["result"],
               "nested result inspection needs a scalar payload carrier")
@@ -152,7 +155,7 @@ def access(op, args, calls):
     if name == "intrinsic":
         return op[1][4] if op[1][0] == "primitive" else [False] * len(args)
     if name == "native":
-        if op[1][0] == "slice":
+        if op[1][0] in {"slice", "textSlice"}:
             return [False, False, True]
         if op[1][0] == "regexSliceParts":
             return [True, False, False]

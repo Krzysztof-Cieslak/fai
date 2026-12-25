@@ -4771,6 +4771,46 @@ fn slice_bytes<const BORROWED: bool>(start: i64, end: i64, b: Value) -> Value {
     result
 }
 
+/// Decode a borrowed byte range into a pointer-encoded `Option String`.
+/// Only the selected range needs to be valid UTF-8.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_text_raw_borrowed(start: i64, end: i64, b: Value) -> Value {
+    slice_text::<true>(start, end, b)
+}
+
+/// Decode an owned byte range, transferring a unique full-width buffer.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_text_raw(start: i64, end: i64, b: Value) -> Value {
+    slice_text::<false>(start, end, b)
+}
+
+#[inline]
+fn slice_text<const BORROWED: bool>(start: i64, end: i64, b: Value) -> Value {
+    // SAFETY: the Bytes owner stays live through validation and copying. Only
+    // an exclusively owned, completely validated buffer may change kind. A
+    // successful result owns an inline String, so immediate 1 denotes None.
+    let result = unsafe {
+        let bytes = bytes_bytes(b);
+        let length = bytes.len() as i64;
+        let lo = start.clamp(0, length);
+        let hi = end.clamp(lo, length);
+        let range = &bytes[lo as usize..hi as usize];
+        let ascii = range.is_ascii();
+        if !ascii && std::str::from_utf8(range).is_err() {
+            FAI_UNIT
+        } else if !BORROWED && range.len() == bytes.len() && rc_load(as_obj(b)) == 1 {
+            set_string_ascii(as_obj(b), ascii);
+            return b;
+        } else {
+            make_string_with_ascii(range, ascii)
+        }
+    };
+    if !BORROWED {
+        fai_drop(b);
+    }
+    result
+}
+
 /// `Bytes.fromList`: build a buffer from a `List Int` (each element truncated to a
 /// byte). The list is consumed.
 #[unsafe(no_mangle)]

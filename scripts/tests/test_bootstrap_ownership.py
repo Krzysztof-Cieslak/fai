@@ -79,6 +79,18 @@ class OwnerPredicateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "raw bounds"):
             ownership.group(self.last[3], [2, 1, 0], "word", self.registers)
 
+    def test_utf8_slice_accepts_a_borrowed_buffer_and_returns_a_pointer_option(self):
+        op = ["native", ["textSlice"]]
+        ownership.group(op, [0, 1, 2], "pointerOption", self.registers)
+        self.assertEqual(ownership.access(op, [0, 1, 2], {}), [False, False, True])
+
+    def test_utf8_slice_last_use_must_consume_the_buffer(self):
+        op = ["native", ["textSliceOwned"]]
+        ownership.group(op, [0, 1, 2], "pointerOption", self.registers)
+        self.assertEqual(ownership.access(op, [0, 1, 2], {}), [False] * 3)
+        with self.assertRaisesRegex(ValueError, "pointer option"):
+            ownership.group(op, [0, 1, 2], "word", self.registers)
+
     def test_native_result_has_one_owner_and_a_separate_tag(self):
         op = ["native", ["regexSliceParts"]]
         ownership.group(op, [2, 3, 4], "result", self.registers)

@@ -66,6 +66,8 @@ internal type Code =
   | PayloadBit
   | PayloadInt
   | RepeatLeaf
+  | TextSlice
+  | TextSliceOwned
 
 // These native entries transfer an owned payload separately from its tag.
 // The layout walk and instruction selection must agree on this boundary.
@@ -98,9 +100,13 @@ let borrowed op =
     true,
     true
   ]
-  | Slice -> [false, false, true]
+  | Slice | TextSlice -> [false, false, true]
   | RegexSliceParts -> [true, false, false]
-  | SetAt _ _ | PutSlot _ _ | Substring | AppendInt | SliceOwned -> [false, false, false]
+  | SetAt _ _ | PutSlot _ _ | Substring | AppendInt | SliceOwned | TextSliceOwned -> [
+    false,
+    false,
+    false
+  ]
   | Take | Drop | Push _ | PushImmediate _ | PushReserved _ _ | Repeat | RepeatLeaf | TextPairsParts -> [
     false,
     false

@@ -54,9 +54,10 @@ let binding ctx instruction future =
     // The slice can take the reference that would otherwise die after it.
     // Captures and borrowed parameters keep their loan on every path.
     match instruction.op with
-    | Anf.Native DataOp.Slice ([_, _, source] as args) ->
+    | Anf.Native (DataOp.Slice | DataOp.TextSlice as code) ([_, _, source] as args) ->
       if Owned.owned ctx source && not (Set.member source after) then
-        { instruction with op = Anf.Native DataOp.SliceOwned args }
+        let owned = if code = DataOp.Slice then DataOp.SliceOwned else DataOp.TextSliceOwned
+        { instruction with op = Anf.Native owned args }
       else
         instruction
     | _ -> instruction
