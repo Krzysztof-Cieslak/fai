@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Check that named Fai counterparts detect specific compiler implementation faults."""
+"""Check that named Fai tests detect specific compiler implementation faults."""
 
 import argparse
 from bisect import bisect_right
-from collections import Counter, defaultdict
+from collections import Counter
 import hashlib
 import json
 from pathlib import Path
@@ -24,53 +24,18 @@ STAGES = ("original", "changed", "repeated", "restored")
 OPTIONS = ["--deny-focused", "--seed", "42", "--trials", "128", "--size", "100",
            "--timeout-ms", "120000", "--discovery-ms", "300000"]
 
-# These original properties need an implementation fault even when the
-# compiler comparison recorded a matching public answer.
-TYPE_PROPERTIES = {
-    "prop_tests::unify_is_reflexive",
-    "prop_tests::unify_is_symmetric",
-    "prop_tests::unify_makes_sides_equal",
-    "prop_tests::fresh_var_unifies_with_anything",
-    "prop_tests::reify_is_stable",
-    "prop_tests::render_is_stable",
-    "prop_tests::record_reification_preserves_sharing_under_field_permutation",
-    "evidence::proptests::requirements_are_complete_deduped_and_ordered",
-}
-LITERAL_PROPERTIES = {
-    "proptests::decimal_literals_round_trip",
-    "proptests::hex_literals_round_trip",
-    "proptests::octal_and_binary_round_trip",
-    "proptests::underscores_are_ignored",
-    "proptests::string_literals_round_trip",
-    "proptests::string_decoding_never_panics",
-}
-
-
-def is_property(name):
-    return name.startswith("fai-tests::properties::") or "proptest" in name or "prop_test" in name
-
-
-def counterparts(path):
-    """Read the reviewed many-to-many links without loading either compiler."""
-    header, *lines = rebuild.regular(path).read_text(encoding="utf-8").splitlines()
-    check(header == "Rust test\tFai module\tCase" and lines, "invalid counterpart file")
-    groups = defaultdict(set)
-    for line in lines:
-        rust, module, case = line.split("\t")
-        check(rust.startswith("fai-") and "::" in rust and re.fullmatch("[A-Z][A-Za-z0-9]*", module)
-              and case and (module, case) not in groups[rust], f"invalid counterpart: {line}")
-        groups[rust].add((module, case))
-    return groups
-
-
 def inventory(path):
+    """Keep expected case identities independent of the implementation edits."""
     header, *lines = rebuild.regular(path).read_text(encoding="utf-8").splitlines()
-    check(header == "Rust test\tResult\tObservations" and lines, "invalid test inventory")
+    check(header == "Fai module\tKind\tCase" and lines, "invalid test inventory")
     entries = {}
     for line in lines:
-        name, state, detail = line.split("\t")
-        check(name not in entries and "::" in name, f"duplicate or invalid test: {name}")
-        entries[name] = (state, detail)
+        module, kind, title = line.split("\t")
+        key = module, title
+        check(re.fullmatch("[A-Z][A-Za-z0-9_]*", module) and title.strip() and kind in ("test", "property"),
+              f"invalid Fai case: {line}")
+        check(key not in entries, f"duplicate Fai case: {key}")
+        entries[key] = kind
     check(list(entries) == sorted(entries), "unordered test inventory")
     return entries
 
@@ -81,35 +46,6 @@ def sha(data):
 
 def read(path):
     return json.loads(rebuild.regular(path).read_bytes())
-
-
-def required(root):
-    """Include every link of a difference, private case or ownership integration."""
-    folder = root / "bootstrap"
-    links = counterparts(folder / "counterparts.tsv")
-    ownership = counterparts(folder / "perceus-counterparts.tsv")
-    entries = inventory(folder / "test-coverage.tsv")
-    for name, tests in links.items():
-        modules = ",".join(sorted({module for module, _ in tests}))
-        check(name in entries and entries[name][1].partition("Fai:")[2] == modules,
-              f"counterpart modules disagree with the inventory: {name}")
-    targets = defaultdict(list)
-    for name, (state, _) in entries.items():
-        check(state in ("observed", "different", "counterpart", "worker"), f"incomplete comparison: {name}")
-        binary, test = name.split("::", 1)
-        generated = ((binary == "fai-types" and (test in TYPE_PROPERTIES or test.startswith("evidence::tests::")))
-                     or (binary == "fai-core" and test in LITERAL_PROPERTIES))
-        if state in ("different", "counterpart") or generated:
-            check(links.get(name), f"missing counterpart: {name}")
-            for key in links[name]:
-                targets[key].append(name)
-    for name, group in ownership.items():
-        # An edit history can have both a direct observation and a private
-        # worker assertion. Only the latter belongs in this selection.
-        check(name not in entries or entries[name][0] == "observed", "overlapping private cases")
-        for key in group:
-            targets[key].append(name)
-    return {key: sorted(names) for key, names in targets.items()}
 
 
 def declarations(root):
@@ -145,11 +81,10 @@ def probes(root, edits, targets, sites):
             for title in titles:
                 key = module, title
                 check(key in sites and key not in selected, f"missing or repeated probe: {key}")
-                check(key in targets, f"no matching Rust test: {key}")
-                if any(map(is_property, targets[key])):
-                    check(sites[key]["kind"] == "property", f"expected a generated probe: {key}")
+                check(key in targets, f"unreviewed Fai case: {key}")
+                check(sites[key]["kind"] == targets[key], f"expected {targets[key]}: {key}")
                 selected[key] = {**sites[key], "module": module, "title": title,
-                                 "edit": details, "rust": targets[key]}
+                                 "edit": details}
     check(targets.keys() == selected.keys(), f"missing probes: {sorted(targets.keys() - selected.keys())[:5]}")
     return sorted(selected.values(), key=lambda item: (item["module"], item["line"]))
 
@@ -157,7 +92,7 @@ def probes(root, edits, targets, sites):
 def catalogue(root):
     files = sorted((root / "bootstrap/faults").glob("*.json"))
     edits = [item for path in files for item in read(path)]
-    return probes(root, edits, required(root), declarations(root))
+    return probes(root, edits, inventory(root / "bootstrap/fault-cases.tsv"), declarations(root))
 
 
 def test_sources(root, module):
@@ -422,8 +357,7 @@ def execute(root, kit, output, verify_only):
 
 def totals(selection):
     return {"tests": len(selection), "properties": sum(p["kind"] == "property" for p in selection),
-            "faults": len({p["edit"]["changed"] for p in selection}),
-            "rust": len({name for p in selection for name in p["rust"]})}
+            "faults": len({p["edit"]["changed"] for p in selection})}
 
 
 if __name__ == "__main__":

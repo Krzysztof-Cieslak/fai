@@ -394,7 +394,7 @@ with one optimization disabled leaves the original difference visible.
 Review changes to the [coverage inventory](../bootstrap/test-coverage.tsv) and
 [case links](../bootstrap/counterparts.tsv) together.
 
-Run the [fault checks](../bootstrap/README.md#checking-what-the-counterpart-tests-detect)
+Run the [fault checks](../bootstrap/README.md#checking-which-faults-the-tests-detect)
 with the same installed candidate. Each named test must detect its specified
 implementation edit twice and pass again after repair. Verify the failed
 assertion's source, the property counterexample when applicable, and zero
