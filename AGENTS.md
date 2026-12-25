@@ -800,6 +800,10 @@ progress, drain plaintext and retry only the remaining suffix. An empty input
 records transport EOF. `Tls.readPlaintext` returns `Result (Option Bytes) String`:
 `None` is pending, `Some Bytes.empty` is authenticated `close_notify`, and raw TCP
 EOF without that notification is an error after buffered plaintext is drained.
+One bounded socket read can finish a partial TLS record and include more
+records. If the engine reaches its receive limit partway through that read,
+the runtime holds up to 16 KiB of the oldest plaintext and drains it first.
+Further input still observes backpressure.
 
 `Url.queryValue name url` and `Web.query name ctx` select the first pair with
 the exact decoded key. Bare keys have empty values, and a missing query
