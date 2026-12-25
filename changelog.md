@@ -4,6 +4,9 @@
 
 ### Changed
 
+- The `test_loop` benchmark uses an installed `FAI_BENCH_COMPILER`, exercises
+  a package with a shared module and rejects failed or empty test selections.
+  Native list emission tests now exercise the compiler directly from Fai source.
 - `docs/ERROR_CODES.md` is now maintained directly. Tests check the catalogue
   against compiler emissions and native tooling definitions.
 - Compiler fault checks use a reviewed list of named Fai tests and properties.

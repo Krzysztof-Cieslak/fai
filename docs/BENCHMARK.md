@@ -34,6 +34,7 @@ cargo bench --locked -p fai-bench --bench algorithms_aot -- fib
 cargo bench --locked -p fai-bench --bench algorithms_mem -- --module MemoryList --input 4096
 cargo bench --locked -p fai-bench --bench sort_patterns
 cargo bench --locked -p fai-bench --bench tree_lookup
+cargo bench --locked -p fai-cli --bench test_loop
 ```
 
 Use `--test` after `--` on the warm or memory suite for a correctness run.
