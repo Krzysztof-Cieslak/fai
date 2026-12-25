@@ -475,10 +475,13 @@ decision numbers. The compiler in this repository is maintained in Fai.
   caller chunking does not alter encoded output. Synchronous encoding can
   borrow one compressor per thread, resetting its history and level before
   reuse. Only emitted bytes enter the snapshot's pending buffer. Scratch
-  storage is independent of snapshot equality and accounting.
-  The decoder retains its fixed
-  DEFLATE history and validates each gzip member. Limits are cumulative across
-  members; streaming bytes are provisional until successful EOF validation.
+  storage is independent of snapshot equality and accounting. Keep compressor
+  construction and shared snapshot copies out of line: their large temporaries
+  can otherwise force stack probes on every feed, committing pages on each
+  connection's coroutine even when the worker reuses a compressor.
+  The decoder retains its fixed DEFLATE history and validates each gzip member.
+  Limits are cumulative across members; streaming bytes are provisional until
+  successful EOF validation.
   Typed source/callback failures and committed fold state remain separate.
 
 - Logging capture is a bounded effectful collector, while preparation and

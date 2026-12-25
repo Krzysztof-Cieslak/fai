@@ -590,13 +590,21 @@ thread_local! {
     static SCRATCH: std::cell::Cell<Option<Box<CompressorOxide>>> = const { std::cell::Cell::new(None) };
 }
 
+// Constructing the boxed encoder can require a large temporary for its
+// inline LZ buffer. Keep those stack probes off the path that reuses it.
+#[cold]
+#[inline(never)]
+fn new_compressor() -> Box<CompressorOxide> {
+    Box::default()
+}
+
 fn encode_block(input: &[u8], level: u8, finish: bool, pending: &mut Vec<u8>) -> Result<(), ()> {
     debug_assert!(pending.is_empty());
     let mut compressor = if let Some(mut spare) = SCRATCH.take() {
         spare.reset();
         spare
     } else {
-        Box::<CompressorOxide>::default()
+        new_compressor()
     };
     compressor.set_format_and_level(miniz_oxide::DataFormat::Raw, level);
     // The codec emits whole pieces into its own scratch space. Reuse the
@@ -717,6 +725,13 @@ pub extern "C" fn fai_compression_create(options: Value) -> Value {
     }
 }
 
+// A decoder clone also copies the inflater's tables. Only a shared snapshot
+// needs stack space for that operation.
+#[inline(never)]
+fn copy_snapshot(source: &State) -> Value {
+    value(source.clone())
+}
+
 /// Consume a snapshot, reusing its native storage only when its Fai cell is unique.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_compression_step(state: Value, input: Value, request: Value) -> Value {
@@ -725,7 +740,7 @@ pub extern "C" fn fai_compression_step(state: Value, input: Value, request: Valu
     // SAFETY: this call owns state. A shared cell is cloned before mutation;
     // the runtime's count load handles cross-task sharing atomically.
     let owned = unsafe {
-        if crate::rc_load(crate::as_obj(state)) == 1 { state } else { value((*source).clone()) }
+        if crate::rc_load(crate::as_obj(state)) == 1 { state } else { copy_snapshot(&*source) }
     };
     if owned != state {
         crate::fai_drop(state);
@@ -869,6 +884,57 @@ mod tests {
         assert_eq!(run(&mut state(false, 2, 1), &packed, 3).unwrap(), b"small response");
         let Codec::Encoder(e) = &encoder.codec else { unreachable!() };
         assert!(e.pending.capacity() < 1024);
+    }
+
+    fn feed_snapshot(snapshot: Value, bytes: &[u8]) -> Value {
+        let request = crate::fai_array_repeat(crate::imm_int(2), crate::imm_int(0));
+        let step = fai_compression_step(snapshot, crate::make_bytes(bytes), request);
+        let progress = crate::fai_data_field(step, 2);
+        let status = crate::fai_array_get(progress, crate::imm_int(1));
+        assert_eq!(crate::read_int(status), NEED_INPUT);
+        let next = crate::fai_data_field(step, 0);
+        crate::fai_drop(step);
+        next
+    }
+
+    #[test]
+    fn feeding_a_shared_decoder_preserves_the_retained_snapshot() {
+        let _guard = crate::tests::lock();
+        let before = storage_counts();
+        let original = value(state(false, 2, BLOCK as i64));
+        let saved = description(original);
+        let next = feed_snapshot(crate::fai_dup(original), &[0x1f, 0x8b]);
+        assert_ne!(next, original);
+        assert_ne!(description(next), saved);
+        assert_eq!(description(original), saved);
+        crate::fai_drop(next);
+        crate::fai_drop(original);
+        assert_eq!(storage_counts(), before);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(miri)))]
+    #[test]
+    fn buffering_a_short_input_does_not_touch_a_compressor_sized_stack_frame() {
+        use corosensei::stack::{DefaultStack, Stack};
+
+        let _guard = crate::tests::lock();
+        let snapshot = value(state(true, 2, BLOCK as i64));
+        let mut stack = DefaultStack::default();
+        // No block is full or flushed here. Even the first feed should only
+        // buffer input and emit the wrapper header on this fresh task stack.
+        let next = corosensei::on_stack(&mut stack, || feed_snapshot(snapshot, b"prefix"));
+        assert_eq!(next, snapshot);
+        crate::fai_drop(next);
+
+        let mut pages = [0u8; 32];
+        let length = pages.len() * 4096;
+        let start = (stack.base().get() - length) as *mut libc::c_void;
+        // SAFETY: the top 128 KiB of the live 1 MiB stack are page aligned.
+        // Linux x86-64 mincore writes one byte per 4 KiB page into `pages`.
+        let rc = unsafe { libc::mincore(start, length, pages.as_mut_ptr()) };
+        assert_eq!(rc, 0);
+        let resident = pages.iter().filter(|&&byte| byte & 1 != 0).count();
+        assert!(resident < BLOCK / 4096, "{resident} pages touched while buffering");
     }
 
     #[test]
