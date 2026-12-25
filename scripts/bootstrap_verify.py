@@ -554,6 +554,15 @@ def suite_sources(project):
     return roots
 
 
+def source_contracts(directory):
+    """Locate top-level contracts in the tracked source layout, using UTF-8 byte offsets."""
+    for path in sorted(directory.rglob("*.fai")):
+        if not path.is_file() or ".fai" in path.relative_to(directory).parts:
+            continue
+        for declaration in re.finditer(rb"^(example|forall)(?=:| )", path.read_bytes(), re.M):
+            yield path, declaration.start(), declaration[1].decode()
+
+
 def suite_sites(path):
     """The private suites declare one literal test name per source line."""
     lines = rebuild.regular(path).read_text(encoding="utf-8").split("\n")
