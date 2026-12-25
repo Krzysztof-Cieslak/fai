@@ -2790,12 +2790,14 @@ server:
     A bounded batch of task resumes also triggers a nonblocking poll, preventing
     a continuously runnable queue from starving sockets or expired timers.
     A successful nonempty TCP write records the socket registration token
-    on a single worker for the remainder of the current turn. A following
+    on the current worker for the remainder of the turn. A following
     nonempty read on that socket can give already-runnable work a turn before
-    probing, reducing failed reads in request/reply protocols. The worker moves
-    its task reference to the global queue. No data buffer, readiness lock
+    probing, reducing failed reads in request/reply protocols. A worker checks
+    its own deque and the global injector. On a handoff the worker moves its
+    reference to the tail of the global queue so continuously active connections
+    cannot monopolize local turns. No data buffer, readiness lock
     or waiter is held across this handoff. The hint is single-use and clears
-    before every resume. A readiness poll is due on a voluntary handoff after
+    before every resume. The single worker polls on a voluntary handoff after
     sixteen resumes, or after 64 resumes unconditionally. Reads still probe
     before a readiness wait, and check cancellation after the handoff.
   - URL decoding returns an unescaped component directly. Shared strings remain

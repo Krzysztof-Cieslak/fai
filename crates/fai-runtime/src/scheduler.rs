@@ -426,7 +426,7 @@ fn scheduler() -> &'static Scheduler {
         for (id, deque) in deques.into_iter().enumerate() {
             std::thread::Builder::new()
                 .name(format!("fai-worker-{id}"))
-                .spawn(move || worker_loop(deque))
+                .spawn(move || worker_loop(id, deque))
                 .expect("spawn a scheduler worker");
         }
     });
@@ -441,7 +441,7 @@ fn schedule(task: Arc<Task>) {
 }
 
 fn notify(sched: &Scheduler, count: usize) {
-    let worker = IS_WORKER.with(Cell::get);
+    let worker = WORKER_INDEX.get().is_some();
     if worker && sched.stealers.len() == 1 {
         return;
     }
@@ -471,8 +471,8 @@ pub(crate) fn work_pending_before_poll() -> bool {
 }
 
 thread_local! {
-    static IS_WORKER: Cell<bool> = const { Cell::new(false) };
-    // A sole worker clears this hint at each resume. It owns no socket or
+    static WORKER_INDEX: Cell<Option<usize>> = const { Cell::new(None) };
+    // Each worker clears this hint at every resume. It owns no socket or
     // task reference and cannot follow a task onto another worker.
     static TCP_WRITE: Cell<Option<usize>> = const { Cell::new(None) };
 }
@@ -490,23 +490,22 @@ pub(crate) fn all_workers_waiting() -> bool {
 }
 
 /// Remember a completed, nonempty TCP write for this task's current turn.
+#[inline(never)]
 pub(crate) fn note_tcp_write(token: usize) {
-    if has_single_worker() {
-        TCP_WRITE.set(Some(token));
-    }
+    TCP_WRITE.set(Some(token));
 }
 
-/// On a busy sole worker, a peer may still be responding to our write. Let
+/// On a busy worker, a peer may still be responding to our write. Let
 /// already-runnable tasks run before the first receive attempt. The hint is
 /// single-use; the socket must still be probed before any readiness wait.
+#[inline(never)]
 pub(crate) fn before_tcp_read(token: usize) {
-    let Some(sched) = SCHEDULER.get() else { return };
-    let [local] = sched.stealers.as_slice() else { return };
-    if TCP_WRITE.take() == Some(token)
-        && (!local.is_empty() || !sched.injector.is_empty())
-        && in_task()
-        && !is_cancelled()
-    {
+    if TCP_WRITE.take() != Some(token) || !in_task() || is_cancelled() {
+        return;
+    }
+    let Some(id) = WORKER_INDEX.get() else { return };
+    let sched = scheduler();
+    if !sched.stealers[id].is_empty() || !sched.injector.is_empty() {
         suspend_current(Suspend::Runnable);
     }
 }
@@ -518,8 +517,8 @@ fn poll_due(resumed: usize, handoff: bool) -> bool {
 }
 
 /// A worker thread: run tasks until shutdown, stealing when its own queue is empty.
-fn worker_loop(local: Deque<Arc<Task>>) {
-    IS_WORKER.with(|worker| worker.set(true));
+fn worker_loop(id: usize, local: Deque<Arc<Task>>) {
+    WORKER_INDEX.set(Some(id));
     let sched = scheduler();
     let single_worker = sched.stealers.len() == 1;
     let mut resumed = 0;
@@ -529,13 +528,11 @@ fn worker_loop(local: Deque<Arc<Task>>) {
         }
         match find_task(sched, &local) {
             Some(task) => {
-                if single_worker {
-                    TCP_WRITE.set(None);
-                }
+                TCP_WRITE.set(None);
                 let handoff = run_task(&task);
                 if handoff {
-                    // A local requeue could indefinitely bypass the injector.
-                    // The sole worker is active, so no wakeup is necessary.
+                    // Join the tail of the shared queue. A worker is still
+                    // active and the number of runnable tasks has not grown.
                     sched.injector.push(task);
                 }
                 if single_worker {

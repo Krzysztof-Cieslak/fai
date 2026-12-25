@@ -1691,6 +1691,75 @@ mod tests {
         run_driver("one", 4);
     }
 
+    #[test]
+    fn busy_workers_can_handoff_before_the_next_tcp_probe() {
+        run_driver("pool-handoff", 2);
+    }
+
+    #[test]
+    fn a_different_socket_never_hands_off_in_a_worker_pool() {
+        run_driver("pool-other", 2);
+    }
+
+    #[test]
+    fn repeated_tcp_handoffs_admit_pending_shared_work() {
+        run_driver("pool-fair", 2);
+    }
+
+    // Hold both workers until the queue contains the readers followed by
+    // one marker. Release just one worker: only a voluntary handoff can let
+    // the marker run before a reader finishes.
+    fn pool_handoffs(case: &str) {
+        let (ready, started) = std::sync::mpsc::channel();
+        let hold = || {
+            let (release, wait) = std::sync::mpsc::channel();
+            let ready = ready.clone();
+            let task = scheduler::spawn(Box::new(move || {
+                ready.send(()).unwrap();
+                wait.recv().unwrap();
+                imm(0)
+            }));
+            (release, task)
+        };
+        let (go, first) = hold();
+        let (stop, other) = hold();
+        started.recv().unwrap();
+        started.recv().unwrap();
+
+        let admitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (report, reports) = std::sync::mpsc::channel();
+        let read = if case == "pool-other" { 2 } else { 1 };
+        let (readers, rounds) = if case == "pool-fair" { (96, 4) } else { (1, 1) };
+        let mut tasks = vec![first, other];
+        for _ in 0..readers {
+            let shared = Arc::clone(&admitted);
+            let completed = report.clone();
+            tasks.push(scheduler::spawn(Box::new(move || {
+                for _ in 0..rounds {
+                    scheduler::note_tcp_write(1);
+                    scheduler::before_tcp_read(read);
+                }
+                completed.send(shared.load(Ordering::Acquire)).unwrap();
+                imm(0)
+            })));
+        }
+        tasks.push(scheduler::spawn(Box::new(move || {
+            admitted.store(true, Ordering::Release);
+            imm(0)
+        })));
+        go.send(()).unwrap();
+        drop(report);
+        let results: Vec<_> = reports.into_iter().collect();
+        stop.send(()).unwrap();
+        block_on(Box::new(move || {
+            for task in tasks {
+                scheduler::await_handle(&task);
+            }
+            imm(0)
+        }));
+        assert_eq!(results, vec![case != "pool-other"; readers]);
+    }
+
     fn idle_pool(count: usize) {
         let (send, recv) = std::sync::mpsc::channel();
         let barrier = Arc::new(std::sync::Barrier::new(count + 1));
@@ -1722,6 +1791,9 @@ mod tests {
     #[test]
     fn worker_driver_child() {
         let Ok(case) = std::env::var("FAI_WORKER_DRIVER_CASE") else { return };
+        if case.starts_with("pool-") {
+            return pool_handoffs(&case);
+        }
         if case == "batch" {
             return idle_pool(4);
         }

@@ -2047,9 +2047,11 @@ cannot be stranded by the transition from a condition variable to I/O polling.
 The single worker also polls nonblocking after bounded task batches, so a queue
 that stays runnable cannot starve ready sockets or expired timers.
 When a task writes to TCP and starts a read on that connection in one turn,
-a busy sole worker may first run other ready tasks. The hint expires on a read
-or a task switch. Such handoffs check readiness after at most sixteen consecutive
-resumes; other tasks keep the usual 64-resume poll budget.
+any busy worker may first serve local or shared runnable work. The task joins
+the tail of the shared queue, so successive handoffs cannot bypass waiting
+clients. The hint expires on a read or a task switch. A single worker checks
+readiness after at most sixteen consecutive handoffs; other tasks keep the
+usual 64-resume poll budget.
 Successful scheduled TCP, vectored TCP and UDP sends share one permanent
 `Ok ()` value. Inline execution keeps the ordinary owned result layout.
 Concurrent operations cannot consume the notification in that interval. Network
