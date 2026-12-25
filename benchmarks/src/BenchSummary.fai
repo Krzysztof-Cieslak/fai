@@ -1,0 +1,386 @@
+module BenchSummary
+
+// The workflow summary is deliberately best effort. Checkpoint publication
+// uses BenchExport and validates the complete matrix and retained files first.
+let text = ToolData.text
+
+let int = BenchJson.int
+
+let get = ToolData.get
+
+let n = Int.toString
+
+let dash = "—"
+
+let sides = BenchLog.sides
+
+let escape value = BenchJson.replace "|" "\\|" value
+
+let line cells = "| " ++ String.join " | " cells ++ " |\n"
+
+let table headings rows =
+  line headings ++ line (List.map (fun _ ->
+    "---") headings) ++ String.join "" (List.map line rows) ++ "\n"
+
+let heading title = "<details><summary><b>" ++ escape title ++ "</b></summary>\n\n"
+
+let endDetails = "</details>\n\n"
+
+let triple value = String.join "/" (List.map value sides)
+
+let fixed digits value =
+  let scale = if digits = 3 then 1000 else if digits = 2 then 100 else 10
+  let scaled = value * Int.toFloat scale
+  let base = Float.toInt scaled
+  let fraction = scaled - Int.toFloat base
+  let rounded = if fraction > 0.5 || (fraction = 0.5 && base % 2 = 1) then base + 1 else base
+  if scaled >= 9007199254740992.0 then
+    Float.toString value
+  else
+    n (rounded / scale) ++ "." ++ String.padStart digits "0" (n (rounded % scale))
+
+let ratio value =
+  match value with
+  | Ok x -> fixed 2 x ++ "×"
+  | Err _ -> dash
+
+let display a b =
+  match (a, b) with
+  | (Some left, Some right) -> if right > 0.0 then ratio (Ok (left / right)) else dash
+  | _ -> dash
+
+let ordered key values =
+  let add (keys, groups) entry =
+    let name = key entry
+    let items = Dict.getOr [] name groups
+    (if List.isEmpty items then name :: keys else keys, Dict.insert name (entry :: items) groups)
+  let (keys, groups) = List.foldl add ([], Dict.empty) values
+  List.map (fun key -> (key, List.reverse (Dict.getOr [] key groups))) (List.reverse keys)
+
+let sourceLink base path =
+  if base = "" || not (String.contains path ".fai") then
+    escape path
+  else
+    "[" ++ escape path ++ "](" ++ base ++ "/" ++ path ++ ")"
+
+let compareTimes timings =
+  let extract row =
+    let (side, variant) = Option.withDefault (row.label, "") (String.splitOnce " / " row.label)
+    if List.member side sides then [((row.benchmark, variant), side, row.median)] else []
+  let choose ((name, variant), rows) =
+    let medians = Dict.fromList (List.map (fun (_, side, median) -> (side, median)) rows)
+    if Dict.member "fai" medians && Dict.size medians > 1 then [(name, variant, medians)] else []
+  let pairs =
+    ordered (fun (key, _, _) -> key) (List.concatMap extract timings) |> List.concatMap choose
+  let three = List.any (fun (_, _, times) -> Dict.member "ocaml" times) pairs
+  let label = if three then "Fai vs Rust + OCaml" else "Fai vs Rust"
+  let headings =
+    if three then
+      ["Benchmark", "Variant", "Rust", "OCaml", "Fai", "Fai/Rust", "Fai/OCaml"]
+    else
+      ["Benchmark", "Variant", "Rust", "Fai", "Fai/Rust"]
+  let row (name, variant, medians) =
+    let value side = Dict.getOr "" side medians
+    let time side = BenchLog.duration (value side)
+    let relative peer = display (time "fai") (time peer)
+    let base = [escape name, escape variant, escape (value "rust")]
+    let peers =
+      if three then
+        [escape (value "ocaml"), escape (value "fai"), relative "rust", relative "ocaml"]
+      else
+        [escape (value "fai"), relative "rust"]
+    List.append base peers
+  if List.isEmpty pairs then
+    ""
+  else
+    "**" ++ label ++ "** (median; lower ratio is better)\n\n" ++ table headings (List.map row pairs)
+
+let timings base (group, rows) =
+  let note =
+    match group with
+    | "algorithms_jit" ->
+      "Fai JIT command latency includes compilation. Historical Rust controls measure native functions.\n\n"
+    | "algorithms_aot" -> "End-to-end AOT, including process startup and shutdown.\n\n"
+    | _ -> ""
+  let row entry = [
+    escape entry.benchmark,
+    sourceLink base entry.label,
+    escape entry.median,
+    escape entry.mean,
+    escape entry.samples
+  ]
+  heading group ++ note ++ table [
+    "Benchmark",
+    "Case",
+    "Median",
+    "Mean",
+    "Samples"
+  ] (List.map row rows) ++ compareTimes rows ++ endDetails
+
+let historical rows =
+  let three = List.any (fun row -> text "side" row = "ocaml") rows
+  let labels =
+    if three then
+      ["Algorithm", "Rust (KiB)", "OCaml (KiB)", "Fai (KiB)", "Fai/Rust", "Fai/OCaml"]
+    else
+      ["Algorithm", "Rust (KiB)", "Fai (KiB)", "Fai/Rust"]
+  let render (name, entries) =
+    let amounts =
+      Dict.fromList (List.map (fun entry -> (text "side" entry, int "kib" entry)) entries)
+    let amount key = Dict.get key amounts
+    let cell key = Option.withDefault dash (Option.map n (amount key))
+    let size key = Option.map Int.toFloat (amount key)
+    let relative peer = display (size "fai") (size peer)
+    if three then
+      [escape name, cell "rust", cell "ocaml", cell "fai", relative "rust", relative "ocaml"]
+    else
+      [escape name, cell "rust", cell "fai", relative "rust"]
+  let label = if three then "Fai vs Rust + OCaml" else "Fai vs Rust"
+  if List.isEmpty rows then
+    ""
+  else
+    heading ("memory: " ++ label ++ " (peak RSS)") ++ "**Historical unversioned process measurements.** These lack workload and executable identities.\n\n" ++ table labels (List.map render (ordered (text "algorithm") rows)) ++ endDetails
+
+let warm cases =
+  let render row =
+    let cell read name = Option.withDefault dash (Option.map read (Dict.get name row.sides))
+    let time = cell (fun side -> fixed 3 side.time)
+    let floor = cell (fun side -> fixed 1 (100.0 * side.floor / side.time) ++ "%")
+    let relative name = ratio (BenchStats.warmRatio row name)
+    let limited = Dict.keys (Dict.filter (fun _ side -> BenchStats.overhead side) row.sides)
+    let status =
+      if row.method = "legacy" then
+        "historical/unqualified: " ++ row.version
+      else if not row.matched then
+        "application/unqualified: " ++ row.version
+      else if not row.complete then
+        "incomplete/incompatible"
+      else if List.isEmpty limited then
+        "measured"
+      else
+        "floor-limited: " ++ String.join ", " limited
+    [
+      escape row.name,
+      n row.size,
+      n row.batch,
+      time "fai",
+      time "rust",
+      time "ocaml",
+      relative "rust",
+      relative "ocaml",
+      triple floor,
+      escape status
+    ]
+  let labels = [
+    "Workload",
+    "Size",
+    "Batch",
+    "Fai ns/call",
+    "Rust ns/call",
+    "OCaml ns/call",
+    "Fai/Rust",
+    "Fai/OCaml",
+    "Floor F/R/O",
+    "Status"
+  ]
+  if List.isEmpty cases then
+    ""
+  else
+    "### Warm AOT — qualified kernel comparison\n\n" ++ "Median of pass medians per invocation in persistent workers. Times include batch overhead. " ++ "Floors are measured, never subtracted. Only complete, matched kernels qualify. " ++ "Either side reaching 10% overhead excludes its pair.\n\n" ++ table labels (List.map render cases)
+
+let memoryRow row =
+  let bySide = Dict.fromList (List.map (fun value -> (text "side" value, value)) row.rows)
+  let value field name = BenchStats.peak field (Dict.getOr Json.Null name bySide)
+  let amount field name = if Dict.member name bySide then n (value field name) else dash
+  let peak = amount "samplesKib"
+  let share side =
+    let high = value "samplesKib" side
+    if high = 0 then
+      dash
+    else
+      fixed 1 (100.0 * Int.toFloat (value "floorKib" side) / Int.toFloat high) ++ "%"
+  let rust = BenchStats.memoryRatio row "rust"
+  let ocaml = BenchStats.memoryRatio row "ocaml"
+  let omitted key result =
+    match result with
+    | Err reason -> "; " ++ key ++ ": " ++ reason
+    | Ok _ -> ""
+  let kind =
+    match row.classification with
+    | "matched-kernel" -> "matched kernel"
+    | "application" -> "application"
+    | _ -> "unreviewed/incompatible"
+  [
+    escape row.name,
+    n row.size,
+    n row.iterations,
+    peak "fai",
+    peak "rust",
+    peak "ocaml",
+    triple (amount "floorKib"),
+    triple share,
+    ratio rust,
+    ratio ocaml,
+    kind ++ omitted "F/R" rust ++ omitted "F/O" ocaml
+  ]
+
+let residency registry rows =
+  let key row =
+    (text "algorithm" row, text "methodology" row, text "workloadVersion" row, text "comparisonId" row)
+  let current = List.filter (fun row -> get "reclamation" row <> Json.Null) rows
+  let largest (_, entries) =
+    let high =
+      List.foldl (fun best entry ->
+        if int "size" entry > best then int "size" entry else best) 0 entries
+    List.filter (fun row -> int "size" row = high) entries
+  let cases = BenchStats.memory registry (List.concatMap largest (BenchStats.group key current))
+  let render row =
+    let sides =
+      Dict.fromList (List.map (fun entry -> (text "side" entry, get "reclamation" entry)) row.rows)
+    let read field name =
+      match Dict.get name sides with
+      | None -> dash
+      | Some values -> n (BenchStats.peak field values)
+    [
+      escape row.name,
+      n row.size,
+      n row.iterations,
+      triple (read "beforeKib"),
+      triple (read "afterKib"),
+      triple (read "floorAfterKib")
+    ]
+  let labels = [
+    "Workload",
+    "Input",
+    "Repeats",
+    "Before F/R/O KiB",
+    "After F/R/O KiB",
+    "Floor after F/R/O KiB"
+  ]
+  if List.isEmpty cases then
+    ""
+  else
+    "## Post-workload resident memory\n\nLargest input at each repeat count. Maximum current RSS in KiB before work and after consuming the result, without forced collection or trimming.\n\n" ++ table labels (List.map render cases)
+
+let memory registry rows =
+  let labels = [
+    "Workload",
+    "Size",
+    "Repeats",
+    "Fai KiB",
+    "Rust KiB",
+    "OCaml KiB",
+    "Floor F/R/O KiB",
+    "Floor share F/R/O",
+    "Process F/R",
+    "Process F/O",
+    "Comparison / omitted ratios"
+  ]
+  if List.isEmpty rows then
+    ""
+  else
+    "### Isolated process footprints\n\nPeak RSS includes executable images, stacks, allocator retention and garbage collection. " ++ "These deployment footprints retain their floors. Each ratio requires at least five compatible, uninstrumented observations per side.\n\n" ++ table labels (List.map memoryRow (BenchStats.memory registry rows)) ++ residency registry rows
+
+let allocations rows =
+  let key row =
+    (text "algorithm" row, int "size" row, int "iterations" row, text "sourceHash" row, text "compilerId" row)
+  let render (_, group) =
+    let paired =
+      if Option.isSome (BenchStats.allocationPair group) then "same-source control" else "unpaired"
+    let row entry =
+      let count name = n (int name (get "counters" entry))
+      let join fields = String.join " / " (List.map count fields)
+      [
+        escape (text "algorithm" entry),
+        n (int "size" entry),
+        n (int "iterations" entry),
+        text "control" entry,
+        count "allocations",
+        count "allocatedBytes",
+        join ["baselineLiveBytes", "peakLiveBytes", "finalLiveBytes"],
+        count "peakBackingBytes",
+        join ["arrayCopies", "stringCopies"],
+        paired
+      ]
+    List.map row group
+  let labels = [
+    "Workload",
+    "Size",
+    "Repeats",
+    "Control",
+    "Allocations",
+    "Allocated bytes",
+    "Live bytes baseline / peak / final",
+    "Peak backing bytes",
+    "Array / string copies",
+    "Pair"
+  ]
+  if List.isEmpty rows then
+    ""
+  else
+    "### Compiler allocation attribution\n\nPaired observations use the same source, compiler and input with one optimization control changed. " ++ "Counters include object headers and allocator backing. Host temporaries and OS page rounding are excluded.\n\n" ++ table labels (List.concatMap render (BenchStats.group key rows))
+
+internal markdown : Workloads.Registry -> String -> BenchLog.Report -> String
+let markdown registry base report =
+  let body =
+    if report = BenchLog.empty then
+      "_No benchmark results were parsed from the input._\n"
+    else
+      String.join "" [
+        allocations report.allocations,
+        warm (BenchStats.warm registry report.warm),
+        memory registry report.footprints,
+        String.join "" (List.map (timings base) (ordered (fun row -> row.group) report.times)),
+        historical report.memory
+      ]
+  "## Benchmark results\n\n" ++ body
+
+stdin : Console -> List String -> Result String String / { Console }
+let stdin console lines =
+  match console.readLine () with
+  | Err reason -> Err reason
+  | Ok None -> Ok (String.join "\n" (List.reverse lines))
+  | Ok (Some line) -> stdin console (line :: lines)
+
+link : Env -> String / { Env }
+let link env =
+  let server = Option.withDefault "https://github.com" (env.get "GITHUB_SERVER_URL")
+  match (env.get "GITHUB_REPOSITORY", env.get "GITHUB_SHA") with
+  | (Some repo, Some revision) ->
+    if repo <> "" && revision <> "" then server ++ "/" ++ repo ++ "/blob/" ++ revision else ""
+  | _ -> ""
+
+internal run : Host.App -> Workloads.Registry -> Path -> List String -> Result Unit String / { Concurrency, Console, Env, FileSystem }
+let run app registry root args =
+  let path = HostFiles.byName root
+  let warning reason = app.console.writeError ("bench-summary: " ++ reason)
+  let input =
+    match args with
+    | [] -> stdin app.console []
+    | file :: _ -> path file |> Host.bind (BenchJson.fromFile app.fs)
+  let report =
+    match input |> Host.bind (BenchLog.parse false) with
+    | Ok result -> result
+    | Err error ->
+      let message = warning ("could not read input: " ++ error)
+      BenchLog.empty
+  let summary = markdown registry (link app.env) report
+  let append file =
+    File.withWriter app FileSystem.Append file (fun writer ->
+      Host.file (app.fs.writeChunk writer (Bytes.fromString summary))) |> Host.scope
+  let written =
+    match app.env.get "GITHUB_STEP_SUMMARY" with
+    | None -> app.console.write summary
+    | Some name ->
+      match path name |> Host.bind append with
+      | Ok _ -> ()
+      | Err error ->
+        let message = warning ("could not write summary: " ++ error)
+        app.console.write summary
+  match args with
+  | _ :: output :: _ ->
+    match path output |> Host.bind (fun file ->
+      Host.file (app.fs.writeFile file (Json.toString (BenchLog.serialize report)))) with
+    | Err error -> Ok (warning ("could not write JSON: " ++ error))
+    | Ok _ -> Ok ()
+  | _ -> Ok ()

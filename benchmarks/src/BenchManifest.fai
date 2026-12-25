@@ -1,0 +1,293 @@
+module BenchManifest
+
+// A complete checkpoint binds one measured revision to nine successful
+// steps. Validate the declared matrix before opening any of its artifacts.
+internal type Manifest = {
+  data : Json.Value,
+  digest : String,
+  revision : String,
+  settings : Json.Value,
+  steps : Dict String Json.Value,
+  tools : Json.Value
+}
+
+internal type Inputs = {
+  files : BenchFiles.Files,
+  manifest : Manifest,
+  registry : Workloads.Registry,
+  reports : Dict String BenchLog.Report
+}
+
+let get = ToolData.get
+
+let text = ToolData.text
+
+let rows = BenchJson.rows
+
+let int = BenchJson.int
+
+let keys = BenchLog.keys
+
+let require = BenchJson.require
+
+let string = Json.String
+
+let nonempty names row = List.all (fun key -> BenchJson.nonempty key row) names
+
+internal aot : List String
+let aot = ["aot-1", "aot-2", "aot-3"]
+
+let required =
+  List.append [
+    "warm",
+    "components",
+    "memory",
+    "allocations",
+    "perceus_space",
+    "perceus_storage"
+  ] aot
+
+let role name =
+  if name = "allocations" then
+    "allocation"
+  else if BenchJson.prefix "perceus_" name then "guards" else "timing"
+
+let isString value =
+  match value with
+  | Json.String _ -> true
+  | _ -> false
+
+let dictionary test value =
+  match value with
+  | Json.Object pairs -> Array.all (fun (_, v) -> test v) pairs
+  | _ -> false
+
+let stringArray value =
+  match value with
+  | Json.Array items -> Array.all isString items
+  | _ -> false
+
+let command value = stringArray value && not (List.isEmpty (ToolData.list value))
+
+let repository value =
+  let allowed c =
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c = 45 || c = 95
+  let valid name = name <> "" && List.all allowed (Bytes.toList (Bytes.fromString name))
+  match String.split "/" value with
+  | [owner, project] -> valid owner && valid project
+  | _ -> false
+
+internal settings : Json.Value -> Result Unit String
+let settings data =
+  let passes = int "warmPasses" data
+  let samples = int "warmSamples" data
+  let shape =
+    keys [
+      "warmPasses",
+      "warmSamples",
+      "aotPasses",
+      "aotSamples",
+      "memorySamples",
+      "memoryRepeats"
+    ] data
+  require (shape && passes >= 3 && passes <= 16 && samples >= 21 && samples <= 1000 && int "aotPasses" data = 3 && int "aotSamples" data >= 100 && int "memorySamples" data >= 5 && get "memoryRepeats" data = BenchJson.ints [
+    1,
+    16
+  ]) "snapshot does not meet the complete-checkpoint settings"
+
+internal build : String -> Json.Value -> Result Unit String
+let build revision row =
+  let name = text "name" row
+  let guards = name = "guards"
+  let commands = rows "commands" row
+  if not (keys [
+    "name",
+    "revision",
+    "commands",
+    "optimization",
+    "debugAssertions",
+    "instrumented"
+  ] row) then
+    Err "invalid build metadata"
+  else if text "revision" row <> revision || List.isEmpty commands || not (List.all command commands) then
+    Err "mixed source revisions or missing build command"
+  else if get "debugAssertions" row <> Json.Boolean guards || get "instrumented" row <> Json.Boolean (name <> "timing") then
+    Err "incompatible instrumentation/assertion profile"
+  else
+    require (text "optimization" row = (if guards then
+      "1"
+    else
+      "3")) "incompatible benchmark optimization level"
+
+internal step : Json.Value -> Result Unit String
+let step row =
+  let name = text "name" row
+  let names = [
+    "name",
+    "command",
+    "exitCode",
+    "stdout",
+    "stderr",
+    "artifacts",
+    "build",
+    "startedAt",
+    "finishedAt"
+  ]
+  let paths = List.all (fun key ->
+    HostFiles.safeRelative (text key row)) ["stdout", "stderr", "artifacts"]
+  if not ((keys names row || keys ("passed" :: names) row) && paths && nonempty [
+    "startedAt",
+    "finishedAt"
+  ] row) then
+    Err ("invalid step metadata: " ++ name)
+  else if int "exitCode" row <> 0 || not (command (get "command" row)) then
+    Err ("unsuccessful step: " ++ name)
+  else if text "build" row <> role name then
+    Err ("wrong build for " ++ name)
+  else
+    require (get "passed" row = Json.Null || int "passed" row >= 0) ("invalid passed count: " ++ name)
+
+let snapshotIdentity data =
+  let revision = text "measuredRevision" data
+  let fields = [
+    "schemaVersion",
+    "runId",
+    "status",
+    "repository",
+    "measuredRevision",
+    "reporterRevision",
+    "startedAt",
+    "completedAt",
+    "methodology",
+    "machine",
+    "toolchains",
+    "environment",
+    "settings",
+    "builds",
+    "steps",
+    "files"
+  ]
+  if not (keys ("notes" :: fields) data || keys fields data) || int "schemaVersion" data <> 3 || text "status" data <> "complete" then
+    Err "snapshot is incomplete or has an unsupported schema"
+  else if not (BenchFiles.hex 40 revision || BenchFiles.hex 64 revision) then
+    Err "invalid source revision"
+  else if text "reporterRevision" data <> revision then
+    Err "reporter must come from the measured revision"
+  else if not (nonempty ["runId", "startedAt", "completedAt"] data) then
+    Err "missing snapshot identity/time"
+  else if not (repository (text "repository" data)) then
+    Err "invalid repository"
+  else if text "methodology" data <> Workloads.methodology then
+    Err "unsupported measurement methodology"
+  else if List.isEmpty (rows "files" data) then Err "empty snapshot inventory" else Ok revision
+
+let metadata data =
+  let machine = get "machine" data
+  let tools = get "toolchains" data
+  let config = String.split "\n" (text "ocamlConfiguration" tools)
+  let hostFields = ["system", "machine", "kernel", "cpu", "benchmarkCpu"]
+  let toolFields = [
+    "rustVersion",
+    "rustDetails",
+    "ocamlVersion",
+    "ocamlConfiguration",
+    "ocamlExecutable"
+  ]
+  if not (dictionary isString machine && nonempty hostFields machine) then
+    Err "missing host metadata"
+  else if not (dictionary isString tools && nonempty toolFields tools) then
+    Err "missing compiler metadata"
+  else if not (dictionary (fun v -> isString v || v = Json.Null) (get "environment" data)) then
+    Err "invalid environment"
+  else if List.member "notes" (BenchJson.keys data) && not (dictionary stringArray (get "notes" data)) then
+    Err "invalid notes"
+  else if not (List.member "flambda: true" config && List.member ("version: " ++ text "ocamlVersion" tools) config) then
+    Err "OCaml version or Flambda configuration is inconsistent"
+  else
+    settings (get "settings" data)
+
+internal parse : String -> Json.Value -> Result Manifest String
+let parse digest raw =
+  let named items = List.sort (List.map (text "name") items)
+  let builds = rows "builds" raw
+  let steps = rows "steps" raw
+  match snapshotIdentity raw with
+  | Err reason -> Err reason
+  | Ok revision ->
+    if named builds <> ["allocation", "guards", "timing"] then
+      Err "missing or duplicate build roles"
+    else if named steps <> List.sort required then
+      Err "incomplete or duplicate checkpoint suites"
+    else
+      let data =
+        if List.member "notes" (BenchJson.keys raw) then
+          raw
+        else
+          ToolData.replace "notes" (ToolWire.object []) raw
+      let index = Dict.fromList (List.map (fun row -> (text "name" row, row)) steps)
+      let validated = {
+        data = data,
+        digest = digest,
+        revision = revision,
+        settings = get "settings" data,
+        steps = index,
+        tools = get "toolchains" data
+      }
+      metadata data |> Host.bind (fun _ ->
+        Host.each (build revision) builds) |> Host.bind (fun _ ->
+        Host.each step steps) |> Result.map (fun _ -> validated)
+
+let domain name report =
+  let isolated = List.all identity [
+    List.isEmpty report.memory,
+    List.isEmpty report.times || List.member name aot,
+    List.isEmpty report.footprints || name = "memory",
+    List.isEmpty report.allocations || name = "allocations",
+    List.isEmpty report.warm || name = "warm" || name = "components"
+  ]
+  if isolated then Ok report else Err ("unexpected measurement domain: " ++ name)
+
+let parseReport files (name, row) =
+  match BenchFiles.find files (text "stderr" row) with
+  | Err reason -> Err reason
+  | Ok _ ->
+    let validate body =
+      BenchLog.parse true body |> Host.bind (domain name) |> Result.mapError (fun reason ->
+        name ++ ": " ++ reason)
+    BenchFiles.read files (text "stdout" row) |> Host.bind validate |> Result.map (fun report ->
+      (name, report))
+
+let openReports registry manifest files =
+  match BenchFiles.json files "catalog.json" with
+  | Err reason -> Err reason
+  | Ok actual ->
+    if not (BenchJson.same actual (Workloads.catalog registry)) then
+      Err "reporter and measured workload catalogs differ"
+    else
+      let complete reports = {
+        files = files,
+        manifest = manifest,
+        registry = registry,
+        reports = Dict.fromList reports
+      }
+      Host.traverse (parseReport files) (Dict.toList manifest.steps) |> Result.map complete
+
+internal load : FileSystem -> Workloads.Registry -> Path -> Result Inputs String / { FileSystem }
+let load fs registry directory =
+  let prepare root =
+    let file = Host.child root "snapshot.json"
+    let read bytes =
+      BenchHost.text bytes |> Host.bind Host.json |> Host.bind (parse (Host.digest bytes))
+    let inventory manifest =
+      BenchFiles.index fs root (rows "files" manifest.data) |> Host.bind (openReports registry manifest)
+    Host.file (fs.readBytes file 16777216) |> Host.bind read |> Host.bind inventory
+  Host.file (fs.canonicalize directory) |> Host.bind prepare
+
+internal commandStep : Inputs -> String -> Json.Value
+let commandStep inputs name = Dict.getOr Json.Null name inputs.manifest.steps
+
+internal root : Inputs -> String -> String
+let root inputs name = text "artifacts" (commandStep inputs name)
+
+internal report : Inputs -> String -> BenchLog.Report
+let report inputs name = Dict.getOr BenchLog.empty name inputs.reports

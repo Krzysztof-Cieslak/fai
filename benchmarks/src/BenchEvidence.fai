@@ -1,0 +1,334 @@
+module BenchEvidence
+
+// Check every requested combination once. Identity checks apply to the
+// actual program and retained inputs even for rows excluded from ratios.
+let text = BenchJson.text
+
+let int = BenchJson.int
+
+let get = ToolData.get
+
+let at = ToolData.at
+
+let rows = BenchJson.rows
+
+let require = BenchJson.require
+
+let same = BenchJson.same
+
+let hash = BenchFiles.hash
+
+let json = BenchFiles.json
+
+let source = BenchFiles.source
+
+let sides = BenchLog.sides
+
+let number = ToolWire.number
+
+let report = BenchManifest.report
+
+let root = BenchManifest.root
+
+internal matrix : String -> List 'a -> List 'a -> Result Unit String
+let matrix name expected observed =
+  if List.length observed <> Set.size (Set.fromList observed) then
+    Err ("duplicate " ++ name ++ " observation")
+  else
+    require (List.sort expected = List.sort observed) ("incomplete " ++ name ++ " matrix")
+
+internal rust : Json.Value -> Workloads.Case -> String -> String -> String -> Json.Value -> Result Unit String
+let rust tools item method executable body info =
+  let compiler = String.trim (text "compiler" info)
+  let library = get "libraryBuild" info
+  let profile = get "artifact" library
+  let valid =
+    text "methodology" info = method && text "workload" info = item.name && text "workloadVersion" info = item.version && executable <> "" && body <> "" && text "executableHash" info = executable && text "sourceHash" info = body
+  if not valid then
+    Err ("Rust peer identity mismatch: " ++ item.name)
+  else if compiler = "" || compiler <> text "rustDetails" tools || String.trim (text "compiler" library) <> compiler || not (RustPeer.release profile) then
+    Err ("Rust peer compiler/profile mismatch: " ++ item.name)
+  else
+    require (get "sourceRevision" library = get "rustPeerRevision" tools) "unexpected Rust comparison source revision"
+
+internal ocaml : Json.Value -> String -> Result Unit String
+let ocaml tools info =
+  let config = text "ocamlConfiguration" tools
+  require (config <> "" && List.member "flags: -O3" (String.split "\n" info) && HostFiles.suffix config (String.trim info)) "OCaml peer compiler/profile mismatch"
+
+let sources files folder item form name =
+  let basename = if form = BenchProgram.Once then "workload" else name
+  let rustStem = if form = BenchProgram.Once then basename else "rust-" ++ name
+  let file stem ext = folder ++ "/" ++ stem ++ "." ++ ext
+  let check stem ext contents = contents |> Host.bind (source files (file stem ext))
+  check basename "fai" (BenchProgram.fai item form) |> Host.bind (fun _ ->
+    check rustStem "rs" (Ok (BenchProgram.rust item form))) |> Host.bind (fun _ ->
+    check basename "ml" (BenchProgram.ocaml item form))
+
+let peerFiles inputs folder item form mode =
+  let files = inputs.files
+  let tools = inputs.manifest.tools
+  let method =
+    if form = BenchProgram.Footprint then Workloads.memoryMethod else Workloads.methodology
+  let executable = hash files (folder ++ "/rust-" ++ mode)
+  let body = hash files (folder ++ "/rust-" ++ mode ++ ".rs")
+  let checkRust _ =
+    json files (folder ++ "/rust-compiler-info.json") |> Host.bind (rust tools item method executable body)
+  let checkOcaml _ =
+    BenchFiles.read files (folder ++ "/ocaml-compiler-info.txt") |> Host.bind (ocaml tools)
+  sources files folder item form mode |> Host.bind checkRust |> Host.bind checkOcaml |> Host.bind (fun _ ->
+    BenchFiles.peers files folder mode)
+
+internal preflight : Workloads.Case -> (String -> String) -> Json.Value -> Result Unit String
+let preflight item executable data =
+  let verify (expected, actual) =
+    BenchAnswer.verify "warm input validation" expected (ToolData.string actual)
+  let check expected side =
+    let peer = at ["peers", side] data
+    let answers = rows "answers" peer
+    if text "executableHash" peer <> executable side || executable side = "" then
+      Err "warm validation executable mismatch"
+    else if List.length answers <> List.length expected then
+      Err "incomplete warm validation answers"
+    else
+      Host.each verify (List.zip expected answers)
+  if int "schemaVersion" data <> 1 || get "inputs" data <> BenchJson.ints item.validation then
+    Err "warm validation inputs mismatch"
+  else
+    Host.traverse (BenchAnswer.evaluate item) item.validation |> Host.bind (fun expected ->
+      Host.each (check expected) sides)
+
+let warmFiles inputs base item =
+  let folder = base ++ "/" ++ item.name
+  let executable side = hash inputs.files (folder ++ "/" ++ side ++ "-worker")
+  match peerFiles inputs folder item BenchProgram.Worker "worker" with
+  | Err reason -> Err reason
+  | Ok id ->
+    json inputs.files (folder ++ "/validation.json") |> Host.bind (preflight item executable) |> Result.map (fun _ ->
+      (item.name, id))
+
+internal warmRows : Workloads.Registry -> Json.Value -> String -> List Workloads.Case -> Dict String String -> List BenchLog.Warm -> Result Unit String
+let warmRows registry settings name items ids samples =
+  let passes = int "warmPasses" settings
+  let count = int "warmSamples" settings
+  let expect item =
+    let passNumbers = List.range 1 (passes + 1)
+    let axis = Set.toList (Set.fromList [item.small, item.large])
+    let size n =
+      List.concatMap (fun side ->
+        List.map (fun pass -> (item.name, n, side, pass)) passNumbers) sides
+    List.concatMap size axis
+  let check row =
+    match Workloads.find registry row.algorithm with
+    | Err error -> Err error
+    | Ok item ->
+      if row.methodology <> Workloads.methodology || row.version <> item.version || row.comparison <> item.comparison then
+        Err "warm contract mismatch"
+      else if Dict.get item.name ids <> Some row.comparisonId then
+        Err "warm executable-set mismatch"
+      else if row.passes <> passes || List.length row.samples <> count || List.length row.floor <> count then
+        Err "incomplete warm observations"
+      else
+        Ok (item.name, row.size, row.side, row.pass)
+  let complete _ =
+    require (List.all (fun value ->
+      value.complete) (BenchStats.warm registry samples)) "incompatible warm pass batches"
+  Host.traverse check samples |> Host.bind (matrix name (List.concatMap expect items)) |> Host.bind complete
+
+let warm inputs compiler name =
+  let base = root inputs name
+  let items = if name = "warm" then inputs.registry.algorithms else inputs.registry.components
+  let settings = inputs.manifest.settings
+  match json inputs.files (base ++ "/metadata.json") with
+  | Err reason -> Err reason
+  | Ok meta ->
+    if text "methodology" meta <> Workloads.methodology || text "gitRevision" meta <> inputs.manifest.revision || get "debugAssertions" meta <> Json.Boolean false || int "inputWindow" meta <> 32 || int "passes" meta <> int "warmPasses" settings || int "samplesPerPass" meta <> int "warmSamples" settings then
+      Err "warm build metadata does not match the snapshot"
+    else if not (same (get "faiCompiler" meta) compiler) then
+      Err "mixed warm compiler builds"
+    else
+      Host.traverse (warmFiles inputs base) items |> Host.bind (fun ids ->
+        warmRows inputs.registry settings name items (Dict.fromList ids) (report inputs name).warm)
+
+let memoryFiles inputs compiler item =
+  let folder = root inputs "memory" ++ "/" ++ item.name
+  let identityFile = json inputs.files (folder ++ "/identity.json")
+  match identityFile with
+  | Err reason -> Err reason
+  | Ok info ->
+    if text "methodology" info <> Workloads.memoryMethod || not (same (get "memoryProfile" info) item.memory) then
+      Err "memory profile mismatch"
+    else if not (same (get "faiCompiler" info) compiler) then
+      Err "mixed memory compiler builds"
+    else
+      peerFiles inputs folder item BenchProgram.Footprint "memory" |> Result.map (fun id ->
+        (item.name, id))
+
+let memory inputs compiler =
+  let base = root inputs "memory"
+  let settings = inputs.manifest.settings
+  let count = int "memorySamples" settings
+  let repeats = BenchLog.readings "memoryRepeats" settings
+  let items = inputs.registry.memory
+  let expect item =
+    let size n =
+      List.concatMap (fun repeat ->
+        List.map (fun side -> (item.name, n, repeat, side)) sides) repeats
+    List.concatMap size item.sizes
+  let check ids row =
+    let name = text "algorithm" row
+    let side = text "side" row
+    let executable = hash inputs.files (base ++ "/" ++ name ++ "/" ++ side ++ "-memory")
+    match Workloads.find inputs.registry name with
+    | Err reason -> Err reason
+    | Ok item ->
+      if text "methodology" row <> Workloads.memoryMethod || text "workloadVersion" row <> item.version || text "comparison" row <> item.comparison then
+        Err "memory contract mismatch"
+      else if get "instrumented" row <> Json.Boolean false then
+        Err "instrumented binary in process comparison"
+      else if get "reclamation" row = Json.Null then
+        Err "missing before/after memory observations"
+      else if Dict.get name ids <> Some (text "comparisonId" row) then
+        Err "memory executable-set mismatch"
+      else if executable <> text "executableHash" row then
+        Err "memory executable hash mismatch"
+      else if List.length (rows "samplesKib" row) <> count || List.length (rows "floorKib" row) <> count then
+        Err "incomplete memory observations"
+      else
+        Ok (name, int "size" row, int "iterations" row, side)
+  match Host.traverse (memoryFiles inputs compiler) items with
+  | Err reason -> Err reason
+  | Ok ids ->
+    Host.traverse (check (Dict.fromList ids)) (report inputs "memory").footprints |> Host.bind (matrix "process-footprint" (List.concatMap expect items))
+
+let allocationFiles files base compiler item =
+  let folder = base ++ "/" ++ item.name
+  let file = folder ++ "/workload.fai"
+  let entry = "Allocation" ++ item.name ++ ".main"
+  let instructions label =
+    let mode = if label = "enabled" then "default" else label
+    let path = folder ++ "/" ++ label
+    match json files (path ++ ".ir") with
+    | Err error -> Err error
+    | Ok ir ->
+      let functions = rows "functions" (at ["batches", entry] ir)
+      let digest = text "hash" (at ["functions", entry] ir)
+      require (text "mode" ir = mode && text "compilerId" ir = compiler && text "sourceHash" ir = hash files file && BenchJson.nonempty "executableHash" ir && text "executableHash" ir = hash files path && not (List.isEmpty functions) && BenchFiles.hex 64 digest) ("missing or mismatched allocation instructions: " ++ path)
+  BenchProgram.allocation item |> Host.bind (fun program ->
+    source files file (text "source" program)) |> Host.bind (fun _ -> Host.each instructions [
+    "enabled",
+    item.control
+  ])
+
+internal counters : Json.Value -> Result Unit String
+let counters data =
+  let value key = int key data
+  let retained = ["retainedSlabBytes", "retainedMappedBytes", "retainedSystemBytes"]
+  let required = List.append ["baselineLiveObjects", "peakLiveObjects", "finalLiveObjects"] retained
+  let remaining left name = if left < 0 || value name > left then -1 else left - value name
+  if not (List.all (fun name -> value name >= 0) required) then
+    Err "missing allocation counter"
+  else if value "finalLiveBytes" <> value "baselineLiveBytes" || value "finalLiveObjects" <> value "baselineLiveObjects" then
+    Err "allocation window retains workload values"
+  else if value "peakLiveBytes" < value "baselineLiveBytes" || value "peakLiveObjects" < value "baselineLiveObjects" then
+    Err "invalid live allocation baseline"
+  else
+    require (List.foldl remaining (value "peakBackingBytes") retained >= 0) "retained backing exceeds its peak"
+
+let allocationRows inputs base compiler =
+  let samples = (report inputs "allocations").allocations
+  let expect item =
+    let input n = [(item.name, n, "enabled"), (item.name, n, item.control)]
+    List.concatMap input item.inputs
+  let check row =
+    let name = text "algorithm" row
+    let control = text "control" row
+    let folder = base ++ "/" ++ name
+    if text "compilerId" row <> compiler || int "iterations" row <> 1 then
+      Err "allocation build/input mismatch"
+    else if text "sourceHash" row <> hash inputs.files (folder ++ "/workload.fai") then
+      Err "allocation source hash mismatch"
+    else if text "executableHash" row <> hash inputs.files (folder ++ "/" ++ control) then
+      Err "allocation executable mismatch"
+    else
+      counters (get "counters" row) |> Result.map (fun _ -> (name, int "size" row, control))
+  let paired (_, group) = Option.isSome (BenchStats.allocationPair group)
+  Host.each (allocationFiles inputs.files base compiler) Workloads.allocations |> Host.bind (fun _ ->
+    Host.traverse check samples) |> Host.bind (matrix "allocation-control" (List.concatMap expect Workloads.allocations)) |> Host.bind (fun _ ->
+    require (List.all paired (BenchStats.allocations samples)) "incompatible allocation pair")
+
+let allocations inputs compiler =
+  let base = root inputs "allocations"
+  match json inputs.files (base ++ "/compiler-info.json") with
+  | Err reason -> Err reason
+  | Ok meta ->
+    if get "allocationStats" meta <> Json.Boolean true then
+      Err "allocation accounting is not enabled"
+    else if not (same (get "compiler" meta) compiler) then
+      Err "timing and allocation compilers have different sources or builds"
+    else
+      BenchInstallation.allocationId inputs.files meta |> Host.bind (allocationRows inputs base)
+
+let onceFiles inputs compiler base item =
+  let files = inputs.files
+  let folder = base ++ "/" ++ item.name
+  let check side =
+    let executable = folder ++ "/" ++ side ++ "-once"
+    let digest = hash files executable
+    match json files (executable ++ ".json") with
+    | Err reason -> Err reason
+    | Ok info ->
+      let details = get "details" info
+      if text "methodology" info <> Workloads.methodology || text "workloadVersion" info <> item.version || text "side" info <> side then
+        Err "end-to-end metadata mismatch"
+      else if digest = "" || text "executableHash" info <> digest then
+        Err "end-to-end executable mismatch"
+      else
+        match side with
+        | "fai" ->
+          require (same (get "compiler" details) compiler) "mixed end-to-end compiler builds"
+        | "rust" ->
+          rust inputs.manifest.tools item Workloads.methodology digest (hash files (folder ++ "/workload.rs")) details
+        | _ -> ocaml inputs.manifest.tools (text "compilerInfo" details)
+  sources files folder item BenchProgram.Once "once" |> Host.bind (fun _ -> Host.each check sides)
+
+let aot inputs compiler name =
+  let items = inputs.registry.algorithms
+  let normalized = BenchOptions.normalized
+  let expected =
+    List.concatMap (fun item -> List.map (fun side -> (normalized item.name, side)) sides) items
+  let check row =
+    let count = BenchLog.natural (BenchJson.replace "," "" row.samples)
+    if row.group <> "algorithms_aot" || not (List.member row.label sides) then
+      Err "unexpected end-to-end row"
+    else if count < int "aotSamples" inputs.manifest.settings then
+      Err "insufficient end-to-end observations"
+    else if BenchLog.duration row.median = None then
+      Err "invalid end-to-end duration"
+    else
+      Ok (normalized row.benchmark, row.label)
+  Host.traverse check (report inputs name).times |> Host.bind (matrix "end-to-end" expected) |> Host.bind (fun _ ->
+    Host.each (onceFiles inputs compiler (root inputs name)) items)
+
+let validateRunner inputs =
+  let tools = inputs.manifest.tools
+  match (get "benchmarkRunner" tools, get "rustPeerRevision" tools) with
+  | (Json.Null, Json.Null) -> Ok ()
+  | (Json.String "fai", Json.String revision) ->
+    match (RustPeer.retained inputs.files, BenchFiles.tool inputs.files "bin/performance-report") with
+    | (Err reason, _) | (_, Err reason) -> Err reason
+    | (Ok pinned, Ok _) -> require (revision = pinned) "unexpected Rust comparison source revision"
+  | _ -> Err "invalid benchmark runner identity"
+
+internal validate : BenchManifest.Inputs -> Result Json.Value String / { FileSystem }
+let validate inputs =
+  match validateRunner inputs |> Host.bind (fun _ -> BenchInstallation.validate inputs) with
+  | Err reason -> Err reason
+  | Ok compiler ->
+    Host.each (warm inputs compiler) [
+      "warm",
+      "components"
+    ] |> Host.bind (fun _ ->
+      memory inputs compiler) |> Host.bind (fun _ ->
+      allocations inputs compiler) |> Host.bind (fun _ ->
+      Host.each (aot inputs compiler) BenchManifest.aot) |> Result.map (fun _ -> compiler)

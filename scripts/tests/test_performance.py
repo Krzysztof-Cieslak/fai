@@ -241,6 +241,80 @@ class PerformanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "original source"):
             performance.execute(self.root)
 
+    def test_resume_requires_the_runner_that_started_the_measurement(self):
+        performance.write_json(self.root / "snapshot.json", {
+            "status": "incomplete", "schemaVersion": 3, "toolchains": {"rustVersion": "rustc"}})
+        with self.assertRaisesRegex(ValueError, "original source"):
+            performance.execute(self.root)
+
+    def test_one_retained_fai_executable_measures_and_validates(self):
+        env = {"FAI_BENCH_COMPILER": "/kit/bin/fai"}
+        manifest = {"measuredRevision": "a" * 40, "builds": []}
+        state = {"binaries": {}, "compressed": {}}
+        tool = self.root / "bin/performance-report"
+        tool.parent.mkdir()
+        def compile_runner(command, **kwargs):
+            self.assertEqual(command, [sys.executable, "-B", "scripts/benchmark.py", "--fai", "/kit/bin/fai",
+                                       "--out", str(tool)])
+            self.assertEqual(kwargs["cwd"], self.root / "source")
+            tool.write_bytes(b"\x7fELFprogram")
+            return subprocess.CompletedProcess(command, 0)
+        with patch("performance.prepare_tools", return_value=["prepare"]), \
+                patch("performance.subprocess.run", side_effect=compile_runner) as calls:
+            expected = {"performance-report": tool}
+            self.assertEqual(performance.build(self.root, manifest, state, "timing", env), expected)
+            self.assertEqual(performance.build(self.root, manifest, state, "timing", env), expected)
+            tool.write_bytes(b"replacement")
+            with self.assertRaisesRegex(ValueError, "retained executable"):
+                performance.build(self.root, manifest, state, "timing", env)
+        self.assertEqual(calls.call_count, 1)
+        self.assertEqual(manifest["builds"][0]["commands"][1][-1], str(tool))
+
+    def test_comparison_sources_are_retained_across_steps(self):
+        source = self.root / "source"
+        (self.root / "tools").mkdir()
+        pin = "a" * 40
+        performance.write_json(source / "benchmarks/peers/rust.json", {"revision": pin})
+        manifest = {"toolchains": {"rustPeerRevision": pin}}
+        def restore(command, cwd, env):
+            self.assertEqual(cwd, source)
+            self.assertEqual(command[:2], ["runner", "restore-comparison"])
+            command[2].mkdir()
+            (command[2] / "data").write_text("verified")
+            return pin
+        env = {}
+        with patch("performance.output", side_effect=restore) as calls:
+            performance.comparison_sources(self.root, manifest, "runner", env)
+            performance.comparison_sources(self.root, manifest, "runner", env)
+        self.assertEqual(calls.call_count, 1)
+        self.assertEqual((Path(env["FAI_BENCH_RUST_SOURCE"]) / "data").read_text(), "verified")
+
+    def test_mismatched_comparison_sources_are_never_installed(self):
+        (self.root / "tools").mkdir()
+        pin = "a" * 40
+        performance.write_json(self.root / "source/benchmarks/peers/rust.json", {"revision": pin})
+        with patch("performance.output", return_value="b" * 40), self.assertRaisesRegex(ValueError, "disagree"):
+            performance.comparison_sources(self.root, {"toolchains": {"rustPeerRevision": pin}}, "runner", {})
+        self.assertFalse((self.root / "tools/comparison").exists())
+
+    def test_inventory_rejects_partial_fingerprint_batches(self):
+        manifest = {}
+        with patch("performance.subprocess.run", return_value=SimpleNamespace(stdout="[]")), \
+                self.assertRaisesRegex(ValueError, "incomplete snapshot inventory"):
+            performance.index_artifacts(self.root, manifest, {"compressed": {}})
+        self.assertNotIn("files", manifest)
+
+    def test_current_and_historical_sources_link_to_their_respective_revisions(self):
+        def links(toolchains):
+            doc = performance.performance_report.Document()
+            meta = {"repository": "a/b", "measuredRevision": "revision", "toolchains": toolchains}
+            performance.performance_report.sources(doc, meta, ["TailBuildAscii", "MemoryList"])
+            return doc.text()
+        self.assertIn("crates/fai-bench-workloads/src/memory_workloads/list.fai", links({}))
+        current = links({"benchmarkRunner": "fai"})
+        self.assertIn("benchmarks/fixtures/memory/list.fai", current)
+        self.assertIn("benchmarks/fixtures/components/strings.fai", current)
+
     def test_benchmark_workflow_cannot_publish_or_run_on_push(self):
         workflow = (performance.ROOT / ".github/workflows/bench.yml").read_text()
         self.assertIn("workflow_dispatch:", workflow)

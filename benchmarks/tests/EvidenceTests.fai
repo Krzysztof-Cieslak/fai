@@ -1,0 +1,231 @@
+module EvidenceTests
+
+let string = Json.String
+
+let object = ToolWire.object
+
+let number = ToolWire.number
+
+let put = ToolData.replace
+
+let wrong result = Expect.isTrue "rejected" (Result.isErr result)
+
+let good result =
+  match result with
+  | Err reason -> Expect.fail reason
+  | Ok _ -> Test.pass
+
+let settings = object [
+  ("warmPasses", number 3),
+  ("warmSamples", number 21),
+  ("aotPasses", number 3),
+  ("aotSamples", number 100),
+  ("memorySamples", number 5),
+  ("memoryRepeats", BenchJson.ints [1, 16])
+]
+
+let invalid key value =
+  Test.test ("unsupported " ++ key) (fun _ ->
+    wrong (BenchManifest.settings (put key value settings)))
+
+let build = object [
+  ("name", string "timing"),
+  ("revision", string "rev"),
+  ("commands", Json.Array [| BenchJson.strings ["fai", "build"] |]),
+  ("optimization", string "3"),
+  ("debugAssertions", Json.Boolean false),
+  ("instrumented", Json.Boolean false)
+]
+
+let step = object [
+  ("name", string "memory"),
+  ("build", string "timing"),
+  ("command", BenchJson.strings ["measure"]),
+  ("exitCode", number 0),
+  ("stdout", string "raw/memory.stdout"),
+  ("stderr", string "raw/memory.stderr"),
+  ("artifacts", string "artifacts/memory"),
+  ("startedAt", string "start"),
+  ("finishedAt", string "finish")
+]
+
+let fib f =
+  match Workloads.load () with
+  | Err reason -> Expect.fail reason
+  | Ok registry ->
+    match Workloads.find registry "Fib" with
+    | Err reason -> Expect.fail reason
+    | Ok item -> f registry item
+
+let preflight answers executable _ item =
+  let peer side =
+    let selected = if side = "ocaml" then answers else ["1", "2"]
+    let hash = if side = "ocaml" then executable else side
+    (side, object [("executableHash", string hash), ("answers", BenchJson.strings selected)])
+  let record = object [
+    ("schemaVersion", number 1),
+    ("inputs", BenchJson.ints [2, 3]),
+    ("peers", object (List.map peer BenchLog.sides))
+  ]
+  BenchEvidence.preflight item identity record
+
+let validation name result answers executable =
+  Test.test name (fun _ -> fib (fun all item -> result (preflight answers executable all item)))
+
+let times n = Array.toList (Array.repeat 21 n)
+
+let validateRows update registry item =
+  let row size side pass = {
+    algorithm = "Fib",
+    batch = 32,
+    comparison = item.comparison,
+    comparisonId = "set",
+    floor = times 1,
+    methodology = Workloads.methodology,
+    pass = pass,
+    passes = 3,
+    samples = times 100,
+    side = side,
+    size = size,
+    version = item.version
+  }
+  let complete size = List.concatMap (fun side -> List.map (row size side) [1, 2, 3]) BenchLog.sides
+  let all = List.append (complete item.small) (complete item.large)
+  BenchEvidence.warmRows registry settings "warm" [item] (Dict.singleton "Fib" "set") (update all)
+
+let matrix name result update =
+  Test.test name (fun _ -> fib (fun registry item -> result (validateRows update registry item)))
+
+let first f rows =
+  match rows with
+  | [] -> []
+  | row :: rest -> f row :: rest
+
+let counters = object [
+  ("retainedSlabBytes", number 5),
+  ("retainedMappedBytes", number 4),
+  ("retainedSystemBytes", number 1),
+  ("baselineLiveBytes", number 24),
+  ("peakLiveBytes", number 32),
+  ("finalLiveBytes", number 24),
+  ("baselineLiveObjects", number 2),
+  ("peakLiveObjects", number 3),
+  ("finalLiveObjects", number 2),
+  ("peakBackingBytes", number 10)
+]
+
+let rejectCount name field value =
+  Test.test name (fun _ -> wrong (BenchEvidence.counters (put field (number value) counters)))
+
+let tools = object [
+  ("rustDetails", string "rustc version"),
+  ("ocamlConfiguration", string "version: X\nflambda: true")
+]
+
+let profile = object [
+  ("opt_level", string "3"),
+  ("debug_assertions", Json.Boolean false),
+  ("overflow_checks", Json.Boolean false)
+]
+
+let rust name result compiler profile hash =
+  Test.test name (fun _ -> fib (fun _ item -> result (checkRust item compiler profile hash)))
+
+let checkRust item compiler profile hash =
+  let library = object [
+    ("compiler", string compiler),
+    ("artifact", ToolWire.tagged "profile" profile)
+  ]
+  let info = object [
+    ("methodology", string Workloads.methodology),
+    ("workload", string item.name),
+    ("workloadVersion", string item.version),
+    ("sourceHash", string "source"),
+    ("executableHash", string hash),
+    ("compiler", string "rustc version\n"),
+    ("libraryBuild", library)
+  ]
+  BenchEvidence.rust tools item Workloads.methodology "exe" "source" info
+
+let source =
+  "module Cases\n  Test.test \"a \\\"quoted\\\" name\" check\n  Test.property \"λ\" Test.int predicate\n"
+
+let expected = [("tests/One.fai", 2, 3, "a \"quoted\" name"), ("tests/One.fai", 3, 3, "λ")]
+
+let event line title = object [
+  ("source", object [("file", string "tests/One.fai"), ("origin", string "user")]),
+  ("location", object [("line", number line), ("column", number 3)]),
+  ("path", BenchJson.strings ["suite", title]),
+  ("status", string "passed"),
+  ("kind", string "test")
+]
+
+let events = [event 2 "a \"quoted\" name", event 3 "λ"]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "snapshot integrity" [
+  Test.test "checkpoint settings" (fun _ -> good (BenchManifest.settings settings)),
+  invalid "warmSamples" (number 20),
+  invalid "warmPasses" (number 17),
+  invalid "memorySamples" (number 4),
+  invalid "memoryRepeats" (BenchJson.ints [16, 1]),
+  invalid "aotPasses" (number 2),
+  invalid "aotSamples" (number 99),
+  Test.test "release build" (fun _ -> good (BenchManifest.build "rev" build)),
+  Test.test "mixed revisions" (fun _ -> wrong (BenchManifest.build "different" build)),
+  Test.test "instrumented timing" (fun _ ->
+    wrong (BenchManifest.build "rev" (put "instrumented" (Json.Boolean true) build))),
+  Test.test "missing compiler commands" (fun _ ->
+    wrong (BenchManifest.build "rev" (put "commands" (Json.Array [||]) build))),
+  Test.test "successful step" (fun _ -> good (BenchManifest.step step)),
+  Test.test "failed step" (fun _ -> wrong (BenchManifest.step (put "exitCode" (number 1) step))),
+  Test.test "different build role" (fun _ ->
+    wrong (BenchManifest.step (put "build" (string "guards") step))),
+  validation "cross-language boundary answers" good ["1", "2"] "ocaml",
+  validation "incorrect boundary answer" wrong ["1", "-2"] "ocaml",
+  validation "partial preflight" wrong ["1"] "ocaml",
+  validation "executable changed after preflight" wrong ["1", "2"] "other",
+  matrix "complete pass matrix" good identity,
+  matrix "missing pass" wrong List.tail,
+  matrix "mixed executable sets" wrong (first (fun row -> { row with comparisonId = "different" })),
+  matrix "incompatible workload version" wrong (first (fun row -> { row with
+    version = "different"
+  })),
+  matrix "incompatible comparison" wrong (first (fun row -> { row with
+    comparison = "application"
+  })),
+  matrix "mismatched batches" wrong (first (fun row -> { row with batch = 16 })),
+  matrix "duplicate pass" wrong (first (fun row -> { row with pass = 2 })),
+  matrix "truncated floor" wrong (first (fun row -> { row with floor = List.tail row.floor })),
+  Test.test "missing memory case" (fun _ -> wrong (BenchEvidence.matrix "memory" [1, 2, 3] [1, 3])),
+  Test.test "missing and repeated cases cannot cancel" (fun _ ->
+    wrong (BenchEvidence.matrix "memory" [1, 2] [1, 1])),
+  Test.test "backing can match peak exactly" (fun _ -> good (BenchEvidence.counters counters)),
+  rejectCount "unreleased bytes" "finalLiveBytes" 25,
+  rejectCount "unreleased objects" "finalLiveObjects" 3,
+  rejectCount "baseline above peak" "peakLiveBytes" 22,
+  rejectCount "retained exceeds peak" "retainedSystemBytes" 2,
+  rejectCount "retained sum cannot wrap" "retainedSystemBytes" 9223372036854775807,
+  rust "reference profile" good "rustc version" profile "exe",
+  rust "mismatched Rust version" wrong "other" profile "exe",
+  rust "reference library with overflow checks" wrong "rustc version" (put "overflow_checks" (Json.Boolean true) profile) "exe",
+  rust "reference executable changed" wrong "rustc version" profile "changed",
+  Test.test "OCaml profile" (fun _ ->
+    good (BenchEvidence.ocaml tools "flags: -O3\nversion: X\nflambda: true\n")),
+  Test.test "OCaml configuration changed" (fun _ ->
+    wrong (BenchEvidence.ocaml tools "flags: -O3\nversion: X\nflambda: false\n")),
+  Test.test "escaped titles and multibyte properties" (fun _ ->
+    Expect.isTrue "declarations" (BenchInstallation.declarations "tests/One.fai" source = Ok expected)),
+  Test.test "unreadable property title" (fun _ ->
+    wrong (BenchInstallation.declarations "f" "Test.property \"unfinished")),
+  Test.test "all named guards match their sites" (fun _ ->
+    good (BenchInstallation.coverage expected (List.reverse events))),
+  Test.test "different line" (fun _ ->
+    wrong (BenchInstallation.coverage expected (event 7 "λ" :: List.tail events))),
+  Test.test "skipped declaration" (fun _ ->
+    wrong (BenchInstallation.coverage expected (List.tail events))),
+  Test.test "a repeated pass cannot cover an omitted guard" (fun _ ->
+    wrong (BenchInstallation.coverage expected [event 3 "λ", event 3 "λ"])),
+  Test.test "filtered native guards" (fun _ ->
+    wrong (BenchInstallation.storage 5 "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out"))
+]

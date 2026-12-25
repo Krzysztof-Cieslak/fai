@@ -1,0 +1,202 @@
+module BenchExport
+
+let object = ToolWire.object
+
+let array = ToolWire.array
+
+let number = ToolWire.number
+
+let decimal = BenchStats.decimal
+
+let string = Json.String
+
+let text = ToolData.text
+
+let get = ToolData.get
+
+let int = BenchJson.int
+
+let report = BenchManifest.report
+
+let peers = ["rust", "ocaml"]
+
+let ratios read =
+  let pair name =
+    match read name with
+    | Ok ratio -> (name, decimal ratio)
+    | Err _ -> (name, Json.Null)
+  object (List.map pair peers)
+
+let summaries ratio entries =
+  let pair name = (name, BenchStats.summary (List.map (fun row -> ratio row name) entries))
+  object (List.map pair peers)
+
+let warm row =
+  let side (name, values) =
+    (name, object [
+      ("timeNs", decimal values.time),
+      ("overheadFraction", decimal (values.floor / values.time))
+    ])
+  let ratio = BenchStats.warmRatio row
+  let omission name =
+    match ratio name with
+    | Ok _ -> []
+    | Err reason -> [(name, string reason)]
+  object [
+    ("benchmark", string row.name),
+    ("input", number row.size),
+    ("classification", string row.classification),
+    ("languages", object (List.map side (Dict.toList row.sides))),
+    ("ratios", ratios ratio),
+    ("omissions", object (List.concatMap omission peers))
+  ]
+
+let aot inputs =
+  let rows = List.concatMap (fun name -> (report inputs name).times) BenchManifest.aot
+  let normalized = BenchOptions.normalized
+  let sample row = (normalized row.benchmark, row.label)
+  let duration row =
+    match BenchLog.duration row.median with
+    | Some n -> Ok n
+    | None -> Err ("invalid process duration: " ++ row.median)
+  let times (key, records) =
+    if List.length records <> 3 then
+      Err "expected three independent end-to-end passes"
+    else
+      Host.traverse duration records |> Result.map (fun values ->
+        (key, decimal (BenchStats.median values)))
+  let entry table item =
+    let pair side =
+      match Dict.get (normalized item.name, side) table with
+      | Some value -> Ok (side, value)
+      | None -> Err ("missing " ++ side ++ " end-to-end observations for " ++ item.name)
+    let describe measurements = object [
+      ("benchmark", string item.name),
+      ("input", number item.large),
+      ("classification", string item.comparison),
+      ("timesNs", object measurements)
+    ]
+    Host.traverse pair BenchLog.sides |> Result.map describe
+  let sorted = List.sortBy (fun a b -> compare a.name b.name) inputs.registry.algorithms
+  Host.traverse times (BenchStats.group sample rows) |> Host.bind (fun values ->
+    Host.traverse (entry (Dict.fromList values)) sorted) |> Result.map (array identity)
+
+let runtimeData inputs processes =
+  let observations name = BenchStats.warm inputs.registry (report inputs name).warm
+  let all = observations "warm"
+  let shared = List.filter (fun entry -> entry.matched) all
+  object [
+    ("cases", array warm all),
+    ("summary", summaries BenchStats.warmRatio shared),
+    ("components", array warm (observations "components")),
+    ("endToEnd", processes)
+  ]
+
+let memoryCase row =
+  let side record =
+    let peak name = number (BenchStats.peak name record)
+    let current name = number (BenchStats.peak name (get "reclamation" record))
+    (text "side" record, object [
+      ("peakKib", peak "samplesKib"),
+      ("baselinePeakKib", peak "floorKib"),
+      ("beforeKib", current "beforeKib"),
+      ("afterKib", current "afterKib"),
+      ("baselineAfterKib", current "floorAfterKib")
+    ])
+  object [
+    ("benchmark", string row.name),
+    ("input", number row.size),
+    ("invocations", number row.iterations),
+    ("classification", string row.classification),
+    ("languages", object (List.map side row.rows)),
+    ("ratios", ratios (BenchStats.memoryRatio row))
+  ]
+
+let memoryData inputs =
+  let cases = BenchStats.memory inputs.registry (report inputs "memory").footprints
+  let summary name =
+    let selected = List.filter (fun entry -> entry.classification = name) cases
+    (name, summaries BenchStats.memoryRatio selected)
+  let axis entry =
+    object (List.append [
+      ("benchmark", string entry.name),
+      ("classification", string entry.comparison)
+    ] (BenchJson.fields ["unit", "scale", "sizes"] entry.memory))
+  object [
+    ("cases", array memoryCase cases),
+    ("summaries", object (List.map summary ["matched-kernel", "application"])),
+    ("inputs", array axis inputs.registry.memory)
+  ]
+
+let counts row =
+  let value name = int name (get "counters" row)
+  let retained =
+    value "retainedSlabBytes" + value "retainedMappedBytes" + value "retainedSystemBytes"
+  object [
+    ("requests", number (value "allocations")),
+    ("allocatedBytes", number (value "allocatedBytes")),
+    ("extraPeakLiveBytes", number (value "peakLiveBytes" - value "baselineLiveBytes")),
+    ("peakStorageBytes", number (value "peakBackingBytes")),
+    ("retainedStorageBytes", number retained)
+  ]
+
+let allocationData inputs =
+  let cases = BenchStats.allocations (report inputs "allocations").allocations
+  let guard name = (name, get "passed" (BenchManifest.commandStep inputs name))
+  let entry ((name, size), records) =
+    match BenchStats.allocationPair records with
+    | None -> Err "unpaired allocation controls"
+    | Some (enabled, disabled) ->
+      Ok (object [
+        ("benchmark", string name),
+        ("input", number size),
+        ("disabledControl", get "control" disabled),
+        ("enabled", counts enabled),
+        ("disabled", counts disabled)
+      ])
+  let guards = object (List.map guard ["perceus_space", "perceus_storage"])
+  Result.map (fun values -> object [
+    ("cases", array identity values),
+    ("guards", guards)
+  ]) (Host.traverse entry cases)
+
+let data inputs compiler allocations processes =
+  let keys = [
+    "runId",
+    "repository",
+    "measuredRevision",
+    "completedAt",
+    "methodology",
+    "machine",
+    "toolchains",
+    "settings",
+    "notes"
+  ]
+  let extra = [("memoryMethodology", string Workloads.memoryMethod), ("faiCompiler", compiler)]
+  let measurement = object (List.append (BenchJson.fields keys inputs.manifest.data) extra)
+  object [
+    ("schemaVersion", number 1),
+    ("snapshotSha256", string inputs.manifest.digest),
+    ("measurement", measurement),
+    ("runtime", runtimeData inputs processes),
+    ("memory", memoryData inputs),
+    ("allocations", allocations)
+  ]
+
+let observations inputs =
+  let entries = Dict.toList (Dict.map (fun _ row -> BenchLog.serialize row) inputs.reports)
+  object [("manifest", inputs.manifest.data), ("reports", object entries)]
+
+internal run : Host.App -> Workloads.Registry -> Path -> Path -> Result Unit String / { Concurrency, Console, FileSystem }
+let run app registry directory output =
+  let save name value = Host.write app (Host.child output name) value
+  let publish inputs compiler allocations processes =
+    let reportData = data inputs compiler allocations processes
+    let message = "Validated and exported snapshot " ++ text "runId" inputs.manifest.data
+    save "results.json" (observations inputs) |> Host.bind (fun _ ->
+      save "report-data.json" reportData) |> Result.map (fun _ -> app.console.writeLine message)
+  let verify inputs =
+    BenchEvidence.validate inputs |> Host.bind (fun compiler ->
+      allocationData inputs |> Host.bind (fun allocations ->
+        aot inputs |> Host.bind (publish inputs compiler allocations)))
+  BenchManifest.load app.fs registry directory |> Host.bind verify

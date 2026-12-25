@@ -164,8 +164,8 @@ let build context directory revision =
       version = version
     }) (BenchJson.hashFile app.fs file)
 
-internal prepare : BenchHost.Context -> Path -> Result Library String / { Clock, Env, FileSystem, ProcessHost.Process }
-let prepare context directory =
+internal restore : BenchHost.Context -> Path -> Result String String / { Clock, Env, FileSystem, ProcessHost.Process }
+let restore context directory =
   let raw = BenchAssets.read "peers/rust.json" |> Host.bind Host.json
   let checkout =
     match context.app.env.get "FAI_BENCH_RUST_SOURCE" with
@@ -185,7 +185,29 @@ let prepare context directory =
       Host.each (stage context external revision directory) files |> Host.bind (fun _ -> Host.each manifest [
         "Cargo.toml",
         "Cargo.lock"
-      ]) |> Host.bind (fun _ -> build context directory revision)
+      ]) |> Result.map (fun _ -> revision)
+
+internal prepare : BenchHost.Context -> Path -> Result Library String / { Clock, Env, FileSystem, ProcessHost.Process }
+let prepare context directory = restore context directory |> Host.bind (build context directory)
+
+internal retained : BenchFiles.Files -> Result String String
+let retained files =
+  let prefix = "tools/comparison/"
+  let source (name, expected) =
+    match BenchFiles.tool files (prefix ++ name) with
+    | Err reason -> Err reason
+    | Ok digest ->
+      BenchJson.require (expected = Json.String digest) ("comparison source checksum mismatch: " ++ name)
+  let manifest name =
+    let file = prefix ++ crateDirectory ++ "/" ++ name
+    BenchAssets.read ("peers/" ++ name) |> Host.bind (BenchFiles.source files file)
+  match BenchAssets.read "peers/rust.json" |> Host.bind Host.json with
+  | Err error -> Err error
+  | Ok lock ->
+    Host.each source (BenchJson.pairs (get "files" lock)) |> Host.bind (fun _ -> Host.each manifest [
+      "Cargo.toml",
+      "Cargo.lock"
+    ]) |> Result.map (fun _ -> text "revision" lock)
 
 internal compile : BenchHost.Context -> Library -> Path -> Path -> Result (List String) String / { Clock, FileSystem, ProcessHost.Process }
 let compile context library source executable =

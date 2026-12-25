@@ -88,9 +88,10 @@
 - Native workload comparisons build standalone programs with the selected
   self-hosted `FAI_BENCH_COMPILER`. The JIT command benchmark measures a
   complete `fai run` invocation separately from native execution.
-- The benchmark peers and performance report validator now build independently
-  of compiler internals. Use `cargo build --locked -p fai-bench --bin performance-report`
-  for the standalone exporter.
+- The Fai runner now validates snapshots, computes comparison statistics and
+  exports report data. Set `FAI_BENCH_COMPILER` and run
+  `python3 scripts/benchmark.py --out performance-report` for a standalone
+  exporter. `bench-summary` reads captured timings and emits Markdown and JSON.
 - Retired the Rust seed, compiler comparison and replay scripts. Use
   `scripts/compiler.py ensure` to build from the published Fai installation,
   `fai test` for named suites and `scripts/qualify_compiler.py` for rebuilds

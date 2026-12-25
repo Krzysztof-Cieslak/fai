@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 import performance_report
 
@@ -215,42 +216,48 @@ def build(run, manifest, state, role, env):
         return {name: run / item["path"] for name, item in known.items()}
     source = run / "source"
     target = run / "build"
-    prefix = ["cargo"]
     if role == "timing":
-        commands = [prefix + ["bench", "-p", "fai-bench", "--bench", "algorithms_aot_warm", "--bench", "algorithms_aot", "--bench", "algorithms_mem", "--no-run", "--locked", "--message-format=json", "--target-dir", str(target)],
-                    prefix + ["build", "--release", "-p", "fai-bench", "--bin", "performance-report", "--locked", "--message-format=json", "--target-dir", str(target)]]
-        wanted = {"algorithms_aot_warm", "algorithms_aot", "algorithms_mem", "performance-report"}
+        # The same retained Fai executable measures the peers and validates the
+        # resulting snapshot, including after removal of the source worktree.
+        reporter = run / "bin/performance-report"
+        commands = [[sys.executable, "-B", "scripts/benchmark.py", "--fai", env["FAI_BENCH_COMPILER"],
+                     "--out", str(reporter)]]
+        wanted = {"performance-report"}
     elif role == "allocation":
         # The release compiler runs the private optimization controls against
         # a second SDK, identified independently of the uninstrumented one.
         commands = []
         wanted = set()
     else:
-        commands = [prefix + ["test", "-p", "fai-runtime", "--profile", "ci", "--test", "storage_retention",
+        commands = [["cargo", "test", "-p", "fai-runtime", "--profile", "ci", "--test", "storage_retention",
                              "--no-run", "--locked", "--message-format=json", "--target-dir", str(target)]]
         wanted = {"storage_retention"}
     binaries = {}
     for index, command in enumerate(commands):
-        log = run / "build-records" / f"{role}-{index}.jsonl"
+        extension = ".stdout" if role == "timing" else ".jsonl"
+        log = run / "build-records" / f"{role}-{index}{extension}"
         if log.exists():
-            log = log.with_name(f"{role}-{index}-{len(list(log.parent.glob(role + '-*')))}.jsonl")
+            log = log.with_name(f"{role}-{index}-{len(list(log.parent.glob(role + '-*')))}{extension}")
         error = log.with_suffix(".stderr")
         log.parent.mkdir(parents=True, exist_ok=True)
         with log.open("w") as stdout, error.open("w") as stderr:
             result = subprocess.run(command, cwd=source, env=env, stdout=stdout, stderr=stderr)
         if result.returncode:
             raise RuntimeError(f"build failed; see {error}")
+        if role == "timing":
+            if not reporter.is_file() or not executable(reporter):
+                raise ValueError("missing native Fai benchmark runner")
+            binaries["performance-report"] = reporter
+            continue
         for line in log.read_text().splitlines():
             row = json.loads(line)
             if row.get("reason") != "compiler-artifact" or not row.get("executable") or row["target"]["name"] not in wanted:
                 continue
             profile = row["profile"]
-            if profile["debug_assertions"] != (role == "guards") or profile["opt_level"] != ("1" if role == "guards" else "3"):
+            if not profile["debug_assertions"] or profile["opt_level"] != "1":
                 raise ValueError("unexpected benchmark build profile")
             name = row["target"]["name"]
             destination = run / "bin" / role / name
-            if name == "performance-report":
-                destination = run / "bin/performance-report"
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(row["executable"], destination)
             binaries[name] = destination
@@ -262,9 +269,24 @@ def build(run, manifest, state, role, env):
     state["binaries"][role] = {name: {"path": str(path.relative_to(run)), "sha256": digest(path)} for name, path in binaries.items()}
     write_json(run / "state.json", state)
     write_json(run / "snapshot.json", manifest)
-    if role == "timing":
-        write_json(run / "catalog.json", json.loads(output([str(binaries["performance-report"]), "catalog"], source, env)))
     return binaries
+
+
+def comparison_sources(run, manifest, runner, env):
+    """Retain the exact external comparison inputs before any measurement."""
+    root = run / "tools/comparison"
+    pin = read_json(run / "source/benchmarks/peers/rust.json")
+    if pin["revision"] != manifest["toolchains"]["rustPeerRevision"]:
+        raise ValueError("comparison revision changed")
+    if not root.exists():
+        with tempfile.TemporaryDirectory(dir=root.parent) as directory:
+            staged = Path(directory) / "sources"
+            revision = output([runner, "restore-comparison", staged], run / "source", env)
+            if revision != pin["revision"]:
+                raise ValueError("runner and checkout disagree on the comparison revision")
+            staged.rename(root)
+    # Each compilation authenticates the snapshot again before invoking Cargo.
+    env["FAI_BENCH_RUST_SOURCE"] = str(root)
 
 
 def step(run, manifest, state, name, command, role, env):
@@ -320,14 +342,13 @@ def index_artifacts(run, manifest, state):
         paths.extend(path for path in (run / folder).rglob("*") if path.is_file())
     paths.extend(run / name for name in ["catalog.json", "source.tar.gz"])
     inverse = {stored: logical for logical, stored in state["compressed"].items()}
-    files = []
-    for path in sorted(paths):
-        stored = path.relative_to(run).as_posix()
-        compressed = stored in inverse
-        command = [str(renderer), "fingerprint", str(path), *(["--gzip"] if compressed else [])]
-        row = json.loads(output(command, run))
-        row.update(path=inverse.get(stored, stored), storedPath=stored)
-        files.append(row)
+    stored = [path.relative_to(run).as_posix() for path in sorted(paths)]
+    requests = [{"path": inverse.get(name, name), "storedPath": name, "gzip": name in inverse} for name in stored]
+    response = subprocess.run([renderer, "fingerprints"], input=json.dumps(requests) + "\n", text=True,
+                              stdout=subprocess.PIPE, cwd=run, check=True)
+    files = json.loads(response.stdout)
+    if [item["storedPath"] for item in files] != stored:
+        raise ValueError("incomplete snapshot inventory")
     manifest["files"] = files
 
 
@@ -403,7 +424,7 @@ def release_timing_cache(run, state, env):
         return
     if shutil.disk_usage(run).free >= 2_000_000_000:
         return
-    command = ["cargo", "clean", "--profile", "release", "-p", "fai-bench", "-p", "fai-clif-adapter", "--target-dir", str(run / "build")]
+    command = ["cargo", "clean", "--profile", "release", "-p", "fai-clif-adapter", "--target-dir", str(run / "build")]
     output = subprocess.run(command, cwd=run / "source", env=env, check=True, capture_output=True, text=True)
     write_json(run / "build-records/timing-cache-release.json", {
         "command": command, "stdout": output.stdout, "stderr": output.stderr, "finishedAt": utc()})
@@ -416,7 +437,7 @@ def execute(run):
     if manifest["status"] == "complete":
         render(run)
         return
-    if manifest["schemaVersion"] != SCHEMA:
+    if manifest["schemaVersion"] != SCHEMA or manifest.get("toolchains", {}).get("benchmarkRunner") != "fai":
         raise ValueError("resume an older measurement with its original source revision")
     state = read_json(run / "state.json")
     if host() != {key: manifest["machine"][key] for key in host()}:
@@ -428,23 +449,25 @@ def execute(run):
         raise ValueError("OCaml configuration changed since the snapshot started")
     settings = manifest["settings"]
     try:
-        normal = build(run, manifest, state, "timing", env)
-        catalog = json.loads(output([str(normal["performance-report"]), "catalog"], run / "source", env))
+        runner = build(run, manifest, state, "timing", env)["performance-report"]
+        comparison_sources(run, manifest, runner, env)
+        catalog = json.loads(output([runner, "catalog"], run / "source", env))
         write_json(run / "catalog.json", catalog)
         manifest["methodology"] = catalog["methodology"]
         write_json(run / "snapshot.json", manifest)
         release_timing_cache(run, state, env)
-        step(run, manifest, state, "warm", [normal["algorithms_aot_warm"], "--samples", str(settings["warmSamples"]), "--passes", str(settings["warmPasses"])], "timing", env)
-        step(run, manifest, state, "components", [normal["algorithms_aot_warm"], "--components", "--samples", str(settings["warmSamples"]), "--passes", str(settings["warmPasses"])], "timing", env)
+        warm = ["--samples", str(settings["warmSamples"]), "--passes", str(settings["warmPasses"])]
+        step(run, manifest, state, "warm", [runner, "algorithms_aot_warm", *warm], "timing", env)
+        step(run, manifest, state, "components", [runner, "algorithms_aot_warm", "--components", *warm], "timing", env)
         for n in range(1, settings["aotPasses"] + 1):
             release_timing_cache(run, state, env)
-            step(run, manifest, state, f"aot-{n}", [normal["algorithms_aot"], "--bench", "--sample-count", str(settings["aotSamples"]), "--min-time", "0.25", "--max-time", "120", "--sortr" if n % 2 == 0 else "--sort", "name"], "timing", env)
+            step(run, manifest, state, f"aot-{n}", [runner, "algorithms_aot", "--sample-count", str(settings["aotSamples"]), "--min-time", "0.25", "--max-time", "120", "--sortr" if n % 2 == 0 else "--sort", "name"], "timing", env)
         release_timing_cache(run, state, env)
-        step(run, manifest, state, "memory", [normal["algorithms_mem"], "--size", "all", "--samples", str(settings["memorySamples"]), "--repeats", ",".join(map(str, settings["memoryRepeats"]))], "timing", env)
+        step(run, manifest, state, "memory", [runner, "algorithms_mem", "--size", "all", "--samples", str(settings["memorySamples"]), "--repeats", ",".join(map(str, settings["memoryRepeats"]))], "timing", env)
         release_timing_cache(run, state, env)
         build(run, manifest, state, "allocation", env)
         step(run, manifest, state, "allocations",
-             tool_command(run, "allocations", normal["performance-report"]), "allocation", env)
+             tool_command(run, "allocations", runner), "allocation", env)
         if (run / "build/release").exists():
             shutil.rmtree(run / "build/release")
         guards = build(run, manifest, state, "guards", env)
@@ -500,7 +523,10 @@ def start(args):
     manifest = {"schemaVersion": SCHEMA, "runId": run_id, "status": "incomplete", "repository": config["repository"],
                 "measuredRevision": revision, "reporterRevision": revision, "startedAt": utc(), "completedAt": "",
                 "methodology": "", "machine": machine, "environment": env,
-                "toolchains": {"rustVersion": rust.splitlines()[0], "rustDetails": rust, "ocamlVersion": version[1], "ocamlConfiguration": ocaml, "ocamlExecutable": str(Path(compiler).resolve())},
+                 "toolchains": {"rustVersion": rust.splitlines()[0], "rustDetails": rust, "ocamlVersion": version[1],
+                                "ocamlConfiguration": ocaml, "ocamlExecutable": str(Path(compiler).resolve()),
+                                "benchmarkRunner": "fai",
+                                "rustPeerRevision": read_json(source / "benchmarks/peers/rust.json")["revision"]},
                 "settings": config["settings"], "notes": config.get("notes", {}), "builds": [], "steps": [], "files": []}
     write_json(run / "snapshot.json", manifest)
     write_json(run / "state.json", {"compressed": {}, "binaries": {}})

@@ -1,0 +1,219 @@
+module BenchInstallation
+
+let host = "x86_64-unknown-linux-gnu"
+
+let runtimeFile = "lib/libfai_runtime.a"
+
+let get = ToolData.get
+
+let at = ToolData.at
+
+let text = ToolData.text
+
+let int = BenchJson.int
+
+let same = BenchJson.same
+
+let require = BenchJson.require
+
+let json = BenchFiles.json
+
+let tool = BenchFiles.tool
+
+let string = Json.String
+
+let sdk files root expected counters =
+  let path = root ++ "/manifest.json"
+  match (json files path, tool files path) with
+  | (Err reason, _) | (_, Err reason) -> Err reason
+  | (Ok data, Ok digest) ->
+    let inventory = get "files" data
+    let component (name, hash) =
+      match tool files (root ++ "/" ++ name) with
+      | Err reason -> Err reason
+      | Ok actual -> require (hash = string actual) ("SDK digest mismatch: " ++ name)
+    let required = [runtimeFile, "std/core/Prelude.fai", "runtime-abi.json"]
+    if digest <> expected || int "schemaVersion" data <> 1 || int "runtimeAbiVersion" data <> 1 || at [
+      "compiler",
+      "target"
+    ] data <> string host || get "allocationCounters" data <> Json.Boolean counters then
+      Err "incompatible benchmark SDK"
+    else if not (List.all (fun key -> BenchJson.nonempty key inventory) required) then
+      Err "missing SDK component"
+    else
+      Result.map (fun _ -> data) (Host.each component (BenchJson.pairs inventory))
+
+let verifyKit files role root receipt candidate sdk =
+  let guarded = role = "guards"
+  let info = get "compiler" receipt
+  let proof = get "proof" receipt
+  let issuer = get "compiler" sdk
+  let components = get "selfHosted" info
+  let matches name path = tool files (root ++ "/" ++ path) = Ok (text name candidate)
+  let metadata = ["profile", "version", "debugAssertions"]
+  let compiler = get "compiler" candidate
+  let target = text "target" info = host && text "target" candidate = host
+  let source = text "sourceId" info
+  let build = text "toolBuildId" info
+  let profile = if guarded then "ci" else "release"
+  let valid = List.all identity [
+    int "schemaVersion" info = 1 && int "schemaVersion" candidate = 1 && target,
+    BenchJson.nonempty "version" info && text "profile" info = profile,
+    get "debugAssertions" info = Json.Boolean guarded,
+    BenchJson.fields metadata info = BenchJson.fields metadata issuer,
+    BenchFiles.hex 64 source && source = text "sources" candidate,
+    tool files (root ++ "/candidate.json") = Ok build && text "backendBuildId" info = build,
+    BenchJson.nonempty "toolBuildId" issuer && get "toolBuildId" issuer = get "hostToolBuildId" candidate,
+    matches "client" "bin/fai",
+    matches "adapter" "libexec/fai-clif-adapter",
+    matches "compiler" "libexec/fai-compiler",
+    get "sdk" candidate = get "sdkSha256" components,
+    get "adapter" candidate = get "adapterSha256" components,
+    compiler = get "compilerSha256" components,
+    compiler = get "second" proof && (guarded || compiler = get "third" proof)
+  ]
+  if valid then Ok info else Err ("inconsistent self-hosted " ++ role ++ " installation")
+
+internal kit : BenchFiles.Files -> String -> Result Json.Value String / { FileSystem }
+let kit files role =
+  let base = "tools/" ++ role
+  let root = base ++ "/kit"
+  match (json files (base ++ "/build.json"), json files (root ++ "/candidate.json")) with
+  | (Err reason, _) | (_, Err reason) -> Err reason
+  | (Ok receipt, Ok candidate) ->
+    sdk files (root ++ "/sdk") (text "sdk" candidate) (role = "guards") |> Host.bind (verifyKit files role root receipt candidate)
+
+// Only the runtime, instrumentation flag and the resulting build identities
+// can change between the timing and allocation installations.
+internal withoutRuntime : Json.Value -> Json.Value
+let withoutRuntime data =
+  let compiler = BenchJson.without ["toolBuildId", "backendBuildId"] (get "compiler" data)
+  let files = BenchJson.without [runtimeFile] (get "files" data)
+  BenchJson.without [
+    "allocationCounters"
+  ] data |> ToolData.replace "compiler" compiler |> ToolData.replace "files" files
+
+internal allocationId : BenchFiles.Files -> Json.Value -> Result String String / { FileSystem }
+let allocationId files metadata =
+  match (json files "tools/allocation/build.json", json files "tools/timing/kit/sdk/manifest.json") with
+  | (Err reason, _) | (_, Err reason) -> Err reason
+  | (Ok receipt, Ok normal) ->
+    let id = text "sdk" receipt
+    let compiler = get "compiler" receipt
+    let runtimeDigest data = at ["files", runtimeFile] data
+    match sdk files "tools/allocation/sdk" id true with
+    | Err reason -> Err reason
+    | Ok measured ->
+      if not (same compiler (get "compiler" metadata)) || text "sdk" metadata <> id || runtimeDigest normal = runtimeDigest measured then
+        Err "incorrect allocation SDK identity"
+      else if not (same (withoutRuntime normal) (withoutRuntime measured)) then
+        Err "allocation SDK changed other inputs"
+      else
+        Ok (Host.digest (Bytes.fromString (text "toolBuildId" compiler ++ ":" ++ id)))
+
+internal type Guard = String * Int * Int * String
+
+let quoted bytes offset =
+  if offset >= Bytes.length bytes then
+    Err "unterminated Fai test name"
+  else
+    match Bytes.unsafeGet offset bytes with
+    | 92 -> quoted bytes (offset + 2)
+    | 34 ->
+      BenchHost.text (Bytes.slice 0 (offset + 1) bytes) |> Host.bind Host.json |> Result.map ToolData.string
+    | _ -> quoted bytes (offset + 1)
+
+let declaration source (line, raw) =
+  let trimmed = String.trim raw
+  match List.find (fun prefix ->
+    BenchJson.prefix prefix trimmed) ["Test.test ", "Test.property "] with
+  | None -> Ok []
+  | Some prefix ->
+    let start = Bytes.find (Bytes.fromString trimmed) (Bytes.fromString raw)
+    let rest = String.trim (String.drop (String.length prefix) trimmed)
+    if String.take 1 rest <> "\"" then
+      Err ("missing Fai test name in " ++ source)
+    else
+      let column = Option.withDefault 0 start + 1
+      quoted (Bytes.fromString rest) 1 |> Result.map (fun title -> [(source, line, column, title)])
+
+internal declarations : String -> String -> Result (List Guard) String
+let declarations source contents =
+  let lines = String.split "\n" contents
+  let indexed = List.zip (List.range 1 (List.length lines + 1)) lines
+  Host.traverse (declaration source) indexed |> Result.map List.concat
+
+let event row =
+  let source = get "source" row
+  let location = get "location" row
+  let title = List.head (List.reverse (BenchJson.rows "path" row))
+  match title with
+  | Some (Json.String name) ->
+    if text "status" row = "passed" && text "kind" row = "test" && text "origin" source = "user" then
+      Ok (text "file" source, int "line" location, int "column" location, name)
+    else
+      Err "invalid ownership guard result"
+  | _ -> Err "missing ownership guard name"
+
+internal coverage : List Guard -> List Json.Value -> Result Unit String
+let coverage expected events =
+  match Host.traverse event events with
+  | Err reason -> Err reason
+  | Ok observed ->
+    if List.length expected > List.length observed then
+      Err "unexecuted ownership guard declarations"
+    else
+      require (List.sort observed = List.sort expected && Set.size (Set.fromList observed) = List.length observed) "invalid, missing or duplicate ownership guard result"
+
+let ownership files step =
+  let log = text "stdout" step
+  let root = text "artifacts" step ++ "/"
+  let read path =
+    BenchFiles.read files path |> Host.bind (declarations (String.drop (String.length root) path))
+  let source path = BenchJson.prefix (root ++ "tests/") path && HostFiles.suffix ".fai" path
+  match (json files log, BenchFiles.find files (root ++ "measure")) with
+  | (Err reason, _) | (_, Err reason) -> Err reason
+  | (Ok row, Ok binary) ->
+    let events = BenchJson.rows "events" row
+    let total = List.length events
+    let summary = get "summary" row
+    let config = ToolWire.object [
+      ("seed", ToolWire.number 42),
+      ("trials", ToolWire.number 128),
+      ("maxSize", ToolWire.number 100)
+    ]
+    let valid = List.all identity [
+      total > 0 && int "passed" step = total && int "schemaVersion" row = 2,
+      get "ok" row = Json.Boolean true && get "focused" row = Json.Boolean false,
+      int "filteredOut" summary = 0 && int "named" summary = total,
+      int "total" row = total && int "passed" row = total,
+      same config (get "config" row) && binary.content.bytes > 0,
+      BenchFiles.hash files log = BenchFiles.hash files (root ++ "tests.json")
+    ]
+    if not valid then
+      Err "ownership guard result does not match its log"
+    else
+      let tests = List.filter source (Dict.keys files.index)
+      Host.traverse read tests |> Host.bind (fun groups -> coverage (List.concat groups) events)
+
+internal storage : Int -> String -> Result Unit String
+let storage passed log =
+  let line =
+    "test result: ok. " ++ Int.toString passed ++ " passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
+  require (passed >= 5 && String.contains log line) "native storage guard result does not match its log"
+
+internal validate : BenchManifest.Inputs -> Result Json.Value String / { FileSystem }
+let validate inputs =
+  let files = inputs.files
+  match (kit files "timing", kit files "guards") with
+  | (Err reason, _) | (_, Err reason) -> Err reason
+  | (Ok compiler, Ok guard) ->
+    let fields = BenchJson.fields ["sourceId", "version"]
+    let step = BenchManifest.commandStep inputs "perceus_storage"
+    let check _ =
+      BenchFiles.read files (text "stdout" step) |> Host.bind (storage (int "passed" step))
+    if fields compiler <> fields guard then
+      Err "mixed compiler and guard sources"
+    else
+      ownership files (BenchManifest.commandStep inputs "perceus_space") |> Host.bind check |> Result.map (fun _ ->
+        compiler)

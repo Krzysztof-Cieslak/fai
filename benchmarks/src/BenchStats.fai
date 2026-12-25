@@ -1,0 +1,224 @@
+module BenchStats
+
+// Each published workload/input contributes at most one ratio per peer.
+// Keep pass aggregation, pair eligibility and display rounding separate.
+internal type Side = { floor : Float, time : Float }
+
+internal type Warm = {
+  batch : Int,
+  classification : String,
+  complete : Bool,
+  matched : Bool,
+  method : String,
+  name : String,
+  sides : Dict String Side,
+  size : Int,
+  version : String
+}
+
+internal type Footprint = {
+  classification : String,
+  iterations : Int,
+  name : String,
+  rows : List Json.Value,
+  size : Int
+}
+
+internal type Ratio = Result Float String
+
+let get = BenchJson.get
+
+let text = BenchJson.text
+
+let int = BenchJson.int
+
+let number = ToolWire.number
+
+let object = ToolWire.object
+
+let float = Int.toFloat
+
+internal decimal : Float -> Json.Value
+let decimal value =
+  match JsonNumber.fromFloat value with
+  | Ok n -> Json.Number n
+  | Err _ -> Json.Null
+
+internal group : ('a -> 'key) -> List 'a -> List ('key * List 'a)
+let group key entries =
+  let add table entry =
+    let name = key entry
+    Dict.insert name (entry :: Dict.getOr [] name table) table
+  Dict.toList (List.foldl add Dict.empty (List.reverse entries))
+
+internal median : List Float -> Float
+let median values =
+  let sorted = Array.sort (Array.fromList values)
+  let n = Array.length sorted
+  let at index = Array.unsafeGet index sorted
+  if n = 0 then 0.0 else if n % 2 = 1 then at (n / 2) else (at (n / 2 - 1) + at (n / 2)) / 2.0
+
+let average samples =
+  let field read =
+    median (List.map (fun row -> median (List.map float (read row)) / float row.batch) samples)
+  { floor = field (fun row -> row.floor), time = field (fun row -> row.samples) }
+
+let warmCase registry ((name, size, method, version, _), records) =
+  let (batch, passes) =
+    match records with
+    | row :: _ -> (row.batch, row.passes)
+    | [] -> (0, 0)
+  let bySide = group (fun row -> row.side) records
+  let full (_, rows) =
+    let indices = Set.fromList (List.map (fun row -> row.pass) rows)
+    List.length rows = passes && Set.size indices = passes
+  let sides = Dict.fromList (List.map (fun (name, records) -> (name, average records)) bySide)
+  let complete =
+    List.all (fun row ->
+      row.passes = passes && row.batch = batch) records && List.all full bySide && Dict.member "fai" sides && Dict.member "rust" sides
+  let classification =
+    match Workloads.find registry name with
+    | Ok item ->
+      if item.version = version && method = Workloads.methodology then item.comparison else ""
+    | Err _ -> ""
+  let matched =
+    classification = "matched-kernel" && List.all (fun row ->
+      row.comparison = classification) records
+  {
+    batch = batch,
+    classification = classification,
+    complete = complete,
+    matched = matched,
+    method = method,
+    name = name,
+    sides = sides,
+    size = size,
+    version = version
+  }
+
+internal warm : Workloads.Registry -> List BenchLog.Warm -> List Warm
+let warm registry rows =
+  let key row = (row.algorithm, row.size, row.methodology, row.version, row.comparisonId)
+  List.map (warmCase registry) (group key rows)
+
+internal overhead : Side -> Bool
+let overhead peer = peer.floor >= peer.time * 0.1
+
+internal warmRatio : Warm -> String -> Ratio
+let warmRatio row name =
+  match (Dict.get "fai" row.sides, Dict.get name row.sides) with
+  | (Some fai, Some other) ->
+    if not row.complete then
+      Err "incomplete"
+    else if not row.matched then
+      Err "different-algorithm"
+    else if overhead fai || overhead other then Err "overhead" else Ok (fai.time / other.time)
+  | _ -> Err "missing-peer"
+
+internal peak : String -> Json.Value -> Int
+let peak field row = List.foldl (fun a b -> if a > b then a else b) 0 (BenchLog.readings field row)
+
+internal memory : Workloads.Registry -> List Json.Value -> List Footprint
+let memory registry rows =
+  let key row =
+    (text "algorithm" row, int "size" row, int "iterations" row, text "methodology" row, text "workloadVersion" row, text "comparisonId" row)
+  let assemble ((name, size, count, method, version, _), cases) =
+    let classification =
+      match Workloads.find registry name with
+      | Ok item ->
+        if item.version = version && List.member method [
+          Workloads.memoryMethod,
+          Workloads.methodology
+        ] then
+          item.comparison
+        else
+          ""
+      | Err _ -> ""
+    { classification = classification, iterations = count, name = name, rows = cases, size = size }
+  List.map assemble (group key rows)
+
+// Total process footprint includes the measured floor. Only the two sides
+// under consideration determine whether this pair has sufficient observations.
+internal memoryRatio : Footprint -> String -> Ratio
+let memoryRatio row name =
+  let unique side =
+    match List.filter (fun entry -> text "side" entry = side) row.rows with
+    | [] -> Err "missing peer"
+    | [value] -> Ok value
+    | _ -> Err "incomplete/incompatible"
+  if row.classification = "" then
+    Err "unreviewed/incompatible"
+  else
+    match (unique "fai", unique name) with
+    | (Err reason, _) | (_, Err reason) -> Err reason
+    | (Ok a, Ok b) ->
+      let peers = [a, b]
+      let small peer = List.length (BenchJson.rows "samplesKib" peer) < 5
+      let left = peak "samplesKib" a
+      let right = peak "samplesKib" b
+      if List.any (fun peer -> text "comparison" peer <> row.classification) peers then
+        Err "incomplete/incompatible"
+      else if List.any (BenchJson.enabled "instrumented") peers then
+        Err "instrumented diagnostic"
+      else if List.any small peers then
+        Err "insufficient observations"
+      else if left <= 0 || right <= 0 then Err "invalid peak" else Ok (float left / float right)
+
+internal allocations : List Json.Value -> List ((String * Int) * List Json.Value)
+let allocations rows = group (fun row -> (text "algorithm" row, int "size" row)) rows
+
+internal allocationPair : List Json.Value -> Option (Json.Value * Json.Value)
+let allocationPair rows =
+  let active row = text "control" row = "enabled"
+  let identity row =
+    BenchJson.fields ["algorithm", "size", "iterations", "sourceHash", "compilerId"] row
+  match rows with
+  | [a, b] ->
+    if identity a <> identity b || active a = active b then
+      None
+    else
+      Some (if active a then (a, b) else (b, a))
+  | _ -> None
+
+// Positive ratios of measured counts have normal binary64 magnitudes.
+// Reduce to [1/sqrt(2), sqrt(2)] before the odd series for log, so
+// |(x - 1)/(x + 1)| <= 0.172 and the omitted terms are below 1e-20.
+let logTwo = 0.69314718055994530942
+
+let logSeries z2 k tail =
+  if k = 1 then 1.0 + z2 * tail else logSeries z2 (k - 2) (1.0 / float k + z2 * tail)
+
+let logarithm value =
+  let bits = Float.toBits value
+  let e = Int.shiftRightLogical bits 52 - 1023
+  let fraction = Float.fromBits (Int.or (Int.and bits 0x000fffffffffffff) 0x3ff0000000000000)
+  let (x, exponent) =
+    if fraction > 1.4142135623730951 then (fraction * 0.5, e + 1) else (fraction, e)
+  let z = (x - 1.0) / (x + 1.0)
+  float exponent * logTwo + 2.0 * z * logSeries (z * z) 27 0.0
+
+let expSeries x k tail = if k = 0 then tail else expSeries x (k - 1) (1.0 + x * tail / float k)
+
+let exponential value =
+  let e = Float.toInt (value / logTwo)
+  let scale = Float.fromBits (Int.shiftLeft (1023 + e) 52)
+  scale * expSeries (value - float e * logTwo) 20 1.0
+
+internal summary : List Ratio -> Json.Value
+let summary ratios =
+  let selected =
+    List.concatMap (fun value ->
+      match value with
+      | Ok ratio -> [ratio]
+      | Err _ -> []) ratios
+  let ordered = List.sort selected
+  let count = List.length ordered
+  let mean f = List.foldl (fun sum x -> sum + f x) 0.0 ordered / float count
+  let stat f = if count = 0 then Json.Null else decimal (f ())
+  object [
+    ("used", number count),
+    ("total", number (List.length ratios)),
+    ("arithmeticMean", stat (fun _ -> mean identity)),
+    ("geometricMean", stat (fun _ -> exponential (mean logarithm))),
+    ("p90", stat (fun _ -> Array.unsafeGet ((count * 9 + 9) / 10 - 1) (Array.fromList ordered)))
+  ]
