@@ -103,9 +103,14 @@ python3 scripts/benchmark.py algorithms_mem --test --size large --repeats 1
 
 ### Validation and CI
 
-`python3 scripts/benchmark.py --test` runs the named Fai tests. Use
-`algorithms_jit --test` and `algorithms_aot --test` with the same script
-to check execution. Tests verify generated source, the workload registry,
+`python3 scripts/benchmark.py --test` runs the named Fai tests on each
+platform. On Linux, `python3 scripts/benchmark.py --integration` also
+checks the installed JIT, AOT and persistent workers against the reference
+answers. It restores the pinned external library, runs its independent
+tests, then reuses its release archive across the [named execution
+tests](../benchmarks/integration/). Each case links its own executables.
+An explicit OCaml selection must also pass the structural and evaluation
+order checks. Tests verify generated source, the workload registry,
 negative controls, persistent worker protocols, memory observation boundaries,
 and rejection of incomplete, inconsistent or corrupt reports. The Rust and
 OCaml peers compile outside the timed region. Every timed executable must

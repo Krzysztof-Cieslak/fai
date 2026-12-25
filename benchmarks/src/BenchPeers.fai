@@ -26,7 +26,7 @@ let compilerName root program =
   else
     program
 
-ocaml : BenchHost.Context -> Result (Option Ocaml) String / { Clock, Env, FileSystem, ProcessHost.Process }
+internal ocaml : BenchHost.Context -> Result (Option Ocaml) String / { Clock, Env, FileSystem, ProcessHost.Process }
 let ocaml context =
   let app = context.app
   let selected = app.env.get "FAI_BENCH_OCAMLOPT"

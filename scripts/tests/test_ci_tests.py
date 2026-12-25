@@ -75,6 +75,13 @@ class SuiteSelection(unittest.TestCase):
         for name in ("client_packages", "client_publish", "client_editor", "client_daemon", "client_native"):
             self.assertIn([sys.executable, f"scripts/tests/{name}.py", "--fai", client], jobs["integrations"])
 
+    def test_linux_runs_native_peer_checks_even_with_cached_rust_tests(self):
+        env = self.selection("benchmarks/src/BenchProgram.fai")
+        command = [sys.executable, "scripts/benchmark.py", "--fai", "/compiler kit/bin/fai", "--integration"]
+        cached = ci_tests.suites({**env, "NATIVE_TESTS_RESTORED": "true"}, linux=True)
+        self.assertIn(command, cached["integrations"])
+        self.assertNotIn(command, ci_tests.suites(env, linux=False)["integrations"])
+
     def test_native_cache_changes_only_the_build_steps(self):
         env = self.selection("compiler/src/Main.fai")
         fresh = ci_tests.suites(env, linux=True)

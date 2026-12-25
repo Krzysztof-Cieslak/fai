@@ -38,13 +38,14 @@ def embed(root, src):
         module.write('  | _ -> Err ("missing benchmark input " ++ name)\n')
 
 
-def stage(project, root=ROOT, *, tests=False):
+def stage(project, root=ROOT, *, tests=False, integration=False):
     src = project / "src"
     src.mkdir(parents=True)
     (project / "fai.toml").write_text(
         'manifest-version = 1\n[package]\nname = "benchmarks"\nversion = "0.1.0"\npublish = false\n',
         encoding="utf-8", newline="\n")
-    shutil.copyfile(root / "benchmarks/bin/Bench.fai", src / "Main.fai")
+    program = "Prepare.fai" if integration else "Bench.fai"
+    shutil.copyfile(root / "benchmarks/bin" / program, src / "Main.fai")
     embed(root, src)
     paths = [*sorted((root / "benchmarks/src").rglob("*.fai")),
              *sorted((root / "compiler/src/vendor/json").glob("*.fai")),
@@ -58,9 +59,13 @@ def stage(project, root=ROOT, *, tests=False):
         shutil.copyfile(path, src / path.name)
     if tests:
         shutil.copytree(root / "benchmarks/tests", project / "tests")
+    elif integration:
+        shutil.copytree(root / "benchmarks/integration", project / "tests")
 
 
-def build(client, output=None, *, tests=False, root=ROOT, env=None):
+def build(client, output=None, *, tests=False, integration=False, root=ROOT, env=None):
+    if integration and (output is not None or tests):
+        raise ValueError("run benchmark integration tests separately")
     client = Path(client).resolve(strict=True)
     env = {**(os.environ if env is None else env), "FAI_BENCH_COMPILER": str(client)}
     for name in ("FAI_TOOLCHAIN", "FAI_TOOLCHAIN_PROBE", "FAI_TOOLCHAIN_DISPATCHED",
@@ -68,11 +73,25 @@ def build(client, output=None, *, tests=False, root=ROOT, env=None):
         env.pop(name, None)
     with tempfile.TemporaryDirectory(prefix="fai-bench-") as temporary:
         project = Path(temporary).resolve()
-        stage(project, root, tests=tests)
+        stage(project, root, tests=tests, integration=integration)
         cmd = [client, "--no-local", "--no-daemon", "--offline", "-C", project]
-        if tests:
-            subprocess.run([*cmd, "test", "tests", "--deny-focused", "--seed", "42"],
-                           cwd=project, env=env, timeout=600, check=True)
+        if integration:
+            work = project / "comparison"
+            work.mkdir()
+            env.update(FAI_BENCH_PREPARED=str(work / "prepared.json"), FAI_TEST_TIMEOUT_MS="180000")
+            subprocess.run([*cmd, "run", "src/Main.fai", "--", root, work], cwd=project, env=env,
+                           timeout=600, check=True)
+            # The frozen external peer owns its independent structure and
+            # arithmetic checks, including the generated inputs.
+            subprocess.run(["cargo", "test", "--lib", "--locked", "--manifest-path",
+                            work / "crates/fai-bench-workloads/Cargo.toml", "--target-dir", work / "target"],
+                           cwd=root, env=env, timeout=600, check=True)
+        if tests or integration:
+            reports = Path(env.get("RUNNER_TEMP", project)) / "fai-junit"
+            label = "benchmark-native" if integration else "benchmark"
+            junit = ["--junit", reports / f"{label}.xml"] if reports.is_dir() else []
+            subprocess.run([*cmd, "test", "tests", "--deny-focused", "--seed", "42", *junit],
+                           cwd=project, env=env, timeout=2700 if integration else 600, check=True)
         if output is not None:
             output = Path(output).resolve()
             if SUFFIX and output.suffix != SUFFIX:
@@ -89,10 +108,16 @@ def main():
     parser.add_argument("--fai", type=Path, default=os.getenv("FAI_BENCH_COMPILER") or os.getenv("FAI_BOOTSTRAP_TEST_CLIENT"))
     parser.add_argument("--out", type=Path)
     parser.add_argument("--test", action="store_true", help="run the named benchmark tests")
+    parser.add_argument("--integration", action="store_true", help="run the installed JIT and native peer tests")
     parser.add_argument("args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if not args.fai:
         parser.error("set FAI_BENCH_COMPILER or pass --fai with an installed bin/fai")
+    if args.integration:
+        if args.args or args.test or args.out:
+            parser.error("run --integration separately from --test, --out or a measurement suite")
+        build(args.fai, integration=True)
+        return 0
     if not (args.test or args.args or args.out):
         parser.error("choose a benchmark suite, --test or --out")
     with tempfile.TemporaryDirectory(prefix="fai-run-bench-") as directory:
