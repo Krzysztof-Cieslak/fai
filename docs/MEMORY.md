@@ -51,6 +51,13 @@ retired; IDs are not reused).
 
 ## Decision log
 
+- The public launcher is a standalone Fai executable built after the compiler
+  kit. It can install, inspect and repair registrations with no selected
+  compiler. The installed JSON inventory, project pins, transaction names and
+  release archives retain their existing formats. It reads bounded USTAR and
+  ZIP32 release archives in Fai, verifies every executable and SDK member, and
+  acquires the shared registry and per-installation locks through `SystemHost`.
+
 The [archived implementation notes](https://github.com/Krzysztof-Cieslak/fai-old/blob/0251d3f4a7010ca4dd35611c7898a506656c0069/docs/MEMORY.md) preserve the original
 compiler-specific analysis, measurements and alternatives under the same
 decision numbers. The compiler in this repository is maintained in Fai.

@@ -1,0 +1,407 @@
+module Installation
+
+// A transaction records the previous registration as well as its destination.
+// Recovery can complete either side of a rename without replacing a new edit.
+internal type Receipt = {
+  archiveSha256 : String,
+  commit : String,
+  compiler : Inventory.Compiler,
+  executableSha256 : String
+}
+
+type Pending =
+  | Install Receipt String (Option Inventory.Compiler)
+  | Remove Inventory.Compiler String
+
+let receiptDecoder =
+  JsonDecode.succeed (fun compiler commit archiveSha256 executableSha256 -> {
+    archiveSha256 = archiveSha256,
+    commit = commit,
+    compiler = compiler,
+    executableSha256 = executableSha256
+  }) |> JsonDecode.andMap (JsonDecode.field "compiler" Inventory.decoder) |> JsonDecode.andMap (JsonDecode.field "commit" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "archiveSha256" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "executableSha256" JsonDecode.string) |> HostJson.schema "schemaVersion" |> HostJson.closed [
+    "schemaVersion",
+    "compiler",
+    "commit",
+    "archiveSha256",
+    "executableSha256"
+  ]
+
+let pendingDecoder =
+  let select operation =
+    match operation with
+    | "Install" ->
+      JsonDecode.succeed Install |> JsonDecode.andMap (JsonDecode.field "receipt" receiptDecoder) |> JsonDecode.andMap (JsonDecode.field "stage" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.optionalField "previous" (JsonDecode.nullable Inventory.decoder) |> JsonDecode.map (Option.withDefault None)) |> HostJson.closed [
+        "operation",
+        "receipt",
+        "stage",
+        "previous"
+      ]
+    | "Remove" ->
+      JsonDecode.map2 Remove (JsonDecode.field "compiler" Inventory.decoder) (JsonDecode.field "trash" JsonDecode.string) |> HostJson.closed [
+        "operation",
+        "compiler",
+        "trash"
+      ]
+    | _ -> JsonDecode.fail "unknown installation transaction"
+  JsonDecode.andThen select (JsonDecode.field "operation" JsonDecode.string)
+
+let encodeReceipt receipt = ToolWire.object [
+  ("schemaVersion", ToolWire.number 1),
+  ("compiler", Inventory.encode receipt.compiler),
+  ("commit", Json.String receipt.commit),
+  ("archiveSha256", Json.String receipt.archiveSha256),
+  ("executableSha256", Json.String receipt.executableSha256)
+]
+
+let encode pending =
+  match pending with
+  | Install receipt stage previous -> ToolWire.object [
+    ("operation", Json.String "Install"),
+    ("receipt", encodeReceipt receipt),
+    ("stage", Json.String stage),
+    ("previous", ToolWire.option Inventory.encode previous)
+  ]
+  | Remove compiler trash -> ToolWire.object [
+    ("operation", Json.String "Remove"),
+    ("compiler", Inventory.encode compiler),
+    ("trash", Json.String trash)
+  ]
+
+internal binary : Path -> Path
+let binary root = Host.child (Host.child root "bin") (Host.binary "fai")
+
+let journal registry = Host.child registry.directory "transaction.json"
+
+let slotName registry version = version ++ "-" ++ registry.target
+
+slot : FileSystem -> Inventory.Registry -> String -> Result Path String / { FileSystem }
+let slot fs registry version =
+  match Host.file (fs.createDirectories registry.directory) with
+  | Err error -> Err error
+  | Ok _ ->
+    Host.file (fs.canonicalize registry.directory) |> Result.map (fun base ->
+      Host.child base (slotName registry version))
+
+internal stagingName : String -> Bool
+let stagingName name =
+  String.take 5 name = ".fai-" && String.length name > 5 && not (List.any (String.contains name) [
+    "/",
+    "\\",
+    ":",
+    "..",
+    "\u{0}"
+  ])
+
+owned : FileSystem -> Path -> FileSystem.EntryKind -> Result Unit String / { FileSystem }
+let owned fs directory kind =
+  match Host.file (fs.linkMetadata directory) with
+  | Err reason -> Err reason
+  | Ok metadata ->
+    if metadata.kind = kind then
+      Ok ()
+    else
+      Err ("unexpected file type or symbolic link at " ++ Path.display directory)
+
+ownership : FileSystem -> Inventory.Registry -> Path -> Result Receipt String / { FileSystem }
+let ownership fs registry folder =
+  match owned fs folder FileSystem.Directory with
+  | Err error -> Err error
+  | Ok _ ->
+    let file = Host.child folder "receipt.json"
+    match owned fs file FileSystem.RegularFile |> Host.bind (fun _ ->
+      Host.read fs file) |> Host.bind (ToolWire.decode receiptDecoder) with
+    | Err error -> Err error
+    | Ok receipt ->
+      if receipt.compiler.target = registry.target then
+        Ok receipt
+      else
+        Err "invalid toolchain ownership receipt"
+
+receiptAt : Host.App -> Inventory.Registry -> Path -> Result Receipt String / { Clock, FileSystem, ProcessHost.Process, SystemHost.System }
+let receiptAt app registry folder =
+  match ownership app.fs registry folder with
+  | Err error -> Err error
+  | Ok receipt ->
+    let exe = binary folder
+    if owned app.fs (Host.child folder "bin") FileSystem.Directory <> Ok () || owned app.fs exe FileSystem.RegularFile <> Ok () || Host.hashFile app.system exe <> Ok receipt.executableSha256 then
+      Err "installed compiler checksum mismatch"
+    else
+      match Inventory.probeInfo app exe with
+      | Err error -> Err error
+      | Ok (actual, _) ->
+        if { actual with executable = receipt.compiler.executable } = receipt.compiler then
+          Ok receipt
+        else
+          Err "installed compiler identity mismatch"
+
+finishInstall : Host.App -> Inventory.Registry -> Path -> Path -> List Inventory.Compiler -> Receipt -> Result Unit String / { Clock, Concurrency, FileSystem, ProcessHost.Process, SystemHost.System }
+let finishInstall app registry destination stage entries receipt =
+  let compiler = receipt.compiler
+  let publish =
+    match Host.optional (app.fs.linkMetadata destination) with
+    | Err error -> Err error
+    | Ok (Some _) -> Ok ()
+    | Ok None ->
+      match receiptAt app registry stage with
+      | Err error -> Err error
+      | Ok actual ->
+        if actual = receipt then
+          Host.file (app.fs.rename stage destination)
+        else
+          Err "staged compiler does not match transaction"
+  match publish |> Host.bind (fun _ -> receiptAt app registry destination) with
+  | Err error -> Err error
+  | Ok actual ->
+    if actual <> receipt then
+      Err "destination does not match installation transaction"
+    else
+      match Inventory.write app registry (Inventory.replace compiler entries) with
+      | Err error -> Err error
+      | Ok _ ->
+        match Host.optional (app.fs.linkMetadata stage) with
+        | Err error -> Err error
+        | Ok None -> Ok ()
+        | Ok (Some _) ->
+          if ownership app.fs registry stage = Ok receipt then
+            Host.file (app.fs.removeTree stage)
+          else
+            Err "staged compiler ownership changed; files preserved"
+
+removeFiles : Host.App -> Inventory.Registry -> Path -> Path -> List Inventory.Compiler -> Inventory.Compiler -> Result Unit String / { Concurrency, FileSystem }
+let removeFiles app registry destination trash entries compiler =
+  let move =
+    match Host.optional (app.fs.linkMetadata destination) with
+    | Err error -> Err error
+    | Ok None -> Ok ()
+    | Ok (Some _) ->
+      match ownership app.fs registry destination with
+      | Err error -> Err error
+      | Ok receipt ->
+        if receipt.compiler = compiler then
+          Host.file (app.fs.rename destination trash)
+        else
+          Err "toolchain ownership changed during removal"
+  match move |> Host.bind (fun _ ->
+    Inventory.write app registry (List.filter (fun c -> c <> compiler) entries)) with
+  | Err error -> Err error
+  | Ok _ ->
+    match Host.optional (app.fs.linkMetadata trash) with
+    | Err error -> Err error
+    | Ok None -> Ok ()
+    | Ok (Some metadata) ->
+      if metadata.kind <> FileSystem.Directory then
+        Err "removal staging directory was replaced by a symbolic link"
+      else
+        match Host.optional (app.fs.linkMetadata (Host.child trash "receipt.json")) with
+        | Err error -> Err error
+        | Ok None -> Host.file (app.fs.removeTree trash)
+        | Ok (Some _) ->
+          if Result.map (fun record ->
+            record.compiler) (ownership app.fs registry trash) = Ok compiler then
+            Host.file (app.fs.removeTree trash)
+          else
+            Err "removed compiler ownership changed; files preserved"
+
+let withRemovalLease app registry compiler work =
+  match Inventory.lease registry compiler.executable |> Host.bind (fun path ->
+    Host.acquire app path false false) with
+  | Err _ -> Err "toolchain is in use; stop its daemons and language servers before removing it"
+  | Ok lease ->
+    let result = work ()
+    let released = app.system.unlock lease
+    match result with
+    | Err error -> Err error
+    | Ok _ -> released
+
+let replay app registry held entries pending =
+  let (compiler, name) =
+    match pending with
+    | Install receipt stage _ -> (receipt.compiler, stage)
+    | Remove old trash -> (old, trash)
+  if compiler.target <> registry.target || not (stagingName name) then
+    Err "invalid installation transaction path"
+  else
+    match slot app.fs registry compiler.version with
+    | Err error -> Err error
+    | Ok destination ->
+      let path = Host.child registry.directory name
+      let current = Inventory.find registry compiler.version entries
+      if compiler.executable <> binary destination then
+        Err "transaction executable escapes its toolchain directory"
+      else
+        match pending with
+        | Install receipt _ previous ->
+          if current <> previous && current <> Some compiler then
+            Err "compiler registration changed during installation; transaction retained"
+          else
+            finishInstall app registry destination path entries receipt
+        | Remove _ _ ->
+          if current <> None && current <> Some compiler then
+            Err "registration changed during removal; transaction retained"
+          else
+            let remove u = removeFiles app registry destination path entries compiler
+            if held then remove () else withRemovalLease app registry compiler remove
+
+let recoverLocked app registry held =
+  let path = journal registry
+  match Host.readOptional app.fs path with
+  | Err error -> Err error
+  | Ok None -> Ok ()
+  | Ok (Some json) ->
+    match (ToolWire.decode pendingDecoder json, Inventory.list app.fs registry) with
+    | (Err error, _) | (_, Err error) -> Err error
+    | (Ok pending, Ok entries) ->
+      match replay app registry held entries pending with
+      | Err error -> Err error
+      | Ok _ -> Host.file (app.fs.removeFile path)
+
+internal recover : Host.App -> Inventory.Registry -> Result Unit String / { Clock, Concurrency, FileSystem, ProcessHost.Process, SystemHost.System }
+let recover app registry =
+  Host.withLock app (Inventory.lock registry) (fun _ -> recoverLocked app registry false)
+
+let publish app registry stage receipt =
+  let compiler = receipt.compiler
+  match recoverLocked app registry false |> Host.bind (fun _ -> Inventory.list app.fs registry) with
+  | Err error -> Err error
+  | Ok entries ->
+    if Option.isSome (Inventory.find registry compiler.version entries) then
+      Err "this version is already registered; unregister it before installing"
+    else
+      let leaf = Option.withDefault Path.empty (Path.fileName stage.path)
+      let name = ".fai-install-" ++ Result.withDefault "" (Host.text leaf)
+      let staged = Host.child registry.directory name
+      match Host.file (Temp.persist app.fs stage.resource staged false) with
+      | Err error -> Err error
+      | Ok _ ->
+        match Host.write app (journal registry) (encode (Install receipt name None)) with
+        | Err error ->
+          let cleaned =
+            if Host.isFile app.fs (journal registry) then
+              Ok ()
+            else
+              Host.file (app.fs.removeTree staged)
+          Err error
+        | Ok _ -> Result.map (fun _ -> compiler) (recoverLocked app registry false)
+
+let verifyStage app registry release target destination stage =
+  match Inventory.probeInfo app (binary stage.path) with
+  | Err error -> Err error
+  | Ok (actual, _) ->
+    if actual.version <> release.version || actual.target <> registry.target || ToolData.text "toolBuildId" target.buildInfo <> actual.buildId then
+      Err "downloaded compiler does not match the release manifest"
+    else
+      let compiler = { actual with executable = binary destination }
+      let receipt = {
+        archiveSha256 = target.compiler.sha256,
+        commit = release.commit,
+        compiler = compiler,
+        executableSha256 = target.compiler.executableSha256
+      }
+      match Host.write app (Host.child stage.path "receipt.json") (encodeReceipt receipt) with
+      | Err error -> Err error
+      | Ok _ ->
+        Host.withLock app (Inventory.lock registry) (fun _ -> publish app registry stage receipt)
+
+internal extract : Host.App -> String -> Release.Manifest -> Release.Artifact -> Option Json.Value -> Temp.Directory -> Result Unit String / { Clock, Concurrency, FileSystem, Net, SystemHost.System, Tls }
+let extract app source release artifact info stage =
+  let unpack temp =
+    match ReleaseFetch.download app source release artifact temp with
+    | Err error -> Err error
+    | Ok _ -> ReleaseArchive.extract app temp.path stage.path Host.windows artifact info
+  Temp.withFile app (Host.parent stage.path) unpack |> Host.scope
+
+let installNew app registry source release target destination stage =
+  let info =
+    if ToolData.get "selfHosted" target.buildInfo = Json.Null then None else Some target.buildInfo
+  match extract app source release target.compiler info stage with
+  | Err error -> Err error
+  | Ok _ -> verifyStage app registry release target destination stage
+
+let registerExisting app registry compiler =
+  match Inventory.list app.fs registry with
+  | Err error -> Err error
+  | Ok entries ->
+    match Inventory.find registry compiler.version entries with
+    | None -> Result.map (fun _ -> compiler) (Inventory.write app registry (compiler :: entries))
+    | Some current ->
+      if current = compiler then
+        Ok compiler
+      else
+        Err "this version has an external registration; unregister it before installing"
+
+installLocked : Host.App -> Inventory.Registry -> String -> Release.Manifest -> Release.Target -> Path -> Result Inventory.Compiler String / { Clock, Concurrency, Console, FileSystem, Net, ProcessHost.Process, SystemHost.System, Tls }
+let installLocked app registry source release target destination =
+  match Host.optional (app.fs.linkMetadata destination) with
+  | Err error -> Err error
+  | Ok (Some _) ->
+    match receiptAt app registry destination with
+    | Err error -> Err error
+    | Ok receipt ->
+      if receipt.archiveSha256 <> target.compiler.sha256 || receipt.commit <> release.commit || receipt.compiler.executable <> binary destination then
+        Err "published release changed; existing compiler preserved"
+      else
+        Host.withLock app (Inventory.lock registry) (fun _ ->
+          registerExisting app registry receipt.compiler)
+  | Ok None ->
+    let announced =
+      app.console.writeError ("Downloading Fai " ++ release.version ++ " for " ++ registry.target ++ "\n")
+    Temp.withDirectory app registry.directory (installNew app registry source release target destination) |> Host.scope
+
+let installRelease app registry source release =
+  if HostJson.compareVersion Build.version release.minimumInstaller < 0 then
+    Err "this compiler requires a newer installer; run fai installer upgrade"
+  else
+    match Release.select registry.target release with
+    | Err error -> Err error
+    | Ok target ->
+      match Release.requireSystem app target.minimumSystem |> Host.bind (fun _ ->
+        slot app.fs registry release.version) with
+      | Err error -> Err error
+      | Ok destination ->
+        let lock =
+          Host.child registry.directory ("." ++ slotName registry release.version ++ ".lock")
+        Host.withLock app lock (fun _ ->
+          installLocked app registry source release target destination)
+
+internal install : Host.App -> Inventory.Registry -> String -> Result Inventory.Compiler String / { Clock, Concurrency, Console, Env, FileSystem, Net, ProcessHost.Process, SystemHost.System, Tls }
+let install app registry version =
+  match recover app registry |> Host.bind (fun _ -> ReleaseFetch.base app.env) with
+  | Err error -> Err error
+  | Ok source ->
+    ReleaseFetch.manifest app source version |> Host.bind (installRelease app registry source)
+
+let remove app registry entries compiler =
+  match slot app.fs registry compiler.version with
+  | Err error -> Err error
+  | Ok destination ->
+    if compiler.executable <> binary destination then
+      Inventory.write app registry (List.filter (fun entry -> entry <> compiler) entries)
+    else if Result.map (fun item ->
+      item.compiler) (ownership app.fs registry destination) <> Ok compiler then
+      Err "registered compiler does not match its ownership receipt"
+    else
+      let trash = ".fai-trash-" ++ compiler.version ++ "-" ++ Int.toString (app.system.pid ())
+      withRemovalLease app registry compiler (fun _ ->
+        Host.write app (journal registry) (encode (Remove compiler trash)) |> Host.bind (fun _ ->
+          recoverLocked app registry true))
+
+let removeLocked app registry version =
+  match recoverLocked app registry false |> Host.bind (fun _ ->
+    Inventory.defaultVersion app.fs registry) with
+  | Err error -> Err error
+  | Ok selected ->
+    if selected = Some version then
+      Err "select a different default compiler before uninstalling this version"
+    else
+      match Inventory.list app.fs registry with
+      | Err error -> Err error
+      | Ok entries ->
+        match Inventory.find registry version entries with
+        | None -> Err "compiler is not registered"
+        | Some compiler -> remove app registry entries compiler
+
+internal uninstall : Host.App -> Inventory.Registry -> String -> Result Unit String / { Clock, Concurrency, FileSystem, ProcessHost.Process, SystemHost.System }
+let uninstall app registry version =
+  HostJson.version version |> Host.bind (fun release ->
+    Host.withLock app (Inventory.lock registry) (fun _ -> removeLocked app registry release))

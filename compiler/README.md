@@ -8,6 +8,15 @@ with [building the installation](../docs/DEVELOPMENT.md#building-the-self-hosted
 
 ## Installed tools
 
+`host/bin/installer.fai` is the public launcher entry point. The installer
+is a standalone native program built by the self-compiled Fai toolchain.
+`host/src` contains shared inventory, process and project-file operations.
+`host/installer` implements selection, downloads, archive verification and
+recoverable installation. `host/vendor.json` pins the additional Fai packages
+used by these tools. The launcher has no runtime dependency on a compiler
+checkout, Cargo or an active default compiler. See [Development](../docs/DEVELOPMENT.md)
+for the build and named tests.
+
 The same self-built executable contains the tools under `src/tooling`.
 The native client verifies the installation before opening a private
 line-delimited JSON channel to `fai-compiler tool`. `ToolWire` validates

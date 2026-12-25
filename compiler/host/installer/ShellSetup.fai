@@ -1,0 +1,75 @@
+module ShellSetup
+
+let replace old replacement text = String.join replacement (String.split old text)
+
+let quote text = "'" ++ replace "'" "'\\''" text ++ "'"
+
+let fishQuote text = "'" ++ replace "'" "\\'" (replace "\\" "\\\\" text) ++ "'"
+
+let start = "# >>> fai installer >>>"
+
+let finish = "# <<< fai installer <<<"
+
+internal update : String -> String -> Result String String
+let update before body =
+  let block = start ++ "\n" ++ body ++ "\n" ++ finish
+  match (String.split start before, String.split finish before) with
+  | ([_], [_]) -> Ok (before ++ "\n" ++ block ++ "\n")
+  | ([prefix, suffix], [_, _]) ->
+    match String.splitOnce finish suffix with
+    | Some (_, tail) -> Ok (prefix ++ block ++ tail)
+    | None -> Err "incomplete Fai PATH block"
+  | ([_], [_, _]) | ([_, _], [_]) -> Err "incomplete Fai PATH block"
+  | _ -> Err "ambiguous Fai PATH blocks; use --no-modify-path or consolidate them"
+
+edit : Host.App -> Path -> String -> String -> Result Unit String / { Concurrency, FileSystem }
+let edit app home body name =
+  let file = Host.child home name
+  let resolved = if Host.isFile app.fs file then Host.file (app.fs.canonicalize file) else Ok file
+  match resolved with
+  | Err error -> Err error
+  | Ok path ->
+    match Host.optional (app.fs.readFile path) with
+    | Err error -> Err error
+    | Ok old ->
+      match update (Option.withDefault "" old) body with
+      | Err error -> Err (Path.display path ++ ": " ++ error)
+      | Ok after -> Host.atomic app path (Bytes.fromString after)
+
+let shells app directory home tools bin =
+  let sh =
+    "export FAI_HOME=" ++ quote home ++ "\nexport FAI_TOOLCHAIN_DIR=" ++ quote tools ++ "\ncase \":$PATH:\" in *:" ++ quote bin ++ ":*) ;; *) export PATH=" ++ quote bin ++ ":\"$PATH\" ;; esac"
+  let fish =
+    "set -gx FAI_HOME " ++ fishQuote home ++ "\nset -gx FAI_TOOLCHAIN_DIR " ++ fishQuote tools ++ "\nif not contains -- " ++ fishQuote bin ++ " $PATH\n  set -gx PATH " ++ fishQuote bin ++ " $PATH\nend"
+  match Host.each (edit app directory sh) [".profile", ".bashrc", ".zshrc"] with
+  | Err error -> Err error
+  | Ok _ -> edit app directory fish ".config/fish/conf.d/fai.fish"
+
+let windows app home tools bin =
+  let script =
+    "$ErrorActionPreference='Stop'; $p=[Environment]::GetEnvironmentVariable('Path','User'); $b=$env:FAI_INSTALL_BIN; if (($p -split ';') -notcontains $b) { [Environment]::SetEnvironmentVariable('Path', ($b+';'+$p), 'User') }; [Environment]::SetEnvironmentVariable('FAI_HOME',$env:FAI_INSTALL_HOME,'User'); [Environment]::SetEnvironmentVariable('FAI_TOOLCHAIN_DIR',$env:FAI_INSTALL_TOOLS,'User')"
+  let command = HostProcess.capture "powershell.exe" [
+    "-NoProfile",
+    "-NonInteractive",
+    "-Command",
+    script
+  ]
+  let edits = [
+    { name = "FAI_INSTALL_BIN", value = Some bin },
+    { name = "FAI_INSTALL_HOME", value = Some home },
+    { name = "FAI_INSTALL_TOOLS", value = Some tools }
+  ]
+  Result.map (fun _ -> ()) (HostProcess.output app 1048576 { command with edits = edits })
+
+internal configure : Host.App -> Inventory.Registry -> Result Unit String / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process }
+let configure app registry =
+  match (Host.text registry.home, Host.text registry.directory, Host.text (Host.child registry.home "bin")) with
+  | (Ok home, Ok tools, Ok bin) ->
+    if Host.windows then
+      windows app home tools bin
+    else
+      match app.env.get "HOME" with
+      | None -> Err "HOME is required to configure shell startup files"
+      | Some location ->
+        Host.path location |> Host.bind (fun directory -> shells app directory home tools bin)
+  | _ -> Err "installation directories must be UTF-8"

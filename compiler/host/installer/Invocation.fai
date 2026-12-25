@@ -1,0 +1,145 @@
+module Invocation
+
+// Interpret only launcher selection and flags that consume a value. New
+// compiler commands and their arguments can pass through an older launcher.
+internal type Options = {
+  arguments : List String,
+  command : Option String,
+  explicit : Option String,
+  json : Bool,
+  project : Option String,
+  source : Option String
+}
+
+let takesValue word = List.member word [
+  "--message-format",
+  "--color",
+  "--protocol-log",
+  "--package",
+  "-p",
+  "--target",
+  "--bin",
+  "--out",
+  "--match",
+  "--seed",
+  "--count",
+  "--max-size",
+  "--timeout",
+  "--cpu-limit",
+  "--memory-limit",
+  "--junit"
+]
+
+let finish options rest = Ok { options with
+  arguments = List.append (List.reverse options.arguments) rest
+}
+
+let parseFrom options args =
+  match args with
+  | [] -> finish options []
+  | "--" :: _ -> finish options args
+  | word :: rest ->
+    let next = { options with arguments = word :: options.arguments }
+    if options.command = None && String.take 1 word = "+" then
+      match (options.explicit, HostJson.version (String.drop 1 word)) with
+      | (_, Err reason) -> Err reason
+      | (Some _, _) -> Err "specify only one +version"
+      | (_, Ok release) -> parseFrom { options with explicit = Some release } rest
+    else if word = "-C" || word = "--project" || takesValue word then
+      match rest with
+      | [] ->
+        if word = "-C" || word = "--project" then
+          Err "--project requires a directory"
+        else
+          Err (word ++ " requires a value")
+      | value :: tail ->
+        let add = { next with arguments = value :: next.arguments }
+        let selected =
+          match word with
+          | "--message-format" -> { add with json = value = "json" }
+          | "-C" | "--project" -> { add with project = Some value }
+          | _ -> add
+        parseFrom selected tail
+    else if String.take 10 word = "--project=" then
+      parseFrom { next with project = Some (String.drop 10 word) } rest
+    else if String.take 2 word = "-C" then
+      parseFrom { next with project = Some (String.drop 2 word) } rest
+    else if word = "--message-format=json" then
+      parseFrom { next with json = true } rest
+    else if String.take 1 word = "-" then
+      parseFrom next rest
+    else
+      match options.command with
+      | None -> parseFrom { next with command = Some word } rest
+      | Some command ->
+        if options.source = None && List.member command [
+          "check",
+          "fmt",
+          "test",
+          "build",
+          "run"
+        ] then
+          parseFrom { next with source = Some word } rest
+        else
+          parseFrom next rest
+
+internal parse : List String -> Result Options String
+let parse args =
+  parseFrom {
+    arguments = [],
+    command = None,
+    explicit = None,
+    json = false,
+    project = None,
+    source = None
+  } args
+
+internal directory : FileSystem -> Path -> Options -> Result Path String / { FileSystem }
+let directory fs cwd args =
+  match (args.project, args.source) with
+  | (Some base, _) -> Result.map (Path.join cwd) (Host.path base)
+  | (_, Some name) ->
+    match Host.path name with
+    | Err error -> Err error
+    | Ok path ->
+      let full = Path.join cwd path
+      Ok (if Host.isFile fs full then Host.parent full else cwd)
+  | _ -> Ok cwd
+
+internal choose : Option String -> Option String -> Option String -> Result (Option (String * String)) String
+let choose explicit environment pin =
+  let requested =
+    match (explicit, environment) with
+    | (Some text, _) -> Ok (Some (text, "argument"))
+    | (_, Some text) ->
+      Result.map (fun release -> Some (release, "environment")) (HostJson.version text)
+    | _ -> Ok None
+  match (requested, pin) with
+  | (Err reason, _) -> Err reason
+  | (Ok (Some (selected, _)), Some required) ->
+    if selected = required then
+      requested
+    else
+      Err ("selected Fai " ++ selected ++ " conflicts with project pin " ++ required ++ "; change the pin explicitly with fai toolchain pin")
+  | (Ok None, Some required) -> Ok (Some (required, "project"))
+  | _ -> requested
+
+internal selection : Host.App -> Inventory.Registry -> Path -> Options -> Result (String * String) String / { Env, FileSystem }
+let selection app registry root args =
+  let found =
+    if Option.isSome args.project && not (Host.isFile app.fs (Host.child root "fai.toml")) then
+      Ok None
+    else
+      match ProjectFile.discover app.fs root with
+      | Ok (Some doc) -> ProjectFile.version doc
+      | Ok None -> Ok None
+      | Err error -> Err error
+  match found |> Host.bind (choose args.explicit (app.env.get "FAI_TOOLCHAIN")) with
+  | Err reason -> Err reason
+  | Ok (Some pair) -> Ok pair
+  | Ok None ->
+    match Inventory.defaultVersion app.fs registry with
+    | Err reason -> Err reason
+    | Ok (Some release) -> Ok (release, "default")
+    | Ok None ->
+      Err "no default compiler; run fai toolchain install stable, then fai toolchain default <version>, or run fai upgrade"

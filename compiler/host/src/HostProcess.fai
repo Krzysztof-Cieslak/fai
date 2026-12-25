@@ -1,0 +1,82 @@
+module HostProcess
+
+internal command : String -> List String -> Int -> ProcessHost.Command
+let command executable args mode = {
+  arguments = args,
+  directory = "",
+  edits = [],
+  executable = executable,
+  inherit = true,
+  stderrMode = mode,
+  stdinMode = mode,
+  stdoutMode = mode
+}
+
+internal capture : String -> List String -> ProcessHost.Command
+let capture executable args = { (command executable args 0) with stdinMode = 2 }
+
+internal options : ProcessHost.Options
+let options = {
+  bufferBytes = 1048576,
+  chunkBytes = 65536,
+  drainTimeoutMs = Some 5000,
+  graceMs = 500,
+  pollMs = 10,
+  timeoutMs = None
+}
+
+internal type Output = { status : ProcessHost.Exit, stderr : Bytes, stdout : Bytes }
+
+drain : ProcessHost.Process -> ProcessHost.Session -> Int -> List Bytes -> List Bytes -> Result (Bytes * Bytes) String / { ProcessHost.Process }
+let drain process session remaining stdout stderr =
+  match process.next session with
+  | Err error -> Err error.message
+  | Ok None -> Ok (Bytes.concatMany (List.reverse stdout), Bytes.concatMany (List.reverse stderr))
+  | Ok (Some chunk) ->
+    let left = remaining - Bytes.length chunk.bytes
+    if left < 0 then
+      Err "process output exceeds the size limit"
+    else if chunk.stderr then
+      drain process session left stdout (chunk.bytes :: stderr)
+    else
+      drain process session left (chunk.bytes :: stdout) stderr
+
+internal start : Host.App -> Int -> ProcessHost.Command -> ProcessHost.Options -> Result ProcessHost.Session String / { Clock, ProcessHost.Process }
+let start app retries spec settings =
+  match app.process.start [spec] settings with
+  | Err error ->
+    // A concurrent fork can retain a new executable's writer until exec.
+    // Retry ETXTBSY only before a process was created.
+    if not Host.windows && error.kind = 2 && error.code = 26 && retries > 0 then
+      let paused = app.clock.sleep 10
+      start app (retries - 1) spec settings
+    else
+      Err error.message
+  | Ok session -> Ok session
+
+internal collect : Host.App -> Int -> ProcessHost.Command -> Result Output String / { Clock, ProcessHost.Process }
+let collect app limit spec =
+  match start app 20 spec options with
+  | Err error -> Err error
+  | Ok session ->
+    let streams = drain app.process session limit [] []
+    let report = app.process.close session
+    match (streams, report.failure, report.cleanup, report.exits) with
+    | (Err error, _, _, _) -> Err error
+    | (_, Some error, _, _) | (_, _, error :: _, _) -> Err error.message
+    | (Ok (stdout, stderr), None, [], [Some status]) -> Ok {
+      status = status,
+      stderr = stderr,
+      stdout = stdout
+    }
+    | _ -> Err "missing child exit status"
+
+internal output : Host.App -> Int -> ProcessHost.Command -> Result String String / { Clock, ProcessHost.Process }
+let output app limit spec =
+  match collect app limit spec with
+  | Err error -> Err error
+  | Ok { status = ProcessHost.Exited 0, stdout | _ } ->
+    match Bytes.toString stdout with
+    | Some output -> Ok output
+    | None -> Err "process output is not UTF-8"
+  | Ok result -> Err (Option.withDefault "process failed" (Bytes.toString result.stderr))

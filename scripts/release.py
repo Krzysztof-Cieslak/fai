@@ -327,6 +327,7 @@ def release_environment(target, deployment_target="", environ=None):
 
 
 def pack(target, output, root=ROOT, build=True):
+    import host_tools
     import self_hosted
 
     version = workspace(root)["package"]["version"]
@@ -359,7 +360,9 @@ def pack(target, output, root=ROOT, build=True):
                 metadata = info
                 files = {name: path.read_bytes() for name, path in self_hosted.files(kit, target).items()}
             else:
-                binary = tools["bootstrap_client"].with_name("fai-installer" + suffix)
+                binary = host_tools.build(kit / "bin" / ("fai" + suffix), "installer",
+                                          Path(directory) / ("fai-installer" + suffix),
+                                          root=root, tests=True, env=environment)
                 metadata = json.loads(run(str(binary), "installer", "--version", "--message-format=json", root=root))
                 files = {f"bin/fai{suffix}": binary.read_bytes()}
             if metadata["version"] != version or metadata["target"] != target:

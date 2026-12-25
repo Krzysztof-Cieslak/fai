@@ -1,0 +1,140 @@
+module ArchiveInput
+
+// Archive cursors use byte counts. Read only a bounded window, including when
+// a header or compressed member is split across several filesystem reads.
+internal type Input = { fs : FileSystem, reader : Reader }
+
+internal exact : Input -> Int -> Result Bytes String / { FileSystem }
+let exact input count =
+  if count < 0 || count > 65536 then Err "invalid archive window" else read input count []
+
+read : Input -> Int -> List Bytes -> Result Bytes String / { FileSystem }
+let read input left chunks =
+  if left = 0 then
+    Ok (Bytes.concatMany (List.reverse chunks))
+  else
+    match Host.file (input.fs.readChunk input.reader left) with
+    | Err error -> Err error
+    | Ok bytes ->
+      if Bytes.isEmpty bytes then
+        Err "truncated release archive"
+      else
+        read input (left - Bytes.length bytes) (bytes :: chunks)
+
+internal at : Input -> Int -> Int -> Result Bytes String / { FileSystem }
+let at input offset count =
+  match Host.file (input.fs.seekReader input.reader offset) with
+  | Err error -> Err error
+  | Ok position -> if position = offset then exact input count else Err "invalid archive offset"
+
+let crcEntry n remaining =
+  if remaining = 0 then
+    n
+  else
+    let shifted = Int.shiftRightLogical n 1
+    crcEntry (if Int.and n 1 = 0 then shifted else Int.xor shifted 0xedb88320) (remaining - 1)
+
+let update table crc bytes index =
+  if index = Bytes.length bytes then
+    crc
+  else
+    let slot = Int.and (Int.xor crc (Bytes.unsafeGet index bytes)) 255
+    update table (Int.xor (Int.shiftRightLogical crc 8) (Array.unsafeGet slot table)) bytes (index + 1)
+
+internal crc32 : Bytes -> Int
+let crc32 bytes =
+  let table = Array.init 256 (fun n -> crcEntry n 8)
+  Int.xor 0xffffffff (update table 0xffffffff bytes 0)
+
+type Output = { crc : Int, expected : Option Int, left : Int, table : Array Int, writer : Writer }
+
+let output writer limit expected = {
+  crc = 0xffffffff,
+  expected = expected,
+  left = limit,
+  table = if expected = None then Array.empty else Array.init 256 (fun n -> crcEntry n 8),
+  writer = writer
+}
+
+emit : FileSystem -> Output -> Bytes -> Result Output String / { FileSystem }
+let emit fs cursor bytes =
+  let left = cursor.left - Bytes.length bytes
+  if left < 0 then
+    Err "archive member size mismatch"
+  else if Bytes.isEmpty bytes then
+    Ok cursor
+  else
+    match Host.file (fs.writeChunk cursor.writer bytes) with
+    | Err error -> Err error
+    | Ok _ ->
+      let crc =
+        if cursor.expected = None then cursor.crc else update cursor.table cursor.crc bytes 0
+      Ok { cursor with crc = crc, left = left }
+
+let finish variable cursor =
+  if not variable && cursor.left <> 0 then
+    Err "archive member size mismatch"
+  else
+    match cursor.expected with
+    | Some checksum ->
+      if Int.xor cursor.crc 0xffffffff = checksum then Ok () else Err "ZIP member CRC mismatch"
+    | None -> Ok ()
+
+let window remaining = if remaining > 65536 then 65536 else remaining
+
+copyFrom : Input -> Output -> Result Unit String / { FileSystem }
+let copyFrom input cursor =
+  if cursor.left = 0 then
+    finish false cursor
+  else
+    match exact input (window cursor.left) |> Host.bind (emit input.fs cursor) with
+    | Err error -> Err error
+    | Ok next -> copyFrom input next
+
+internal copy : Input -> Writer -> Int -> Option Int -> Result Unit String / { FileSystem }
+let copy input writer count checksum = copyFrom input (output writer count checksum)
+
+inflateFrom : Input -> Output -> Int -> Bytes -> Int -> Compression.Decoder -> Bool -> Result Unit String / { FileSystem }
+let inflateFrom input cursor unread chunk index decoder variable =
+  if index = Bytes.length chunk && unread > 0 then
+    match exact input (window unread) with
+    | Err error -> Err error
+    | Ok bytes -> inflateFrom input cursor (unread - Bytes.length bytes) bytes 0 decoder variable
+  else
+    let done = index = Bytes.length chunk
+    let step =
+      if done then
+        Compression.finishDecoder decoder
+      else
+        Compression.feedDecoder decoder chunk index
+    let next = index + step.consumed
+    match step.status with
+    | Compression.Failed error -> Err (Compression.errorToString error)
+    | _ ->
+      match emit input.fs cursor step.output with
+      | Err error -> Err error
+      | Ok advanced ->
+        if step.status = Compression.Finished then
+          if unread <> 0 || next <> Bytes.length chunk then
+            Err "trailing compressed bytes"
+          else
+            finish variable advanced
+        else if step.consumed = 0 && Bytes.isEmpty step.output && step.status <> Compression.MemberEnd then
+          Err "incomplete compressed member"
+        else
+          inflateFrom input advanced unread chunk next step.state variable
+
+internal inflate : Input -> Writer -> Int -> Int -> Option Int -> Result Unit String / { FileSystem }
+let inflate input writer size limit checksum =
+  let gzip = checksum = None
+  let options = {
+    limits = { Compression.limits with
+      maxInputBytes = size,
+      maxMembers = 1,
+      maxOutputBytes = limit
+    }
+  }
+  let format = if gzip then Compression.Gzip else Compression.RawDeflate
+  match Compression.decoder format options with
+  | Err error -> Err (Compression.errorToString error)
+  | Ok state -> inflateFrom input (output writer limit checksum) size Bytes.empty 0 state gzip

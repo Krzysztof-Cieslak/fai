@@ -9,18 +9,24 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCES = ROOT / "compiler/src/vendor"
-PINS = json.loads((ROOT / "compiler/vendor.json").read_text(encoding="utf-8"))
+SOURCES = (ROOT / "compiler/src/vendor", ROOT / "compiler/host/vendor")
 
 
 def pinned_sources():
-    for name, pin in PINS.items():
-        for filename, digest in pin["files"].items():
-            yield SOURCES / name / filename, digest
+    for source in SOURCES:
+        pins = source.parent.parent / "vendor.json" if source.parent.name == "src" else source.with_suffix(".json")
+        for name, pin in json.loads(pins.read_bytes()).items():
+            for filename, digest in pin["files"].items():
+                yield source / name / filename, (pin["commit"], digest)
 
 
-def semver_names(path, data, *, original):
-    """Keep Semver's ordering helper distinct from the auto-imported compare."""
+def local_names(path, data, *, original):
+    """Use the same local JSON modules and avoid shadowing Prelude.compare."""
+    if path.name in ("TomlScalar.fai", "TomlEncode.fai"):
+        header = f"module {path.stem}\n\n".encode()
+        dependency = b"JsonNumber" if path.stem == "TomlScalar" else b"Json"
+        upstream = header + b"import json." + dependency + b"\n\n"
+        return data.replace(header, upstream, 1) if original else data.replace(upstream, header, 1)
     if path.parent.name != "semver":
         return data
     for name in (b"Semver.compare ", b"public compare :", b"let compare left", b"= compare left"):
@@ -31,27 +37,26 @@ def semver_names(path, data, *, original):
 
 def restore():
     """Explicit maintainer operation. No Git or package checkout is needed in CI."""
-    for path, digest in pinned_sources():
+    for path, (commit, digest) in pinned_sources():
         name = path.parent.name
-        commit = PINS[name]["commit"]
         data = subprocess.check_output(
             ["git", "show", f"{commit}:packages/{name}/src/{path.name}"], cwd=ROOT)
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f"wrong source for {path}")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(semver_names(path, data, original=False))
+        path.write_bytes(local_names(path, data, original=False))
 
 
 class ToolSources(unittest.TestCase):
     def test_offline_sources_are_the_pinned_release_files(self):
         expected = dict(pinned_sources())
-        self.assertEqual({path for path in SOURCES.rglob("*") if path.is_file()}, expected.keys())
-        for path, digest in expected.items():
+        self.assertEqual({path for source in SOURCES for path in source.rglob("*") if path.is_file()}, expected.keys())
+        for path, (_, digest) in expected.items():
             with self.subTest(source=path.name):
                 local = path.read_bytes().replace(b"\r\n", b"\n")
-                upstream = semver_names(path, local, original=True)
+                upstream = local_names(path, local, original=True)
                 self.assertEqual(hashlib.sha256(upstream).hexdigest(), digest)
-                self.assertEqual(semver_names(path, upstream, original=False), local)
+                self.assertEqual(local_names(path, upstream, original=False), local)
 
 
 if __name__ == "__main__":

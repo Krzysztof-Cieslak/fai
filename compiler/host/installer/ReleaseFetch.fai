@@ -1,0 +1,142 @@
+module ReleaseFetch
+
+let releases = "https://github.com/Krzysztof-Cieslak/fai/releases"
+
+internal validate : Url -> Result Url String
+let validate url =
+  let loopback = List.member (Option.withDefault "" (Url.host url)) [
+    "localhost",
+    "127.0.0.1",
+    "[::1]",
+    "::1"
+  ]
+  let secure = Url.scheme url = Some "https" || (loopback && Url.scheme url = Some "http")
+  if secure && Option.isNone (Url.userinfo url) && Option.isSome (Url.host url) then
+    Ok url
+  else
+    Err "release URLs require HTTPS (loopback HTTP is supported for local testing)"
+
+let trimSlash text =
+  let size = String.length text
+  if size > 0 && String.drop (size - 1) text = "/" then
+    trimSlash (String.take (size - 1) text)
+  else
+    text
+
+internal base : Env -> Result String String / { Env }
+let base env =
+  let source = trimSlash (Option.withDefault releases (env.get "FAI_RELEASE_BASE_URL"))
+  Result.map (fun _ -> source) (Url.parse source |> Host.bind validate)
+
+// Validate every redirect before establishing the next connection.
+response : Host.App -> Int -> Url -> Result (Stream Bytes { Net, Tls }) String / { Net, Tls }
+let response app left url =
+  match validate url with
+  | Err error -> Err error
+  | Ok destination ->
+    let headers = Headers.add "User-Agent" ("fai-installer/" ++ Build.version) Headers.empty
+    let request = { body = Http.emptyBody, headers = headers, method = Http.GET, url = destination }
+    match Http.requestOnce app None request with
+    | Err problem -> Err ("downloading " ++ Url.toString url ++ ": " ++ problem)
+    | Ok received ->
+      if received.status >= 200 && received.status < 300 then
+        Ok received.body
+      else if left > 0 && List.member received.status [301, 302, 303, 307, 308] then
+        match Headers.get "Location" received.headers with
+        | Some location -> Url.resolve url location |> Host.bind (response app (left - 1))
+        | None -> Err "missing release redirect location"
+      else
+        Err ("downloading " ++ Url.toString url ++ ": HTTP " ++ Int.toString received.status)
+
+let bounded app task =
+  match Async.timeout app.concurrency app.clock 120000 task with
+  | None -> Err "release download timed out"
+  | Some result -> result
+
+readJson : Int -> List Bytes -> Stream Bytes { Net, Tls } -> Result Json.Value String / { Net, Tls }
+let readJson remaining chunks body =
+  match Stream.uncons body with
+  | Err problem -> Err problem
+  | Ok None ->
+    let bytes = Bytes.concatMany (List.reverse chunks)
+    Result.mapError JsonDecode.readErrorToString (JsonDecode.fromBytes JsonDecode.value bytes)
+  | Ok (Some (bytes, rest)) ->
+    let left = remaining - Bytes.length bytes
+    if left < 0 then
+      Err "release metadata exceeds the size limit"
+    else
+      readJson left (bytes :: chunks) rest
+
+let metadata app url =
+  bounded app (fun _ ->
+    Url.parse url |> Host.bind (response app 10) |> Host.bind (readJson 8388608 []))
+
+internal manifest : Host.App -> String -> String -> Result Release.Manifest String / { Clock, Concurrency, Net, Tls }
+let manifest app source version =
+  let location =
+    if version = "stable" then
+      Ok (source ++ "/latest/download/release.json")
+    else
+      Result.map (fun text ->
+        source ++ "/download/v" ++ text ++ "/release.json") (HostJson.version version)
+  location |> Host.bind (metadata app) |> Host.bind (Release.decode version)
+
+copy : FileSystem -> Writer -> Int -> Stream Bytes { Net, Tls } -> Result Unit String / { FileSystem, Net, Tls }
+let copy fs writer remaining body =
+  match Stream.uncons body with
+  | Err error -> Err error
+  | Ok None ->
+    if remaining = 0 then Host.file (fs.flushWriter writer) else Err "archive size mismatch"
+  | Ok (Some (bytes, rest)) ->
+    let left = remaining - Bytes.length bytes
+    if left < 0 then
+      Err "archive size mismatch"
+    else
+      match Host.file (fs.writeChunk writer bytes) with
+      | Err error -> Err error
+      | Ok _ -> copy fs writer left rest
+
+internal download : Host.App -> String -> Release.Manifest -> Release.Artifact -> Temp.File -> Result Unit String / { Clock, Concurrency, FileSystem, Net, SystemHost.System, Tls }
+let download app source release item file =
+  let url = source ++ "/download/" ++ release.tag ++ "/" ++ item.name
+  let downloaded =
+    bounded app (fun _ ->
+      Url.parse url |> Host.bind (response app 10) |> Host.bind (copy app.fs file.writer item.size))
+  match downloaded with
+  | Err error -> Err error
+  | Ok _ ->
+    match Host.hashFile app.system file.path with
+    | Err error -> Err error
+    | Ok hash ->
+      if hash = item.sha256 then Ok () else Err ("checksum or size mismatch for " ++ item.name)
+
+let includeVersion known item =
+  let tag = ToolData.text "tag_name" item
+  if ToolData.get "draft" item = Json.Boolean true || String.take 1 tag <> "v" then
+    known
+  else
+    match HostJson.version (String.drop 1 tag) with
+    | Ok release -> Set.insert release known
+    | Err _ -> known
+
+let page app source index known =
+  if index > 100 then
+    Err "too many release pages; choose an exact version"
+  else
+    let endpoint =
+      if source = releases then
+        "https://api.github.com/repos/Krzysztof-Cieslak/fai/releases?per_page=100&page="
+      else
+        source ++ "/index.json?page="
+    match metadata app (endpoint ++ Int.toString index) with
+    | Err error -> Err error
+    | Ok (Json.Array items) ->
+      let versions = List.foldl includeVersion known (Array.toList items)
+      if Array.length items < 100 then
+        Ok (List.reverse (List.sortBy HostJson.compareVersion (Set.toList versions)))
+      else
+        page app source (index + 1) versions
+    | Ok _ -> Err "invalid release list"
+
+internal available : Host.App -> Result (List String) String / { Clock, Concurrency, Env, Net, Tls }
+let available app = base app.env |> Host.bind (fun source -> page app source 1 Set.empty)

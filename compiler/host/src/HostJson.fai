@@ -1,0 +1,50 @@
+module HostJson
+
+// Persistent records have closed schemas. JsonDecode checks duplicate names,
+// including inside fields retained as raw JSON, before decoding a record.
+internal closed : List String -> JsonDecode.Decoder 'a -> JsonDecode.Decoder 'a
+let closed fields decoder =
+  JsonDecode.andThen (fun pairs ->
+    match List.find (fun (name, _) -> not (List.member name fields)) pairs with
+    | Some (name, _) -> JsonDecode.fail ("unknown field " ++ name)
+    | None -> decoder) (JsonDecode.keyValuePairs JsonDecode.value)
+
+internal version : String -> Result String String
+let version text =
+  match SemverFai.parseVersion text with
+  | Err error -> Err (Semver.errorToString error)
+  | Ok value ->
+    if Semver.toString value = text then
+      Ok text
+    else
+      Err "compiler versions must use canonical major.minor.patch notation"
+
+internal require : (String -> Result 'a String) -> JsonDecode.Decoder 'a
+let require check =
+  JsonDecode.andThen (fun text ->
+    match check text with
+    | Ok value -> JsonDecode.succeed value
+    | Err problem -> JsonDecode.fail problem) JsonDecode.string
+
+internal compareVersion : String -> String -> Int
+let compareVersion a b =
+  match (SemverFai.parseVersion a, SemverFai.parseVersion b) with
+  | (Ok left, Ok right) -> Semver.compareVersions left right
+  | _ -> compare a b
+
+internal schema : String -> JsonDecode.Decoder 'a -> JsonDecode.Decoder 'a
+let schema key decoder =
+  JsonDecode.andThen (fun n ->
+    if n = 1 then
+      decoder
+    else
+      JsonDecode.fail ("unsupported " ++ key)) (JsonDecode.field key JsonDecode.int)
+
+internal canonical : Json.Value -> Json.Value
+let canonical value =
+  match value with
+  | Json.Object entries ->
+    let ordered = Array.sortBy (fun (a, _) (b, _) -> compare a b) entries
+    Json.Object (Array.map (fun (name, child) -> (name, canonical child)) ordered)
+  | Json.Array items -> Json.Array (Array.map canonical items)
+  | _ -> value

@@ -1,0 +1,65 @@
+module ReleaseTests
+
+let fixture ctx name check =
+  let path = Result.withDefault Path.empty (Path.fromString name)
+  Expect.ok identity check (Host.read ctx.runtime.fs path)
+
+let valid name version ctx =
+  fixture ctx name (fun value ->
+    Expect.ok identity (fun release ->
+      Expect.equal Int.toString 6 (Dict.size release.targets)) (Release.decode version value))
+
+let recast path replacement value =
+  match path with
+  | [] -> replacement
+  | key :: rest -> ToolData.replace key (recast rest replacement (ToolData.get key value)) value
+
+let reject path replacement ctx =
+  fixture ctx "producer.json" (fun value ->
+    Expect.isTrue (String.join "." path) (Result.isErr (Release.decode "0.3.0-alpha" (recast path replacement value))))
+
+let host = ["targets", "x86_64-unknown-linux-gnu"]
+
+let info = List.append host ["buildInfo"]
+
+let components = List.append info ["selfHosted"]
+
+tests : Test.Suite Test.Context { FileSystem }
+let tests = Test.describe "immutable compiler releases" [
+  Test.test "the published legacy compiler remains installable" (valid "0.2.0.json" "0.2.0"),
+  Test.test "the producer lists six complete self-hosted kits" (valid "producer.json" "0.3.0-alpha"),
+  Test.test "the stable channel rejects prereleases" (fun ctx ->
+    fixture ctx "producer.json" (fun value ->
+      Expect.isTrue "stable" (Result.isErr (Release.decode "stable" value)))),
+  Test.test "self-hosted kits require a compatible launcher" (reject [
+    "minimumInstaller"
+  ] (Json.String "0.2.0")),
+  Test.test "mutable channel tags are rejected" (reject ["tag"] (Json.String "latest")),
+  Test.test "the archive cannot use a parent path" (reject (List.append host [
+    "compiler",
+    "name"
+  ]) (Json.String "../other.tar.gz")),
+  Test.test "self-hosted kits require the adapter identity" (reject (List.append components [
+    "adapterSha256"
+  ]) Json.Null),
+  Test.test "SDK digests are lower-case hexadecimal" (reject (List.append components [
+    "sdkSha256"
+  ]) (Json.String (String.padStart 64 "F" ""))),
+  Test.test "a different backend cannot claim the installation" (reject (List.append info [
+    "backendBuildId"
+  ]) (Json.String (String.padStart 64 "0" ""))),
+  Test.test "a compiler must match the requested target" (reject (List.append info [
+    "target"
+  ]) (Json.String "aarch64-apple-darwin")),
+  Test.test "debug builds cannot be published" (reject (List.append info [
+    "debugAssertions"
+  ]) (Json.Boolean true)),
+  Test.test "development profiles are rejected" (reject (List.append info [
+    "profile"
+  ]) (Json.String "ci")),
+  Test.test "an archive must have a positive length" (reject (List.append host [
+    "installer",
+    "size"
+  ]) (ToolWire.number 0)),
+  Test.test "release fields form a closed schema" (reject ["unknown"] Json.Null)
+]

@@ -1,0 +1,187 @@
+module Host
+
+/// Services available to an installed tool. External commands and process-wide
+/// settings are deliberately separate from ordinary file and console access.
+public type App = {
+  clock : Clock,
+  concurrency : Concurrency,
+  console : Console,
+  env : Env,
+  fs : FileSystem,
+  net : Net,
+  process : ProcessHost.Process,
+  system : SystemHost.System,
+  tls : Tls
+}
+
+internal native : App
+let native = {
+  clock = stdClock,
+  concurrency = stdConcurrency,
+  console = stdConsole,
+  env = stdEnv,
+  fs = stdFs,
+  net = stdNet,
+  process = ProcessHost.native,
+  system = SystemHost.native,
+  tls = stdTls
+}
+
+internal bind : ('a -> Result 'b 'error / 'e) -> Result 'a 'error -> Result 'b 'error / 'e
+let bind next value =
+  match value with
+  | Err error -> Err error
+  | Ok x -> next x
+
+internal traverse : ('a -> Result 'b 'error / 'e) -> List 'a -> Result (List 'b) 'error / 'e
+let traverse f items = traverseFrom f [] items
+
+let traverseFrom f reversed items =
+  match items with
+  | [] -> Ok (List.reverse reversed)
+  | x :: rest ->
+    match f x with
+    | Err error -> Err error
+    | Ok item -> traverseFrom f (item :: reversed) rest
+
+internal each : ('a -> Result Unit 'error / 'e) -> List 'a -> Result Unit 'error / 'e
+let each f items =
+  match items with
+  | [] -> Ok ()
+  | x :: rest ->
+    match f x with
+    | Err error -> Err error
+    | Ok _ -> each f rest
+
+internal text : Path -> Result String String
+let text path = Result.mapError Path.errorToString (Path.toString path)
+
+internal path : String -> Result Path String
+let path name = Result.mapError Path.errorToString (Path.fromString name)
+
+// Callers use this only for fixed names or components checked by the parser.
+internal child : Path -> String -> Path
+let child parent name = Path.join parent (Result.withDefault Path.empty (Path.fromString name))
+
+internal parent : Path -> Path
+let parent file = Option.withDefault Path.empty (Path.parent file)
+
+internal windows : Bool
+let windows = Path.nativeEncoding = "windows"
+
+internal binary : String -> String
+let binary name = if windows then name ++ ".exe" else name
+
+internal file : Result 'a FileSystem.Error -> Result 'a String
+let file result = Result.mapError FileSystem.errorToString result
+
+internal optional : Result 'a FileSystem.Error -> Result (Option 'a) String
+let optional result =
+  match result with
+  | Err error ->
+    if error.kind = FileSystem.NotFound then Ok None else Err (FileSystem.errorToString error)
+  | Ok value -> Ok (Some value)
+
+internal isFile : FileSystem -> Path -> Bool / { FileSystem }
+let isFile fs name =
+  match fs.metadata name with
+  | Ok info -> info.kind = FileSystem.RegularFile
+  | Err _ -> false
+
+internal isDirectory : FileSystem -> Path -> Bool / { FileSystem }
+let isDirectory fs name =
+  match fs.metadata name with
+  | Ok info -> info.kind = FileSystem.Directory
+  | Err _ -> false
+
+internal json : String -> Result Json.Value String
+let json source =
+  Result.mapError JsonDecode.readErrorToString (JsonDecode.fromString JsonDecode.value source)
+
+internal read : FileSystem -> Path -> Result Json.Value String / { FileSystem }
+let read fs name = file (fs.readFile name) |> bind json
+
+internal readOptional : FileSystem -> Path -> Result (Option Json.Value) String / { FileSystem }
+let readOptional fs name =
+  match optional (fs.readFile name) with
+  | Err error -> Err error
+  | Ok None -> Ok None
+  | Ok (Some source) -> Result.map Some (json source)
+
+internal atomic : App -> Path -> Bytes -> Result Unit String / { Concurrency, FileSystem }
+let atomic app destination bytes =
+  let durability = if windows then File.SyncFile else File.SyncFileAndDirectory
+  let options = { File.atomicOptions with durability = durability, preservePermissions = true }
+  match file (app.fs.createDirectories (parent destination)) with
+  | Err error -> Err error
+  | Ok _ ->
+    let result = File.writeBytesAtomic app options destination bytes
+    match (result.outcome, result.cleanupError) with
+    | (Err (File.FileError error), _) | (Err (File.CallbackError error), _) | (_, Some error) ->
+      Err (FileSystem.errorToString error)
+    | _ -> Ok ()
+
+internal write : App -> Path -> Json.Value -> Result Unit String / { Concurrency, FileSystem }
+let write app destination value =
+  atomic app destination (Bytes.fromString (Json.toPrettyString value))
+
+let digit n = if n < 10 then 48 + n else 87 + n
+
+internal hex : Bytes -> String
+let hex bytes =
+  let digits = List.concatMap (fun b -> [digit (b / 16), digit (b % 16)]) (Bytes.toList bytes)
+  Option.withDefault "" (Bytes.toString (Bytes.fromList digits))
+
+internal digest : Bytes -> String
+let digest bytes = hex (Crypto.sha256 bytes)
+
+internal hashFile : SystemHost.System -> Path -> Result String String / { SystemHost.System }
+let hashFile system file = Result.map hex (system.sha256File file)
+
+internal acquire : App -> Path -> Bool -> Bool -> Result SystemHost.Lock String / { Clock, FileSystem, SystemHost.System }
+let acquire app path shared wait =
+  match file (app.fs.createDirectories (parent path)) with
+  | Err reason -> Err reason
+  | Ok _ -> attempt app path shared wait
+
+attempt : App -> Path -> Bool -> Bool -> Result SystemHost.Lock String / { Clock, SystemHost.System }
+let attempt app path shared wait =
+  match app.system.tryLock path shared with
+  | Err reason -> Err reason
+  | Ok (Some lease) -> Ok lease
+  | Ok None ->
+    if wait then
+      let paused = app.clock.sleep 10
+      attempt app path shared wait
+    else
+      Err "lock is in use"
+
+internal withLock : App -> Path -> (Unit -> Result 'a String / 'e) -> Result 'a String / { Clock, FileSystem, SystemHost.System | 'e }
+let withLock app path work =
+  match acquire app path false true with
+  | Err error -> Err error
+  | Ok lease ->
+    let result = work ()
+    match (result, app.system.unlock lease) with
+    | (Ok _, Err error) -> Err error
+    | _ -> result
+
+internal setStatus : SystemHost.System -> Int -> Unit / { SystemHost.System }
+let setStatus system code =
+  match system.setExitCode code with
+  | Ok _ -> ()
+  | Err _ ->
+    let fallback = system.setExitCode 1
+    ()
+
+internal scope : Result 'a (FileSystem.ScopeError String) -> Result 'a String
+let scope result =
+  match result with
+  | Ok value -> Ok value
+  | Err (FileSystem.OpenError error) | Err (FileSystem.CloseError error) ->
+    Err (FileSystem.errorToString error)
+  | Err (FileSystem.BodyError error) -> Err error
+  | Err (FileSystem.OpenAndCloseError first last) ->
+    Err (FileSystem.errorToString first ++ "; " ++ FileSystem.errorToString last)
+  | Err (FileSystem.BodyAndCloseError first last) ->
+    Err (first ++ "; " ++ FileSystem.errorToString last)

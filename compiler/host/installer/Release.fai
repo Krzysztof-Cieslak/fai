@@ -1,0 +1,216 @@
+module Release
+
+internal type Artifact = { executableSha256 : String, name : String, sha256 : String, size : Int }
+
+internal type Target = {
+  buildInfo : Json.Value,
+  compiler : Artifact,
+  installer : Artifact,
+  minimumSystem : String
+}
+
+internal type Manifest = {
+  commit : String,
+  minimumInstaller : String,
+  tag : String,
+  targets : Dict String Target,
+  version : String
+}
+
+let artifact =
+  JsonDecode.succeed (fun name size sha256 executableSha256 -> {
+    executableSha256 = executableSha256,
+    name = name,
+    sha256 = sha256,
+    size = size
+  }) |> JsonDecode.andMap (JsonDecode.field "name" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "size" JsonDecode.int) |> JsonDecode.andMap (JsonDecode.field "sha256" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "executableSha256" JsonDecode.string) |> HostJson.closed [
+    "name",
+    "size",
+    "sha256",
+    "executableSha256"
+  ]
+
+let target =
+  JsonDecode.succeed (fun minimumSystem compiler installer buildInfo -> {
+    buildInfo = buildInfo,
+    compiler = compiler,
+    installer = installer,
+    minimumSystem = minimumSystem
+  }) |> JsonDecode.andMap (JsonDecode.field "minimumSystem" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "compiler" artifact) |> JsonDecode.andMap (JsonDecode.field "installer" artifact) |> JsonDecode.andMap (JsonDecode.field "buildInfo" JsonDecode.value) |> HostJson.closed [
+    "minimumSystem",
+    "compiler",
+    "installer",
+    "buildInfo"
+  ]
+
+let manifest =
+  JsonDecode.succeed (fun version tag commit minimumInstaller targets -> {
+    commit = commit,
+    minimumInstaller = minimumInstaller,
+    tag = tag,
+    targets = Dict.fromList targets,
+    version = version
+  }) |> JsonDecode.andMap (JsonDecode.field "version" (HostJson.require HostJson.version)) |> JsonDecode.andMap (JsonDecode.field "tag" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "commit" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "minimumInstaller" (HostJson.require HostJson.version)) |> JsonDecode.andMap (JsonDecode.field "targets" (JsonDecode.keyValuePairs target)) |> HostJson.closed [
+    "schemaVersion",
+    "kind",
+    "version",
+    "tag",
+    "commit",
+    "minimumInstaller",
+    "targets"
+  ]
+
+let supported = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-apple-darwin",
+  "aarch64-apple-darwin",
+  "x86_64-pc-windows-msvc",
+  "aarch64-pc-windows-msvc"
+]
+
+let hex digit = (digit >= 48 && digit <= 57) || (digit >= 97 && digit <= 102)
+
+internal checksum : String -> Bool
+let checksum text =
+  let bytes = Bytes.fromString text
+  Bytes.length bytes = 64 && List.all hex (Bytes.toList bytes)
+
+let commit text =
+  let bytes = Bytes.fromString text
+  Bytes.length bytes = 40 && List.all (fun digit ->
+    hex digit || (digit >= 65 && digit <= 70)) (Bytes.toList bytes)
+
+let checkArtifact version host kind item =
+  let extension = if String.contains host "windows" then ".zip" else ".tar.gz"
+  let expected = kind ++ "-" ++ version ++ "-" ++ host ++ extension
+  if item.name = expected && item.size > 0 && item.size <= 2147483648 && checksum item.sha256 && checksum item.executableSha256 then
+    Ok ()
+  else
+    Err ("invalid " ++ kind ++ " artifact for " ++ host)
+
+let firstHosted = "0.3.0-alpha"
+
+let checkInfo version host item =
+  let info = item.buildInfo
+  let section = ToolData.get "selfHosted" info
+  let hosted =
+    HostJson.compareVersion version firstHosted >= 0 || (match info with
+    | Json.Object pairs -> Array.any (fun (name, _) -> name = "selfHosted") pairs
+    | _ -> false)
+  if not (List.member host supported) then
+    Err ("unsupported release host: " ++ host)
+  else if ToolData.text "version" info <> version || ToolData.text "target" info <> host || ToolData.text "profile" info <> "release" || ToolData.get "debugAssertions" info <> Json.Boolean false || item.minimumSystem = "" then
+    Err ("compiler metadata disagrees with release for " ++ host)
+  else
+    let invalid obj key = not (checksum (ToolData.text key obj))
+    match List.find (invalid info) ["sourceId", "toolBuildId", "backendBuildId"] with
+    | Some key -> Err ("invalid compiler " ++ key)
+    | None ->
+      if hosted then
+        match List.find (invalid section) ["compilerSha256", "adapterSha256", "sdkSha256"] with
+        | Some key -> Err ("invalid self-hosted compiler " ++ key)
+        | None ->
+          if ToolData.get "toolBuildId" info = ToolData.get "backendBuildId" info then
+            Ok ()
+          else
+            Err "mismatched self-hosted compiler identity"
+      else
+        Ok ()
+
+let checkTarget version (host, item) =
+  match checkInfo version host item with
+  | Err error -> Err error
+  | Ok _ ->
+    match checkArtifact version host "fai" item.compiler with
+    | Err error -> Err error
+    | Ok _ -> checkArtifact version host "fai-installer" item.installer
+
+internal validate : Manifest -> Result Manifest String
+let validate release =
+  let version = release.version
+  let minimum = release.minimumInstaller
+  if HostJson.compareVersion minimum version > 0 || (HostJson.compareVersion version firstHosted >= 0 && HostJson.compareVersion minimum firstHosted < 0) then
+    Err "incompatible minimum installer version"
+  else if release.tag <> "v" ++ version || not (commit release.commit) || Dict.isEmpty release.targets then
+    Err "invalid compiler release identity"
+  else
+    Result.map (fun _ -> release) (Host.each (checkTarget version) (Dict.toList release.targets))
+
+internal decode : String -> Json.Value -> Result Manifest String
+let decode requested value =
+  if ToolData.get "schemaVersion" value <> ToolWire.number 1 || ToolData.text "kind" value <> "fai-compiler" then
+    Err "unsupported release manifest; run fai installer upgrade"
+  else
+    match ToolWire.decode manifest value |> Host.bind validate with
+    | Err problem -> Err problem
+    | Ok release ->
+      if requested <> "stable" && requested <> release.version then
+        Err "release manifest does not match the requested version"
+      else if requested = "stable" && String.contains release.version "-" then
+        Err "stable channel points to a prerelease"
+      else
+        Ok release
+
+internal select : String -> Manifest -> Result Target String
+let select host release =
+  match Dict.get host release.targets with
+  | Some item -> Ok item
+  | None -> Err ("release " ++ release.version ++ " has no compiler for " ++ host)
+
+let digit n = n >= 48 && n <= 57
+
+let component n =
+  if n = "" || not (List.all digit (Bytes.toList (Bytes.fromString n))) then
+    Err "invalid operating-system version"
+  else
+    let stripped = List.dropWhile (fun c -> c = 48) (Bytes.toList (Bytes.fromString n))
+    let canonical =
+      if List.isEmpty stripped then
+        "0"
+      else
+        Option.withDefault "" (Bytes.toString (Bytes.fromList stripped))
+    if Semver.compareNumber canonical "18446744073709551615" > 0 then
+      Err "invalid operating-system version"
+    else
+      Ok (String.padStart 20 "0" canonical)
+
+let numbers text =
+  let parts =
+    List.reverse (List.dropWhile (fun part -> part = "") (List.reverse (String.split "." text)))
+  if List.isEmpty parts then
+    Err "invalid operating-system version"
+  else
+    Host.traverse component parts
+
+let minimumSystem minimum =
+  if Host.windows && String.take 14 minimum = "Windows build " then
+    Result.map (fun required ->
+      ("cmd.exe", ["/d", "/c", "ver"], required)) (numbers ("10.0." ++ String.drop 14 minimum))
+  else if not Host.windows && String.take 6 minimum = "macOS " then
+    Result.map (fun required ->
+      ("sw_vers", ["-productVersion"], required)) (numbers (String.drop 6 minimum))
+  else if not Host.windows && String.take 6 minimum = "glibc " then
+    Result.map (fun required ->
+      ("getconf", ["GNU_LIBC_VERSION"], required)) (numbers (String.drop 6 minimum))
+  else
+    Err "unknown compatibility requirement; upgrade the installer"
+
+internal requireSystem : Host.App -> String -> Result Unit String / { Clock, ProcessHost.Process }
+let requireSystem app minimum =
+  match minimumSystem minimum with
+  | Err problem -> Err problem
+  | Ok (program, args, required) ->
+    match HostProcess.collect app 65536 (HostProcess.capture program args) with
+    | Err problem -> Err problem
+    | Ok output ->
+      let text = Bytes.toList output.stdout
+      let start = List.dropWhile (fun n -> not (digit n)) text
+      let version = List.takeWhile (fun n -> digit n || n = 46) start
+      match numbers (Option.withDefault "" (Bytes.toString (Bytes.fromList version))) with
+      | Err _ -> Err ("cannot determine host compatibility; release requires " ++ minimum)
+      | Ok actual ->
+        if output.status = ProcessHost.Exited 0 && actual >= required then
+          Ok ()
+        else
+          Err ("release requires " ++ minimum ++ "; this host reports " ++ String.trim (Option.withDefault "" (Bytes.toString output.stdout)))

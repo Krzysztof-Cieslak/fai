@@ -1,0 +1,292 @@
+module LauncherUpdate
+
+type Transaction = {
+  previousSha256 : Option String,
+  sha256 : String,
+  source : Path,
+  version : String
+}
+
+let transaction =
+  JsonDecode.succeed (fun version source previousSha256 sha256 -> {
+    previousSha256 = previousSha256,
+    sha256 = sha256,
+    source = source,
+    version = version
+  }) |> JsonDecode.andMap (JsonDecode.field "version" (HostJson.require HostJson.version)) |> JsonDecode.andMap (JsonDecode.field "source" (HostJson.require Host.path)) |> JsonDecode.andMap (JsonDecode.optionalField "previousSha256" (JsonDecode.nullable JsonDecode.string) |> JsonDecode.map (Option.withDefault None)) |> JsonDecode.andMap (JsonDecode.field "sha256" JsonDecode.string) |> HostJson.closed [
+    "version",
+    "source",
+    "previousSha256",
+    "sha256"
+  ]
+
+let pending registry = Host.child registry.home "installer.pending.json"
+
+let receipt registry = Host.child registry.home "installer.json"
+
+let updates registry = Host.child registry.home "updates"
+
+current : Host.App -> Inventory.Registry -> Result (Option String) String / { FileSystem, SystemHost.System }
+let current app registry =
+  let destination = Installation.binary registry.home
+  match Host.optional (app.fs.linkMetadata destination) with
+  | Err error -> Err error
+  | Ok None -> Ok None
+  | Ok (Some file) ->
+    if file.kind <> FileSystem.RegularFile then
+      Err "launcher must be a regular file"
+    else
+      Result.map Some (Host.hashFile app.system destination)
+
+let verifyOwner app registry =
+  match current app registry with
+  | Err error -> Err error
+  | Ok None -> Ok None
+  | Ok (Some digest) ->
+    match Host.read app.fs (receipt registry) with
+    | Err _ -> Err "installation path contains an unowned executable; choose another FAI_HOME"
+    | Ok data ->
+      let decoder =
+        JsonDecode.map2 (fun host hash ->
+          (host, hash)) (JsonDecode.field "target" JsonDecode.string) (JsonDecode.field "sha256" JsonDecode.string) |> HostJson.schema "schemaVersion" |> HostJson.closed [
+          "schemaVersion",
+          "version",
+          "target",
+          "sha256"
+        ]
+      if ToolWire.decode decoder data = Ok (registry.target, digest) && Result.isOk (HostJson.version (ToolData.text "version" data)) then
+        Ok (Some digest)
+      else
+        Err "installed launcher does not match its ownership receipt"
+
+copyBytes : FileSystem -> Writer -> Reader -> Result Unit String / { FileSystem }
+let copyBytes fs writer reader =
+  match Host.file (fs.readChunk reader 65536) with
+  | Err error -> Err error
+  | Ok bytes ->
+    if Bytes.isEmpty bytes then
+      Host.file (fs.syncWriter writer true)
+    else
+      match Host.file (fs.writeChunk writer bytes) with
+      | Err error -> Err error
+      | Ok _ -> copyBytes fs writer reader
+
+syncDir : FileSystem -> Path -> Result Unit String / { FileSystem }
+let syncDir fs directory = if Host.windows then Ok () else Host.file (fs.syncDirectory directory)
+
+copyExecutable : Host.App -> Path -> Path -> Result Bool String / { Concurrency, FileSystem }
+let copyExecutable app source destination =
+  let parent = Host.parent destination
+  let transfer temp =
+    let copied = File.withReader app source (copyBytes app.fs temp.writer) |> Host.scope
+    match copied |> Host.bind (fun _ -> Host.file (app.fs.copyPermissions source temp.path)) with
+    | Err error -> Err error
+    | Ok _ ->
+      match Temp.persist app.fs temp.resource destination true with
+      | Err error ->
+        if Host.windows && error.kind = FileSystem.PermissionDenied then
+          Ok false
+        else
+          Err (FileSystem.errorToString error)
+      | Ok _ -> Result.map (fun _ -> true) (syncDir app.fs parent)
+  match Host.file (app.fs.createDirectories parent) with
+  | Err error -> Err error
+  | Ok _ -> Temp.withFile app parent transfer |> Host.scope
+
+let record app registry change =
+  let data = ToolWire.object [
+    ("schemaVersion", ToolWire.number 1),
+    ("version", Json.String change.version),
+    ("target", Json.String registry.target),
+    ("sha256", Json.String change.sha256)
+  ]
+  match Host.write app (receipt registry) data with
+  | Err error -> Err error
+  | Ok _ ->
+    match Host.file (app.fs.removeFile (pending registry)) with
+    | Err error -> Err error
+    | Ok _ ->
+      if Host.windows then
+        Ok ()
+      else
+        Host.file (app.fs.removeTree (Host.parent (Host.parent change.source)))
+
+let replace app registry change =
+  match current app registry with
+  | Err error -> Err error
+  | Ok original ->
+    let done = original = Some change.sha256
+    if not done && original <> change.previousSha256 then
+      Err "launcher changed while upgrade was pending; transaction retained"
+    else
+      match (if done then
+        Ok true
+      else
+        copyExecutable app change.source (Installation.binary registry.home)) with
+      | Err error -> Err error
+      | Ok false -> Ok (Some change)
+      | Ok true -> Result.map (fun _ -> None) (record app registry change)
+
+recover : Host.App -> Inventory.Registry -> Result (Option Transaction) String / { Concurrency, FileSystem, SystemHost.System }
+let recover app registry =
+  match Host.readOptional app.fs (pending registry) with
+  | Err error -> Err error
+  | Ok None -> Ok None
+  | Ok (Some data) ->
+    match ToolWire.decode transaction data with
+    | Err error -> Err error
+    | Ok change ->
+      match (Host.file (app.fs.canonicalize change.source), Host.file (app.fs.canonicalize (updates registry))) with
+      | (Err error, _) | (_, Err error) -> Err error
+      | (Ok source, Ok parent) ->
+        let directory = Host.parent (Host.parent source)
+        if Host.parent directory <> parent || Installation.binary directory <> source || Host.hashFile app.system source <> Ok change.sha256 then
+          Err "staged installer does not match its transaction"
+        else
+          replace app registry { change with source = source }
+
+resume : Host.App -> Transaction -> Result String String / { Console, SystemHost.System }
+let resume app change =
+  match Host.text change.source with
+  | Err error -> Err error
+  | Ok path ->
+    match app.system.detach (HostProcess.command path ["installer", "complete-upgrade"] 2) with
+    | Err error -> Err error
+    | Ok _ ->
+      let notice =
+        app.console.writeError "Installer upgrade staged; close running launchers so replacement can complete.\n"
+      Ok change.version
+
+let finish app registry release =
+  match recover app registry with
+  | Err error -> Err error
+  | Ok None -> Ok release
+  | Ok (Some change) -> resume app change
+
+publish : Host.App -> Inventory.Registry -> Temp.Directory -> String -> String -> Result String String / { Concurrency, Console, FileSystem, SystemHost.System }
+let publish app registry stage version hash =
+  let file = pending registry
+  if Host.isFile app.fs file then
+    Err "an installer transaction is already pending"
+  else
+    match verifyOwner app registry with
+    | Err error -> Err error
+    | Ok previous ->
+      let source = Installation.binary stage.path
+      let name =
+        "installer-" ++ Result.withDefault "" (Host.text (Option.withDefault Path.empty (Path.fileName stage.path)))
+      let target = Host.child (Host.parent stage.path) name
+      if Host.hashFile app.system source <> Ok hash then
+        Err "staged installer does not match its transaction"
+      else
+        match Host.file (Temp.persist app.fs stage.resource target false) with
+        | Err error -> Err error
+        | Ok _ ->
+          let synced = Host.each (syncDir app.fs) [target, Host.parent target]
+          match synced |> Host.bind (fun _ ->
+            Host.file (app.fs.canonicalize (Installation.binary target))) |> Host.bind Host.text with
+          | Err error -> Err error
+          | Ok path ->
+            let data = ToolWire.object [
+              ("version", Json.String version),
+              ("source", Json.String path),
+              ("previousSha256", ToolWire.option Json.String previous),
+              ("sha256", Json.String hash)
+            ]
+            Host.write app file data |> Host.bind (fun _ -> finish app registry version)
+
+stageSetup : Host.App -> Inventory.Registry -> Path -> Temp.Directory -> Result String String / { Concurrency, Console, FileSystem, SystemHost.System }
+let stageSetup app registry source stage =
+  match copyExecutable app source (Installation.binary stage.path) with
+  | Err error -> Err error
+  | Ok false -> Err "cannot stage the installer"
+  | Ok true ->
+    Host.hashFile app.system source |> Host.bind (publish app registry stage Build.version)
+
+let setupLocked app registry =
+  match recover app registry with
+  | Err error -> Err error
+  | Ok (Some change) ->
+    let resumed = resume app change
+    Err "an installer upgrade is pending; close running launchers and retry"
+  | Ok None ->
+    match verifyOwner app registry |> Host.bind (fun _ ->
+      Host.file (app.fs.createDirectories (updates registry))) with
+    | Err error -> Err error
+    | Ok _ ->
+      match app.system.executable () with
+      | Err error -> Err error
+      | Ok source ->
+        Temp.withDirectory app (updates registry) (stageSetup app registry source) |> Host.scope
+
+internal setup : Host.App -> Inventory.Registry -> String -> Bool -> Result Inventory.Compiler String / { Clock, Concurrency, Console, Env, FileSystem, Net, ProcessHost.Process, SystemHost.System, Tls }
+let setup app registry version configure =
+  let launched = Host.withLock app (Inventory.lock registry) (fun _ -> setupLocked app registry)
+  match launched |> Host.bind (fun _ -> Installation.install app registry version) with
+  | Err error -> Err error
+  | Ok compiler ->
+    let initialized = Inventory.setDefault app registry true compiler.version
+    match initialized |> Host.bind (fun _ ->
+      if configure then ShellSetup.configure app registry else Ok ()) with
+    | Err error -> Err error
+    | Ok _ ->
+      let bin = Result.withDefault "" (Host.text (Host.child registry.home "bin"))
+      let notice =
+        app.console.writeError ("Installed Fai " ++ compiler.version ++ ". Add " ++ bin ++ " to PATH or start a new shell.\n")
+      Ok compiler
+
+let checkStage app registry release artifact stage =
+  match Host.text (Installation.binary stage.path) with
+  | Err error -> Err error
+  | Ok source ->
+    let command = HostProcess.capture source ["installer", "--version", "--message-format=json"]
+    match HostProcess.output app 1048576 command |> Host.bind Host.json with
+    | Err error -> Err error
+    | Ok info ->
+      if ToolData.text "kind" info <> "fai-installer" || ToolData.text "version" info <> release.version || ToolData.text "target" info <> registry.target then
+        Err "downloaded installer has the wrong identity"
+      else
+        Host.withLock app (Inventory.lock registry) (fun _ ->
+          publish app registry stage release.version artifact.executableSha256)
+
+let stageUpgrade app registry source release artifact stage =
+  match Installation.extract app source release artifact None stage with
+  | Err error -> Err error
+  | Ok _ -> checkStage app registry release artifact stage
+
+let upgradeTo app registry source release =
+  if HostJson.compareVersion release.version Build.version < 0 then
+    Ok Build.version
+  else
+    match Release.select registry.target release with
+    | Err error -> Err error
+    | Ok target ->
+      let folder = updates registry
+      match Release.requireSystem app target.minimumSystem |> Host.bind (fun _ ->
+        Host.file (app.fs.createDirectories folder)) with
+      | Err error -> Err error
+      | Ok _ ->
+        Temp.withDirectory app folder (stageUpgrade app registry source release target.installer) |> Host.scope
+
+internal upgrade : Host.App -> Inventory.Registry -> Result String String / { Clock, Concurrency, Console, Env, FileSystem, Net, ProcessHost.Process, SystemHost.System, Tls }
+let upgrade app registry =
+  match Host.withLock app (Inventory.lock registry) (fun _ -> recover app registry) with
+  | Err error -> Err error
+  | Ok (Some change) -> resume app change
+  | Ok None ->
+    match ReleaseFetch.base app.env with
+    | Err error -> Err error
+    | Ok source ->
+      ReleaseFetch.manifest app source "stable" |> Host.bind (upgradeTo app registry source)
+
+internal complete : Host.App -> Inventory.Registry -> Int -> Result Unit String / { Clock, Concurrency, FileSystem, SystemHost.System }
+let complete app registry remaining =
+  if remaining = 0 then
+    Err "installer update remains staged; close running launchers and rerun fai installer upgrade"
+  else
+    match Host.withLock app (Inventory.lock registry) (fun _ -> recover app registry) with
+    | Err error -> Err error
+    | Ok None -> Ok ()
+    | Ok (Some _) ->
+      let paused = app.clock.sleep 500
+      complete app registry (remaining - 1)

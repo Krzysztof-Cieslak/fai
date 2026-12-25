@@ -1,0 +1,151 @@
+module ArchiveMember
+
+internal type State = {
+  destination : Path,
+  hosted : Bool,
+  remaining : Int,
+  seen : Set String,
+  windows : Bool
+}
+
+internal initial : Path -> Bool -> Bool -> State
+let initial destination windows hosted = {
+  destination = destination,
+  hosted = hosted,
+  remaining = 2147483648,
+  seen = Set.empty,
+  windows = windows
+}
+
+internal names : Bool -> (String * String * String)
+let names windows =
+  let suffix = if windows then ".exe" else ""
+  ("bin/fai" ++ suffix, "libexec/fai-compiler" ++ suffix, "libexec/fai-clif-adapter" ++ suffix)
+
+let alnum n = (48 <= n && n <= 57) || (65 <= n && n <= 90) || (97 <= n && n <= 122)
+
+let reserved part =
+  let stem = String.toUpper (Option.withDefault "" (List.head (String.split "." part)))
+  let last = String.drop 3 stem
+  List.member stem [
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL"
+  ] || (String.length stem = 4 && List.member (String.take 3 stem) [
+    "COM",
+    "LPT"
+  ] && last >= "0" && last <= "9")
+
+let ends extension name =
+  let offset = String.length name - String.length extension
+  offset >= 0 && String.drop offset name = extension
+
+let component part =
+  let bytes = Bytes.fromString part
+  not (Bytes.isEmpty bytes) && alnum (Bytes.unsafeGet 0 bytes) && not (ends "." part) && List.all (fun n ->
+    alnum n || List.member n [46, 95, 45]) (Bytes.toList bytes) && not (reserved part)
+
+internal sdkMember : String -> Bool
+let sdkMember name =
+  if List.member name ["sdk/manifest.json", "sdk/runtime-abi.json"] then
+    true
+  else if String.take 8 name = "sdk/lib/" then
+    component (String.drop 8 name) && (ends ".a" name || ends ".lib" name)
+  else if String.take 8 name = "sdk/std/" then
+    ends ".fai" name && List.all component (String.split "/" (String.drop 8 name))
+  else
+    false
+
+internal admit : State -> String -> Int -> Result (State * Bool) String
+let admit state name size =
+  let (binary, compiler, adapter) = names state.windows
+  let worker = name = compiler || name = adapter
+  let runnable = name = binary || worker
+  let extra = state.hosted && (worker || name = "candidate.json" || sdkMember name)
+  if not extra && not (List.member name [binary, "LICENSE", "metadata.json"]) then
+    Err ("unexpected archive member: " ++ name)
+  else if Set.member name state.seen || Set.size state.seen >= 1024 || size < 0 || size > state.remaining then
+    Err "duplicate or oversized archive member"
+  else if not runnable && String.take 8 name <> "sdk/lib/" && size > 8388608 then
+    Err "archive metadata exceeds the size limit"
+  else
+    Ok ({ state with
+      remaining = state.remaining - size,
+      seen = Set.insert name state.seen
+    }, runnable)
+
+internal write : Host.App -> State -> String -> Int -> (Writer -> Result Unit String / { FileSystem }) -> Result State String / { Concurrency, FileSystem, SystemHost.System }
+let write app state name size produce =
+  match admit state name size with
+  | Err problem -> Err problem
+  | Ok (next, runnable) ->
+    let path = Host.child state.destination name
+    match Host.file (app.fs.createDirectories (Host.parent path)) with
+    | Err error -> Err error
+    | Ok _ ->
+      let wrote =
+        File.withWriter app FileSystem.CreateNew path (fun writer ->
+          produce writer |> Host.bind (fun _ ->
+            Host.file (app.fs.syncWriter writer false))) |> Host.scope
+      match wrote with
+      | Err error -> Err error
+      | Ok _ ->
+        if runnable && not Host.windows then
+          Result.map (fun _ -> next) (app.system.setPermissions path 0o755)
+        else
+          Ok next
+
+let verifyFile system state (name, digest) =
+  if not (Set.member name state.seen) then
+    Err ("missing release archive member: " ++ name)
+  else if Host.hashFile system (Host.child state.destination name) = Ok digest then
+    Ok ()
+  else
+    Err ("compiler component checksum mismatch: " ++ name)
+
+let required state items =
+  let names = List.map (fun (name, _) -> name) items
+  let expected = Set.fromList ("LICENSE" :: "metadata.json" :: names)
+  if Set.size expected = List.length names + 2 && Set.size expected = Set.size state.seen && Set.isSubset expected state.seen then
+    Ok ()
+  else
+    Err "incomplete or unexpected release archive members"
+
+let sdkFiles app state items sdk =
+  let archive = if state.windows then "fai_runtime.lib" else "libfai_runtime.a"
+  let decoder = JsonDecode.field "files" (JsonDecode.keyValuePairs JsonDecode.string)
+  match ToolWire.decode decoder sdk with
+  | Err error -> Err error
+  | Ok files ->
+    let names = List.map (fun (name, _) -> name) files
+    if ToolData.get "schemaVersion" sdk <> ToolWire.number 1 || ToolData.get "runtimeAbiVersion" sdk <> ToolWire.number 1 || ToolData.text "archive" sdk <> archive || not (List.all (fun name ->
+      List.member name names) ["lib/" ++ archive, "std/core/Prelude.fai", "runtime-abi.json"]) then
+      Err "incomplete or incompatible runtime SDK"
+    else
+      let members = List.map (fun (name, digest) -> ("sdk/" ++ name, digest)) files
+      match Host.each (verifyFile app.system state) members with
+      | Err error -> Err error
+      | Ok _ -> required state (List.append items members)
+
+internal verify : Host.App -> State -> String -> Option Json.Value -> Result Unit String / { FileSystem, SystemHost.System }
+let verify app state expected info =
+  let (binary, compiler, adapter) = names state.windows
+  let main = (binary, expected)
+  match verifyFile app.system state main with
+  | Err error -> Err error
+  | Ok _ ->
+    match info with
+    | None -> required state [main]
+    | Some build ->
+      let components = ToolData.get "selfHosted" build
+      let items = [
+        ("candidate.json", ToolData.text "toolBuildId" build),
+        (compiler, ToolData.text "compilerSha256" components),
+        (adapter, ToolData.text "adapterSha256" components),
+        ("sdk/manifest.json", ToolData.text "sdkSha256" components)
+      ]
+      match Host.each (verifyFile app.system state) items with
+      | Err error -> Err error
+      | Ok _ ->
+        Host.read app.fs (Host.child state.destination "sdk/manifest.json") |> Host.bind (sdkFiles app state (main :: items))

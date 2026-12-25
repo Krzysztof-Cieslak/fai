@@ -1,0 +1,254 @@
+module Launcher
+
+let help =
+  "Fai compiler and toolchain\n\nfai <compiler command> [arguments]\nfai +VERSION <command>\nfai update [package]       Update project dependencies\nfai upgrade                Upgrade the default compiler\nfai installer upgrade      Upgrade this launcher\nfai toolchain --help       Manage installed compiler versions"
+
+let toolchainHelp =
+  "Manage installed compiler versions\n\nUsage: fai toolchain <COMMAND>\n\nCommands:\n  install <VERSION>      Download and register a version or stable\n  default <VERSION>      Select an installed default\n  pin <VERSION>          Pin the active project\n  list [--available]     List installed or available versions\n  which                  Explain the selected compiler\n  uninstall <VERSION>    Remove a managed compiler or registration\n  register <EXECUTABLE>  Register an external compiler\n  doctor                 Check the selected compiler and build tools\n\nOptions:\n  -C, --project <DIR>\n      --message-format <human|json>\n  -h, --help"
+
+let installerHelp =
+  "Manage the Fai launcher\n\nUsage: fai installer [OPTIONS] [COMMAND]\n\nCommands:\n  upgrade  Upgrade the launcher from the current stable release\n\nOptions:\n      --version\n      --message-format <human|json>\n  -h, --help"
+
+let globalHelp words =
+  if List.member "toolchain" words then
+    toolchainHelp
+  else if List.member "installer" words then installerHelp else help
+
+let schema = ("schemaVersion", ToolWire.number 1)
+
+let releaseValue text = ToolWire.tagged "version" (Json.String text)
+
+let rendered json human machine = if json then Json.toString machine else human
+
+let output code text = (code, text)
+
+let ok text = Ok (output 0 text)
+
+let show json name value human =
+  output 0 (rendered json human (ToolWire.object [
+    schema,
+    ("ok", Json.Boolean true),
+    ("command", Json.String name),
+    ("result", value)
+  ]))
+
+let spelling path = Result.withDefault "" (Host.text path)
+
+let line item = item.version ++ " " ++ item.target ++ " " ++ spelling item.executable
+
+let listed json entries =
+  let report = ToolWire.object [schema, ("toolchains", ToolWire.array Inventory.encode entries)]
+  output 0 (rendered json (String.join "\n" (List.map line entries)) report)
+
+let selected app registry directory args =
+  match Invocation.selection app registry directory args with
+  | Err error -> Err error
+  | Ok (version, reason) ->
+    Result.map (fun entry -> (entry, reason)) (Inventory.select app registry version)
+
+let which json (compiler, reason) =
+  let value = ToolWire.object [
+    ("compiler", Inventory.encode compiler),
+    ("reason", Json.String reason)
+  ]
+  show json "toolchain which" value (compiler.version ++ " (" ++ reason ++ ")\n" ++ spelling compiler.executable)
+
+doctor : Host.App -> Inventory.Registry -> Path -> Invocation.Options -> Result (Int * String) String / { Clock, Env, FileSystem, ProcessHost.Process }
+let doctor app registry directory args =
+  let result = selected app registry directory args
+  let paths =
+    String.split (if Host.windows then ";" else ":") (Option.withDefault "" (app.env.get "PATH"))
+  let installed program =
+    List.any (fun path ->
+      Host.isFile app.fs (Host.child (Result.withDefault Path.empty (Host.path path)) program)) paths
+  let linker =
+    if Host.windows then
+      "AOT requires MSVC Build Tools, Windows SDK, and a developer shell"
+    else if String.contains registry.target "darwin" then
+      "AOT requires Xcode Command Line Tools"
+    else
+      "AOT requires a C toolchain and system development libraries"
+  let detail =
+    match result with
+    | Ok (compiler, _) -> spelling compiler.executable
+    | Err reason -> reason
+  let bin = spelling (Host.child registry.home "bin")
+  let checks = [
+    ("compiler", Result.isOk result, detail),
+    ("linker", installed (if Host.windows then "link.exe" else "cc"), linker),
+    ("git", installed (Host.binary "git"), "Git is needed for Git-backed dependencies"),
+    ("launcherPath", List.member bin paths, bin)
+  ]
+  let success = List.all (fun (_, present, _) -> present) checks
+  let encode (name, present, text) = ToolWire.object [
+    ("name", Json.String name),
+    ("ok", Json.Boolean present),
+    ("detail", Json.String text)
+  ]
+  let human (name, present, text) =
+    name ++ ": " ++ (if present then "ok" else "missing") ++ " — " ++ text
+  let report = ToolWire.object [
+    schema,
+    ("ok", Json.Boolean success),
+    ("checks", ToolWire.array encode checks)
+  ]
+  Ok (output (if success then
+    0
+  else
+    1) (rendered args.json (String.join "\n" (List.map human checks)) report))
+
+let managerWords reversed words =
+  match words with
+  | [] -> Ok (List.reverse reversed)
+  | ("-C" | "--project") :: _ :: rest -> managerWords reversed rest
+  | "--message-format" :: ("json" | "human") :: rest -> managerWords reversed rest
+  | "--message-format" :: _ -> Err "expected --message-format human or json"
+  | ("--message-format=json" | "--message-format=human") :: rest -> managerWords reversed rest
+  | word :: rest ->
+    if String.take 10 word = "--project=" || String.take 2 word = "-C" then
+      managerWords reversed rest
+    else if String.take 10 word = "--version=" then
+      managerWords (String.drop 10 word :: "--version" :: reversed) rest
+    else
+      managerWords (word :: reversed) rest
+
+let installerVersion registry json =
+  let info = ToolWire.object [
+    schema,
+    ("kind", Json.String "fai-installer"),
+    ("version", Json.String Build.version),
+    ("target", Json.String registry.target)
+  ]
+  ok (rendered json ("fai installer " ++ Build.version ++ " (" ++ registry.target ++ ")") info)
+
+let setup app registry json version configure =
+  LauncherUpdate.setup app registry version configure |> Result.map (fun compiler ->
+    show json "installer setup" (Inventory.encode compiler) "Installation complete")
+
+let upgrade app registry json =
+  match Installation.install app registry "stable" with
+  | Err error -> Err error
+  | Ok compiler ->
+    Inventory.setDefault app registry false compiler.version |> Result.map (fun _ ->
+      show json "upgrade" (Inventory.encode compiler) ("Default compiler: " ++ compiler.version))
+
+let execute app registry directory args words =
+  let json = args.json
+  match words with
+  | ["upgrade"] -> upgrade app registry json
+  | ["installer", "--version"] -> installerVersion registry json
+  | ["installer", "upgrade"] ->
+    LauncherUpdate.upgrade app registry |> Result.map (fun version ->
+      show json "installer upgrade" (releaseValue version) ("Installer upgrade: " ++ version))
+  | ["installer", "setup"] -> setup app registry json "stable" true
+  | ["installer", "setup", "--no-modify-path"] -> setup app registry json "stable" false
+  | ["installer", "setup", "--version", version] -> setup app registry json version true
+  | ["installer", "setup", "--no-modify-path", "--version", version] | ["installer", "setup", "--version", version, "--no-modify-path"] ->
+    setup app registry json version false
+  | ["installer", "complete-upgrade"] ->
+    if Host.windows then
+      Result.map (fun _ -> (0, "")) (LauncherUpdate.complete app registry 240)
+    else
+      Err "unsupported installer operation"
+  | ["installer"] -> Err "use fai installer upgrade or fai installer --version"
+  | ["toolchain", "install", version] ->
+    Installation.install app registry version |> Result.map (fun compiler ->
+      show json "toolchain install" (Inventory.encode compiler) ("Installed " ++ compiler.version ++ " at " ++ spelling compiler.executable))
+  | ["toolchain", "default", version] ->
+    Installation.recover app registry |> Host.bind (fun _ ->
+      HostJson.version version) |> Host.bind (Inventory.setDefault app registry false) |> Result.map (fun _ ->
+      show json "toolchain default" (releaseValue version) ("Default compiler: " ++ version))
+  | ["toolchain", "pin", version] ->
+    ProjectFile.pin app directory version |> Result.map (fun path ->
+      show json "toolchain pin" (ToolWire.object [
+        ("version", Json.String version),
+        ("manifest", Json.String (spelling path))
+      ]) ("Pinned " ++ version ++ " in " ++ spelling path))
+  | ["toolchain", "list", "--available"] ->
+    ReleaseFetch.available app |> Result.map (fun versions ->
+      show json "toolchain list" (ToolWire.tagged "versions" (ToolWire.array Json.String versions)) (String.join "\n" versions))
+  | ["toolchain", "list"] -> Result.map (listed json) (Inventory.list app.fs registry)
+  | ["toolchain", "which"] -> Result.map (which json) (selected app registry directory args)
+  | ["toolchain", "register", executable] ->
+    Installation.recover app registry |> Host.bind (fun _ ->
+      Host.path executable) |> Host.bind (Inventory.register app registry) |> Result.map (fun compiler ->
+      show json "toolchain register" (Inventory.encode compiler) ("Registered " ++ compiler.version ++ " at " ++ spelling compiler.executable))
+  | ["toolchain", "uninstall", version] ->
+    Installation.uninstall app registry version |> Result.map (fun _ ->
+      show json "toolchain uninstall" (releaseValue version) ("Removed registration for " ++ version))
+  | ["toolchain", "doctor"] -> doctor app registry directory args
+  | _ -> Ok (2, "error: invalid command or arguments\n\n" ++ globalHelp words)
+
+forward : Host.App -> Inventory.Registry -> Path -> Invocation.Options -> Result (Int * String) String / { Clock, Env, FileSystem, ProcessHost.Process, SystemHost.System }
+let forward app registry directory args =
+  match selected app registry directory args with
+  | Err reason -> Err reason
+  | Ok (entry, _) ->
+    match app.system.executable () |> Host.bind (fun path ->
+      Host.file (app.fs.canonicalize path)) with
+    | Err error -> Err error
+    | Ok program ->
+      if entry.executable = program then
+        Err "compiler inventory points at the launcher"
+      else
+        let spec = HostProcess.command (spelling entry.executable) args.arguments 1
+        let dispatched = { name = "FAI_TOOLCHAIN_DISPATCHED", value = Some entry.version }
+        Result.map (fun code -> (code, "")) (app.system.forward { spec with edits = [dispatched] })
+
+let isHelp words =
+  List.any (fun w -> w = "--help" || w = "-h") (List.takeWhile (fun w -> w <> "--") words)
+
+let run app cwd args =
+  match (Inventory.registry app cwd, Invocation.directory app.fs cwd args) with
+  | (Err error, _) | (_, Err error) -> Err error
+  | (Ok registry, Ok directory) ->
+    match args.command with
+    | Some ("toolchain" | "installer" | "upgrade") ->
+      if isHelp args.arguments then
+        ok (globalHelp args.arguments)
+      else
+        managerWords [] args.arguments |> Host.bind (execute app registry directory args)
+    | None ->
+      if args.arguments = [] || isHelp args.arguments then
+        ok help
+      else
+        forward app registry directory args
+    | _ -> forward app registry directory args
+
+let jsonRequested args =
+  match args with
+  | [] | "--" :: _ -> false
+  | "--message-format=json" :: _ | "--message-format" :: "json" :: _ -> true
+  | _ :: rest -> jsonRequested rest
+
+let errorText message = ToolWire.object [
+  schema,
+  ("ok", Json.Boolean false),
+  ("error", Json.String message)
+]
+
+internal main : Host.App -> Unit / { Clock, Concurrency, Console, Env, FileSystem, Net, ProcessHost.Process, SystemHost.System, Tls }
+let main app =
+  let words = app.env.args ()
+  let result =
+    if Option.isSome (app.env.get "FAI_TOOLCHAIN_PROBE") then
+      Err "register a compiler payload, not the fai launcher"
+    else
+      match Host.file (app.fs.currentDirectory ()) with
+      | Err error -> Err error
+      | Ok cwd -> Invocation.parse words |> Host.bind (run app cwd)
+  let (code, message) =
+    match result with
+    | Err reason -> (3, reason)
+    | Ok answer -> answer
+  let printed =
+    if message = "" then
+      ()
+    else if code = 3 || code = 2 then
+      if jsonRequested words then
+        ToolWire.send app.console (errorText message)
+      else
+        app.console.writeError ((if code = 3 then "fai: " else "") ++ message ++ "\n")
+    else
+      app.console.writeLine message
+  Host.setStatus app.system code

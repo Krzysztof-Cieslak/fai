@@ -1,0 +1,191 @@
+module ProjectFile
+
+internal type Document = { data : Toml.Document, path : Path, source : String }
+
+internal parse : Path -> String -> Result Document String
+let parse path source =
+  match Toml.parse source with
+  | Err error -> Err (Path.display path ++ ": " ++ error.message)
+  | Ok data -> Ok { data = data, path = path, source = source }
+
+internal load : FileSystem -> Path -> Result Document String / { FileSystem }
+let load fs path = Host.file (fs.readFile path) |> Host.bind (parse path)
+
+internal node : List String -> Document -> Option TomlTypes.Node
+let node keys doc = Toml.find (List.map TomlTypes.Key keys) doc.data
+
+internal get : List String -> Document -> Option Toml.Value
+let get keys doc = Option.map TomlTypes.value (node keys doc)
+
+internal onlyNative : Document -> Bool
+let onlyNative doc =
+  match Toml.value doc.data with
+  | TomlTypes.Table table -> List.all (fun key -> key = "native") (Dict.keys table)
+  | _ -> false
+
+internal version : Document -> Result (Option String) String
+let version doc =
+  match (get ["toolchain"] doc, get ["toolchain", "version"] doc) with
+  | (None, _) -> Ok None
+  | (_, Some (TomlTypes.String text)) -> Result.map Some (HostJson.version text)
+  | _ -> Err (Path.display doc.path ++ ": toolchain.version must be an exact version string")
+
+internal splice : String -> Int -> Int -> String -> Result String String
+let splice text start finish replacement =
+  let bytes = Bytes.fromString text
+  let size = Bytes.length bytes
+  if start < 0 || start > finish || finish > size then
+    Err "invalid manifest edit range"
+  else
+    let edited = Bytes.concatMany [
+      Bytes.slice 0 start bytes,
+      Bytes.fromString replacement,
+      Bytes.slice finish size bytes
+    ]
+    match Bytes.toString edited with
+    | Some output -> Ok output
+    | None -> Err "manifest edit splits a Unicode character"
+
+internal substitute : Document -> TomlTypes.Node -> String -> Result String String
+let substitute doc item text =
+  let span = TomlTypes.span item
+  splice doc.source span.startByte span.endByte text
+
+internal commit : Host.App -> Document -> String -> Result Unit String / { Concurrency, FileSystem }
+let commit app doc source =
+  match Host.file (app.fs.readFile doc.path) with
+  | Err error -> Err error
+  | Ok current ->
+    if doc.source <> current then
+      Err "manifest changed while preparing the edit; retry"
+    else
+      Host.atomic app doc.path (Bytes.fromString source)
+
+internal cleanPattern : String -> String
+let cleanPattern pattern =
+  if String.take 2 pattern = "./" then cleanPattern (String.drop 2 pattern) else pattern
+
+let matchComponent pattern text =
+  if String.take 1 text = "." && String.take 1 pattern <> "." then
+    false
+  else
+    match (Glob.compile pattern, Glob.candidateBytes (Bytes.fromString text)) with
+    | (Ok compiled, Ok candidate) -> Glob.isMatch compiled candidate
+    | _ -> false
+
+// Keep wildcard matching within one component. A recursive wildcard may
+// skip complete components, but must not implicitly select a hidden folder.
+let advance names reachable pattern =
+  let n = Array.length names
+  if pattern = "**" then
+    List.foldl (fun found i ->
+      if Set.member i found && String.take 1 (Array.unsafeGet i names) <> "." then
+        Set.insert (i + 1) found
+      else
+        found) reachable (List.range 0 n)
+  else
+    Set.foldl (fun i found ->
+      if i < n && matchComponent pattern (Array.unsafeGet i names) then
+        Set.insert (i + 1) found
+      else
+        found) Set.empty reachable
+
+internal member : String -> String -> Result Bool String
+let member relative pattern =
+  let stripped = cleanPattern pattern
+  match Glob.compile stripped with
+  | Err issue -> Err (Glob.errorToString issue)
+  | Ok _ ->
+    let names = String.splitArray "/" relative
+    let found = List.foldl (advance names) (Set.singleton 0) (String.split "/" stripped)
+    Ok (Set.member (Array.length names) found)
+
+internal contains : Path -> Document -> Result Bool String
+let contains root doc =
+  match get ["workspace", "members"] doc with
+  | Some (TomlTypes.Array members) ->
+    match Path.relativeTo (Host.parent doc.path) root with
+    | Err error -> Err (Path.errorToString error)
+    | Ok relative ->
+      match Host.text relative with
+      | Err error -> Err error
+      | Ok spelling ->
+        let name = String.join "/" (String.split "\\" spelling)
+        let matches pattern =
+          match pattern with
+          | TomlTypes.String value -> member name value
+          | _ -> Err "workspace member must be a string"
+        Result.map (List.any identity) (Host.traverse matches (Array.toList members))
+  | _ -> Err (Path.display doc.path ++ ": workspace.members must be an array")
+
+nearest : FileSystem -> Path -> Result (Option Document) String / { FileSystem }
+let nearest fs path =
+  let manifest = Host.child path "fai.toml"
+  if Host.isFile fs manifest then
+    Result.map Some (load fs manifest)
+  else
+    match Path.parent path with
+    | None -> Ok None
+    | Some parent -> nearest fs parent
+
+enclosing : FileSystem -> Document -> Path -> Result Document String / { FileSystem }
+let enclosing fs doc start =
+  match Path.parent start with
+  | None -> Ok doc
+  | Some ancestor ->
+    match nearest fs ancestor with
+    | Err error -> Err error
+    | Ok None -> Ok doc
+    | Ok (Some candidate) ->
+      if Option.isNone (get ["workspace"] candidate) then
+        enclosing fs doc (Host.parent candidate.path)
+      else
+        Result.map (fun included ->
+          if included then candidate else doc) (contains (Host.parent doc.path) candidate)
+
+internal owner : FileSystem -> Document -> Result Document String / { FileSystem }
+let owner fs doc =
+  if onlyNative doc || Option.isSome (get ["workspace"] doc) then
+    Ok doc
+  else
+    enclosing fs doc (Host.parent doc.path)
+
+internal discover : FileSystem -> Path -> Result (Option Document) String / { FileSystem }
+let discover fs path =
+  match Host.file (fs.canonicalize path) |> Host.bind (nearest fs) with
+  | Err error -> Err error
+  | Ok None -> Ok None
+  | Ok (Some doc) -> Result.map Some (owner fs doc)
+
+internal pinText : Document -> String -> Result String String
+let pinText doc release =
+  if get ["manifest-version"] doc <> Some (TomlTypes.Integer 1) then
+    Err "compiler pins require a versioned project manifest"
+  else
+    match (version doc, HostJson.version release) with
+    | (Err problem, _) | (_, Err problem) -> Err problem
+    | _ ->
+      let quoted = Json.toString (Json.String release)
+      let edited =
+        match node ["toolchain", "version"] doc with
+        | Some item -> substitute doc item quoted
+        | None ->
+          let line = if String.contains doc.source "\r\n" then "\r\n" else "\n"
+          Ok (doc.source ++ line ++ "[toolchain]" ++ line ++ "version = " ++ quoted ++ line)
+      match edited |> Host.bind (parse doc.path) with
+      | Err problem -> Err problem
+      | Ok result ->
+        if version result = Ok (Some release) then
+          Ok result.source
+        else
+          Err "could not update the project compiler pin"
+
+internal pin : Host.App -> Path -> String -> Result Path String / { Clock, Concurrency, FileSystem, SystemHost.System }
+let pin app start release =
+  match discover app.fs start with
+  | Err error -> Err error
+  | Ok None -> Err "no fai.toml found; create a project before pinning a compiler"
+  | Ok (Some doc) ->
+    let lock = Host.child (Host.child (Host.parent doc.path) ".fai") "metadata.lock"
+    Host.withLock app lock (fun _ ->
+      pinText doc release |> Host.bind (commit app doc) |> Result.map (fun _ -> doc.path))
