@@ -1499,7 +1499,8 @@ includes all declared tool sources, embedded std, dependencies, profile and host
 compatibility, but excludes `packages/`. `fai build-info` exposes source, whole-tool
 and backend identities. Daemon protocol 7 and endpoint names distinguish different
 whole-tool builds of the same version. The SDK includes all native import libraries
-needed beyond the platform toolchain. A bare Cargo client requires a complete kit.
+needed beyond the platform toolchain. Use `scripts/compiler.py ensure` to build
+the Fai client and its complete kit.
 
 - **Edition / toolchain:** Rust **edition 2024**, toolchain pinned (currently
   `1.96.0`) via `rust-toolchain.toml`; canonical Rust formatting pinned via
