@@ -13,8 +13,8 @@ import bootstrap_sensitivity as sensitivity
 class InventoryTests(unittest.TestCase):
     def setUp(self):
         self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "inventory.tsv"
-        self.header = "Rust test\tResult\tObservations\n"
-        self.row = "fai-types::example\tobserved\tinference\n"
+        self.header = "Fai module\tKind\tCase\n"
+        self.row = "TypeTests\ttest\tinference\n"
 
     def test_a_changed_header_cannot_silently_drop_the_first_test(self):
         self.path.write_text(self.row)
@@ -27,18 +27,19 @@ class InventoryTests(unittest.TestCase):
             sensitivity.inventory(self.path)
 
     def test_inventory_order_stays_canonical(self):
-        self.path.write_text(self.header + self.row + self.row.replace("types", "core"))
+        self.path.write_text(self.header + self.row + self.row.replace("TypeTests", "CoreTests"))
         with self.assertRaisesRegex(ValueError, "unordered"):
             sensitivity.inventory(self.path)
 
-    def test_a_repeated_link_cannot_replace_a_missing_case(self):
-        link = "fai-types::example\tTypeTests\tvalid input\n"
-        self.path.write_text("Rust test\tFai module\tCase\n" + link + link)
-        with self.assertRaisesRegex(ValueError, "invalid counterpart"):
-            sensitivity.counterparts(self.path)
+    def test_a_test_and_property_cannot_share_an_identity(self):
+        self.path.write_text(self.header + self.row + self.row.replace("test", "property"))
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            sensitivity.inventory(self.path)
 
-    def test_original_properties_include_the_separate_property_binary(self):
-        self.assertTrue(sensitivity.is_property("fai-tests::properties::example"))
+    def test_unknown_case_kinds_are_rejected(self):
+        self.path.write_text(self.header + self.row.replace("test", "example"))
+        with self.assertRaisesRegex(ValueError, "invalid Fai case"):
+            sensitivity.inventory(self.path)
 
 
 class EditSiteTests(unittest.TestCase):
@@ -63,25 +64,24 @@ class SelectionTests(unittest.TestCase):
         self.root = sensitivity.compiler.ROOT
         self.key = ("LocalityTests", "a loop input may be from an earlier iteration")
         self.sites = {self.key: {"line": 1, "kind": "test"}}
-        self.required = {self.key: ["fai-rc::locality::tests::loop_inputs_do_not_claim_the_first_iterations_freshness"]}
+        self.required = {self.key: "test"}
         self.fault = {"module": "Locality", "before": "if Set.member label ctx.loops then",
                       "after": "if false then", "fault": "ignore previous iterations",
                       "tests": {self.key[0]: [self.key[1]]}}
 
-    def test_reviewed_faults_cover_each_selected_link(self):
+    def test_reviewed_faults_cover_each_selected_case(self):
         selected = sensitivity.catalogue(self.root)
         self.assertTrue(selected)
-        self.assertEqual({(item["module"], item["title"]): item["rust"] for item in selected},
-                         sensitivity.required(self.root))
+        self.assertEqual({(item["module"], item["title"]): item["kind"] for item in selected},
+                         sensitivity.inventory(self.root / "bootstrap/fault-cases.tsv"))
 
-    def test_selection_retains_both_links_to_one_case(self):
-        self.required[self.key].append("fai-rc::another::test")
+    def test_selection_records_the_actual_edit(self):
         [item] = sensitivity.probes(self.root, [self.fault], self.required, self.sites)
-        self.assertEqual(item["rust"], self.required[self.key])
+        self.assertEqual(item["kind"], "test")
         self.assertEqual(item["edit"]["path"], "src/ownership/Locality.fai")
         self.assertNotEqual(item["edit"]["changed"], item["edit"]["original"])
 
-    def test_unchecked_link(self):
+    def test_case_without_a_fault(self):
         with self.assertRaisesRegex(ValueError, "missing probes"):
             sensitivity.probes(self.root, [], self.required, self.sites)
 
@@ -90,9 +90,13 @@ class SelectionTests(unittest.TestCase):
             sensitivity.probes(self.root, [self.fault, self.fault], self.required, self.sites)
 
     def test_property_requires_a_generated_case(self):
-        self.required[self.key] = ["fai-rc::proptests::loop_inputs"]
-        with self.assertRaisesRegex(ValueError, "generated probe"):
+        self.required[self.key] = "property"
+        with self.assertRaisesRegex(ValueError, "expected property"):
             sensitivity.probes(self.root, [self.fault], self.required, self.sites)
+
+    def test_probe_must_be_reviewed_independently(self):
+        with self.assertRaisesRegex(ValueError, "unreviewed"):
+            sensitivity.probes(self.root, [self.fault], {}, self.sites)
 
     def test_an_edit_cannot_modify_a_test(self):
         self.fault["module"] = "LocalityTests"

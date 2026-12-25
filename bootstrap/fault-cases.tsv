@@ -1,0 +1,341 @@
+Fai module	Kind	Case
+ArrayBoundsTests	test	a fresh mapped array has no alias proof
+ArrayBoundsTests	test	a slot-replacing map preserves length on every back edge
+ArrayBoundsTests	test	a split call with the same name in another file has a real return
+ArrayBoundsTests	test	the minimum integer argument supplies no small offset
+ArrayLayoutTests	test	a single buffer keeps its test local to the update
+BooleanFlowTests	test	a captured test stays materialized
+BooleanFlowTests	test	a refused continuation consumes no copy budget
+BooleanFlowTests	test	a release is never reordered across the decision
+BooleanFlowTests	test	a value reused by one branch stays materialized
+BooleanFlowTests	test	an immediate test keeps its three raw predicates
+BooleanFlowTests	test	an incomplete use scan cannot prove uniqueness
+BooleanFlowTests	test	an intervening binding keeps the test in place
+BorrowSlotTests	test	a boxed option preserves parent-before-field release order
+BorrowSlotTests	test	a function field keeps its release position
+BorrowSlotTests	test	a late read keeps a resource-free field owned
+BorrowSlotTests	test	a resource-free field can finish with its owner
+BorrowSlotTests	test	reject a nested read after releasing the array
+BorrowSlotTests	test	reject a read after releasing the array
+BorrowSlotTests	test	reject storing a borrowed slot
+CompositionTests	test	keep first-class users independent of the copied body
+DatabaseTests	test	a first demand after an edit preserves other files
+DatabaseTests	test	a library dependency changes independently of user inputs
+DatabaseTests	test	accumulated diagnostics are revision local
+DatabaseTests	test	adding a file invalidates cached membership
+DatabaseTests	test	adding a provider cancels an older snapshot
+DatabaseTests	test	an unrelated addition leaves existing source lookups warm
+DatabaseTests	test	body edits do not invalidate module membership
+DatabaseTests	test	body edits stop at the item tree
+DatabaseTests	test	comment edits stop at the item tree
+DatabaseTests	test	removing all sources and reactivating them preserves identities
+DatabaseTests	test	resolve multibyte source locations after movement
+DecimalSlotTests	test	a borrow without a final release remains ordinary
+DecimalSlotTests	test	a borrowing view producer is excluded
+DecimalSlotTests	test	a row encoder can copy a temporary suffix
+DecimalSlotTests	test	two aliases cannot be passed to the reader
+DriverBuildTests	test	a first-class comparison accepts only the declared operands
+DriverBuildTests	test	a helper change leaves the calling module cached
+DriverBuildTests	test	a moved helper leaves both object queries cached
+DriverBuildTests	test	a type error suppresses every artifact until repair
+DriverBuildTests	test	editing the selected definition emits its new body once
+DriverBuildTests	test	only the recursive helper used by the entry is linked
+DriverBuildTests	test	the image request rejects a module without main
+DriverCacheTests	test	a new field value preserves the builder convention and the caller key
+DriverCacheTests	test	a same-version implementation edit changes the object key
+DriverCacheTests	test	a scalar recursive builder forwards storage until its fresh leaf
+DriverCacheTests	test	adding a variable leaf invalidates the cached caller
+DriverCacheTests	test	an array allocation cannot hit an incompatible profile
+DriverCacheTests	test	code generator counters partition the same request
+DriverCacheTests	test	constant records and a remote initializer both leave the caller unchanged
+DriverCacheTests	test	generated calls use the loop's own parameters and result
+DriverCacheTests	test	replacing a fresh leaf with a remote initializer invalidates the caller
+DriverCacheTests	test	runtime counters partition the same request
+EditGuardTests	test	a changed reuse signature reaches only the forwarding caller
+EditGuardTests	test	a fused loop ignores the combinator implementation
+EditGuardTests	test	a local helper edit stays within its module
+EditGuardTests	test	a moved comment reuses every inferred and generated definition
+EditGuardTests	test	a private change behind chained aliases preserves inference
+EditGuardTests	test	a private edit inside a nested module does not reach clients
+EditGuardTests	test	a recursive optional producer keeps a separate cross-file body
+EditGuardTests	test	a remote body edit preserves a resource-free search
+EditGuardTests	test	a remote body edit preserves the owned constructor access
+EditGuardTests	test	a stable exported signature stops at its provider
+EditGuardTests	test	a stable reuse signature leaves the forwarding caller warm
+EditGuardTests	test	an evicted native object has the same bytes on demand
+EditGuardTests	test	arithmetic chain resolution grows linearly
+EditGuardTests	test	cold checking scales with independent files
+EditGuardTests	test	local polymorphic generalization grows linearly
+EditGuardTests	test	moving a captured local function reuses its native object
+EditGuardTests	test	moving a union definition preserves its tag observations
+EditGuardTests	test	moving an optional producer preserves its consumer
+EditGuardTests	test	moving shared or-pattern binders preserves native code
+EditGuardTests	test	one file's diagnostics survive another file's edits
+EditGuardTests	test	only callers of a changed signature are inferred again
+EditGuardTests	test	replacing identical source content reuses all answers
+EditGuardTests	test	signature type changes leave the public name set stable
+EditGuardTests	test	the public name set is stable across a private body edit
+EditGuardTests	test	three consecutive global reads preserve unrelated native code
+EditGuardTests	test	typed document queries survive an unrelated edit
+EditGuardTests	test	unrelated edits keep private entry bounds and native code warm
+FingerprintTests	test	a change to callee arity changes the direct entry
+FingerprintTests	test	a definition includes its register transport
+FingerprintTests	test	a reservation proof changes the generated loop key
+FingerprintTests	test	a tagged identity and raw Int identity differ
+FingerprintTests	test	a token convention crosses the call boundary independently of the body
+FingerprintTests	test	an import includes its register transport
+FingerprintTests	test	changing spread component order changes the native batch
+FingerprintTests	test	definition scope is part of the key
+FingerprintTests	test	fresh databases agree across a Unicode position shift
+FingerprintTests	test	imported module scope is part of the key
+FingerprintTests	test	the Float parameter and return convention matters
+FingerprintTests	test	the caller depends on the callee's Float convention
+FingerprintTests	test	the caller depends on the callee's Int convention
+FormatLawTests	property	arbitrary Unicode input has a total formatting decision
+FormatTests	test	a group fits exactly at the width limit
+FormatTests	test	a group one column too wide breaks
+FormatTests	test	a hard line forces a short group to break
+FormatTests	test	embedded newlines reset the current column
+FormatTests	test	nest indents only the broken content
+FunctionalBackendTests	test	keep a stable calling convention local as the workspace grows
+FunctionalBackendTests	test	rebuild only direct consumers of a changed convention
+GeneratorTests	test	a missing field rank makes a product unavailable
+GeneratorTests	test	a product has the deepest field rank
+GeneratorTests	test	a scalar needs no recursive sequence generator
+GeneratorTests	test	a user Option must have a finite value
+GeneratorTests	test	builtins retain their own generators
+GeneratorTests	test	custom generators supply user data
+GeneratorTests	test	extract the type of a complete generator
+GeneratorTests	test	no fields need zero recursive depth
+GeneratorTests	test	one recursive child decrements its budget
+GeneratorTests	test	reject a renderer returning an integer
+GeneratorTests	test	reject an open generator record
+GeneratorTests	test	reject ordinary records as generators
+GeneratorTests	test	same-spelled user wrappers admit custom generators
+GeneratorTests	test	three recursive children divide the remaining budget
+GeneratorTests	test	use a recursive array generator
+GeneratorTests	test	use a recursive list generator
+InferenceEditTests	test	a forwarded effect survives local type collection after an edit
+InferenceEditTests	test	a returned callback retains its promised effects across files
+InferenceEditTests	test	reordered record fields preserve the use site's type
+InferenceEditTests	test	unchanged forcing effects stop at the inferred interface
+InlineTests	test	const still evaluates the discarded operand
+LiteralLawTests	property	Unicode escapes reconstruct the original text
+LiteralLawTests	property	arbitrary literal spellings return text or a decoding error
+LiteralLawTests	property	binary literals preserve every bit
+LiteralLawTests	property	hex literals preserve every bit and accept either case
+LiteralLawTests	property	interspersed separators leave the word unchanged
+LiteralLawTests	property	octal literals preserve every bit
+LiteralLawTests	property	quoted strings preserve UTF-8 runs and short escapes
+LiteralLawTests	property	signed words and unsigned magnitudes agree
+LocalCellTests	test	reverse-order field release follows the intervening operation
+LocalityCallTests	test	repeated inputs lose their first-iteration origin
+LocalityCallTests	test	reports preserve every input definition
+LocalityTests	test	a loop input may be from an earlier iteration
+LocalityTests	test	collecting sites preserves the owned definition
+LocalityTests	test	deep construction preserves all sites at the depth limit
+LocalityTests	test	the reuse entry and its lifted function each get one report
+LowerBoundaryTests	test	only user pipelines reduce to their operations
+LowerBoundaryTests	test	the automatic module keeps its scalar expansion
+MatchLowerTests	test	independent choices have linear lowered size
+MatchLowerTests	test	singleton list arms have linear lowered size
+MatchLowerTests	test	six independent binding choices share one result
+MutualLoopsTests	test	a saturated identity lambda leaves no closure in the loop
+MutualLoopsTests	test	keep ordinary frames for captured closures
+NameIdentityTests	test	a duplicate automatic export retains both providers
+NameIdentityTests	test	a global name includes its declaring file
+NameIdentityTests	test	a leading underscore does not introduce a module
+NameIdentityTests	test	a local slot round trips through resolution
+NameIdentityTests	test	a lower identifier can contain capitals
+NameIdentityTests	test	a symbol is printed with its source spelling
+NameIdentityTests	test	an upper identifier begins with an ASCII capital
+NameIdentityTests	test	two occurrences of a spelling have one identity
+NativeArrayTests	test	append checks ownership and spare capacity
+NativeArrayTests	test	overwrite checks ownership and the index before storing
+NativeCallTests	test	a four-field cell uses five arguments
+NativeCallTests	test	a three-field cell uses four arguments
+NativeCallTests	test	an extended constructor tag needs the general entry
+NativeFieldTests	test	a condition read borrows before the separate transfer
+NativeFieldTests	test	a generic cons head is the uniform slot at offset eight
+NativeFieldTests	test	a repeated field cannot be transferred twice
+NativeFieldTests	test	a returned parent has no release
+NativeFieldTests	test	an integer conversion cannot disguise a repeated read
+NativeFieldTests	test	an operation between two reads prevents transfer
+NativeFieldTests	test	distinct consecutive reads move before release
+NativeFieldTests	test	retain the complete parent for reconstruction
+NativeFieldTests	test	the branch returning the parent keeps its contents
+NativeFieldTests	test	two disjoint branches can both consume a product
+NativeLiteralTests	test	array elements can come from two permanent records
+NativeLiteralTests	test	the constant alternative needs no dynamic integer or tuple
+NativeObjectTests	test	a borrowed generic constructor returns an acquired field
+NativeObjectTests	test	a borrowed union acquires the correct fields on both widths
+NativeObjectTests	test	a callback takes both fields through one shared-safe transfer
+NativeObjectTests	test	a fifth field retains the general array with or without a token
+NativeObjectTests	test	a four-slot product keeps its scalar descriptor across reuse
+NativeObjectTests	test	a generic constructor receives the caller's one-slot token
+NativeObjectTests	test	a generic triple has three uniform arguments after the header
+NativeObjectTests	test	a list constructor can consume a two-slot token
+NativeObjectTests	test	a mixed pair keeps the scalar descriptor across reuse
+NativeObjectTests	test	all four evaluated fields fit after the token and header
+NativeObjectTests	test	decimal append transfers both integer boxes with the text
+NativeObjectTests	test	only the first-class wrapper constructs the returned pair
+NativeObjectTests	test	record replacement consumes the record and its fourth field
+NativeObjectTests	test	returning a singleton field can transfer the entire parent
+NativePrimitiveTests	test	generic hashing is not total
+NativeTextTests	test	a branching operand has its own append order
+NativeTextTests	test	a chain stays inside its chosen branch
+NativeTextTests	test	a computed suffix runs after the decimal append
+NativeTextTests	test	a decimal absorbs a following literal
+NativeTextTests	test	a deep chain keeps operand order
+NativeTextTests	test	a local value and its continuation have separate chains
+NativeTextTests	test	a right chain feeds its left buffer
+NativeTextTests	test	a shared decimal retains one standalone conversion
+NativeTextTests	test	balanced append trees flatten in order
+NativeTextTests	test	one concatenation preserves its inputs
+OffsetEvidenceTests	test	closed record and scalar arrows need no offsets
+OffsetEvidenceTests	test	deduplicate repeated labels across one tail
+OffsetEvidenceTests	test	one open field requires one offset
+OffsetEvidenceTests	test	order tail variables by first appearance
+OffsetEvidenceTests	test	sort labels lexically within a tail
+OpacityTests	test	a hidden layout edit preserves inference of an unsigned client
+OpacityTests	test	the opaque name survives while its constructor stays hidden
+OwnedReturnTests	test	the aggregate proof stops at its budget
+OwnershipEditTests	test	a byte span edit keeps caller inference and owned code cached
+OwnershipEditTests	test	a compression option edit preserves the opaque result boundary
+OwnershipEditTests	test	a forwarding parameter rename preserves the caller's object
+OwnershipEditTests	test	a header lookup edit preserves the reader's type and image
+OwnershipEditTests	test	a regex option edit preserves the opaque result boundary
+OwnershipEditTests	test	an encoding separator edit preserves the caller's field loans
+OwnershipEditTests	test	an indexed reader still borrows its source after an index edit
+OwnershipEditTests	test	an initializer body edit preserves the caller's forcing boundary
+OwnershipEditTests	test	changing a byte window keeps the calling append cached
+OwnershipEditTests	test	editing a returned pair calculation preserves caller code
+OwnershipEditTests	test	editing a returned record literal preserves caller code
+OwnershipEditTests	test	editing a returned union branch preserves caller code
+OwnershipEditTests	test	moving a consuming pair reader retains its object
+OwnershipEditTests	test	moving a list constructor retains its object
+OwnershipEditTests	test	reversing text bounds keeps both caller ownership and native code cached
+OwnershipGraphTests	test	a captured alias refers to the original environment slot
+OwnershipGraphTests	test	a forced value must exist before its first loan
+OwnershipGraphTests	test	a generic alias has no conversion
+OwnershipGraphTests	test	a list cell requests two slots
+OwnershipGraphTests	test	a repeated raw sum uses one register twice
+OwnershipGraphTests	test	a scalar entering generic code retains its conversion
+OwnershipGraphTests	test	a scalar result requests no storage
+OwnershipGraphTests	test	a three-field tuple requests three slots
+OwnershipGraphTests	test	a transferred argument cannot invalidate an earlier loan
+OwnershipGraphTests	test	conflicting layouts cannot silently coalesce
+OwnershipGraphTests	test	the direct result stays in Float registers
+OwnershipGraphTests	test	the first-class bridge reconstructs a Float pair
+OwnershipGraphTests	test	the surviving register keeps the complete field classification
+OwnershipGraphTests	test	the token and unused spread input have disjoint slots
+OwnershipGraphTests	test	two uniform results acquire exactly one more owner
+OwnershipLawTests	property	worker encodings retain the physical classes and comparison instructions
+PackageScopeTests	test	an internal interface cannot be implemented in a different package
+ProgramEntryTests	test	label a custom runtime in the entry file
+ProgramEntryTests	test	report a missing main without a fabricated source site
+QueryTests	test	a changed child recomputes consumers
+QueryTests	test	cold demand and warm hit
+QueryTests	test	equivalent child cuts off propagation
+RecordUpdateTests	test	a consumed literal record uses one permanent input
+RecordUpdateTests	test	a dynamic shared record acquires one extra owner before updating
+RecordUpdateTests	test	a dynamic unique record reaches the updater without duplication
+RecordUpdateTests	test	a shared literal record keeps its old value when permanent data is disabled
+ResetTests	test	a call before the first construction keeps early reset
+ResetTests	test	a dead parent leaves the projected cell eligible
+ResetTests	test	a later closure retains the parent
+ResetTests	test	a later matching construction receives the token
+ResetTests	test	a list prefix cannot consume the three-field constructor's storage
+ResetTests	test	a live parent blocks recycling its child
+ResetTests	test	a retained alias of the parent also blocks reuse
+ResetTests	test	a size mismatch keeps the original drop
+ResetTests	test	a skipped construction cannot extend storage across a call
+ResetTests	test	an alias and its original share one last use
+ResetTests	test	different alternatives are checked at each projection
+ResetTests	test	equally wide alternatives both reuse the source
+ResetTests	test	exhausted local search keeps the drop
+ResetTests	test	the incompatible branch frees its incoming token
+RevisionReportTests	test	record work through final emission
+RevisionReportTests	test	report a complete source group and reuse its cached answers
+ScalarCodeTests	test	a cross-module Float initializer returns directly in a Float register
+ScalarCodeTests	test	row-offset division retains a terminal zero fault
+ScalarSelectTests	test	a conditional division by zero stays conditional
+ScalarSelectTests	test	a positive power of two can divide the minimum value
+ScalarSelectTests	test	an unknown representation cannot be selected
+ScalarSelectTests	test	both alternatives spend one shared work budget
+SequenceTests	test	a direct concatenation has two cursors and no flat list
+SequenceTests	test	an ineligible producer edit cuts off before its consumer
+SequenceTests	test	repeated folds share all seven cells of the nested list literal
+StateLayoutTests	test	a Float state keeps a uniform result
+StateLayoutTests	test	a generic state keeps a uniform result
+StateLayoutTests	test	two register results and a first-class bridge
+SumLayoutTests	test	user type named Result
+SyntaxLawTests	property	token positions agree with lines and scalar columns
+TailCellTests	test	two cells share the head and link outermost first
+TreeScanTests	test	a scalar tree search borrows either child and returns an owned option
+TypeDisplayTests	test	a lone effect variable is the row
+TypeDisplayTests	test	a pure arrow needs no suffix
+TypeDisplayTests	test	a user declaration is not a builtin
+TypeDisplayTests	test	arrows associate on the right
+TypeDisplayTests	test	keep the tail after concrete effects
+TypeDisplayTests	test	parenthesize a callback before a type application
+TypeDisplayTests	test	print a single closed effect
+TypeDisplayTests	test	print tuple components in order
+TypeDisplayTests	test	recognize Array
+TypeDisplayTests	test	recognize Bool
+TypeDisplayTests	test	recognize Bytes
+TypeDisplayTests	test	recognize Char
+TypeDisplayTests	test	recognize Float
+TypeDisplayTests	test	recognize Int
+TypeDisplayTests	test	recognize List
+TypeDisplayTests	test	recognize String
+TypeDisplayTests	test	sort multiple effects and separate them with commas
+TypeDisplayTests	test	the final arrow performs the effect
+TypeKindsTests	test	an ordinary imported alias edit preserves kind classification
+TypeKindsTests	test	imported effect roles survive aliasing, edits and recovery
+TypeKindsTests	test	monomorphic imports do not expand transitively
+TypeLawTests	property	a fresh variable can take every generated type
+TypeLawTests	property	a unifier makes both sides identical under one renaming
+TypeLawTests	property	an alias cannot hide a recursive equation
+TypeLawTests	property	compatible nested equations have their intended solution
+TypeLawTests	property	each type unifies with itself and an equal copy
+TypeLawTests	property	field permutations preserve variable sharing
+TypeLawTests	property	instantiate and reify is idempotent
+TypeLawTests	property	rendering survives canonical renumbering
+TypeLawTests	property	row evidence is complete unique and in first-use order
+TypeLawTests	property	success is symmetric in independent solver states
+UnifyTests	test	an unknown expression avoids cascading type failures
+UnifyTests	test	default free numeric variables to Int
+UnifyTests	test	reject Bool through a numeric constraint
+UnifyTests	test	reject an infinite type
+UnifyTests	test	reject incompatible constructors
+UnifyTests	test	solve a fresh variable against a concrete type
+UnifyTests	test	work counters accumulate independently in each solver
+ValueShapeTests	test	both generic release alternatives check the tag first
+WireTests	test	a foreign entry preserves its symbol and native argument type
+WireTests	test	a generic array can own arbitrary children
+WireTests	test	a primitive comparison preserves both loans
+WireTests	test	a reset reaches the rebuilding instruction
+WireTests	test	an immediate buffer retains its child-free class
+WireTests	test	an integer array can own full-width boxes
+WireTests	test	an unused branch frees the original token
+WireTests	test	missing release evidence never implies a child-free value
+WireTests	test	shape evidence participates in the object fingerprint
+WireTests	test	the destination link records its cell field and arguments
+WireTests	test	the suite worker retains seed count size and case identity
+WireTests	test	worker libraries arguments and entry names are independent fields
+WorkerOwnershipTests	test	a comment edit reuses the generated bounds query
+WorkerOwnershipTests	test	a contract caller retains the generated loop facts
+WorkerOwnershipTests	test	a scalar factory crosses target-specific return boundaries
+WorkerOwnershipTests	test	a single module exports its uniform entry with its native body
+WorkerOwnershipTests	test	an example launcher links the exact checked loop units
+WorkerOwnershipTests	test	changing and restoring the first range element matches clean workers
+WorkerOwnershipTests	test	cross-module calls retain distinct definition identities
+WorkerOwnershipTests	test	generated bounds and result facts reach the encoded loop
+WorkerOwnershipTests	test	locality reporting leaves the owned graph and cached object unchanged
+WorkerOwnershipTests	test	the nested list test and two-slot projection use one owner
+WorkerOwnershipTests	test	the nested token tag and integer use one payload owner
+WorkerOwnershipTests	test	worker emission preserves local and whole-program diagnostic sites
+WrapperEditTests	test	a change within a nonwrapper preserves the direct caller
+WrapperEditTests	test	a changed operation reaches only its direct caller
+WrapperEditTests	test	a rejected callback stays behind its signature

@@ -211,21 +211,17 @@ with their declarations, checks worker results and runs independent native
 programs. See [the ownership and allocation tests](../compiler/perceus/README.md)
 for building the measurement executable.
 
-The [Rust comparison guide at `0075b33b`](https://github.com/Krzysztof-Cieslak/fai/blob/0075b33b5725de679e6591b7d5aba711d0ebabf8/bootstrap/README.md)
-preserves the original commands, test inventories, exclusions and report
-format. Use that checkout for historical comparisons, including the
-[Fai 0.2.0 audit](RELEASE_COMPARISON.md). The current fault checks still
-use the reviewed links between Rust assertions and named Fai tests.
+For historical comparisons, the [archive](https://github.com/Krzysztof-Cieslak/fai-old/tree/0075b33b5725de679e6591b7d5aba711d0ebabf8/bootstrap)
+preserves the original commands, inventories and exclusions.
 
-### Checking what the counterpart tests detect
+### Checking which faults the tests detect
 
 The [fault cases](faults/) pair specific implementation edits with the Fai
-assertions expected to catch them. The selection comes from all `counterpart`
-and `different` entries in the [compiler inventory](test-coverage.tsv), the
-[ownership links](perceus-counterparts.tsv), and the [solver and literal
-cases](counterparts.tsv). A single assertion can
-cover several Rust tests. A single fault can exercise several assertions.
-The report counts each separately.
+assertions expected to catch them. The [reviewed list](fault-cases.tsv)
+identifies every required Fai case by module, kind and title. Keep it sorted
+by module and title. Each listed case must have exactly one edit and the
+corresponding test or property declaration. A single edit can exercise
+several cases. The report counts distinct changed sources separately.
 
 From a clean Linux x86-64 checkout, use the relocated compiler from the same
 revision. The command without arguments checks the selection and each edit
@@ -249,7 +245,7 @@ its seed, settings and counterexample. A crash, timeout or discovery error
 cannot satisfy this check. The second failing request must reuse the query
 results with zero executions. The two passing observations must agree.
 
-`inputs.json` records the test links, implementation edits, tool identity
+`inputs.json` records the selected cases, implementation edits, tool identity
 and source digests. Each numbered file retains the four worker results and
 query counts. A separate, unchanged workspace resolves the expression keys
 for every test and assertion into `locations.json`. The reader checks the

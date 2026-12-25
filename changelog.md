@@ -4,6 +4,9 @@
 
 ### Changed
 
+- Compiler fault checks use a reviewed list of named Fai tests and properties.
+  A missing implementation edit, changed case kind or duplicate selection fails
+  verification before any worker runs.
 - `scripts/performance.py run` now builds and verifies the self-hosted compiler
   for a pinned `main` revision. New snapshots record the complete kits, separate
   allocation runtime and named guard results. Use a snapshot's retained exporter
