@@ -4,6 +4,9 @@
 
 ### Changed
 
+- The benchmark peers and performance report validator now build independently
+  of compiler internals. Use `cargo build --locked -p fai-bench --bin performance-report`
+  for the standalone exporter.
 - Retired the Rust seed, compiler comparison and replay scripts. Use
   `scripts/compiler.py ensure` to build from the published Fai installation,
   `fai test` for named suites and `scripts/qualify_compiler.py` for rebuilds

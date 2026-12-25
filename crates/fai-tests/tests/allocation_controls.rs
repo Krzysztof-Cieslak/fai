@@ -37,7 +37,7 @@ fn compare(name: &str) -> ((i64, i64), (i64, i64)) {
     let id = db.add_source("Controlled.fai".into(), source);
     let file = db.source_file(id).unwrap();
     let before = measure(&db, file, case, 8);
-    db.set_allocation_control(case.control);
+    db.set_allocation_control(fai_tests::allocation_control(case));
     let disabled = measure(&db, file, case, 8);
     db.set_allocation_control(AllocationControl::Enabled);
     let restored = measure(&db, file, case, 8);

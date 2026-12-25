@@ -122,7 +122,7 @@ fn missing_or_duplicated_elements_change_the_checksum() {
 
 #[test]
 fn every_distribution_and_size_has_an_ocaml_dispatch_and_case() {
-    let baseline = include_str!("../ocaml/baseline.ml");
+    let baseline = include_str!("../../fai-bench/ocaml/baseline.ml");
     for (pattern, name) in sorting::PATTERNS.iter().enumerate() {
         assert!(baseline.contains(&format!("\"{name}\"")));
         assert!(sorting::CASES.iter().any(|c| c.pattern == pattern && c.n == 6000));

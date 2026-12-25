@@ -4,7 +4,7 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use fai_tests::bench_summary::tracking::{Snapshot, catalog, fingerprint};
+use fai_bench::bench_summary::tracking::{Snapshot, catalog, fingerprint};
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();

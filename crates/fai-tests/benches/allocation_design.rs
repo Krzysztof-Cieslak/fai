@@ -71,9 +71,10 @@ fn run() {
         let source = fai_program_from(case.source, "run", false, Entry::Memory);
         std::fs::write(folder.join("workload.fai"), &source).unwrap();
         let source_hash = blake3::hash(source.as_bytes()).to_hex().to_string();
-        for (name, control) in
-            [("enabled", AllocationControl::Enabled), (case.control_name, case.control)]
-        {
+        for (name, control) in [
+            ("enabled", AllocationControl::Enabled),
+            (case.control_name, fai_tests::allocation_control(case)),
+        ] {
             let mut db = fai_db::FaiDatabase::new();
             db.set_allocation_control(control);
             fai_types::std_lib::load_std(&mut db);
