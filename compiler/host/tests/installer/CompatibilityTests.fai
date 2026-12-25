@@ -1,0 +1,20 @@
+module CompatibilityTests
+
+let minimum host build =
+  if Host.windows then
+    "Windows build " ++ build
+  else if String.contains host "darwin" then "macOS " ++ build else "glibc " ++ build
+
+let probe build =
+  let app = Host.native
+  Release.requireSystem app (minimum (app.system.host ()) build)
+
+tests : Test.Suite Test.Context { Clock, ProcessHost.Process, SystemHost.System }
+let tests = Test.describe "release host compatibility" [
+  Test.test "the installed OS reports a numeric version" (fun _ ->
+    Expect.ok identity (fun _ -> Expect.isTrue "compatible" true) (probe "1")),
+  Test.test "a future OS requirement is rejected with the reported version" (fun _ ->
+    match probe "999999999" with
+    | Ok _ -> Expect.fail "accepted a future system"
+    | Err reason -> Expect.isTrue reason (String.contains reason "this host reports"))
+]
