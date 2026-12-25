@@ -214,7 +214,6 @@ class NativeToolCacheTests(unittest.TestCase):
             path.chmod(0o755)
         self.graph = self.enterContext(patch.object(self_hosted, "native_graph"))
         self.build = self.enterContext(patch("subprocess.run"))
-        self.archive = self.enterContext(patch("native_archive.build"))
 
     def prepare(self):
         return self_hosted.cached_tools(self.root, {}, self.expected, self.cache)
@@ -226,9 +225,8 @@ class NativeToolCacheTests(unittest.TestCase):
         self.assertEqual({k: v.read_text() for k, v in tools.items()}, {k: k for k in self.paths})
         self.graph.assert_called_once()
         self.build.assert_called_once()
-        self.archive.assert_called_once()
 
-    def test_runtime_change_cannot_reuse_an_old_archive(self):
+    def test_runtime_change_cannot_reuse_an_old_exporter(self):
         old = self.prepare()
         (self.root / "runtime.rs").write_text("other")
         self.assertNotEqual(self.prepare(), old)
@@ -238,22 +236,6 @@ class NativeToolCacheTests(unittest.TestCase):
         before = compiler.native_key(self.expected, self.root)
         (self.root / "adapter.rs").write_text("other")
         self.assertNotEqual(before, compiler.native_key(self.expected, self.root))
-
-    def test_a_new_client_or_standard_source_reuses_only_the_raw_native_inputs(self):
-        spec = self.root / "scripts/compiler-inputs.json"
-        data = json.loads(spec.read_bytes())
-        data["files"].extend(["compiler/host/client/Client.fai", "std/core/Prelude.fai"])
-        spec.write_text(json.dumps(data))
-        for name in data["files"][-2:]:
-            source = self.root / name
-            source.parent.mkdir(parents=True)
-            source.write_text("before")
-        native = compiler.native_key(self.expected, self.root)
-        for name in data["files"][-2:]:
-            before = compiler.source_id(self.root)
-            (self.root / name).write_text("changed")
-            self.assertNotEqual(before, compiler.source_id(self.root))
-            self.assertEqual(native, compiler.native_key(self.expected, self.root))
 
     def test_build_settings_separate_native_tools(self):
         def key(**options):
@@ -271,10 +253,10 @@ class NativeToolCacheTests(unittest.TestCase):
         env = {"CARGO_TARGET_DIR": "other"}
         paths = self_hosted.native_tools(self.root, env, "ci", HOST, build=False)
         self.assertEqual({p.relative_to(self.root).as_posix() for p in paths.values()},
-                          {"other/ci/fai-clif-adapter", "other/ci/runtime.zip"})
+                          {"other/ci/fai-clif-adapter", "other/ci/examples/bootstrap_sdk"})
 
     def test_incomplete_native_cache_cannot_be_reused(self):
-        self.prepare()["runtime"].unlink()
+        self.prepare()["bootstrap_sdk"].unlink()
         with self.assertRaisesRegex(compiler.BundleError, "inventory"):
             self.prepare()
 

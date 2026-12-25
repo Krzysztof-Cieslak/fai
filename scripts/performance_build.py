@@ -15,7 +15,6 @@ from bootstrap_native import check, run_json
 import bootstrap_services as services
 import bootstrap_verify as verify
 import compiler
-import native_archive
 import release
 import self_hosted
 
@@ -81,18 +80,17 @@ def compare_sdks(original, measured):
 def prepare_allocation(directory, output):
     """Export a separate SDK. Never install it or loosen the production kit checks."""
     kit, info = checked_kit("timing", directory)
-    environment = release.release_environment(TARGET)
-    target_dir = Path(environment.get("CARGO_TARGET_DIR", ROOT / "target")) / "runtime-release"
+    command = ["cargo", "build", "--locked", "--release", "--message-format=json",
+               "-p", "fai-driver", "--features", "allocation-stats", "--example", "bootstrap_sdk"]
+    records = subprocess.check_output(command, cwd=ROOT, env=release.release_environment(TARGET))
+    [exporter] = [row["executable"] for row in map(json.loads, records.splitlines())
+                  if row.get("reason") == "compiler-artifact" and row["target"]["name"] == "bootstrap_sdk"
+                  and row["profile"]["opt_level"] == "3" and not row["profile"]["debug_assertions"]]
     sdk = output / "sdk"
-    with tempfile.TemporaryDirectory(dir=output) as folder:
-        work = Path(folder)
-        bundle = work / "runtime.zip"
-        command = native_archive.build(ROOT, environment, "release", TARGET, target_dir, bundle, counters=True)
-        tools = {"runtime": bundle, "fai-clif-adapter": kit / "libexec/fai-clif-adapter"}
-        measured, metadata = self_hosted.export_sdk(ROOT, work, tools, TARGET, "release",
-                                                   kit / "libexec/fai-compiler", counters=True)
-        compare_sdks(read(kit / "sdk/manifest.json"), metadata)
-        measured.rename(sdk)
+    metadata = run_json([exporter, sdk])
+    metadata["files"] = self_hosted.sdk_contents(sdk)
+    compare_sdks(read(kit / "sdk/manifest.json"), metadata)
+    self_hosted.write_json(sdk / "manifest.json", metadata)
     return {"compiler": info, "command": command, "sdk": compiler.file_digest(sdk / "manifest.json")}
 
 
