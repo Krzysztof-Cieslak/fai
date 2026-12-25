@@ -1407,28 +1407,13 @@ server:
   process memory reports. An optimized instrumented runtime is reserved for the
   allocation controls. See [Benchmarking](BENCHMARK.md).
 
-- **D105 Daemon traffic tap (realizes the D15 "JSON tap").** `fai daemon tap`
-  observes a workspace daemon's live traffic for debugging. A `Tap` request turns
-  its connection into a passive subscriber; the daemon then **broadcasts** a JSON
-  decode of every frame read or written on every *other* connection (requests,
-  responses, streamed `$/output`, `$/testEvent`) as a `TapFrame { conn, direction,
-  json }`, which the client prints one per line. This is the cross-connection
-  surface D15 anticipated when it kept binary framing "a JSON tap keeps
-  debuggability".
-  - **One read/write choke point.** Each served connection runs through a `Conn`
-    wrapper whose `read`/`send` mirror the frame to subscribers, so the tap feed
-    is complete without each call site remembering to broadcast. The cost is gated
-    on a relaxed atomic: with no tap attached (the common case) a broadcast is one
-    load and the frame is never serialized, so the warm `run`/`test` streaming
-    path is unaffected.
-  - **Best-effort, bounded delivery.** Subscribers have a bounded buffer; a tap
-    that falls behind drops the surplus rather than throttling the connection
-    producing it (a debug observer must never affect real work), and a
-    disconnected tap is pruned on the next broadcast. The subscription is
-    acknowledged (`Ok`) *before* streaming, so a client that waits for the ack
-    observes every later frame with no startup race. `tap` auto-spawns a daemon
-    like `start`. Rejected: an unbounded buffer (a forgotten tap could grow daemon
-    memory without bound).
+- **D105 Daemon traffic tap.** `fai daemon tap` starts the daemon if needed.
+  A `Tap` request registers a passive subscriber before the `Ok` acknowledgement.
+  `LocalFrames` mirrors requests, responses, `Output` and `TestEvent` frames
+  from other connections as `TapFrame { conn, direction, json }`. With no
+  subscribers it skips the JSON conversion. Each subscriber queues up to 256
+  frames and 4 MiB of decoded JSON text. A slow tap drops excess frames and
+  the daemon removes the subscription on disconnect.
 - **D106 Checking examples.** After successful type checking, evaluate the selected
   closed examples in supervised workers. An example that returns false produces a
   located `FAI6001`. `fai check --no-examples` skips evaluation. Use `fai test` for
@@ -1605,10 +1590,11 @@ server:
     cargo-fuzz target (its own workspace, nightly-only, run by a non-gating `fuzz`
     workflow — never on the stable merge path).
 
-- **D112 Concurrent workspace reads.** Hold the native session lock through
-  synchronization and snapshot creation. Release it before analysis, native
-  compilation or worker execution. Publish results only for a matching revision. See
-  the [daemon protocol](CLI.md) for cancellation and disconnection behavior.
+- **D112 Concurrent workspace reads.** Hold the worker-pool lock only while
+  taking or returning a slot. File synchronization, analysis, native compilation
+  and worker execution take place outside that lock. Publish results only for
+  the matching revision. See the [daemon protocol](CLI.md) for cancellation
+  and disconnection behavior.
 
 - **D113 Unboxed monomorphic `Float`.** Carry scalar Floats in `f64` registers
   across direct calls, branches and tail loops. Derive the representation from
@@ -3438,11 +3424,10 @@ server:
   compiler with the current SDK. For releases that executable must reproduce
   itself, including its typed and owned IR, instructions and object files.
   Use the whole installation identity to prevent a different implementation
-  from reusing a warm session. The native host
-  retains CLI, daemon, editor and package operations in 0.3.0-alpha. Reserve
-  stable 0.3.0 for their migration to Fai. The runtime, platform bindings
-  and Cranelift adapter have independent native implementation requirements.
-  An older stable installation remains usable alongside a prerelease.
+  from reusing a warm session. The published 0.3.0-alpha kit has a Rust host
+  for CLI, daemon, editor and package operations. Current builds use the second
+  generation to compile the Fai client against the current SDK. An older
+  stable installation remains usable alongside a prerelease.
 
 - **D176 Prerelease compiler selection.** An omitted local compiler constraint
   permits an explicitly selected prerelease. An explicit requirement, including
@@ -3463,16 +3448,16 @@ server:
   order before returning changes. CLI and LSP coordinates retain their respective units.
 
 - **D178 Installed command reports.** The Fai tools format command results
-  from the revision that ran. The native host resolves byte and line
+  from the revision that ran. The Fai host resolves byte and line
   coordinates before releasing that revision. Both local and daemon paths
   use the same Fai rendering functions. Preserve program streams separately
-  and use a native fallback diagnostic if the renderer cannot start. A lost
+  and diagnose any failure to render the response. A lost
   daemon response after submitting a test run is an uncertain outcome:
   return `FAI0008` and record an unsuccessful JUnit result when requested.
   A named test may already have performed external effects.
 
-- **D179 Package command snapshots.** The Fai command retains the requested
-  operation, selectors, aliases and targets while the native host retains
+- **D179 Package command snapshots.** `PackageCommand` retains the requested
+  operation, selectors, aliases and targets while `PackageManager` retains
   the original documents and exact storage identities. A dependency preview
   belongs to one configuration root and lock context, including when both
   lockfiles are absent. Revalidate the preview's inputs and the final
