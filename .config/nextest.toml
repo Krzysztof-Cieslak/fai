@@ -6,9 +6,8 @@
 # the run's job summary.
 #
 # `unit` and `proptest` partition the suite into two lanes that run in parallel:
-# every property test lives in a module path containing `proptest`/`prop_test`
-# (or in the dedicated `properties` / `proptest` test binaries), so the two
-# `default-filter`s are exact complements. Every test therefore runs in exactly
+# every property test lives in a module path containing `proptest`/`prop_test`.
+# The two `default-filter`s are exact complements. Every test runs in exactly
 # one lane; should a test ever be misclassified it still runs (in the other
 # lane), so coverage can never silently vanish — only its lane (and thus speed)
 # would be wrong. `scripts/check-nextest-partition.sh` asserts the two lanes sum
@@ -39,7 +38,7 @@ slow-timeout = { period = "10s", terminate-after = 3 }
 fail-fast = false
 failure-output = "immediate-final"
 final-status-level = "fail"
-default-filter = "not (test(/proptest/) | test(/prop_test/) | binary(properties) | binary(proptest))"
+default-filter = "not (test(/proptest/) | test(/prop_test/))"
 
 [profile.unit.junit]
 path = "junit.xml"
@@ -50,7 +49,7 @@ path = "junit.xml"
 fail-fast = false
 failure-output = "immediate-final"
 final-status-level = "fail"
-default-filter = "test(/proptest/) | test(/prop_test/) | binary(properties) | binary(proptest)"
+default-filter = "test(/proptest/) | test(/prop_test/)"
 
 [profile.proptest.junit]
 path = "junit.xml"
@@ -63,7 +62,7 @@ path = "junit.xml"
 fail-fast = false
 failure-output = "immediate-final"
 final-status-level = "fail"
-default-filter = "(package(fai-runtime) | package(fai-clif-adapter)) - (test(/proptest/) | test(/prop_test/) | binary(properties) | binary(proptest))"
+default-filter = "(package(fai-runtime) | package(fai-clif-adapter)) - (test(/proptest/) | test(/prop_test/))"
 
 [profile.cross-os.junit]
 path = "junit.xml"

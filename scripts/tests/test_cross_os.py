@@ -14,7 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import cross_os
 
 
-POLICY = "(package(phase) | binary(native)) - (test(/proptest/) | binary(properties))"
+POLICY = "(package(phase) | binary(native)) - (test(/proptest/) | test(/prop_test/))"
+WITH_PROPERTY_BINARY = "(package(phase) | binary(native)) - (test(/proptest/) | binary(properties))"
 
 
 def target(name, kind="test", enabled=True):
@@ -84,7 +85,11 @@ class BuildSelectionTests(unittest.TestCase):
 
     def test_excluded_property_binaries_do_not_need_compiling(self):
         self.metadata["packages"][0]["targets"].append(target("properties"))
-        self.assertNotIn("properties", cross_os.plan(self.metadata, POLICY))
+        self.assertNotIn("properties", cross_os.plan(self.metadata, WITH_PROPERTY_BINARY))
+
+    def test_deleted_property_binary_cannot_remain_in_a_nextest_filter(self):
+        with self.assertRaisesRegex(cross_os.SelectionError, "unknown excluded binaries.*properties"):
+            cross_os.plan(self.metadata, WITH_PROPERTY_BINARY)
 
     def test_benchmarks_do_not_enter_the_default_test_build(self):
         self.metadata["packages"][0]["targets"].append(target("benchmark", "bench"))

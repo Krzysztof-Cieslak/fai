@@ -42,6 +42,8 @@
 
 ### Changed
 
+- Native test selection now partitions property tests by module path.
+  The cross-platform test planner flags exclusions for removed binaries.
 - The launcher and version manager are written in Fai. They read existing
   inventories, project pins and installation receipts. Release downloads
   validate every redirect and verify the complete archive before registration.

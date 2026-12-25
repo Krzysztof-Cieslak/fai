@@ -67,6 +67,7 @@ def plan(metadata, expression):
     owners = set(selected_packages)
     targets = {"lib": set(), "bin": set(), "test": set(), "example": set()}
     found_binaries = set()
+    found_exclusions = set()
     for package in packages:
         for target in package["targets"]:
             if not target["test"]:
@@ -76,6 +77,7 @@ def plan(metadata, expression):
                 continue
             name = target["name"]
             if name in excluded:
+                found_exclusions.add(name)
                 continue
             if name in selected_binaries:
                 found_binaries.add(name)
@@ -84,6 +86,8 @@ def plan(metadata, expression):
                 targets[kind].add(name)
     if selected_binaries - found_binaries:
         raise SelectionError(f"unknown cross-os binaries: {sorted(selected_binaries - found_binaries)}")
+    if excluded - found_exclusions:
+        raise SelectionError(f"unknown excluded binaries: {sorted(excluded - found_exclusions)}")
     if not any(targets.values()):
         raise SelectionError("cross-os policy selects no Cargo test targets")
     args = [part for name in sorted(owners) for part in ("--package", name)]
