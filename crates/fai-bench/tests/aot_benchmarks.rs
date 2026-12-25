@@ -4,10 +4,10 @@ use std::io::Write;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-use fai_db::Db;
-use fai_tests::algorithms::{Algorithm, Oracle, by_module};
-use fai_tests::benchmark_aot::{self as aot, Entry};
-use fai_tests::benchmark_process::ExpectedAnswer;
+use fai_bench::algorithms::{Algorithm, Oracle, by_module};
+use fai_bench::benchmark_aot::{self as aot, Entry};
+use fai_bench::benchmark_process::ExpectedAnswer;
+use fai_bench::compiler::{Source, installed};
 use wait_timeout::ChildExt;
 
 struct Native {
@@ -16,15 +16,10 @@ struct Native {
 }
 
 fn build(algorithm: &Algorithm, entry: Entry) -> Native {
-    let mut db = fai_db::FaiDatabase::new();
-    fai_types::std_lib::load_std(&mut db);
-    let id = db
-        .add_source(format!("{}.fai", algorithm.module).into(), aot::fai_program(algorithm, entry));
     let directory = tempfile::tempdir().unwrap();
     let path = camino::Utf8PathBuf::from_path_buf(directory.path().join("program")).unwrap();
-    let result = fai_driver::build_native(&db, db.source_file(id).unwrap(), &path);
-    assert!(result.ok, "{}: {:?}", algorithm.module, result.diagnostics);
-    Native { _directory: directory, path: result.artifact.unwrap() }
+    Source::new(&aot::fai_program(algorithm, entry)).build(path.as_std_path());
+    Native { _directory: directory, path }
 }
 
 #[track_caller]
@@ -65,8 +60,8 @@ fn verify(output: &Output, expected: &[ExpectedAnswer]) {
 #[track_caller]
 fn check_worker(module: &str) {
     let algorithm =
-        by_module(module).or_else(|| fai_tests::tail_components::by_module(module)).unwrap();
-    let inputs = fai_tests::benchmark_contracts::validation_inputs(module);
+        by_module(module).or_else(|| fai_bench::tail_components::by_module(module)).unwrap();
+    let inputs = fai_bench::benchmark_contracts::validation_inputs(module);
     let expected: Vec<_> = inputs.iter().map(|&n| ExpectedAnswer::at_size(algorithm, n)).collect();
     let floor: Vec<_> = inputs
         .iter()
@@ -92,7 +87,7 @@ fn check_worker(module: &str) {
     let mut rust = Command::new(env!("CARGO_BIN_EXE_algo-worker"));
     rust.arg(module);
     verify(&exchange(rust, &input), &replies);
-    if let Some(ocaml) = fai_tests::ocaml::worker_baseline(algorithm) {
+    if let Some(ocaml) = fai_bench::ocaml::worker_baseline(algorithm) {
         verify(&exchange(Command::new(ocaml), &input), &replies);
     }
 }
@@ -126,7 +121,7 @@ workers! {
 
 #[test]
 fn tail_unicode_prefixes_cover_empty_short_and_supplementary_inputs() {
-    let algorithm = fai_tests::tail_components::by_module("TailViewsUnicode").unwrap();
+    let algorithm = fai_bench::tail_components::by_module("TailViewsUnicode").unwrap();
     let input = "0 1 7\nvalue 0\nvalue 1\nvalue 2\nrun 5\n";
     let values = [ExpectedAnswer::Int(0), ExpectedAnswer::Int(599), ExpectedAnswer::Int(2999)];
     let replies = [values[0], values[1], values[2], aot::checksum(&values, 5)];
@@ -135,7 +130,7 @@ fn tail_unicode_prefixes_cover_empty_short_and_supplementary_inputs() {
     let mut rust = Command::new(env!("CARGO_BIN_EXE_algo-worker"));
     rust.arg(algorithm.module);
     verify(&exchange(rust, input), &replies);
-    if let Some(ocaml) = fai_tests::ocaml::worker_baseline(algorithm) {
+    if let Some(ocaml) = fai_bench::ocaml::worker_baseline(algorithm) {
         verify(&exchange(Command::new(ocaml), input), &replies);
     }
 }
@@ -163,7 +158,7 @@ fn memory_entry_observes_repetition_count_and_exact_binary_floor() {
 
 #[test]
 fn memory_allocation_window_covers_the_fused_workload_before_output() {
-    if !fai_runtime::ALLOCATION_STATS_ENABLED {
+    if !installed().counters() {
         return;
     }
     let program = build(by_module("MapSum").unwrap(), Entry::Memory);
@@ -173,7 +168,7 @@ fn memory_allocation_window_covers_the_fused_workload_before_output() {
         .output()
         .unwrap();
     ExpectedAnswer::Int(1_998_000).verify("instrumented native workload", &output).unwrap();
-    let counters = fai_tests::allocation_design::counters(&output.stderr).unwrap();
+    let counters = fai_bench::allocation_design::counters(&output.stderr).unwrap();
     assert_eq!(counters["allocations"], 0, "{counters}");
     assert_eq!(counters["allocatedBytes"], 0, "{counters}");
     assert_eq!(
@@ -193,7 +188,7 @@ fn full_width_results_survive_raw_and_batched_protocols() {
     let mut rust = Command::new(env!("CARGO_BIN_EXE_algo-worker"));
     rust.arg("FibMemo");
     verify(&exchange(rust, input), &expected);
-    if let Some(ocaml) = fai_tests::ocaml::worker_baseline(algorithm) {
+    if let Some(ocaml) = fai_bench::ocaml::worker_baseline(algorithm) {
         verify(&exchange(Command::new(ocaml), input), &expected);
     }
 }
@@ -204,7 +199,7 @@ fn malformed_worker_inputs_produce_an_error_and_terminate() {
     let program = build(algorithm, Entry::Worker);
     let output = exchange(Command::new(program.path), "1 bad 2\n");
     assert_eq!(output.stdout, b"error: inputs\n");
-    if let Some(ocaml) = fai_tests::ocaml::worker_baseline(algorithm) {
+    if let Some(ocaml) = fai_bench::ocaml::worker_baseline(algorithm) {
         assert_eq!(exchange(Command::new(ocaml), "1 bad 2\n").stdout, b"error: inputs\n");
     }
 }
@@ -215,7 +210,7 @@ fn negative_worker_batch_counts_are_rejected() {
     let program = build(algorithm, Entry::Worker);
     let output = exchange(Command::new(program.path), "2\nrun -1\n");
     assert_eq!(output.stdout, b"ready\nerror: request\n");
-    if let Some(ocaml) = fai_tests::ocaml::worker_baseline(algorithm) {
+    if let Some(ocaml) = fai_bench::ocaml::worker_baseline(algorithm) {
         assert_eq!(exchange(Command::new(ocaml), "2\nrun -1\n").stdout, b"ready\nerror: request\n");
     }
 }

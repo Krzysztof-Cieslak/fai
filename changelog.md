@@ -4,6 +4,9 @@
 
 ### Changed
 
+- Native workload comparisons build standalone programs with the selected
+  self-hosted `FAI_BENCH_COMPILER`. The JIT command benchmark measures a
+  complete `fai run` invocation separately from native execution.
 - The benchmark peers and performance report validator now build independently
   of compiler internals. Use `cargo build --locked -p fai-bench --bin performance-report`
   for the standalone exporter.

@@ -20,6 +20,29 @@ Use a fresh output path. [Routine CI](../scripts/compiler_tests.py) checks
 operation counts, storage, ownership, and incremental invalidation. Wall-clock
 times are informational.
 
+## Running native comparisons with the self-hosted compiler
+
+`fai-bench` drives the installed Fai compiler as a subprocess during setup.
+Select the `bin/fai` inside a complete release installation. Its `build-info`
+and SDK must agree, and timing and process-memory measurements require
+debug assertions and allocation counters to be off.
+
+```sh
+export FAI_BENCH_COMPILER=/absolute/path/to/kit/bin/fai
+cargo bench --locked -p fai-bench --bench algorithms_aot_warm -- --module Fib
+cargo bench --locked -p fai-bench --bench algorithms_aot -- fib
+cargo bench --locked -p fai-bench --bench algorithms_mem -- --module MemoryList --input 4096
+cargo bench --locked -p fai-bench --bench sort_patterns
+cargo bench --locked -p fai-bench --bench tree_lookup
+```
+
+Use `--test` after `--` on the warm or memory suite for a correctness run.
+The native tests can also use `FAI_BOOTSTRAP_TEST_CLIENT` from CI. They compare
+the results of the installed JIT and AOT paths with independent reference
+answers, including the tree shape, individual lookups and sort distributions.
+`algorithms_jit` measures the end-to-end `fai run` command, including compilation
+and the isolated worker. Keep these numbers separate from warm native timings.
+
 ## Historical compiler comparisons
 
 The following Rust harness and cross-language reports describe the earlier

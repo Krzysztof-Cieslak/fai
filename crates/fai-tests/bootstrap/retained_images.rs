@@ -352,12 +352,8 @@ fn jit_compile(db: &dyn Db, file: SourceFile) -> Result<CompiledProgram, Vec<Dia
 // separate test process is used for every case on both sides.
 #[path = "../tests/affine_predicates.rs"]
 mod affine_predicates;
-#[path = "../tests/algorithms.rs"]
-mod algorithms;
 #[path = "../tests/allocation_controls.rs"]
 mod allocation_controls;
-#[path = "../tests/aot_benchmarks.rs"]
-mod aot_benchmarks;
 #[path = "../tests/array_repeat.rs"]
 mod array_repeat;
 #[path = "../tests/array_sort.rs"]
@@ -492,12 +488,8 @@ mod local_constructors;
 mod locality;
 #[path = "../tests/match_fallthrough.rs"]
 mod match_fallthrough;
-#[path = "../tests/matched_workloads.rs"]
-mod matched_workloads;
 #[path = "../tests/materialized_streams.rs"]
 mod materialized_streams;
-#[path = "../tests/memory_measurements.rs"]
-mod memory_measurements;
 #[path = "../tests/merge_reuse.rs"]
 mod merge_reuse;
 #[path = "../tests/mutual_reuse.rs"]
@@ -560,8 +552,6 @@ mod scalar_tail_selects;
 mod scaled_integer_multiples;
 #[path = "../tests/shared_int_boxes.rs"]
 mod shared_int_boxes;
-#[path = "../tests/sort_patterns.rs"]
-mod sort_patterns;
 #[path = "../tests/sqlite.rs"]
 mod sqlite;
 #[path = "../tests/sroa.rs"]
@@ -592,8 +582,6 @@ mod text_parsing;
 mod text_slicing;
 #[path = "../tests/time_arithmetic.rs"]
 mod time_arithmetic;
-#[path = "../tests/tree_lookup.rs"]
-mod tree_lookup;
 #[path = "../tests/uniform_int_callbacks.rs"]
 mod uniform_int_callbacks;
 #[path = "../tests/union_returns.rs"]

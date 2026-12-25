@@ -7,5 +7,6 @@ pub use fai_bench_workloads::{
 };
 pub mod allocation_design;
 pub mod bench_summary;
+pub mod compiler;
 pub mod native_peer;
 pub mod ocaml;

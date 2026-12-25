@@ -18,5 +18,38 @@ serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 
+[dev-dependencies]
+divan.workspace = true
+proptest.workspace = true
+wait-timeout.workspace = true
+
+[[bench]]
+name = "algorithms_jit"
+harness = false
+
+[[bench]]
+name = "algorithms_aot"
+harness = false
+
+[[bench]]
+name = "algorithms_aot_warm"
+harness = false
+
+[[bench]]
+name = "algorithms_mem"
+harness = false
+
+[[bench]]
+name = "sort_patterns"
+harness = false
+
+[[bench]]
+name = "tree_lookup"
+harness = false
+
+[[bench]]
+name = "concurrency"
+harness = false
+
 [lints]
 workspace = true

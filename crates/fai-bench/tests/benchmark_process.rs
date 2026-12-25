@@ -2,7 +2,7 @@
 
 use std::process::Command;
 
-use fai_tests::benchmark_process::{ExpectedAnswer, Worker, spawn_checked};
+use fai_bench::benchmark_process::{ExpectedAnswer, Worker, spawn_checked};
 
 fn baseline() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_algo-baseline"));
@@ -21,7 +21,7 @@ fn a_successful_executable_with_the_wrong_answer_is_rejected() {
 
 #[test]
 fn the_registered_oracle_validates_the_delivered_rust_answer() {
-    let algorithm = fai_tests::algorithms::by_module("Fib").unwrap();
+    let algorithm = fai_bench::algorithms::by_module("Fib").unwrap();
     let output = spawn_checked(
         Command::new(env!("CARGO_BIN_EXE_algo-baseline"))
             .args([algorithm.module, &algorithm.aot_size.to_string()]),

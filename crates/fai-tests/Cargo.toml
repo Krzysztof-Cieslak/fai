@@ -115,10 +115,6 @@ name = "contracts"
 harness = false
 
 [[bench]]
-name = "algorithms_jit"
-harness = false
-
-[[bench]]
 name = "algorithms_aot"
 harness = false
 
@@ -134,18 +130,6 @@ harness = false
 name = "allocation_design"
 harness = false
 required-features = ["allocation-stats"]
-
-[[bench]]
-name = "sort_patterns"
-harness = false
-
-[[bench]]
-name = "tree_lookup"
-harness = false
-
-[[bench]]
-name = "concurrency"
-harness = false
 
 [lints]
 workspace = true

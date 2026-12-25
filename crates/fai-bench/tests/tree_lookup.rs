@@ -3,8 +3,8 @@
 #[path = "../benches/support/tree_fixture.rs"]
 mod fixture;
 
-use fai_db::Db;
-use fai_tests::tree_lookup::{self as tree, BinaryTree, KEYS};
+use fai_bench::compiler::Source;
+use fai_bench::tree_lookup::{self as tree, BinaryTree, KEYS};
 
 #[test]
 fn empty_shapes_and_misses_match() {
@@ -31,7 +31,7 @@ fn benchmark_shapes_and_all_queries_match() {
 fn legacy_btree_sum_keeps_the_same_answers() {
     let tree = BinaryTree::build(KEYS);
     let sum: i64 = (0..5000).map(|i| tree.find(i % (KEYS * 2)).unwrap_or(0)).sum();
-    assert_eq!(sum, fai_tests::algorithms::option_tree_find(5000));
+    assert_eq!(sum, fai_bench::algorithms::option_tree_find(5000));
 }
 
 #[test]
@@ -52,14 +52,10 @@ fn native_worker(build: bool) {
     use std::time::Duration;
     use wait_timeout::ChildExt;
 
-    let mut db = fai_db::FaiDatabase::new();
-    fai_types::std_lib::load_std(&mut db);
-    let id = db.add_source("OptionTreeFind.fai".into(), tree::fai_worker(build));
     let dir = tempfile::tempdir().unwrap();
-    let path = camino::Utf8PathBuf::from_path_buf(dir.path().join("tree-worker")).unwrap();
-    let result = fai_driver::build_native(&db, db.source_file(id).unwrap(), &path);
-    assert!(result.ok, "{:?}", result.diagnostics);
-    let mut child = Command::new(result.artifact.unwrap())
+    let path = dir.path().join("tree-worker");
+    Source::new(&tree::fai_worker(build)).build(&path);
+    let mut child = Command::new(path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
