@@ -112,6 +112,46 @@ class Project:
         assert issue["primary"]["file"] == "fai.toml" and issue["primary"]["start"]["line"] == 5, issue
         print("Workspace selection, locks, version checks, development scopes and edits passed", flush=True)
 
+    def targets(self):
+        folder = self.root / "targets"
+        manifest = folder / "fai.toml"
+        write(manifest, package("targets"))
+        result = self.run(folder, "resolve", "--target", "x86_64-linux-gnu", "--target", "arm64-apple-darwin")
+        expected = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
+        assert result["targets"] == expected, result
+        lock = folder / "fai.lock"
+        before = lock.read_bytes()
+        assert {row["target"] for row in tomllib.loads(before.decode())["graphs"]} == set(expected)
+        self.run(folder, "resolve", "--target", expected[0], "--frozen")
+        self.run(folder, "resolve", "--target", "arm64-apple-darwin", "--frozen")
+        issue, = self.issue(folder, "FAI0800", "resolve", "--target", "x86_64-linux-invalid")
+        assert issue["message"] == "Unrecognized environment: invalid", issue
+        assert lock.read_bytes() == before
+        write(manifest, "manifest-version=1\nlock-targets=['armv8r-none-eabihf','arm64-apple-darwin']\n"
+                        "[package]\nname='targets'\nversion='1.0.0'\n")
+        assert self.run(folder, "resolve")["targets"] == ["armv8r-none-eabihf", expected[1]]
+        write(folder / "dep/fai.toml", package("helper"))
+        added = self.run(folder, "add", "--path", "dep", "--target", "arm64-apple-darwin")
+        assert added["targets"] == [expected[1]] and "helper" in tomllib.loads(manifest.read_text())["dependencies"]
+        self.run(folder, "resolve", "--target", expected[1], "--frozen")
+        print("Canonical CLI and manifest targets, dependency preview and frozen reuse passed", flush=True)
+
+    def locations(self):
+        folder = self.root / "unicode"
+        prefix = "manifest-version=1\n# λ\n  "
+        source = prefix + "🌍=1\n"
+        write(folder / "fai.toml", source)
+        issue, = self.issue(folder, "FAI0802", "resolve")
+        assert "line 3, column 3" in issue["message"], issue
+        write(folder / "fai.toml", package("app"))
+        write(folder / "fai.local.toml", source)
+        issue, = self.issue(folder, "FAI0800", "resolve")
+        assert issue["primary"] == {
+            "file": "fai.local.toml", "byteStart": len(prefix.encode()), "byteEnd": len((prefix + "🌍").encode()),
+            "start": {"line": 3, "column": 3}, "end": {"line": 3, "column": 4},
+        }, issue
+        assert not (folder / "fai.local.lock").exists()
+
     def git_sources(self):
         repo = self.repository()
         write(repo / "nested/fai.toml", package("library"))
@@ -177,6 +217,8 @@ def main():
         project = Project(args.fai.resolve(), Path(directory).resolve())
         if args.only != "git":
             project.local()
+            project.targets()
+            project.locations()
         if args.only != "local":
             project.git_sources()
 

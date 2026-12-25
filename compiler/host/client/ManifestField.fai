@@ -179,13 +179,23 @@ let array field kind parse =
 internal strings : Field -> String -> (String -> Result String String) -> Checked (List String)
 let strings field code parse = array field "string" (fun site -> string site true code parse "")
 
+// The TOML scanner can flag one byte of an unexpected character. Expand
+// that range to the enclosing UTF-8 scalar before resolving source positions.
+let boundary bytes step index =
+  if index > 0 && index < Bytes.length bytes && Int.and (Bytes.unsafeGet index bytes) 192 = 128 then
+    boundary bytes step (index + step)
+  else
+    index
+
 internal parse : Path -> String -> Result ProjectFile.Document (List Json.Value)
 let parse path source =
   match Toml.parse source with
   | Ok data -> Ok { data = data, path = path, source = source }
   | Err problem ->
-    let lines = SourceLines.index (Bytes.fromString source)
-    let at = problem.primary
+    let bytes = Bytes.fromString source
+    let lines = SourceLines.index bytes
+    let start = boundary bytes (-1) problem.primary.startByte
+    let end = boundary bytes 1 problem.primary.endByte
     let primary =
-      Result.withDefault Issues.unknown (Issues.range (HostFiles.spelling path) lines at.startByte at.endByte)
+      Result.withDefault Issues.unknown (Issues.range (HostFiles.spelling path) lines start end)
     Err [Issues.error "FAI0800" problem.message primary]

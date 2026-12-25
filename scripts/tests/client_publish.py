@@ -35,8 +35,9 @@ class Publication(Project):
         repo = self.repo
         head = git(repo, "rev-parse", "HEAD")
         before = (repo / "fai.toml").read_bytes()
-        result = self.run(repo, "publish", "minor", "--plan")
+        result = self.run(repo, "publish", "minor", "--plan", "--target", "arm64-apple-ios")
         assert result["status"] == "planned" and result["packages"][0]["version"] == "1.1.0"
+        assert result["metadataTargets"] == ["aarch64-apple-ios"], result
         assert git(repo, "rev-parse", "HEAD") == head and (repo / "fai.toml").read_bytes() == before
         assert git(repo, "tag") == git(self.remote, "tag") == "v1.0.0"
         assert not git(repo, "status", "--porcelain")

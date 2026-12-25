@@ -112,14 +112,18 @@ let local call =
 
 let route call =
   let targets = ToolData.list (get "targets" call.global)
-  if call.kind = "Publish" then
-    match Publish.execute call.app call.kit call.root (project call) (List.map ToolData.string targets) call.args with
-    | Err issues -> preparation call issues
-    | Ok data -> ClientOutput.report call.report data
-  else if call.kind = "Package" then
-    match PackageManager.execute call.app call.root (project call) call.kit.target (List.map ToolData.string targets) call.args with
-    | Err issues -> preparation call issues
-    | Ok data -> ClientOutput.report call.report data
+  if call.kind = "Publish" || call.kind = "Package" then
+    match Host.traverse (ToolData.string >> PackageTarget.name) targets with
+    | Err reason -> fail call "FAI0800" reason
+    | Ok names ->
+      let result =
+        if call.kind = "Publish" then
+          Publish.execute call.app call.kit call.root (project call) names call.args
+        else
+          PackageManager.execute call.app call.root (project call) call.kit.target names call.args
+      match result with
+      | Err issues -> preparation call issues
+      | Ok data -> ClientOutput.report call.report data
   else if List.any (fun target -> ToolData.string target <> call.kit.target) targets then
     fail call "FAI0800" "compilation supports only the host target; use resolve/update for other metadata targets"
   else if call.kind = "Daemon" then

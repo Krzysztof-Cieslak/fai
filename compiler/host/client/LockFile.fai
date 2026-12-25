@@ -97,8 +97,6 @@ let baseline =
     source = pin
   }) (field "logical" logical) source |> closed ["logical", "source", "version"]
 
-let platform name = Result.map (fun target -> target.name) (PackageTarget.parse name)
-
 let graph =
   JsonDecode.succeed (fun id root target rootPackage fingerprint packages edges branches compiler baseHash baseline -> {
     baseHash = baseHash,
@@ -112,7 +110,7 @@ let graph =
     root = root,
     rootPackage = rootPackage,
     target = target
-  }) |> add (str "id") |> add (str "root") |> add (checked "target" platform) |> add (str "root-package") |> add (checked "input-fingerprint" LockRecord.hash) |> add (field "packages" (JsonDecode.list JsonDecode.string)) |> add (list "edges" edge) |> add (list "branches" branch) |> add (checked "resolved-with" HostJson.version) |> add (JsonDecode.optionalField "base-graph-hash" (HostJson.require LockRecord.hash)) |> add (list "base-packages" baseline) |> closed [
+  }) |> add (str "id") |> add (str "root") |> add (checked "target" PackageTarget.name) |> add (str "root-package") |> add (checked "input-fingerprint" LockRecord.hash) |> add (field "packages" (JsonDecode.list JsonDecode.string)) |> add (list "edges" edge) |> add (list "branches" branch) |> add (checked "resolved-with" HostJson.version) |> add (JsonDecode.optionalField "base-graph-hash" (HostJson.require LockRecord.hash)) |> add (list "base-packages" baseline) |> closed [
     "id",
     "root",
     "target",

@@ -58,9 +58,7 @@ let coverage =
     packages = packages,
     root = root,
     target = target
-  }) |> add (string "context") |> add (string "root") |> add (field "target" (HostJson.require (fun text ->
-    Result.map (fun value ->
-      value.name) (PackageTarget.parse text)))) |> add (field "graph-hash" digest) |> add (field "packages" (JsonDecode.list JsonDecode.string)) |> HostJson.closed [
+  }) |> add (string "context") |> add (string "root") |> add (field "target" (HostJson.require PackageTarget.name)) |> add (field "graph-hash" digest) |> add (field "packages" (JsonDecode.list JsonDecode.string)) |> HostJson.closed [
     "context",
     "root",
     "target",

@@ -4,14 +4,38 @@ internal type Target = { arch : String, environment : String, name : String, os 
 
 internal type Predicate = { arch : Option String, environment : Option String, os : Option String }
 
+// These spellings are part of the lockfile format. Keep the same vocabulary
+// and omitted-field conventions as target-lexicon 0.13.5, including when
+// resolving metadata for a target without an installed compiler.
 let operatingSystems =
-  String.split " " "unknown aix amdhsa bitrig cloudabi cuda cygwin dragonfly emscripten freebsd fuchsia haiku hermit horizon hurd illumos l4re linux nebulet netbsd none openbsd psp redox solaris solid_asp3 uefi vxworks wasi wasip1 wasip2 windows espidf darwin ios macosx tvos visionos watchos xros"
+  String.split " " "unknown aix amdhsa bitrig cloudabi cuda cygwin dragonfly emscripten freebsd fuchsia haiku hermit horizon hurd illumos l4re linux nebulet netbsd none openbsd psp redox solaris solid_asp3 uefi vxworks wasi wasip1 wasip2 windows espidf"
+
+let appleSystem name = List.find (fun prefix ->
+  String.take (String.length prefix) name = prefix) [
+  "darwin",
+  "macosx",
+  "ios",
+  "tvos",
+  "visionos",
+  "watchos",
+  "xros"
+]
 
 let environments =
   String.split " " "unknown amdgiz android androideabi eabi eabihf gnu gnuabi64 gnueabi gnueabihf gnuspe gnux32 gnu_ilp32 gnullvm hermitkernel hurdkernel linuxkernel macabi musl musleabi musleabihf muslabi64 msvc newlib none kernel uclibc uclibceabi uclibceabihf sgx sim softfloat spe threads ohos"
 
-let architectures =
-  String.split " " "unknown amdgcn asmjs avr bpfeb bpfel hexagon loongarch64 m68k msp430 nvptx64 pulley32 pulley64 pulley32be pulley64be powerpc powerpc64 powerpc64le s390x sparc sparc64 sparcv9 wasm32 wasm64 x86_64 x86_64h xtensa i386 i586 i686 aarch64 aarch64_be arm64 arm64_32 arm64e arm armeb armv4 armv4t armv5t armv5te armv5tej armv6 armv6j armv6k armv6z armv6kz armv6t2 armv6m armv7 armv7a armv7ve armv7m armv7r armv7s armv7k armv8 avr thumbv4t thumbv5te thumbv6m thumbv7m thumbv7em thumbv7a thumbv8m.base thumbv8m.main mips mipsel mipsisa32r6 mipsisa32r6el mips64 mips64el mipsisa64r6 mipsisa64r6el riscv32 riscv32i riscv32imc riscv32imac riscv32imafc riscv32gc riscv64 riscv64gc riscv64imac"
+let architectures = List.concatMap (String.split " ") [
+  "unknown amdgcn asmjs avr bpfeb bpfel clever clever1.0 hexagon loongarch64 m68k msp430 nvptx64",
+  "pulley32 pulley64 pulley32be pulley64be powerpc powerpc64 powerpc64le s390x sparc sparc64 sparcv9",
+  "wasm32 wasm64 x86_64 x86_64h xtensa i386 i586 i686 aarch64 aarch64_be arm64 arm armeb armebv7r",
+  "armv4 armv4t armv5t armv5te armv5tej armv6 armv6j armv6k armv6z armv6kz armv6t2 armv6m",
+  "armv7 armv7a armv7ve armv7m armv7r armv7s armv7k armv8 armv8a armv8.1a armv8.2a armv8.3a armv8.4a armv8.5a",
+  "armv8m.base armv8m.main armv8r thumbeb thumbv4t thumbv5te thumbv6m thumbv7m thumbv7em thumbv7a thumbv7neon thumbv8m.base thumbv8m.main",
+  "mips mipsel mipsisa32r6 mipsisa32r6el mips64 mips64el mipsisa64r6 mipsisa64r6el",
+  "riscv32 riscv32i riscv32im riscv32ima riscv32imc riscv32imac riscv32imafc riscv32gc riscv64 riscv64gc riscv64imac riscv64a23"
+]
+
+let formats = ["elf", "coff", "macho", "wasm", "unknown", "xcoff"]
 
 let normalizeOs name = if name = "darwin" || String.take 6 name = "macosx" then "macos" else name
 
@@ -19,25 +43,45 @@ let normalizeEnvironment name = if name = "unknown" then "" else name
 
 let normalizeArch name = if name = "arm64" then "aarch64" else name
 
-let validOs name =
-  List.member name operatingSystems || List.any (fun prefix ->
-    String.take (String.length prefix) name = prefix && List.all (fun part ->
-      Option.isSome (Int.fromString part)) (String.split "." (String.drop (String.length prefix) name))) [
-    "darwin",
-    "macosx",
-    "ios",
-    "tvos",
-    "visionos",
-    "watchos",
-    "xros"
-  ]
+// Mach-O stores a 16-bit major version and two eight-bit components.
+// Check before accepting each digit so an oversized decimal cannot wrap.
+let digits limit bytes index value =
+  if index = Bytes.length bytes then
+    Some (Int.toString value)
+  else
+    let digit = Bytes.unsafeGet index bytes - 48
+    let next = value * 10 + digit
+    if digit < 0 || digit > 9 || next > limit then None else digits limit bytes (index + 1) next
+
+let component limit part =
+  let start = if String.take 1 part = "+" then 1 else 0
+  let bytes = Bytes.fromString part
+  if Bytes.length bytes = start then None else digits limit bytes start 0
+
+let system name =
+  if List.member name operatingSystems then
+    Some name
+  else
+    match appleSystem name with
+    | None -> None
+    | Some prefix ->
+      let version major minor patch =
+        match (component 65535 major, component 255 minor, component 255 patch) with
+        | (Some a, Some b, Some c) -> Some (prefix ++ a ++ "." ++ b ++ "." ++ c)
+        | _ -> None
+      match String.split "." (String.drop (String.length prefix) name) with
+      | [""] -> Some prefix
+      | [a] -> version a "0" "0"
+      | [a, b] -> version a b "0"
+      | [a, b, c] -> version a b c
+      | _ -> None
 
 internal predicate : Option String -> Option String -> Option String -> Result Predicate String
 let predicate os arch environment =
+  let requested = if os = Some "macos" then os else Option.andThen system os
   if os = None && arch = None && environment = None then
     Err "a platform predicate needs os, arch, or env"
-  else if not (Option.withDefault true (Option.map (fun name ->
-    name = "macos" || validOs name) os)) then
+  else if Option.isSome os && Option.isNone requested then
     Err "unknown platform operating system"
   else if not (Option.withDefault true (Option.map (fun name ->
     List.member name architectures) arch)) then
@@ -49,7 +93,7 @@ let predicate os arch environment =
     Ok {
       arch = Option.map normalizeArch arch,
       environment = Option.map normalizeEnvironment environment,
-      os = Option.map normalizeOs os
+      os = Option.map normalizeOs requested
     }
 
 internal matches : Target -> Predicate -> Bool
@@ -62,45 +106,127 @@ let overlaps left right =
   let equivalent a b = a = None || b = None || a = b
   equivalent left.os right.os && equivalent left.arch right.arch && equivalent left.environment right.environment
 
+let known values name = if List.member name values then Some name else None
+
+// A vendor is optional, so a name recognized in another field has precedence
+// over a custom vendor. An explicit "unknown" occupies the next field.
+let vendor name =
+  let lower b = b >= 97 && b <= 122
+  let valid b = lower b || (b >= 48 && b <= 57) || b = 95 || b = 46
+  let bytes = Bytes.fromString name
+  if List.member name ["unknown", "apple", "pc"] then
+    Some name
+  else if Bytes.isEmpty bytes || not (lower (Bytes.unsafeGet 0 bytes)) || not (List.all valid (Bytes.toList bytes)) then
+    None
+  else if Option.isSome (system name) || List.member name environments || List.member name formats || List.member name architectures then
+    None
+  else
+    Some name
+
+let field recognize pending =
+  match pending with
+  | [] -> (None, [])
+  | first :: rest ->
+    match recognize first with
+    | None -> (None, pending)
+    | Some value -> (Some value, rest)
+
+let defaultFormat arch os env =
+  match os with
+  | "none" -> if env = "eabi" || env = "eabihf" then "elf" else "unknown"
+  | "aix" -> "xcoff"
+  | "windows" -> "coff"
+  | "nebulet" | "emscripten" | "vxworks" | "wasi" | "unknown" ->
+    match arch with
+    | "wasm32" | "wasm64" -> "wasm"
+    | "unknown" -> "unknown"
+    | _ -> "elf"
+  | _ -> if Option.isSome (appleSystem os) then "macho" else "elf"
+
+let omitVendor arch os env =
+  if env = "hermitkernel" || env = "linuxkernel" then
+    false
+  else
+    match os with
+    | "linux" -> List.member env ["android", "androideabi", "kernel"]
+    | "wasi" | "wasip1" | "wasip2" -> true
+    | "none" ->
+      let embedded =
+        String.split " " "armv4t armv5te armebv7r armv7a armv7r armv8r thumbv4t thumbv5te thumbv6m thumbv7em thumbv7m thumbv8m.base thumbv8m.main msp430"
+      List.member arch embedded
+    | _ -> false
+
+let canonical arch maker os env format =
+  if arch = "armv6k" && maker = "nintendo" && os = "horizon" then
+    "armv6k-nintendo-3ds"
+  else if arch = "riscv32imc" && maker = "espressif" && os = "espidf" then
+    "riscv32imc-esp-espidf"
+  else
+    let platform =
+      if maker = "unknown" && omitVendor arch os env then
+        os
+      else if os = "unknown" && List.member arch ["clever", "clever1.0"] then
+        maker
+      else
+        maker ++ "-" ++ os
+    let implied = defaultFormat arch os env
+    let binary =
+      // After omitting the environment, a trailing "unknown" would be read
+      // as that environment. Use its inferred format for a stable graph key.
+      if env = "unknown" && format = Some "unknown" then
+        implied
+      else
+        Option.withDefault implied format
+    let bare =
+      (os = "unknown" || os = "none") && binary <> "unknown" && not (List.member env [
+        "eabi",
+        "eabihf",
+        "sgx"
+      ]) && not (List.member arch ["avr", "wasm32", "wasm64"])
+    let newlib =
+      env = "newlib" && ((maker = "nintendo" && os = "horizon") || (maker = "espressif" && os = "espidf"))
+    let abi = if env = "unknown" || newlib then "" else "-" ++ env
+    let suffix = if binary <> implied || bare then "-" ++ binary else ""
+    arch ++ "-" ++ platform ++ abi ++ suffix
+
+let describe arch fields =
+  let (maker, afterVendor) = field vendor fields
+  let (systemName, afterOs) = field system afterVendor
+  let (environment, afterEnv) = field (known environments) afterOs
+  let (format, remaining) = field (known formats) afterEnv
+  match remaining with
+  | extra :: _ ->
+    let kind =
+      match (maker, systemName, environment, format) with
+      | (_, _, _, Some _) -> "field"
+      | (_, _, Some _, _) -> "binary format"
+      | (_, Some _, _, _) -> "environment"
+      | (Some _, _, _, _) -> "operating system"
+      | _ -> "vendor"
+    Err ("Unrecognized " ++ kind ++ ": " ++ extra)
+  | [] ->
+    let os = Option.withDefault "unknown" systemName
+    let env = Option.withDefault "unknown" environment
+    Ok {
+      arch = arch,
+      environment = normalizeEnvironment env,
+      name = canonical arch (Option.withDefault "unknown" maker) os env format,
+      os = normalizeOs os
+    }
+
 internal parse : String -> Result Target String
 let parse text =
-  let bad = Err ("invalid target triple `" ++ text ++ "`")
-  match String.split "-" text with
-  | [] -> bad
-  | architecture :: fields ->
-    if not (List.member architecture architectures) || List.member "" fields then
-      bad
-    else
-      let arch = normalizeArch architecture
-      let (vendor, remaining) =
-        match fields with
-        | first :: rest ->
-          if first = "unknown" || (not (validOs first) && not (List.member first environments)) then
-            (first, rest)
-          else
-            ("unknown", fields)
-        | [] -> ("unknown", [])
-      let (os, later) =
-        match remaining with
-        | name :: rest -> if validOs name then (name, rest) else ("unknown", remaining)
-        | [] -> ("unknown", [])
-      let (environment, tail) =
-        match later with
-        | name :: rest -> if List.member name environments then (name, rest) else ("unknown", later)
-        | [] -> ("unknown", [])
-      let binary =
-        match tail with
-        | [] -> true
-        | [value] -> List.member value ["elf", "coff", "macho", "wasm", "unknown", "xcoff"]
-        | _ -> false
-      let validVendor b = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b = 95 || b = 46
-      if not binary || not (List.all validVendor (Bytes.toList (Bytes.fromString vendor))) then
-        bad
+  match text with
+  | "armv6k-nintendo-3ds" -> describe "armv6k" ["nintendo", "horizon", "newlib"]
+  | "riscv32imc-esp-espidf" -> describe "riscv32imc" ["espressif", "espidf", "newlib"]
+  | _ ->
+    match String.split "-" text with
+    | [] -> Err "Unrecognized architecture: "
+    | arch :: rest ->
+      if List.member arch architectures then
+        describe (normalizeArch arch) rest
       else
-        let alias = if architecture = "arm64" then arch ++ String.drop 5 text else text
-        Ok {
-          arch = arch,
-          environment = normalizeEnvironment environment,
-          name = alias,
-          os = normalizeOs os
-        }
+        Err ("Unrecognized architecture: " ++ arch)
+
+internal name : String -> Result String String
+let name text = Result.map (fun target -> target.name) (parse text)

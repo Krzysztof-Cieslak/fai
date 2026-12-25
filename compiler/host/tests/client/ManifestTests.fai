@@ -54,6 +54,14 @@ let defaults _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "manifest diagnostics" [
+  Test.test "an unexpected two-byte key starts at its first byte" (fun _ ->
+    failure "FAI0800" "λ" "λ='value'"),
+  Test.test "an unexpected three-byte character after a value has its full width" (fun _ ->
+    failure "FAI0800" "界" (base ++ "other='abc'界")),
+  Test.test "a four-byte key after a Unicode comment keeps its own location" (fun _ ->
+    failure "FAI0800" "🌍" (base ++ "# λ\n  🌍=1\n")),
+  Test.test "a missing key at EOF still has an empty span" (fun _ ->
+    failure "FAI0800" "" (base ++ "[")),
   Test.test "package defaults are explicit" defaults,
   Test.test "unspecified compiler admits the selected version" (fun _ -> compiler false true),
   Test.test "authored wildcard retains prerelease exclusion" (fun _ ->

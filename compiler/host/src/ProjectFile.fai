@@ -5,7 +5,10 @@ internal type Document = { data : Toml.Document, path : Path, source : String }
 internal parse : Path -> String -> Result Document String
 let parse path source =
   match Toml.parse source with
-  | Err error -> Err (Path.display path ++ ": " ++ error.message)
+  | Err error ->
+    let at = error.primary
+    let position = "line " ++ Int.toString at.line ++ ", column " ++ Int.toString at.column
+    Err (Path.display path ++ ": TOML parse error at " ++ position ++ "\n" ++ error.message)
   | Ok data -> Ok { data = data, path = path, source = source }
 
 internal load : FileSystem -> Path -> Result Document String / { FileSystem }

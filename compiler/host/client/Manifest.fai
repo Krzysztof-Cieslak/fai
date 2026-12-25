@@ -297,8 +297,6 @@ let single field name code parse =
   else
     pure None
 
-let target text = Result.map (fun value -> value.name) (PackageTarget.parse text)
-
 let roots field pkg =
   match pkg with
   | None -> []
@@ -350,7 +348,7 @@ let decode local legacy doc field =
   let binaries = ManifestField.array (child field "bin") "table" binary
   let platforms = ManifestField.array (child field "platform") "table" platform
   let overrides = ManifestField.array (child field "overrides") "table" overrideEntry
-  let targets = ManifestField.strings (child field "lock-targets") "FAI0810" target
+  let targets = ManifestField.strings (child field "lock-targets") "FAI0810" PackageTarget.name
   let vendor = single (child field "vendor") "directory" "FAI0802" PackageNames.path
   let toolchain = single (child field "toolchain") "version" "FAI0803" HostJson.version
   let result = {

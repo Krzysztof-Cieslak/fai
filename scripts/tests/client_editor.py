@@ -196,6 +196,11 @@ def restoration(client, root):
         before = (root / "fai.lock").read_bytes()
         manifest_uri = editor.open("fai.toml", "manifest-version = [broken")
         assert "FAI0800" in editor.codes(manifest_uri)
+        editor.change(manifest_uri, {"text": "manifest-version=1\n# λ\n  🌍=1\n"})
+        problem, = editor.diagnostics(manifest_uri)
+        assert problem["code"] == "FAI0800" and problem["range"] == {
+            "start": {"line": 2, "character": 2}, "end": {"line": 2, "character": 4}
+        }, problem
         assert (root / "fai.lock").read_bytes() == before
         with hold(lock):
             write(root / "fai.toml", manifest.replace("lib =", "other ="))
