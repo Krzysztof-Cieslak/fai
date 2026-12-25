@@ -237,8 +237,49 @@ let shrinkTrees children =
   | [] -> []
   | first :: rest -> rest :: [] :: List.map (fun smaller -> smaller :: rest) (treeShrink first)
 
+let invalidAfterUnicode _ =
+  let input = Bytes.concat (Bytes.fromString "?\n\"é😀") (Bytes.fromList [240, 128, 128, 128])
+  let expected = Err { column = 4, line = 2, message = "invalid UTF-8", offset = 9 }
+  Expect.isTrue "report the bad sequence before attempting JSON syntax" (Json.parseBytes input = expected)
+
+let invalidLimitFirst _ =
+  let input = Bytes.fromList [255]
+  let expected = Err { column = 1, line = 1, message = "negative maximum JSON depth", offset = 0 }
+  let actual = Json.parseBytesWith { maxDepth = (-1) } input
+  Expect.isTrue "invalid options precede invalid input" (actual = expected)
+
+let sameDocument text =
+  let encoded = Json.toString (Json.Object [| (text, Json.String text) |])
+  let same source = Json.parse source = Json.parseBytes (Bytes.fromString source)
+  Expect.isTrue "text and byte parsers agree on values and errors" (same encoded && same text)
+
+let adjacentEscapes _ =
+  let input = Json.Object [| ("😀", Json.String "\t\\\"é\n\n"), ("", Json.String "") |]
+  let expected = "{\"😀\":\"\\t\\\\\\\"é\\n\\n\",\"\":\"\"}"
+  Expect.equal (Test.string).show expected (Json.toString input)
+
+let prettySiblings _ =
+  let source = "[{\"a\":[]},2,{},[null,{\"é\":true}],false]"
+  let expected =
+    "[\n  {\n    \"a\": []\n  },\n  2,\n  {},\n  [\n    null,\n    {\n      \"é\": true\n    }\n  ],\n  false\n]"
+  let rendered = Result.map Json.toPrettyString (Json.parse source)
+  Expect.isTrue "closing a nested object restores its parent's indentation" (rendered = Ok expected)
+
+let wideObject _ =
+  let member i = (Int.toString i, Json.Boolean true)
+  let printed i = "\"" ++ Int.toString i ++ "\":true"
+  let actual = Json.toString (Json.Object (Array.init 10000 member))
+  let expected = "{" ++ String.joinArray "," (Array.init 10000 printed) ++ "}"
+  Expect.isTrue "all keys and separators in order" (actual = expected)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "ParseSpec" [
+  Test.test "invalid UTF-8 after an earlier syntax error and a Unicode line" invalidAfterUnicode,
+  Test.test "negative depth takes priority over invalid UTF-8" invalidLimitFirst,
+  Test.property "text and UTF-8 documents agree" Test.string sameDocument,
+  Test.test "keys, empty strings and adjacent escapes retain exact spellings" adjacentEscapes,
+  Test.test "pretty rendering restores the depth of each sibling" prettySiblings,
+  Test.test "wide objects render in constant stack space" wideObject,
   Test.test "rejected \"\" 0 1 1 \"expected JSON value\"" case001,
   Test.test "rejected \"[1,]\" 3 1 4 \"expected JSON value\"" case002,
   Test.test "rejected \"{\\\"a\\\":1,}\" 7 1 8 \"expected object member name\"" case003,
