@@ -130,46 +130,36 @@ let eligible catalog ty =
   | Poly.Apply "*" [a, b] -> uniform a && uniform b && plain ty
   | _ -> false
 
-// Store only positive facts that require declarations. A union has a
-// pointer in every case exactly when no constructor is nullary.
-pointer : Algebra.Catalog -> Set String -> Poly.Ty -> Set String
-let pointer table names ty =
+// Collect the questions asked by a typed definition and its callees.
+// The catalog supplies the answers separately so a new declaration does
+// not force another walk of every typed body in the workspace.
+internal opaque type Requests = { boxed : List String, plain : List Poly.Ty }
+
+type Collected = { boxed : Set String, plain : Set Poly.Ty }
+
+let pointer names ty =
   match ty with
-  | Poly.Apply name _ ->
-    if Set.member name names then
-      names
-    else
-      match Dict.get name table.definitions with
-      | Some { form = Algebra.Union variants | _ } ->
-        if not (List.isEmpty variants) && List.all (fun c ->
-          not (List.isEmpty c.fields)) variants then
-          Set.insert name names
-        else
-          names
-      | _ -> names
+  | Poly.Apply name _ -> if FieldRow.record name then names else Set.insert name names
   | _ -> names
 
-let boxed table names ty =
+let boxed names ty =
   match ty with
-  | Poly.Apply "Prelude.Option" [payload] -> pointer table names payload
+  | Poly.Apply "Prelude.Option" [payload] -> pointer names payload
   | _ -> names
 
-let resultFacts table known result =
+let resultFacts known result =
   match result with
   | Poly.Apply "Prelude.Result" _ | Poly.Apply "*" [_, _] ->
-    if Set.member result known || eligible None result || not (eligible (Some table) result) then
-      known
-    else
-      Set.insert result known
+    if eligible None result then known else Set.insert result known
   | _ -> known
 
-prove : Algebra.Catalog -> FunctionInfo.Signature -> FunctionInfo.Layouts -> FunctionInfo.Layouts
-let prove table signature known =
+request : FunctionInfo.Signature -> Collected -> Collected
+let request signature known =
   match Poly.split signature.arity signature.scheme with
   | None -> known
   | Some (inputs, _, result) ->
-    let pointers = List.foldl (boxed table) known.boxed (result :: inputs)
-    { boxed = pointers, plain = resultFacts table known.plain result }
+    let pointers = List.foldl boxed known.boxed (result :: inputs)
+    { boxed = pointers, plain = resultFacts known.plain result }
 
 // A scan can delay the final release of the entire input. Check every
 // constructor reachable from the input, including alternatives outside a
@@ -179,38 +169,54 @@ let traversableUnion table name =
   let start = { active = Set.empty, catalog = Some table, remaining = 256, visible = true }
   Option.isSome (union start name)
 
-let traversable table facts ty =
+let scan facts ty =
   match ty with
-  | Poly.Apply name [] ->
-    if Dict.member name table.definitions then
-      if traversableUnion table name then Set.insert ty facts else facts
-    else
-      facts
+  | Poly.Apply _ [] -> Set.insert ty facts
   | _ -> facts
 
-internal annotate : Algebra.Catalog -> FunctionInfo.Typed -> FunctionInfo.Typed
-let annotate table typed =
+internal requests : FunctionInfo.Typed -> Requests
+let requests typed =
   let collect _ target known =
     match target with
-    | FunctionInfo.Function sig -> prove table sig known
+    | FunctionInfo.Function sig -> request sig known
     | FunctionInfo.Primitive (FunctionInfo.Builtin spec) ->
       // A direct match inside the library need not mention the Result in
       // any Fai signature. Check both payload types before keeping its lanes.
       match DataOp.resultParts spec.symbol with
-      | Some _ -> { known with plain = resultFacts table known.plain spec.output }
+      | Some _ -> { known with plain = resultFacts known.plain spec.output }
       | None -> known
     | _ -> known
-  let initial = prove table typed.signature FunctionInfo.unknownLayouts
+  let initial = request typed.signature { boxed = Set.empty, plain = Set.empty }
   let facts = Dict.foldl collect initial typed.targets
   let (parameters, plain) =
     match Poly.split typed.signature.arity typed.signature.scheme with
     | Some (args, effect, _) ->
       let plain =
         if effect = Poly.pure && List.member typed.body.id typed.body.globals then
-          List.foldl (traversable table) facts.plain args
+          List.foldl scan facts.plain args
         else
           facts.plain
-      (List.foldl (pointer table) facts.boxed args, plain)
+      (List.foldl pointer facts.boxed args, plain)
     | _ -> (facts.boxed, facts.plain)
-  let pointers = Dict.foldl (fun _ ty names -> boxed table names ty) parameters typed.types
-  { typed with layouts = { boxed = pointers, plain = plain } }
+  let pointers = Dict.foldl (fun _ ty names -> boxed names ty) parameters typed.types
+  // Query keys must not depend on the insertion order of either set.
+  { boxed = Set.toList pointers, plain = Set.toList plain }
+
+// A union is always boxed exactly when every constructor has fields.
+// A scan over a nullary type and the transfer of a pair or Result use
+// different lifetime proofs. Store only positive answers in the typed IR.
+internal resolve : Algebra.Catalog -> Requests -> FunctionInfo.Layouts
+let resolve table requested =
+  let pointer name =
+    match Dict.get name table.definitions with
+    | Some { form = Algebra.Union variants | _ } ->
+      not (List.isEmpty variants) && List.all (fun c -> not (List.isEmpty c.fields)) variants
+    | _ -> false
+  let plain ty =
+    match ty with
+    | Poly.Apply name [] -> traversableUnion table name
+    | _ -> eligible (Some table) ty
+  {
+    boxed = Set.fromList (List.filter pointer requested.boxed),
+    plain = Set.fromList (List.filter plain requested.plain)
+  }

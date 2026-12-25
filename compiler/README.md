@@ -159,10 +159,10 @@ all results. Persistent ordered dictionaries share unchanged paths between
 snapshots. An explicit work stack handles deep dependency chains. A trace
 belongs to one request and records executions, hits, cutoffs and edge checks.
 
-Full program sessions and package workspaces each retain up to 196,608
-query results. Storage grows on demand. The full compiler test suite
-includes generated harnesses and encoded worker units, and must finish
-without evicting results. The compiler build itself has a tighter guard
+Each full program database retains up to 229,376 query results. Storage
+grows on demand. The full compiler test suite includes per-file type
+environments, layout proofs, generated harnesses and encoded worker units.
+It must finish without evicting results. The compiler build has a tighter guard
 of 131,072 results with zero evictions across the front end, ownership
 and code generation. An unchanged request must execute zero queries,
 including when the native object cache is already warm.
@@ -206,8 +206,13 @@ Standalone `Query.create` retains the pull-only behavior.
 Module lookup observes each name's list of providers, including absence
 and duplicates. Resolution uses the upper-case identifiers in the source
 to select possible bindings, while navigation retains the full scope.
-The backend first groups mutually dependent files, then finds precise
-recursive definitions within each group.
+Package type facts follow these bindings and public aliases transitively.
+A file that can reach more than 128 package modules with such facts uses
+the full type environment. Every file still sees implicit standard names.
+Signature checks follow referenced aliases and effect atoms, and failed
+checks retain the full catalog for diagnostic details. The backend first
+groups mutually dependent files, then finds precise recursive definitions
+within each group.
 
 ## Front end
 

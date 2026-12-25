@@ -134,8 +134,62 @@ let changedOwnership _ =
     ("Client", "FAI3018")
   ] && List.member caller after.trace.runs && List.member caller restored.trace.runs && after.output = (check changed client).output && restored.output = before.output)
 
+let transitiveSignature _ =
+  let via = put "Via" "public type Item = { data : List Source.Value }" empty
+  let api = put "Api" "public pass : Via.Item -> Via.Item\nlet pass x = x" via
+  let base = put "M" "let read x = (Api.pass x).data" api
+  let check value db =
+    let provider = put "Source" ("public type Value = " ++ value) db
+    FunctionalWorkspace.run ScalarWorkspace.Check ["M", "Source", "Via", "Api"] provider
+  let original = check "Int" base
+  let edited = check "String" original.db
+  let restored = check "Int" edited.db
+  let result run =
+    match lookup "read" run with
+    | Some sig -> Option.map (fun (_, _, ty) -> ty) (Poly.split 1 sig.scheme)
+    | None -> None
+  Expect.isTrue "a transitive alias changes the exposed function and its client" (List.isEmpty edited.output.diagnostics && result original = Some (Poly.list Poly.int) && result edited = Some (Poly.list (Poly.atom "String")) && edited.output = (check "String" base).output && restored.output = original.output)
+
+let signatureScope _ =
+  let service = "public interface Service = write : Unit -> Unit / { Service }\n"
+  let callback = "public type Callback = Unit -> Unit / { Service, Clock }\n"
+  let exposed = "public opaque type Token = Int\npublic type Packet = Token * Callback"
+  let db = put "Api" (service ++ callback ++ exposed) empty
+  let other = put "Other" "public type Unused = String" db
+  let query = FunctionalBackend.Frontend FunctionalQueries.Catalog
+  let (_, answer) = Query.get query (FunctionalBackend.members ["Api", "Other"] other)
+  match answer.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Defined table)) ->
+    let ty = Poly.atom "Api.Packet"
+    let projected = Algebra.signatureScope table (Algebra.signatureNames ty)
+    let observe defs observer = Algebra.observe defs "Api" (Some observer) Ast.Public ty
+    let agree observer = observe projected.definitions observer = observe table.definitions observer
+    Expect.isTrue "both observers keep the effect atom and the correct opaque boundary" (Dict.keys projected.definitions = [
+      "Api.Callback",
+      "Api.Packet",
+      "Api.Service",
+      "Api.Token"
+    ] && agree "Api" && agree "Client" && observe table.definitions "Api" <> observe table.definitions "Client")
+  | _ -> Expect.fail "missing alias catalog"
+
+let staleWitness _ =
+  let base = put "M" "let read x = match x with | Api.Yes -> true" empty
+  let check variant db =
+    let api = put "Api" ("public type Choice = Yes | " ++ variant) db
+    FunctionalWorkspace.run ScalarWorkspace.Check ["Api", "M"] api
+  let first = check "No" base
+  let after = check "Maybe" first.db
+  let repaired = check "No" after.db
+  match (first.output.diagnostics, after.output.diagnostics) with
+  | ([a], [b]) ->
+    Expect.isTrue "a failing group still reads the current catalog for its witnesses" (a.issue.code = "FAI4001" && a.issue.help <> b.issue.help && after.output = (check "Maybe" base).output && repaired.output = first.output)
+  | _ -> Expect.fail "expected one missing constructor"
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "incremental inference" [
+  Test.test "signature projection follows aliases through records and containers" transitiveSignature,
+  Test.test "signature projection agrees with the complete type catalog" signatureScope,
+  Test.test "error messages follow changes to the missing constructor" staleWitness,
   Test.test "unrelated transparent types keep the opaque owner map stable" hiddenOwners,
   Test.test "a newly hidden representation invalidates a caller" changedOwnership,
   Test.test "unchanged forcing effects stop at the inferred interface" forcing,

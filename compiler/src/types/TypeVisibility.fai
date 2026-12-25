@@ -1,0 +1,73 @@
+module TypeVisibility
+
+// Package identities cannot be spelled in source. A reference to a
+// package module must pass through a module binding or a public alias.
+// Follow those bindings transitively: a returned value can carry a type
+// that was named only in its provider, or in an interface method.
+internal type Graph = Dict String (List String)
+
+internal add : PackageScope.Scope -> Graph -> Graph
+let add view graph =
+  let roots _ target found =
+    let root = Global.file target
+    if root = view.root then found else root :: found
+  let direct = Dict.foldl roots (Dict.getOr [] view.root graph) view.names.modules
+  let all = Dict.foldl roots direct view.names.publicAliases
+  Dict.insert view.root all graph
+
+// Only package-owned facts can be excluded. Keep implicit Prelude,
+// standard-library and legacy names in every view. A large component
+// can conservatively use the full table instead of retaining a dense
+// transitive closure at every file.
+internal type Visibility = Dict String (Option (Set String))
+
+let package root = String.contains root "$"
+
+let record name _ owners =
+  let root = Global.file name
+  if package root then Set.insert root owners else owners
+
+let merge known current target =
+  match (current, Dict.get target known) with
+  | (Some a, Some (Some b)) ->
+    let both = Set.union a b
+    if Set.size both > 128 then None else Some both
+  | (_, Some None) -> None
+  | _ -> current
+
+let component graph owners known members =
+  let include current root =
+    match current with
+    | None -> None
+    | Some set ->
+      let found = if Set.member root owners then Set.insert root set else set
+      if Set.size found > 128 then
+        None
+      else
+        List.foldl (merge known) (Some found) (Dict.getOr [] root graph)
+  let reachable = List.foldl include (Some Set.empty) members
+  List.foldl (fun table member -> Dict.insert member reachable table) known members
+
+internal build : Algebra.Surface -> Graph -> Visibility
+let build surface graph =
+  let hidden = Dict.foldl record Set.empty surface.hidden
+  let interfaces = Dict.foldl record hidden surface.interfaces
+  let owners = Dict.foldl record interfaces surface.kinds
+  List.foldl (component graph owners) Dict.empty (Components.ordered graph)
+
+internal select : Option (Set String) -> Dict String 'a -> Dict String 'a
+let select reachable entries =
+  match reachable with
+  | None -> entries
+  | Some known -> Dict.foldl (admit known) Dict.empty entries
+
+let admit known name value entries =
+  let root = Global.file name
+  if not (package root) || Set.member root known then Dict.insert name value entries else entries
+
+internal restrict : Option (Set String) -> Algebra.Surface -> Algebra.Surface
+let restrict reachable surface = {
+  hidden = select reachable surface.hidden,
+  interfaces = select reachable surface.interfaces,
+  kinds = select reachable surface.kinds
+}

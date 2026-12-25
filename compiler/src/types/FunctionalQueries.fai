@@ -19,6 +19,12 @@ internal type Key =
   | Kinds
   | Catalog
   | Surface
+  | Visibility
+  | Visible String
+  | FileSurface String
+  | FileLayouts String
+  | SignatureTypes (List String)
+  | Constructor Global.Name
   | Written Global.Name
   | Header Global.Name
   | Body Global.Name
@@ -26,6 +32,8 @@ internal type Key =
   | Interface String Global.Name
   | Infer (List Global.Name)
   | Typed Global.Name
+  | Representations
+  | LayoutFacts PlainData.Requests
   | Represented Global.Name
   | Subject Global.Name
   | Discovery Global.Name
@@ -62,6 +70,10 @@ internal type Value =
   | Defined Algebra.Catalog
   | InvalidCatalog (List Functional.Problem)
   | PublicTypes Algebra.Surface
+  | Exposure TypeVisibility.Visibility
+  | Reach (Option (Set String))
+  | SignatureScope Algebra.SignatureScope
+  | Variant (Option (Algebra.Constructor * Algebra.Definitions))
   | Problem Functional.Problem
   | Declared Functional.Header
   | LocalOnly Functional.Header Functional.Problem
@@ -70,6 +82,8 @@ internal type Value =
   | Target FunctionInfo.Target
   | Inferred FunctionInfo.Inferred
   | Checked FunctionInfo.Typed
+  | Layouts (Dict String Poly.Ty)
+  | Proven FunctionInfo.Layouts
   | Metadata (Option SuiteMetadata.Tree)
   | GeneratorTable ArbitraryGraph.Overrides
   | Reported Report
@@ -296,6 +310,40 @@ let publicTypes result =
     })
   | _ -> Query.Done result
 
+visibility : Algebra.Surface -> List String -> TypeVisibility.Graph -> Step
+let visibility surface pending graph =
+  match pending with
+  | [] -> Query.Done (Exposure (TypeVisibility.build surface graph))
+  | path :: rest ->
+    Query.Demand (FileScope path) (fun answer ->
+      match answer with
+      | Scoped view -> visibility surface rest (TypeVisibility.add view graph)
+      | _ -> Query.Done (Exposure Dict.empty))
+
+let visibleTypes result =
+  match result with
+  | DirectoryOf book ->
+    Query.Demand Surface (fun answer ->
+      match answer with
+      | PublicTypes surface -> visibility surface (Dict.keys book.files) Dict.empty
+      | _ -> Query.Done answer)
+  | _ -> Query.Done (Exposure Dict.empty)
+
+let visible root result =
+  match result with
+  | Exposure files -> Query.Done (Reach (Dict.getOr None root files))
+  | _ -> Query.Done result
+
+let restrict key result =
+  match result with
+  | Reach allowed ->
+    Query.Demand key (fun answer ->
+      match answer with
+      | PublicTypes surface -> Query.Done (PublicTypes (TypeVisibility.restrict allowed surface))
+      | Layouts layouts -> Query.Done (Layouts (TypeVisibility.select allowed layouts))
+      | _ -> Query.Done answer)
+  | _ -> Query.Done result
+
 let gather input =
   match input with
   | Some (ScalarQueries.Paths paths) -> catalog paths Algebra.defaults
@@ -315,10 +363,17 @@ let project key id result =
   | Problem problem -> Query.Done (Problem problem)
   | _ -> Query.Done Absent
 
+let signatureTypes names result =
+  match result with
+  | Defined table -> Query.Done (SignatureScope (Algebra.signatureScope table names))
+  | _ -> Query.Done result
+
+let signature ty = SignatureTypes (Algebra.signatureNames ty)
+
 normalize : Global.Name -> Functional.Header -> Poly.Ty -> Value -> Step
 let normalize id header ty result =
   match result with
-  | Defined table ->
+  | SignatureScope table ->
     let reach = if Option.isSome header.native then Ast.Private else header.visibility
     match Algebra.signature table id reach ty with
     | Ok scheme ->
@@ -342,7 +397,7 @@ let header id result =
   match result with
   | Declared declaration ->
     match (Global.harness id, declaration.signature) with
-    | (None, Some ty) -> Query.Demand Catalog (normalize id declaration ty)
+    | (None, Some ty) -> Query.Demand (signature ty) (normalize id declaration ty)
     | _ -> Query.Done result
   | _ -> Query.Done result
 
@@ -350,7 +405,7 @@ let target value = Query.Done (Target value)
 
 let exposed caller id decl ty result =
   match result with
-  | Defined table ->
+  | SignatureScope table ->
     let signature = TypeKinds.contextual table.kinds ty
     match Algebra.observe table.definitions id.scope (Some caller) decl.visibility signature with
     | Err problem -> target (FunctionInfo.Missing problem)
@@ -401,7 +456,7 @@ let function caller id result =
       match decl.signature with
       | Some scheme ->
         if not (Global.sameFile caller id.scope) then
-          Query.Demand Catalog (exposed caller id decl scheme)
+          Query.Demand (signature scheme) (exposed caller id decl scheme)
         else
           target (FunctionInfo.Function {
             arity = decl.arity,
@@ -432,34 +487,42 @@ let function caller id result =
     else
       Query.Demand (Providers (Global.file id.scope)) (absent id)
 
+// Share the constructor and the aliases in its declared fields between
+// observers. Visibility and opaque expansion still depend on the caller.
+let variant id result =
+  match result with
+  | Defined table ->
+    let select ctor =
+      let scope = Algebra.signatureScope table (Algebra.signatureNames ctor.declared)
+      (ctor, scope.definitions)
+    Query.Done (Variant (Option.map select (Dict.get id table.constructors)))
+  | _ -> Query.Done result
+
 constructor : String -> Global.Name -> Value -> Step
 let constructor caller id result =
   match result with
-  | Defined table ->
-    match Dict.get id table.constructors with
-    | Some ctor ->
-      if ctor.visibility = Ast.Internal && not (Library.sameOrigin caller id.scope) then
-        restricted "constructor " id
-      else if not (Global.sameFile caller id.scope) && ctor.hidden then
-        let owner =
-          match Poly.split ctor.head.count ctor.declared with
-          | Some (_, _, Poly.Apply name _) ->
-            String.drop (String.length (Global.file name) + 1) name
-          | _ -> id.binding
-        missing "FAI2018" ("`" ++ id.binding ++ "` is a constructor of the opaque type `" ++ owner ++ "`")
-      else if not (Global.sameFile caller id.scope) && ctor.visibility = Ast.Private then
-        privateName id
-      else if not (Global.sameFile caller id.scope) then
-        match Algebra.observe table.definitions id.scope (Some caller) ctor.visibility ctor.declared with
-        | Ok scheme -> target (FunctionInfo.Variant { ctor with scheme = scheme })
-        | Err issue -> target (FunctionInfo.Missing issue)
-      else
-        target (FunctionInfo.Variant ctor)
-    | None ->
-      if Global.sameFile caller id.scope then
-        missing "FAI2012" ("cannot find constructor `" ++ id.binding ++ "` in scope")
-      else
-        Query.Demand (Providers (Global.file id.scope)) (absent id)
+  | Variant (Some (ctor, definitions)) ->
+    if ctor.visibility = Ast.Internal && not (Library.sameOrigin caller id.scope) then
+      restricted "constructor " id
+    else if Global.sameFile caller id.scope then
+      target (FunctionInfo.Variant ctor)
+    else if ctor.hidden then
+      let owner =
+        match Poly.split ctor.head.count ctor.declared with
+        | Some (_, _, Poly.Apply name _) -> String.drop (String.length (Global.file name) + 1) name
+        | _ -> id.binding
+      missing "FAI2018" ("`" ++ id.binding ++ "` is a constructor of the opaque type `" ++ owner ++ "`")
+    else if ctor.visibility = Ast.Private then
+      privateName id
+    else
+      match Algebra.observe definitions id.scope (Some caller) ctor.visibility ctor.declared with
+      | Ok scheme -> target (FunctionInfo.Variant { ctor with scheme = scheme })
+      | Err issue -> target (FunctionInfo.Missing issue)
+  | Variant None ->
+    if Global.sameFile caller id.scope then
+      missing "FAI2012" ("cannot find constructor `" ++ id.binding ++ "` in scope")
+    else
+      Query.Demand (Providers (Global.file id.scope)) (absent id)
   | _ -> Query.Done result
 
 let denied = "the intrinsics module `Prim` is only available inside standard-library modules"
@@ -484,7 +547,7 @@ let lookup caller id =
   if id.scope = "Prim" then
     Query.Demand (Providers caller) (primitive caller id)
   else if Global.upper id.binding then
-    Query.Demand Catalog (constructor caller id)
+    Query.Demand (Constructor id) (constructor caller id)
   else
     match FunctionInfo.primitive id with
     | Some builtin ->
@@ -588,7 +651,8 @@ let dependencies caller group issues blocked targets env =
   | [] ->
     match synthesized group with
     | Some (Global.Contract, _) -> Query.Demand Catalog (property group env)
-    | _ -> Query.Demand Surface (infer group env issues blocked)
+    | Some _ -> Query.Demand Surface (infer group env issues blocked)
+    | None -> Query.Demand (FileSurface (Global.file caller)) (infer group env issues blocked)
   | id :: rest ->
     let observer =
       match synthesized group with
@@ -804,11 +868,11 @@ let bindingIssue file catalog problem issue =
       }
     | _ -> issue
 
-groups : Functional.Module -> Algebra.Catalog -> List (List Global.Name) -> Suggestions -> Report -> Step
-let groups file catalog pending suggestions report =
+groups : Functional.Module -> List (List Global.Name) -> Suggestions -> Report -> Step
+let groups file pending suggestions report =
   match pending with
   | [] -> Query.Done (Reported (Dict.foldl (unsigned file suggestions) report file.headers))
-  | ids :: rest -> Query.Demand (Infer ids) (checkedGroup file catalog rest suggestions report)
+  | ids :: rest -> Query.Demand (Infer ids) (checkedGroup file rest suggestions report)
 
 // Normalization stops at the first inaccessible type. On a failed export,
 // also diagnose the other written occurrences in the same file, including
@@ -909,28 +973,35 @@ let discarded file id typed pending =
     let warning site = Functional.locate file (Functional.error id site "FAI6011" message)
     Dict.insert id (List.map warning sites) pending
 
-checkedGroup : Functional.Module -> Algebra.Catalog -> List (List Global.Name) -> Suggestions -> Report -> Value -> Step
-let checkedGroup file catalog rest suggestions report result =
+// Successful checks need the valid inference surface. Only an error can
+// require the complete catalog to render witnesses and related locations.
+let reportIssues file rest suggestions report problems result =
+  match result with
+  | Defined catalog ->
+    let errors = List.concatMap (groupIssues file catalog) problems
+    let distinct = uniqueErrors errors Set.empty []
+    groups file rest suggestions { report with errors = List.append distinct report.errors }
+  | _ -> Query.Done result
+
+let continueGroups file rest suggestions report problems =
+  match problems with
+  | [] -> groups file rest suggestions report
+  | _ -> Query.Demand Catalog (reportIssues file rest suggestions report problems)
+
+checkedGroup : Functional.Module -> List (List Global.Name) -> Suggestions -> Report -> Value -> Step
+let checkedGroup file rest suggestions report result =
   match result with
   | Inferred info ->
-    let errors = List.concatMap (groupIssues file catalog) info.errors
-    let distinct =
-      match errors with
-      | _ :: _ :: _ -> uniqueErrors errors Set.empty []
-      | _ -> errors
     let signatures = Dict.map (fun _ typed -> typed.signature) info.definitions
     let hints =
       Dict.foldl (fun id view found ->
         Dict.insert id view.scheme found) suggestions info.provisional
-    groups file catalog rest hints { report with
+    continueGroups file rest hints { report with
       discarded = Dict.foldl (discarded file) report.discarded info.definitions,
-      errors = List.append distinct report.errors,
       locals = Dict.union (Dict.map (locals file) info.definitions) report.locals,
       signatures = Dict.union signatures report.signatures
-    }
-  | Problem problem ->
-    let distinct = uniqueErrors (groupIssues file catalog problem) Set.empty []
-    groups file catalog rest suggestions { report with errors = List.append distinct report.errors }
+    } info.errors
+  | Problem problem -> continueGroups file rest suggestions report [problem]
   | _ -> failed [Scalar.unsupported file.header "missing inference group"]
 
 shadow : Functional.Module -> Global.Name -> Functional.Header -> List Syntax.Issue -> List Syntax.Issue
@@ -947,11 +1018,11 @@ let shadow file id header found =
 checkTypes : Functional.Module -> Value -> Step
 let checkTypes file result =
   match result with
-  | Defined catalog ->
+  | PublicTypes _ ->
     let components = Set.toList (Set.fromList (Dict.values file.groups))
     let warnings =
       if Library.reserved file.name then [] else Dict.foldl (shadow file) [] file.headers
-    groups file catalog components Dict.empty {
+    groups file components Dict.empty {
       discarded = Dict.empty,
       errors = [],
       locals = Dict.empty,
@@ -970,23 +1041,45 @@ let incomplete id target first =
   | (None, FunctionInfo.Missing reason) -> Some { id = id, origin = -1, reason = reason }
   | _ -> first
 
+let layouts result =
+  match result with
+  | Defined table -> Query.Done (Layouts table.representations)
+  | _ -> Query.Done result
+
+let layoutFacts requested result =
+  match result with
+  | Defined table -> Query.Done (Proven (PlainData.resolve table requested))
+  | _ -> Query.Done result
+
+let physical definition result =
+  match result with
+  | Layouts aliases ->
+    let typed = TestSite.annotate (PhysicalTypes.apply aliases definition)
+    Query.Demand (LayoutFacts (PlainData.requests typed)) (fun answer ->
+      match answer with
+      | Proven facts -> Query.Done (Checked { typed with layouts = facts })
+      | _ -> Query.Done answer)
+  | _ -> Query.Done result
+
 let represented result =
   match result with
   | Checked definition ->
     match Dict.foldl incomplete None definition.targets with
     | Some problem -> Query.Done (Problem problem)
     | None ->
-      Query.Demand Catalog (fun value ->
-        match value with
-        | Defined table ->
-          Query.Done (Checked (PlainData.annotate table (TestSite.annotate (PhysicalTypes.apply table.representations definition))))
-        | _ -> Query.Done value)
+      let id = definition.body.id
+      let key =
+        if Option.isSome (Global.harness id) then
+          Representations
+        else
+          FileLayouts (Global.file id.scope)
+      Query.Demand key (physical definition)
   | _ -> Query.Done result
 
 unique : String -> Functional.Module -> Value -> Step
 let unique path file result =
   match result with
-  | Paths [_] -> Query.Demand Catalog (checkTypes file)
+  | Paths [_] -> Query.Demand (FileSurface file.name) (checkTypes file)
   | Paths (_ :: _ as peers) ->
     collision failed file.name file.header (List.sort (List.filter (fun other ->
       other <> path) peers))
@@ -1013,7 +1106,7 @@ type DocumentInput = {
 externalType : Global.Name -> Ast.Visibility -> Poly.Ty -> Value -> Step
 let externalType id visibility raw catalog =
   match catalog with
-  | Defined table ->
+  | SignatureScope table ->
     let shape = TypeKinds.contextual table.kinds raw
     match Algebra.observe table.definitions id.scope (Some "$viewer") visibility shape with
     | Ok ty -> Query.Done (Displayed ty)
@@ -1023,7 +1116,7 @@ let externalType id visibility raw catalog =
 let displayType id declaration =
   match declaration with
   | Declared { signature = Some raw, visibility | _ } ->
-    Query.Demand Catalog (externalType id visibility raw)
+    Query.Demand (signature raw) (externalType id visibility raw)
   | _ -> Query.Done Absent
 
 presentation : FunctionInfo.Typed -> Value -> FunctionInfo.Display
@@ -1094,7 +1187,8 @@ let previewKey path root key =
   match key with
   | File source | Types source | KindInputs source ->
     if source = path then Preview path root key else key
-  | Kinds | Catalog | Surface -> Preview path root key
+  | FileSurface _ -> Preview path root Surface
+  | Kinds | Catalog | Surface | SignatureTypes _ | Constructor _ -> Preview path root key
   | Module scope -> local scope
   | Header id | Written id | Body id | Component id | Typed id | DisplayType id | Interface _ id ->
     local id.scope
@@ -1226,6 +1320,12 @@ let evaluate key =
   | Kinds -> Query.Input ScalarQueries.Members classification
   | Catalog -> Query.Input ScalarQueries.Members gather
   | Surface -> Query.Demand Catalog publicTypes
+  | Visibility -> Query.Demand Directory visibleTypes
+  | Visible root -> Query.Demand Visibility (visible root)
+  | FileSurface root -> Query.Demand (Visible root) (restrict Surface)
+  | FileLayouts root -> Query.Demand (Visible root) (restrict Representations)
+  | SignatureTypes names -> Query.Demand Catalog (signatureTypes names)
+  | Constructor id -> Query.Demand Catalog (variant id)
   | Written id | Body id | Component id ->
     match Global.harness id with
     | None -> Query.Demand (Module id.scope) (project key id)
@@ -1246,6 +1346,8 @@ let evaluate key =
   | Interface caller id -> lookup caller id
   | Infer ids -> group ids { calls = Set.empty, issues = [], members = [] }
   | Typed id -> Query.Demand (Component id) (typed id)
+  | Representations -> Query.Demand Catalog layouts
+  | LayoutFacts requested -> Query.Demand Catalog (layoutFacts requested)
   | Represented id -> Query.Demand (Typed id) represented
   | Check path -> Query.Demand (File path) (check path)
 
