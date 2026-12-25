@@ -232,6 +232,20 @@ pub fn unpark(parked: Parked) {
     schedule(parked.0);
 }
 
+/// Publish a poll's ready tasks together. Active workers can pick up work
+/// immediately, and sleeping workers need only one notification decision.
+pub(crate) fn unpark_many(mut tasks: impl Iterator<Item = Parked>) {
+    let Some(first) = tasks.next() else { return };
+    let sched = scheduler();
+    sched.injector.push(first.0);
+    let mut count = 1;
+    for task in tasks {
+        sched.injector.push(task.0);
+        count += 1;
+    }
+    notify(sched, count);
+}
+
 /// The currently running task (for a suspension point to re-queue itself).
 fn current_task() -> Arc<Task> {
     let p = current_task_ptr();
@@ -344,9 +358,9 @@ fn register_child(child: &Arc<Task>) {
 struct Scheduler {
     injector: Injector<Arc<Task>>,
     stealers: Vec<Stealer<Arc<Task>>>,
-    /// Idle-worker gate: workers wait here when they find no work, and [`schedule`]
-    /// signals it. A short wait timeout backstops any missed signal.
-    idle: Mutex<()>,
+    /// Workers waiting on the condition variable. A sole worker in the
+    /// network poll has its own waker and does not count here.
+    idle: Mutex<usize>,
     signal: Condvar,
     shutdown: AtomicBool,
     /// The number of live tasks (created but not yet fully finished, including all
@@ -394,7 +408,7 @@ fn build_scheduler() -> Scheduler {
     Scheduler {
         injector: Injector::new(),
         stealers,
-        idle: Mutex::new(()),
+        idle: Mutex::new(0),
         signal: Condvar::new(),
         shutdown: AtomicBool::new(false),
         active: Mutex::new(0),
@@ -423,14 +437,26 @@ fn scheduler() -> &'static Scheduler {
 fn schedule(task: Arc<Task>) {
     let sched = scheduler();
     sched.injector.push(task);
+    notify(sched, 1);
+}
+
+fn notify(sched: &Scheduler, count: usize) {
+    let worker = IS_WORKER.with(Cell::get);
+    if worker && sched.stealers.len() == 1 {
+        return;
+    }
     // Publish the queue change through the idle gate before checking for
     // a reactor. If a worker already decided to poll under this gate, its
     // waker is now visible to the submitting thread.
-    {
-        let _guard = sched.idle.lock().expect("idle lock");
-        sched.signal.notify_one();
+    let waiting = *sched.idle.lock().expect("idle lock");
+    if waiting > 1 && count >= waiting {
+        sched.signal.notify_all();
+    } else {
+        for _ in 0..count.min(waiting) {
+            sched.signal.notify_one();
+        }
     }
-    if !IS_WORKER.with(Cell::get) {
+    if !worker {
         crate::reactor::wake_worker_poll();
     }
 }
@@ -454,6 +480,13 @@ thread_local! {
 /// Whether networking can be driven by the sole scheduler worker while idle.
 pub(crate) fn has_single_worker() -> bool {
     SCHEDULER.get().is_some_and(|scheduler| scheduler.stealers.len() == 1)
+}
+
+/// Check the registration under the same gate as an external submission.
+#[cfg(test)]
+pub(crate) fn all_workers_waiting() -> bool {
+    let sched = scheduler();
+    *sched.idle.lock().unwrap() == sched.stealers.len()
 }
 
 /// Remember a completed, nonempty TCP write for this task's current turn.
@@ -520,11 +553,21 @@ fn worker_loop(local: Deque<Arc<Task>>) {
                 if crate::reactor::poll_on_idle() {
                     continue;
                 }
-                // No work: wait briefly for a signal, then re-check (the timeout
-                // backstops any missed notification, keeping the loop robust).
-                let guard = sched.idle.lock().expect("idle lock");
+                let mut guard = sched.idle.lock().expect("idle lock");
                 if sched.injector.is_empty() && !sched.shutdown.load(Ordering::Acquire) {
-                    let _ = sched.signal.wait_timeout(guard, Duration::from_millis(1));
+                    *guard += 1;
+                    // Recheck for a steal while peers are active. When all
+                    // workers are parked only a new submission can add work.
+                    let mut awake = if *guard == sched.stealers.len() {
+                        sched.signal.wait(guard).expect("idle wait")
+                    } else {
+                        sched
+                            .signal
+                            .wait_timeout(guard, Duration::from_millis(1))
+                            .expect("idle wait")
+                            .0
+                    };
+                    *awake -= 1;
                 }
             }
         }

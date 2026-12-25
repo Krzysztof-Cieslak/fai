@@ -16,6 +16,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The network reactor batches worker notifications for ready sockets and
+  timers. A fully idle scheduler can wait without a periodic wakeup.
 - HTTPS handshake and application reads now reuse 15 KiB TCP buffers, avoiding
   a separate memory mapping for each ciphertext read.
 - On Linux, TCP listeners now use the kernel's configured accept backlog so

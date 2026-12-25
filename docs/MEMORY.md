@@ -2466,7 +2466,13 @@ server:
   Readiness wakes the whole group to retry its syscalls. A resumed
   operation removes its own registration on cancellation or a spurious wake and
   never clears a newer latched edge. Read and write queues are independent, and
-  close/error notifications wake the affected operations. The reactor starts
+  close/error notifications wake the affected operations.
+  Each poll transfers expired timers and detached socket waiters to the
+  injector in a batch, then checks for sleeping workers once. The scratch
+  vector retains at most 512 waiter slots after dispatch. The sleep count and
+  final injector check share the scheduler's idle lock. Idle workers recheck
+  for steals while peers run; a fully idle pool waits for external submissions.
+  The reactor starts
   lazily on first use. **`Net` is a capability** in the
   default `Runtime` — TCP `listen`/`localPort`/`accept`/`connect`/`send`/`recv`/
   `close` and connectionless UDP `udpBind`/`udpLocalPort`/`udpSend`/`udpRecv`/
