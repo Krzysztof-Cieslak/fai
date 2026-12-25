@@ -612,7 +612,6 @@ def verify(version, directory=None, root=ROOT):
     validate_manifest(manifest, root)
     if manifest["version"] != version:
         raise ReleaseError("release directory has a different version")
-    repo = config(root)["repository"]
     release = github_release(f"v{version}", root)
     if release["draft"] or remote_tag(f"v{version}", root) != manifest["commit"]:
         raise ReleaseError("release is not published at the expected commit")

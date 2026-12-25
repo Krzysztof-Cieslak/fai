@@ -3,7 +3,6 @@
 
 import argparse
 from functools import partial
-import hashlib
 import http.server
 import json
 import os

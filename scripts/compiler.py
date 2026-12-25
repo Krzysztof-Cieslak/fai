@@ -104,24 +104,15 @@ def identity(root=ROOT, environ=None, host_info=None, profile=PROFILE):
     if profile not in PROFILES:
         raise BundleError(f"unsupported compiler bundle profile: {profile}")
     target, compatibility = host() if host_info is None else host_info
+    import self_hosted
     spec = json.loads((root / "scripts/compiler-inputs.json").read_bytes())
-    # Historical Rust checkouts have no compiler package. Their frozen bundle
-    # format stays readable for independent comparisons.
-    hosted = spec.get("selfHosted") is True
-    if root == ROOT and not hosted:
-        raise BundleError("the active toolchain must use the self-hosted compiler")
-    if hosted:
-        import self_hosted
-        source = self_hosted.sources(root)
-    else:
-        source = source_id(root)
-    result = {"schemaVersion": SCHEMA, "sourceId": source, "target": target,
-              "compatibility": compatibility, "profile": profile,
-              "environment": build_environment(environ)}
-    if hosted:
-        result.update(implementation="fai", producer=self_hosted.PRODUCER,
-                      project={name: file_digest(root / "compiler" / name)
-                               for name in ("fai.toml", "fai.lock", "bench/QueryWork.fai")})
+    if spec.get("selfHosted") is not True:
+        raise BundleError("the compiler input manifest must select the self-hosted compiler")
+    result = {"schemaVersion": SCHEMA, "sourceId": self_hosted.sources(root), "target": target,
+              "compatibility": compatibility, "profile": profile, "environment": build_environment(environ),
+              "implementation": "fai", "producer": self_hosted.PRODUCER,
+              "project": {name: file_digest(root / "compiler" / name)
+                          for name in ("fai.toml", "fai.lock", "bench/QueryWork.fai")}}
     result["key"] = hashlib.sha256(json.dumps(result, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return result
 
@@ -158,9 +149,7 @@ def executable_name(expected):
 
 
 def client_path(directory, expected):
-    if expected.get("implementation") == "fai":
-        directory /= "bin"
-    return directory / executable_name(expected)
+    return directory / "bin" / executable_name(expected)
 
 
 def file_digest(path):
@@ -168,33 +157,22 @@ def file_digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def validate(directory, expected, checksums=True):
+def validate(directory, expected):
     try:
         manifest = json.loads((directory / "manifest.json").read_text())
-        if manifest["identity"] != expected:
+        if manifest["identity"] != expected or expected.get("implementation") != "fai":
             raise BundleError("compiler bundle identity does not match this checkout and host")
         info = manifest["buildInfo"]
         if (info["sourceId"] != expected["sourceId"] or info["target"] != expected["target"]
                 or info["profile"] != expected["profile"] or info["debugAssertions"] is not True):
             raise BundleError("compiler provenance does not match the requested bundle")
-        if expected.get("implementation") == "fai":
-            import self_hosted
-            paths = self_hosted.files(directory, expected["target"])
-            required = self_hosted.verify_identity(directory, info)
-            if paths.keys() != required.keys() or manifest["files"] != required:
-                raise BundleError("unexpected files in the self-hosted compiler bundle")
-            self_hosted.verify_build(info, manifest["selfBuild"], pinned=self_hosted.pinned(ROOT, info["target"]))
-            return client_path(directory, expected)
-        name = executable_name(expected)
-        if set(manifest["files"]) != {name}:
-            raise BundleError("unexpected files in compiler bundle manifest")
-        binary = directory / name
-        entry = manifest["files"][name]
-        if binary.is_symlink() or binary.stat().st_size != entry["size"]:
-            raise BundleError("compiler bundle is incomplete")
-        if checksums and file_digest(binary) != entry["sha256"]:
-            raise BundleError("compiler bundle checksum mismatch")
-        return binary
+        import self_hosted
+        paths = self_hosted.files(directory, expected["target"])
+        required = self_hosted.verify_identity(directory, info)
+        if paths.keys() != required.keys() or manifest["files"] != required:
+            raise BundleError("unexpected files in the self-hosted compiler bundle")
+        self_hosted.verify_build(info, manifest["selfBuild"], pinned=self_hosted.pinned(ROOT, info["target"]))
+        return client_path(directory, expected)
     except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
         raise BundleError(f"invalid compiler bundle at {directory}: {error}") from error
 
@@ -243,109 +221,40 @@ def install(directory, cache, expected):
 
 
 def restore(archive, cache, expected):
+    import self_hosted
     cache.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".restore-", dir=cache) as temporary:
         directory = Path(temporary) / "bundle"
         directory.mkdir()
         with zipfile.ZipFile(archive) as zipped:
-            if expected.get("implementation") == "fai":
-                import self_hosted
-                self_hosted.unpack(zipped, directory, expected["target"])
-                return install(directory, cache, expected)
-            names = zipped.namelist()
-            allowed = {"manifest.json", executable_name(expected)}
-            if set(names) != allowed or len(names) != len(allowed):
-                raise BundleError("unexpected or unsafe compiler archive members")
-            for name in names:
-                with zipped.open(name) as source, (directory / name).open("wb") as destination:
-                    shutil.copyfileobj(source, destination)
-        binary = directory / executable_name(expected)
-        binary.chmod(0o755)
-        return install(directory, cache, expected)
-
-
-def build_environment_for(expected):
-    environment = {**os.environ, "FAI_BUILD_PROFILE": expected["profile"]}
-    if environment.get("CARGO_BUILD_TARGET", expected["target"]) != expected["target"]:
-        raise BundleError("compiler bootstrap requires a native target")
-    return environment
-
-
-def built_binary(root, expected, environment):
-    target = Path(environment.get("CARGO_TARGET_DIR", root / "target"))
-    if not target.is_absolute():
-        target = root / target
-    if "CARGO_BUILD_TARGET" in environment:
-        target /= environment["CARGO_BUILD_TARGET"]
-    return target / expected["profile"] / executable_name(expected)
-
-
-def store_built(cache, expected, environment, root=ROOT, *, cache_native=False):
-    if identity(root, profile=expected["profile"]) != expected:
-        raise BundleError("compiler inputs changed during the build; retry with the new inputs")
-    if expected.get("implementation") == "fai":
-        import self_hosted
-        seed = self_hosted.producer(root, expected["target"], cache)
-        if cache_native:
-            tools = self_hosted.cached_tools(root, environment, expected, cache)
-        else:
-            tools = self_hosted.native_tools(root, environment, expected["profile"], expected["target"])
-        with tempfile.TemporaryDirectory(prefix=".build-", dir=cache) as temporary:
-            directory = Path(temporary) / "bundle"
-            info, proof = self_hosted.build_kit(root, directory, tools, seed, expected["target"], environment)
-            manifest = {"identity": expected, "buildInfo": info, "selfBuild": proof,
-                        "files": self_hosted.verify_identity(directory, info)}
-            if identity(root, profile=expected["profile"]) != expected:
-                raise BundleError("compiler inputs changed during self-build; retry with the new inputs")
-            (directory / "manifest.json").write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n")
-            return install(directory, cache, expected)
-    binary = built_binary(root, expected, environment)
-    info = json.loads(subprocess.check_output([str(binary), "build-info"], cwd=root, text=True))
-    manifest = {"identity": expected, "buildInfo": info,
-                "files": {binary.name: {"size": binary.stat().st_size, "sha256": file_digest(binary)}}}
-    with tempfile.TemporaryDirectory(prefix=".build-", dir=cache) as temporary:
-        directory = Path(temporary) / "bundle"
-        directory.mkdir()
-        shutil.copy2(binary, directory / binary.name)
-        (directory / "manifest.json").write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n")
+            self_hosted.unpack(zipped, directory, expected["target"])
         return install(directory, cache, expected)
 
 
 def build(cache, expected, root=ROOT, *, cache_native=False):
-    environment = build_environment_for(expected)
+    import self_hosted
+    environment = {**os.environ, "FAI_BUILD_PROFILE": expected["profile"]}
+    if environment.get("CARGO_BUILD_TARGET", expected["target"]) != expected["target"]:
+        raise BundleError("compiler bootstrap requires a native target")
     print(f"Building Fai compiler {expected['key'][:12]} ({expected['profile']})", file=sys.stderr)
-    if expected.get("implementation") != "fai":
-        subprocess.run(["cargo", "build", "--locked", "--profile", expected["profile"], "-p", "fai-cli"],
-                       cwd=root, env=environment, stdout=sys.stderr, check=True)
-    elif not cache_native:
-        import self_hosted
+    if not cache_native:
         self_hosted.native_graph(root, environment)
-    return store_built(cache, expected, environment, root, cache_native=cache_native)
-
-
-def build_tests(nextest_profile, root=ROOT, cache=None):
-    """Build the test graph once and retain its compiler for native package checks."""
-    if nextest_profile not in {"unit", "cross-os"}:
-        raise BundleError(f"unsupported test-build selection: {nextest_profile}")
-    cache = cache_root() if cache is None else cache
-    expected = identity(root, profile="ci")
-    environment = build_environment_for(expected)
-    selection = []
-    if nextest_profile == "cross-os":
-        import cross_os
-        try:
-            selection = cross_os.cargo_args(root, environment)
-        except (KeyError, ValueError) as error:
-            raise BundleError(f"invalid cross-os build selection: {error}") from error
-    with bundle_lock(cache, expected["key"]):
-        if expected.get("implementation") == "fai":
-            import self_hosted
-            self_hosted.native_graph(root, environment)
-            self_hosted.producer(root, expected["target"], cache)
-        subprocess.run(["cargo", "nextest", "run", *selection, "--locked", "--cargo-profile", "ci",
-                        "--profile", nextest_profile, "--no-run"],
-                       cwd=root, env=environment, stdout=sys.stderr, check=True)
-        return store_built(cache, expected, environment, root)
+    if identity(root, profile=expected["profile"]) != expected:
+        raise BundleError("compiler inputs changed during the build; retry with the new inputs")
+    seed = self_hosted.producer(root, expected["target"], cache)
+    if cache_native:
+        tools = self_hosted.cached_tools(root, environment, expected, cache)
+    else:
+        tools = self_hosted.native_tools(root, environment, expected["profile"], expected["target"])
+    with tempfile.TemporaryDirectory(prefix=".build-", dir=cache) as temporary:
+        directory = Path(temporary) / "bundle"
+        info, proof = self_hosted.build_kit(root, directory, tools, seed, expected["target"], environment)
+        manifest = {"identity": expected, "buildInfo": info, "selfBuild": proof,
+                    "files": self_hosted.verify_identity(directory, info)}
+        if identity(root, profile=expected["profile"]) != expected:
+            raise BundleError("compiler inputs changed during self-build; retry with the new inputs")
+        (directory / "manifest.json").write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n")
+        return install(directory, cache, expected)
 
 
 def gh_json(path):
@@ -419,17 +328,15 @@ def ensure(root=ROOT, cache=None, offline=False, no_build=False, profile=PROFILE
 
 
 def pack(binary, output):
-    directory = binary.parent
-    if directory.name == "bin" and (directory.parent / "candidate.json").is_file():
-        directory = directory.parent
-        import self_hosted
-        manifest = json.loads((directory / "manifest.json").read_bytes())
-        expected = manifest["identity"]
-        if validate(directory, expected) != binary:
-            raise BundleError("wrong compiler for packaging")
-        files = self_hosted.files(directory, expected["target"])
-    else:
-        files = {binary.name: binary}
+    import self_hosted
+    directory = binary.parent.parent
+    if binary.parent.name != "bin" or not (directory / "candidate.json").is_file():
+        raise BundleError("pack requires a complete self-hosted compiler installation")
+    manifest = json.loads((directory / "manifest.json").read_bytes())
+    expected = manifest["identity"]
+    if validate(directory, expected) != binary:
+        raise BundleError("wrong compiler for packaging")
+    files = self_hosted.files(directory, expected["target"])
     output.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as zipped:
         zipped.write(directory / "manifest.json", "manifest.json")
@@ -439,9 +346,8 @@ def pack(binary, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("key", "ensure", "pack", "restore", "build-tests", "fetch-producer", "check-graph"))
-    parser.add_argument("--profile", choices=PROFILES, help="bundle profile (default: package-dev; build-tests: ci)")
-    parser.add_argument("--test-profile", choices=("unit", "cross-os"), default="unit")
+    parser.add_argument("action", choices=("key", "ensure", "pack", "restore", "fetch-producer", "check-graph"))
+    parser.add_argument("--profile", choices=PROFILES, default=PROFILE, help="bundle profile (default: package-dev)")
     parser.add_argument("--cache-dir", type=Path)
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--no-build", action="store_true")
@@ -451,9 +357,7 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--github-output", action="store_true")
     args = parser.parse_args()
-    profile = args.profile or ("ci" if args.action == "build-tests" else PROFILE)
-    if args.action == "build-tests" and profile != "ci":
-        parser.error("build-tests requires the ci profile")
+    profile = args.profile
     cache = args.cache_dir.resolve() if args.cache_dir else cache_root()
     try:
         expected = identity(profile=profile)
@@ -474,9 +378,7 @@ def main():
             else:
                 print(json.dumps({**expected, **paths}, sort_keys=True))
             return
-        if args.action == "build-tests":
-            binary = build_tests(args.test_profile, cache=cache)
-        elif args.action == "restore":
+        if args.action == "restore":
             if not args.archive:
                 parser.error("restore requires --archive")
             with bundle_lock(cache, expected["key"]):
@@ -488,9 +390,6 @@ def main():
                 if not args.output:
                     parser.error("pack requires --output")
                 pack(binary, args.output)
-        if args.action == "build-tests" and "GITHUB_ENV" in os.environ:
-            with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as stream:
-                print(f"FAI_BOOTSTRAP_TEST_CLIENT={binary}", file=stream)
         print(binary)
     except (BundleError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, zipfile.BadZipFile) as error:
         print(f"compiler bundle: {error}", file=sys.stderr)

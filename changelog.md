@@ -9,6 +9,9 @@
   `fai test` for named suites and `scripts/qualify_compiler.py` for rebuilds
   and benchmarks. Fai fault checks read the reviewed case links directly.
   `bootstrap/README.md` links to the historical comparison checkout.
+- Removed the old `scripts/compiler.py build-tests` command and standalone
+  Rust compiler cache format. Use `scripts/compiler.py ensure --profile ci`
+  for a complete installation. CI prepares native test archives separately.
 - Intermediate pull requests in native GitHub stacks run lint and affected
   Linux suites. The lowest unmerged PR and the top retain macOS and Windows
   coverage. The top and full reruns include both the immediate diff and all

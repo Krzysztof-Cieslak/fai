@@ -196,6 +196,12 @@ class NativeToolCacheTests(unittest.TestCase):
         with self.assertRaisesRegex(compiler.BundleError, "checksums"):
             self.prepare()
 
+    def test_custom_cargo_output_directory_applies_to_all_native_tools(self):
+        env = {"CARGO_TARGET_DIR": "other"}
+        paths = self_hosted.native_tools(self.root, env, "ci", HOST, build=False)
+        self.assertEqual({p.relative_to(self.root).as_posix() for p in paths.values()},
+                         {"other/ci/fai", "other/ci/fai-clif-adapter", "other/ci/examples/bootstrap_sdk"})
+
     def test_incomplete_native_cache_cannot_be_reused(self):
         self.prepare()["bootstrap_sdk"].unlink()
         with self.assertRaisesRegex(compiler.BundleError, "inventory"):
@@ -476,6 +482,46 @@ class KitTests(KitFixture):
                 self.assertEqual((directory / "libexec/fai-clif-adapter").stat().st_mode & 0o777, 0o755)
         run.assert_not_called()
         command.assert_not_called()
+
+    def test_a_complete_cache_hit_needs_no_build_or_download(self):
+        cached = self.root / self.identity["key"]
+        self.kit.rename(cached)
+        with (patch.object(compiler, "identity", return_value=self.identity),
+              patch("subprocess.run", side_effect=AssertionError("unexpected build")),
+              patch("subprocess.check_output", side_effect=AssertionError("unexpected lookup"))):
+            self.assertEqual(compiler.ensure(cache=self.root, profile="ci"), cached / "bin/fai")
+
+    def test_a_ci_bundle_cannot_be_relabelled_for_package_development(self):
+        self.identity["profile"] = "package-dev"
+        self.seal()
+        with self.assertRaisesRegex(compiler.BundleError, "provenance"):
+            compiler.validate(self.kit, self.identity)
+
+    def test_a_bundle_without_assertions_is_rejected(self):
+        self.host["debugAssertions"] = False
+        self.seal()
+        with self.assertRaisesRegex(compiler.BundleError, "provenance"):
+            compiler.validate(self.kit, self.identity)
+
+    def test_cache_archive_cannot_cross_profile_boundaries(self):
+        archive = self.root / "compiler.zip"
+        compiler.pack(self.kit / "bin/fai", archive)
+        with self.assertRaisesRegex(compiler.BundleError, "identity"):
+            compiler.restore(archive, self.root / "cache", {**self.identity, "profile": "package-dev"})
+
+    def test_an_old_cache_archive_cannot_supply_a_standalone_client(self):
+        archive = self.root / "compiler.zip"
+        with zipfile.ZipFile(archive, "w") as zipped:
+            zipped.writestr("manifest.json", "{}")
+            zipped.writestr("fai", "standalone")
+        with self.assertRaisesRegex(compiler.BundleError, "unsafe"):
+            compiler.restore(archive, self.root / "cache", self.identity)
+        self.assertFalse((self.root / "cache" / self.identity["key"]).exists())
+
+    def test_missing_compiler_is_rejected_even_with_a_valid_client(self):
+        (self.kit / "libexec/fai-compiler").unlink()
+        with self.assertRaises(compiler.BundleError):
+            compiler.validate(self.kit, self.identity)
 
     def test_changed_adapter_is_never_accepted_as_a_cache_hit(self):
         self.write("libexec/fai-clif-adapter", b"changed")
