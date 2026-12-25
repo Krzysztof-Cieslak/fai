@@ -16,6 +16,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- On Unix, consecutive tasks can reuse up to 32 completed coroutine stacks.
+  The scheduler releases all spare stacks when the last task finishes.
 - The network reactor batches worker notifications for ready sockets and
   timers. A fully idle scheduler can wait without a periodic wakeup.
 - Busy multi-worker servers can run other ready tasks between a TCP write

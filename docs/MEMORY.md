@@ -2324,6 +2324,12 @@ server:
   `!Send`, so it is wrapped in a `Send` newtype justified by the task stack holding
   only `Send` data (Fai values are plain words, the runtime is thread-safe). The
   pool starts **lazily** on first use, so a program that never spawns pays nothing.
+  On Unix the active-task count also guards up to 32 spare `corosensei` stacks.
+  A completed task detaches its coroutine under the resume lock before returning
+  the stack. A stale wake therefore observes a finished task. Reuse keeps the
+  guard page and constructs a new coroutine, including new task and yielder
+  state. The last completion releases all spares before notifying the host.
+  Windows retains its native fiber lifecycle.
   The **worker count** is the host's available parallelism — which on Linux already
   honors the process's cgroup CPU quota and scheduler affinity, so a containerized
   or pinned run scales to its CPU budget with no extra probing — overridable by
