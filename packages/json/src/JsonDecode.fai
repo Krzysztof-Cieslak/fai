@@ -271,13 +271,18 @@ let earlierName members name i =
 
 // Only a child container suspends the sibling scan. Each saved cursor
 // points just past that child, so a failure can reconstruct its whole path.
+let parentField members i path =
+  let (name, _) = Array.unsafeGet (i - 1) members
+  Field name :: path
+
+// Separate object arms keep the bindings valid on Fai 0.1, which can
+// miscompile variables shared by alternatives in a single pattern.
 let duplicate parents path =
   match parents with
   | [] -> Err (Failure path "duplicate object member")
   | CheckArray _ i :: more -> duplicate more (Index (i - 1) :: path)
-  | CheckSmallObject members i :: more | CheckObject members i _ :: more ->
-    let (name, _) = Array.unsafeGet (i - 1) members
-    duplicate more (Field name :: path)
+  | CheckSmallObject members i :: more -> duplicate more (parentField members i path)
+  | CheckObject members i _ :: more -> duplicate more (parentField members i path)
 
 let checkArray values i =
   if i = Array.length values then

@@ -15,6 +15,10 @@
   Larger objects use one set insertion per key. Both keep the same first error
   and field path.
 
+### Fixed
+- Reporting a nested duplicate key works with the Fai 0.1 compiler for
+  both small and large parent objects.
+
 ## [0.1.1] - 2026-12-22
 
 ### Changed
