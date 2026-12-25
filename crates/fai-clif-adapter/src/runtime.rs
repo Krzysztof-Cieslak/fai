@@ -202,6 +202,7 @@ pub(crate) fn functions() -> Addresses {
         fai_env_args,
         fai_system_executable,
         fai_system_arguments,
+        fai_system_child_ids,
         fai_system_mode,
         fai_system_exit_code,
         fai_system_host,

@@ -70,7 +70,7 @@ let typesOnly name = List.member name ["Headers", "Url", "Stream", "TextPairs"]
 internal complete : List Module
 let complete = List.append standard [
   item "io" "LocalHost" "453c5d20479e57c8c31f1e769b2d443a7df3ee9d71e26d6039fa419b2f00bc48",
-  item "io" "SystemHost" "9a052c52f1f587e064b3c3c5cf30f8f74b171a944cb16a7ee93e7b93c7aae2f0",
+  item "io" "SystemHost" "fd8aa1ddbe568710f69e53169f870e721be8616087da78d80ffbc9c3be8be7ec",
   item "primitives" "CompressionEngine" "2e4a3f21cf86e780e939b3631c68b018658dd0187aa19c3820afc040071b04e1",
   item "datetime" "DateTimeFormat" "885c6774d32e12210db325ce074651cd1559324091193e93649d51257e2c2895",
   item "io" "Directory" "e6584dadb004a983284bc6fcbbfc33e90a2483e93d6a07d8c0de6958844c0ec6",

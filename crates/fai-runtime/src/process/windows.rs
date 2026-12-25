@@ -72,6 +72,7 @@ impl Pipe {
 pub(super) struct Child {
     process: OwnedHandle,
     job: OwnedHandle,
+    id: u32,
 }
 
 fn wide(value: &std::ffi::OsStr) -> Vec<u16> {
@@ -215,7 +216,7 @@ pub(super) fn spawn(spec: &Spec, input: File, output: File, error: File) -> io::
             WaitForSingleObject(process.as_raw_handle(), INFINITE);
             return Err(failure);
         }
-        let child = Child { process, job };
+        let child = Child { process, job, id: info.dwProcessId };
         if ResumeThread(thread.as_raw_handle()) == u32::MAX {
             return Err(io::Error::last_os_error());
         }
@@ -224,6 +225,10 @@ pub(super) fn spawn(spec: &Spec, input: File, output: File, error: File) -> io::
 }
 
 impl Child {
+    pub(super) fn id(&self) -> u32 {
+        self.id
+    }
+
     pub(super) fn status(&mut self) -> io::Result<Option<super::Exit>> {
         // SAFETY: process is an owned process handle with query/wait rights.
         unsafe {

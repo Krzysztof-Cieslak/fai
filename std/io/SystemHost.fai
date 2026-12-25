@@ -8,6 +8,7 @@ public opaque type Lock =
 /// capability explicitly to the code that needs it.
 public interface System =
   arguments : Unit -> Result (List String) String / { System }
+  childIds : ProcessHost.Session -> List Int / { System }
   detach : ProcessHost.Command -> Result Int String / { System }
   executable : Unit -> Result Path String / { System }
   forward : ProcessHost.Command -> Result Int String / { System }
@@ -24,6 +25,8 @@ public interface System =
   unlock : Lock -> Result Unit String / { System }
 
 foreign "fai_system_arguments" argumentsRaw : Unit -> Result (List String) String / { System }
+
+foreign "fai_system_child_ids" childIdsRaw : ProcessHost.Session -> List Int / { System }
 
 foreign "fai_system_executable" executableRaw : Unit -> Result Path String / { System }
 
@@ -59,6 +62,7 @@ foreign "fai_system_run_foreground" foregroundRaw : ProcessHost.Command -> Resul
 public native : System
 let native = { System with
   arguments = argumentsRaw,
+  childIds = childIdsRaw,
   detach = detachRaw,
   executable = executableRaw,
   forward = forwardRaw,

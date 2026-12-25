@@ -11,6 +11,12 @@ locked decisions.
 - The language by example: the `samples/` directory.
 - **Remaining and proposed work lives in the issue tracker**, not here.
 
+`SystemHost.childIds` obtains the supervised child IDs in pipeline order
+from the open process session. A caller can observe the operating system's
+memory accounting while the children are paused, without adding measurement
+work to the child program. Close expires the view across aliases; identifiers
+can be reused after a child exits.
+
 Runtime layout evidence comes from the exact static archive being exported.
 The first compiler generation builds a Fai probe against that archive.
 Its versioned raw-word interface exposes layout constants and the actual

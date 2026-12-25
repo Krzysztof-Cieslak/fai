@@ -933,6 +933,9 @@ Use `system.runForeground command` to wait for an interactive child and
 continue in the parent. All three stream modes must be inherited (1). The
 child shares the caller's Unix process group and runs until it exits.
 Use `ProcessHost` for cancellable pipelines and deadlines.
+`system.childIds session` returns the launched process IDs in pipeline order.
+Closing the session expires this view. An ID is for observation and may be
+reused by the operating system after a child exits.
 
 `ProcessHost.Process` is the native subprocess capability. Add
 `process = ProcessHost.native` to a custom runtime record. `start` takes a nonempty
@@ -1488,6 +1491,7 @@ to `Ui.transcript`, and reflow via `resize` when the viewport changes.
 `SystemHost.System` supplies `arguments : Unit -> Result (List String) String`,
 `executable : Unit -> Result Path String`, `permissions : Path -> Result Int String`,
 `host : Unit -> String`, `pid : Unit -> Int`, `stdoutIsTerminal : Unit -> Bool`,
+`childIds : ProcessHost.Session -> List Int` (empty after close),
 `monotonicNanos : Unit -> Int` (process-relative elapsed nanoseconds),
 `runForeground : ProcessHost.Command -> Result ProcessHost.Exit String`,
 `setExitCode : Int -> Result Unit String`, `forward` and `detach` (both

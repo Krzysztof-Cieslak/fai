@@ -238,6 +238,7 @@ struct State {
     buffered: usize,
     failure: Option<Error>,
     cleanup: Vec<Error>,
+    ids: Vec<u32>,
     exits: Vec<Option<Exit>>,
     waiters: Vec<(Arc<()>, crate::scheduler::Parked)>,
 }
@@ -327,6 +328,7 @@ impl Session {
                 buffered: 0,
                 failure: None,
                 cleanup: Vec::new(),
+                ids: Vec::new(),
                 exits: vec![None; specs.len()],
                 waiters: Vec::new(),
             }),
@@ -376,6 +378,10 @@ impl Session {
         } else {
             Ok(session)
         }
+    }
+    fn child_ids(&self) -> Vec<u32> {
+        let state = lock(&self.shared.state);
+        if state.closed { Vec::new() } else { state.ids.clone() }
     }
     fn next(&self) -> Result<Option<Output>, Error> {
         let _reader =
@@ -589,6 +595,14 @@ fn supervise(shared: Arc<Shared>, mut poll: mio::Poll, specs: Vec<Spec>, options
     let mut cursor = 0;
     {
         let mut state = lock(&shared.state);
+        // The pipeline starts at the consumer end. Use the command's stage
+        // index so the observed order is independent of the spawn order.
+        if state.failure.is_none() {
+            state.ids.resize(specs.len(), 0);
+            for (stage, child) in &children {
+                state.ids[*stage] = child.id();
+            }
+        }
         state.ready = true;
         state.input_closed = input.is_none();
         shared.notify(&mut state);

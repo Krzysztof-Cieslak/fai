@@ -77,6 +77,9 @@ def main():
         assert foreground.returncode == 0 and foreground.stdout == b"child\nreturned\n", foreground
         forwarded = subprocess.run([system, "forward", system], env=environment, capture_output=True, timeout=30)
         assert forwarded.returncode == 19 and forwarded.stdout == b"child\n", forwarded
+        pipeline = subprocess.run([system, "pipeline", system], env=environment, capture_output=True, timeout=30)
+        assert pipeline.returncode == 0 and pipeline.stdout == b"ordered\n", pipeline
+        assert invoke("run", "Main.fai", "--no-daemon", "--", "pipeline", str(system)) == b"ordered\n"
         if os.name != "nt":
             invalid = subprocess.run([system, b"\xff"], env=environment, capture_output=True, timeout=30)
             assert invalid.returncode == 3 and not invalid.stderr, invalid

@@ -6,7 +6,8 @@ let loops context args =
   match args with
   | [] -> TestLoop.measureSuite context 5 None
   | ["--test"] -> TestLoop.measureSuite context 1 (Some 2)
-  | ["--samples", count] -> TestLoop.measureSuite context (Option.withDefault 0 (Int.fromString count)) None
+  | ["--samples", count] ->
+    TestLoop.measureSuite context (Option.withDefault 0 (Int.fromString count)) None
   | ["--samples", count, "--modules", modules] ->
     TestLoop.measureSuite context (Option.withDefault 0 (Int.fromString count)) (Some (Option.withDefault 0 (Int.fromString modules)))
   | _ -> Err "test_loop [--test | --samples COUNT [--modules COUNT]]"

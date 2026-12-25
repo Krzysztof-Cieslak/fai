@@ -68,6 +68,10 @@ pub(super) fn spawn(spec: &Spec, input: File, output: File, error: File) -> io::
 }
 
 impl Child {
+    pub(super) fn id(&self) -> u32 {
+        self.0.id()
+    }
+
     pub(super) fn status(&mut self) -> io::Result<Option<super::Exit>> {
         let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
         // SAFETY: this PID is our unreaped child; waitid initializes info. WNOWAIT

@@ -1,11 +1,15 @@
 module NativeProcess
 
 // Native process authority is explicit, like terminal and database authority.
-public type AppRuntime = { console : Console, process : ProcessHost.Process }
+public type AppRuntime = {
+  console : Console,
+  process : ProcessHost.Process,
+  system : SystemHost.System
+}
 
-let runtime = { console = stdConsole, process = ProcessHost.native }
+let runtime = { console = stdConsole, process = ProcessHost.native, system = SystemHost.native }
 
-public main : AppRuntime -> Unit / { Console, ProcessHost.Process }
+public main : AppRuntime -> Unit / { Console, ProcessHost.Process, SystemHost.System }
 let main app =
   let options = {
     bufferBytes = 1048576,
@@ -19,5 +23,6 @@ let main app =
   match app.process.start [] options with
   | Err error -> app.console.writeLine error.message
   | Ok session ->
+    let children = app.system.childIds session
     let report = app.process.close session
-    app.console.writeLine "closed"
+    app.console.writeLine ("closed " ++ Int.toString (List.length children) ++ " stages")
