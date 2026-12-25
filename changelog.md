@@ -4,6 +4,9 @@
 
 ### Changed
 
+- The original bootstrap comparisons, test mappings and private list
+  experiment now live in the archive. Use `compiler/tests/NativeListTests.fai`
+  for list lowering and `scripts/bootstrap_sensitivity.py` for fault coverage.
 - The compiler now builds exclusively from Fai sources and the pinned Fai
   installation. The [Rust compiler archive](https://github.com/Krzysztof-Cieslak/fai-old)
   preserves the previous implementation. Use `python3 scripts/compiler.py

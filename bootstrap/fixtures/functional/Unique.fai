@@ -1,7 +1,0 @@
-module Unique
-
-public main : Runtime -> Unit / { Console }
-let main rt =
-  let original = Lists.range 50 []
-  let changed = Lists.inc original
-  rt.console.writeLine (Int.toString (Lists.sum 0 changed))

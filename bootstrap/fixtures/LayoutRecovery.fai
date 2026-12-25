@@ -1,7 +1,0 @@
-module LayoutRecovery
-
-let missing =
-let restored = 1
-
-let broken = fun x = x
-let next = 42

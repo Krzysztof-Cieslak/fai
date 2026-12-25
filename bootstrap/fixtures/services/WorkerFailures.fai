@@ -1,7 +1,0 @@
-module WorkerFailures
-
-let inverse n = 10 / n
-example: false
-forall x: x = 0
-example: inverse 0 = 1
-example: inverse 2 = 5

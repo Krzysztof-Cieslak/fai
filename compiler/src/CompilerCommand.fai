@@ -6,7 +6,6 @@ internal type Request =
   | Observe (List String)
   | Render String
   | PublicApi String
-  | Kernel KernelDriver.Request
   | Compile NativeDriver.Language NativeDriver.Request
 
 let compile language args = Result.map (Compile language) (NativeDriver.parse language args)
@@ -23,19 +22,4 @@ let parse arguments =
   | "functional" :: rest -> compile NativeDriver.Functional rest
   | "data" :: rest -> compile NativeDriver.Data rest
   | "program" :: rest -> compile NativeDriver.Program rest
-  | ["list-kernel", input, mode, adapter, identity, work, cache] ->
-    if mode = "reuse" || mode = "fresh" then
-      Ok (Kernel {
-        directory = work,
-        input = input,
-        reuse = mode = "reuse",
-        tools = {
-          adapter = adapter,
-          cache = cache,
-          identity = identity,
-          target = NativeTarget.LinuxX64
-        }
-      })
-    else
-      Err "invalid allocation mode"
   | _ -> Err "invalid command"

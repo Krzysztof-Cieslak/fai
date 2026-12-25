@@ -26,8 +26,6 @@ let main host =
   | Ok (CompilerCommand.Observe paths) -> SourceDriver.syntax host.fs host.console paths
   | Ok (CompilerCommand.Render path) -> host.console.writeLine (SourceDriver.format host.fs path)
   | Ok (CompilerCommand.PublicApi path) -> host.console.writeLine (Publication.inspect host.fs path)
-  | Ok (CompilerCommand.Kernel request) ->
-    host.console.writeLine (KernelDriver.run host.fs host.clock host.process request)
   | Ok (CompilerCommand.Compile language request) ->
     NativeDriver.run {
       clock = host.clock,

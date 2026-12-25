@@ -1,8 +1,0 @@
-module Shared
-
-public main : Runtime -> Unit / { Console }
-let main rt =
-  let original = Lists.range 50 []
-  let changed = Lists.inc original
-  let answer = Lists.sum 0 changed + Lists.sum 0 original
-  rt.console.writeLine (Int.toString answer)

@@ -46,8 +46,7 @@ the program under test. Rebuilding the installation is a separate operation.
 For ownership changes, start with `tests/ReferenceCountTests.fai` for
 generated call and branch checks. The [native Perceus tests](../compiler/perceus/README.md)
 exercise the machine code and check allocation, storage and resource lifetimes
-with one private compiler. Both paths work without Cargo, the Rust comparison
-binaries or a series of compiler rebuilds.
+with one private compiler. Both use the installed kit and work without Cargo.
 
 ## Trying the edited compiler
 
@@ -82,8 +81,8 @@ Use `--no-daemon` before `--` for a fresh producer process too. The trial
 itself always runs without a daemon and never changes the installed kit.
 The standard library, runtime, adapter and client come from that kit;
 refresh the kit separately when editing those components. See
-[retiring the Rust compiler](../docs/BOOTSTRAPPING.md#retiring-the-rust-compiler)
-for the remaining build dependencies.
+[the build guide](../docs/BOOTSTRAPPING.md#where-each-part-runs) for the
+build dependencies of each component.
 
 ## Choosing an optimization test
 
@@ -203,16 +202,13 @@ Run the [compiler benchmark](../docs/BENCHMARK.md#self-hosted-compiler)
 to time diagnostics, tests and builds across edits and repairs. Run it
 on the revision that produced the installation.
 
-## Comparing compiler tests
+## Checking compiler coverage
 
 Run `fai test` for the compiler and native ownership suites. The
 [CI runner](../scripts/compiler_tests.py) also compares the reported tests
 with their declarations, checks worker results and runs independent native
 programs. See [the ownership and allocation tests](../compiler/perceus/README.md)
 for building the measurement executable.
-
-For historical comparisons, the [archive](https://github.com/Krzysztof-Cieslak/fai-old/tree/0075b33b5725de679e6591b7d5aba711d0ebabf8/bootstrap)
-preserves the original commands, inventories and exclusions.
 
 ### Checking which faults the tests detect
 
@@ -254,6 +250,11 @@ byte ranges against the source, including assertions in helper functions.
 observation. `--verify` checks these sites, results and checksums.
 This is evidence for the specific edits in the catalogue. Other failures of
 the same algorithm may still require additional tests.
+
+The [archive](https://github.com/Krzysztof-Cieslak/fai-old) preserves the
+[original comparison commands](https://github.com/Krzysztof-Cieslak/fai-old/blob/0075b33b5725de679e6591b7d5aba711d0ebabf8/bootstrap/README.md),
+[test inventories](https://github.com/Krzysztof-Cieslak/fai-old/tree/0251d3f4a7010ca4dd35611c7898a506656c0069/bootstrap)
+and [release audit](https://github.com/Krzysztof-Cieslak/fai-old/blob/0251d3f4a7010ca4dd35611c7898a506656c0069/bootstrap/RELEASE_COMPARISON.md).
 
 ## Testing the Python tools
 

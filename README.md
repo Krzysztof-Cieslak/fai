@@ -22,7 +22,8 @@ straightforward to generate, quick to iterate on, and practical to run.
 
 ## Install
 
-The stable channel uses **0.2.0**, the final Rust compiler. The published
+The stable channel uses **0.2.0**, the final
+[Rust compiler](https://github.com/Krzysztof-Cieslak/fai-old). The published
 **0.3.0-alpha** compiler is self-hosted and builds this checkout. The
 checkout also implements the CLI, package selection and resolution, language
 server, code intelligence and daemon control [in Fai](compiler/README.md#installed-tools).
@@ -219,8 +220,8 @@ native execution, and economical memory use. We measure these across arithmetic,
 collections, strings, records, and higher-order functions.
 
 The [benchmark guide](docs/BENCHMARK.md) covers compiler edits, allocation
-controls and the historical comparisons of native programs with Rust and
-OCaml. Measurements from older releases apply to the compiler that produced them.
+controls, and native program comparisons with Rust and OCaml. Each measurement
+applies to the compiler revision recorded in its report.
 
 The [performance reports](docs/PERFORMANCE_REPORTS.md) retain per-workload results,
 source revisions, compiler configurations, hardware, and raw evidence so the
@@ -280,7 +281,7 @@ thin client for the `fai lsp` language server plus syntax highlighting.
 - [`docs/PACKAGES.md`](docs/PACKAGES.md) — projects, dependencies, and publishing packages.
 - [`docs/CLI.md`](docs/CLI.md) — the command-line and daemon reference.
 - [`docs/ERROR_CODES.md`](docs/ERROR_CODES.md) — the catalog of `FAInnnn` diagnostics.
-- [`docs/SELF_HOSTING.md`](docs/SELF_HOSTING.md) — a feasibility study on bootstrapping the compiler in Fai.
+- [Compiler archive](https://github.com/Krzysztof-Cieslak/fai-old) — historical sources, comparison tools and the [original feasibility study](https://github.com/Krzysztof-Cieslak/fai-old/blob/0251d3f4a7010ca4dd35611c7898a506656c0069/docs/SELF_HOSTING.md).
 - [`docs/BOOTSTRAPPING.md`](docs/BOOTSTRAPPING.md) — bootstrapping, independent tests and self-build verification.
 
 ## Contributing
