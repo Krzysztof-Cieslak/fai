@@ -8,7 +8,9 @@
   process memory, sorting, tree lookup and concurrency. Run it with
   `python3 scripts/benchmark.py SUITE` and `FAI_BENCH_COMPILER` pointing at
   a release installation. Cross-language runs verify a pinned independent
-  Rust reference and use the selected OCaml compiler when available.
+  Rust reference and use the selected OCaml compiler when available. On
+  Linux, `python3 scripts/benchmark.py --integration` runs the named JIT,
+  AOT and worker-protocol checks against the installed compiler.
 - `SystemHost.childIds` returns the child process IDs of an open supervised
   session in pipeline order. Custom `SystemHost.System` instances must supply
   the new method. Closed sessions return an empty list.

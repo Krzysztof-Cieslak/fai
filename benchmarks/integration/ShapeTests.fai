@@ -1,0 +1,197 @@
+module ShapeTests
+
+let path = Host.child
+
+let decimal = Int.toString
+
+let replace = BenchJson.replace
+
+let require = BenchJson.require
+
+let run = PeerFixture.run
+
+let named = PeerFixture.named
+
+let prefix source =
+  match String.splitOnce "public main :" source with
+  | Some (value, _) -> Ok value
+  | None -> Err "missing sample entry"
+
+let execute setup body expected =
+  let request dir =
+    match BenchHost.request setup.context dir ["run", "Main.fai"] with
+    | Ok reply -> require (reply = expected) ("different values: " ++ String.take 300 reply)
+    | Err reason -> Err reason
+  BenchHost.source setup.context body request
+
+// Build the input separately from the code under test. The original and
+// sorted arrays are both observed, catching mutation of a shared input.
+let shuffle i seed values =
+  if i <= 0 then
+    values
+  else
+    let next = (seed * 1664525 + 1013904223) % 2147483648
+    let j = next % (i + 1)
+    let left = Array.unsafeGet i values
+    let right = Array.unsafeGet j values
+    shuffle (i - 1) next (Array.unsafeSet i right (Array.unsafeSet j left values))
+
+let input kind n =
+  let forward = Array.range 0 n
+  let block i =
+    let start = i - i % 32
+    let end = if start + 32 <= n then start + 32 else n
+    n - end + i - start
+  match kind with
+  | 0 -> forward
+  | 1 -> Array.reverse forward
+  | 2 -> shuffle (n - 1) 1 forward
+  | 3 -> Array.repeat n 7
+  | 4 -> Array.map (fun i -> i % 4) forward
+  | _ -> Array.init n block
+
+let show separator values = String.joinArray separator (Array.map decimal values)
+
+let checksum values =
+  let add (k, total) value = (k + 1, total + k * value)
+  let (_, total) = Array.foldl add (0, 0) values
+  total
+
+let compareMl setup item args values sorted =
+  match setup.ocaml with
+  | None -> Ok ()
+  | Some selected ->
+    let file = path setup.temporary "sort-ml"
+    let code = String.join "\n" [
+      "let () =",
+      "  let input = sort_input " ++ args ++ " in",
+      "  assert (Array.to_list input = [" ++ show "; " values ++ "]);",
+      "  assert (Array.to_list (merge_sort_values input) = [" ++ show "; " sorted ++ "])\n"
+    ]
+    let invoke _ =
+      let measure = BenchHost.command Path.empty (HostFiles.spelling file) [
+        decimal (Array.length values)
+      ]
+      BenchHost.checked setup.context.app measure |> Host.bind (BenchAnswer.verify item.name (BenchAnswer.Integral (ComparisonControls.sorted 0 (Array.length values))))
+    BenchProgram.ocaml item BenchProgram.Once |> Host.bind (fun source ->
+      BenchPeers.buildOcaml setup selected (source ++ "\n" ++ code) file) |> Host.bind invoke
+
+let compareSort merge kind n item setup =
+  let args = decimal kind ++ " " ++ decimal n
+  let algorithm = if merge then "sortValues values" else "sortedValues " ++ args
+  let source = if merge then item.source else "algorithms/SortPatterns.fai"
+  let values = input kind n
+  let sorted = Array.sort values
+  let expected = show "," sorted ++ "\n" ++ show "," values ++ "\n"
+  let compareProgram head =
+    let body = String.join "\n" [
+      head,
+      "let show xs = String.join \",\" (List.map Int.toString (Array.toList xs))",
+      "public main : Runtime -> Unit / { Console }",
+      "let main rt =",
+      "  let values = generate " ++ args,
+      "  let result = " ++ algorithm,
+      "  let _ = rt.console.writeLine (show result)",
+      "  rt.console.writeLine (show values)\n"
+    ]
+    execute setup body expected
+  let other _ = if merge then compareMl setup item args values sorted else Ok ()
+  require (checksum sorted = ComparisonControls.sorted kind n) "incorrect order-sensitive reference" |> Host.bind (fun _ ->
+    BenchAssets.read source) |> Host.bind prefix |> Host.bind compareProgram |> Host.bind other
+
+let distributions merge =
+  let test (kind, n) =
+    let title = decimal kind ++ " / n=" ++ decimal n
+    Test.test title (named "MergeSort" (compareSort merge kind n))
+  let cases = [(2, 0), (2, 1), (0, 65), (1, 65), (2, 65), (3, 65), (4, 65), (5, 65)]
+  Test.describe (if merge then "two-buffer merge" else "array distribution") (List.map test cases)
+
+let removeSort merge setup =
+  let (name, kind, size) = if merge then ("MergeSort", 2, 65) else ("SortPatterns", 1, 6)
+  let change source =
+    if merge then
+      let altered = replace "sortValues (generate pattern n)" "generate pattern n" source
+      BenchProgram.faiSource altered "run" false BenchProgram.Once
+    else
+      Ok (replace "Array.sort" "identity" (replace "run 1 80000" "run 1 6" source))
+  let args = if merge then ["run", "Main.fai", "--", decimal size] else ["run", "Main.fai"]
+  let verify reply =
+    let value = checksum (input kind size)
+    require (String.trim reply = decimal value && value <> ComparisonControls.sorted kind size) "unsorted result was accepted"
+  let request dir = BenchHost.request setup.context dir args |> Host.bind verify
+  BenchAssets.read ("algorithms/" ++ name ++ ".fai") |> Host.bind change |> Host.bind (fun body ->
+    BenchHost.source setup.context body request)
+
+let tree n setup =
+  let describe k = if k < 0 || k >= n then "none" else decimal (3 * k)
+  let expected = String.join "\n" [
+    decimal n ++ "," ++ decimal (height n),
+    String.join "," (List.map decimal (ComparisonControls.shape 0 n)),
+    String.join "," (List.map describe (List.range (-1) (2 * n + 1)))
+  ]
+  let check head =
+    let body = replace "\ntype Tree =" "\npublic type Tree =" head
+    match (BenchAssets.read "templates/tree.fai.in", BenchAssets.read "templates/tree_describe.fai.in") with
+    | (Ok helpers, Ok main) ->
+      let program =
+        BenchJson.substitute [
+          ("make 1000", "make " ++ decimal n),
+          ("2001", decimal (2 * n + 1))
+        ] main
+      execute setup (body ++ helpers ++ program) (expected ++ "\n" ++ decimal (treeResult n) ++ "\n")
+    | (Err problem, _) | (_, Err problem) -> Err problem
+  let other _ =
+    match setup.ocaml with
+    | None -> Ok ()
+    | Some selected ->
+      let binary = path setup.temporary "tree-ml"
+      let cmd = BenchHost.command Path.empty (HostFiles.spelling binary) ["describe", decimal n]
+      BenchAssets.read "ocaml/tree_lookup.ml" |> Host.bind (fun code ->
+        BenchPeers.buildOcaml setup selected code binary) |> Host.bind (fun _ ->
+        BenchHost.checked setup.context.app cmd) |> Host.bind (fun output ->
+        require (output = expected ++ "\n") "OCaml tree shape mismatch")
+  BenchAssets.read "algorithms/OptionTreeFind.fai" |> Host.bind prefix |> Host.bind check |> Host.bind other
+
+let height n = if n = 0 then 0 else 1 + height (n / 2)
+
+let treeResult n =
+  let value i =
+    let key = i % 2000
+    (i + 1) * (if key < n then key * 3 else -1)
+  List.foldl (fun total i -> total + value i) 0 (List.range 0 2002)
+
+let evaluation item setup =
+  match setup.ocaml with
+  | None -> Ok ()
+  | Some selected ->
+    let file = path setup.temporary "evaluate-ml"
+    let instrument source =
+      let entry = "let eval_chain i ="
+      let changed = replace entry (entry ++ "\n    incr evaluator_calls;") source
+      "let evaluator_calls = ref 0\n" ++ changed ++ "\nlet () = Printf.eprintf \"calls:%d\\n\" !evaluator_calls\n"
+    let count _ =
+      let cmd = BenchHost.command Path.empty (HostFiles.spelling file) [item.name, "5000"]
+      match (HostProcess.collect setup.context.app 65536 cmd, BenchAnswer.evaluate item 5000) with
+      | (Ok output, Ok expected) ->
+        if output.status = ProcessHost.Exited 0 && Bytes.toString output.stderr = Some "calls:10000\n" then
+          BenchHost.text output.stdout |> Host.bind (BenchAnswer.verify item.name expected)
+        else
+          Err "both evaluator operands must be called on every iteration"
+      | (Err error, _) | (_, Err error) -> Err error
+    BenchAssets.read "ocaml/baseline.ml" |> Result.map instrument |> Host.bind (fun body ->
+      BenchPeers.buildOcaml setup selected body file) |> Host.bind count
+
+tests : Test.Suite Test.Context { Clock, Concurrency, Env, FileSystem, ProcessHost.Process }
+let tests = Test.describe "benchmark structure" [
+  distributions true,
+  distributions false,
+  Test.test "bypassing the merge changes the answer" (run (removeSort true)),
+  Test.test "bypassing array sort changes the answer" (run (removeSort false)),
+  Test.test "empty binary tree" (run (tree 0)),
+  Test.test "singleton binary tree" (run (tree 1)),
+  Test.test "two-node tree shape" (run (tree 2)),
+  Test.test "odd tree shape" (run (tree 17)),
+  Test.test "all tree hits and misses" (run (tree 1000)),
+  Test.test "optional evaluator computes both sides" (named "OptionEval" evaluation),
+  Test.test "integer evaluator computes both sides" (named "IntEval" evaluation)
+]

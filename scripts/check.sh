@@ -16,6 +16,10 @@ export FAI_BUILD_PROFILE=ci
 FAI_BOOTSTRAP_TEST_CLIENT=$(python3 scripts/compiler.py ensure --profile ci)
 export FAI_BOOTSTRAP_TEST_CLIENT
 python3 scripts/compiler_tests.py
+python3 scripts/benchmark.py --test
+if [ "$(uname -s)" = Linux ]; then
+  python3 scripts/benchmark.py --integration
+fi
 
 echo "== test =="
 # CI runs the suite with cargo-nextest (readable summaries) plus doctests

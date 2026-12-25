@@ -1,0 +1,61 @@
+module Main
+
+// Compile the external reference library once. Each supervised test can
+// then link an isolated workload in its own temporary directory.
+let runtime = Host.native
+
+let string = Json.String
+
+let path value = string (HostFiles.spelling value)
+
+let compilerInfo compiler = ToolWire.object [
+  ("file", string compiler.file),
+  ("counters", Json.Boolean compiler.counters),
+  ("info", compiler.info)
+]
+
+let ocamlInfo compiler = ToolWire.object [
+  ("compiler", string compiler.compiler),
+  ("info", string compiler.info)
+]
+
+let rustInfo lib = ToolWire.object [
+  ("archive", path lib.archive),
+  ("directory", path lib.directory),
+  ("hash", string lib.hash),
+  ("compiler", string lib.compiler),
+  ("version", string lib.version),
+  ("revision", string lib.revision),
+  ("build", lib.build)
+]
+
+prepare : Host.App -> Path -> Path -> Result Unit String / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process }
+let prepare app root work =
+  let configure compiler =
+    let context = { app = app, compiler = compiler, root = root }
+    match (RustPeer.prepare context work, BenchPeers.ocaml context) with
+    | (Err reason, _) | (_, Err reason) -> Err reason
+    | (Ok rust, Ok ocaml) ->
+      let inventory = ToolWire.object [
+        ("root", path root),
+        ("compiler", compilerInfo compiler),
+        ("rust", rustInfo rust),
+        ("ocaml", ToolWire.option ocamlInfo ocaml)
+      ]
+      Host.write app (Host.child work "prepared.json") inventory
+  BenchHost.installed app |> Host.bind configure
+
+public main : Host.App -> Unit / { Clock, Concurrency, Console, Env, FileSystem, ProcessHost.Process, SystemHost.System }
+let main app =
+  let result =
+    match app.system.arguments () with
+    | Ok [root, directory] ->
+      match (Host.path root, Host.path directory) with
+      | (Ok project, Ok destination) -> prepare app project destination
+      | (Err reason, _) | (_, Err reason) -> Err reason
+    | _ -> Err "expected the source root and a fresh fixture directory"
+  match result with
+  | Ok _ -> ()
+  | Err reason ->
+    let message = app.console.writeError reason
+    Host.setStatus app.system 1

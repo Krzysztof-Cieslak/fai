@@ -1,0 +1,232 @@
+module NativeTests
+
+let verify = BenchAnswer.verify
+
+let require = BenchJson.require
+
+let named = PeerFixture.named
+
+let withPeers = PeerFixture.withPeers
+
+let reject = PeerFixture.reject
+
+let checked = PeerFixture.checked
+
+let worker = BenchProgram.Worker
+
+let memory = BenchProgram.Memory
+
+let footprint = BenchProgram.Footprint
+
+let integral = BenchAnswer.Integral
+
+let decimal = Int.toString
+
+let sample item setup =
+  let context = setup.context
+  let command dir = BenchHost.request context dir
+  let format dir = command dir ["fmt", "--check", "Main.fai"]
+  let exercise dir =
+    let execute answer = command dir ["run", "Main.fai"] |> Host.bind (verify item.name answer)
+    match format dir with
+    | Err error -> Err error
+    | Ok _ ->
+      if item.family <> "algorithm" then
+        Ok ()
+      else
+        BenchAnswer.evaluate item item.large |> Host.bind execute
+  match BenchAssets.read item.source with
+  | Err reason -> Err reason
+  | Ok source ->
+    let baked = "(" ++ item.entry ++ " " ++ decimal item.large ++ ")"
+    if item.family = "algorithm" && not (String.contains source baked) then
+      Err ("sample main must call " ++ baked)
+    else
+      BenchHost.source context source exercise
+
+let once item setup =
+  let measure peers size =
+    let check expected peer = checked setup.context.app peer [decimal size] expected
+    BenchAnswer.evaluate item size |> Host.bind (fun value -> Host.each (check value) peers)
+  let sizes = if item.family = "algorithm" then [item.small, item.large] else [item.small]
+  BenchPeers.build setup item BenchProgram.Once |> Host.bind (fun peers ->
+    Host.each (measure peers) sizes)
+
+let window values count =
+  let add total value =
+    match (total, value) with
+    | (BenchAnswer.Integral a, BenchAnswer.Integral b) ->
+      integral (BenchAnswer.reduce (a + BenchAnswer.reduce b))
+    | (BenchAnswer.Floating a, BenchAnswer.Floating b) -> BenchAnswer.Floating (a + b)
+    | _ -> total
+  let inputs = Array.fromList values
+  let repeat sum i = add sum (Array.unsafeGet (i % Array.length inputs) inputs)
+  List.foldl repeat (BenchAnswer.checksum (Array.unsafeGet 0 inputs) 0) (List.range 0 count)
+
+let exchange item sizes app peer =
+  let configuration = String.join " " (List.map decimal sizes)
+  let count = List.length sizes + 3
+  let floors = List.map (BenchAnswer.floor item) sizes
+  let exercise values process =
+    let send (cmd, value) = Result.map (fun _ -> ()) (BenchWorker.sample process cmd value)
+    let value (i, expected) = ("value " ++ decimal i, expected)
+    let positions = List.map value (List.zip (List.range 0 (List.length values)) values)
+    let requests = List.append positions [
+      ("run " ++ decimal count, window values count),
+      ("floor " ++ decimal count, window floors count),
+      ("run 0", window values 0)
+    ]
+    Host.each send requests
+  match Host.traverse (BenchAnswer.evaluate item) sizes with
+  | Err problem -> Err problem
+  | Ok values -> BenchWorker.withWorker app peer [] configuration (exercise values)
+
+let warm item setup =
+  let check = exchange item item.validation setup.context.app
+  BenchPeers.build setup item worker |> Host.bind (Host.each check)
+
+let unicode item setup =
+  BenchPeers.build setup item worker |> Host.bind (Host.each (exchange item [
+    0,
+    1,
+    7
+  ] setup.context.app))
+
+let changed app peer =
+  checked app peer ["4"] (integral 12) |> Host.bind (fun _ -> checked app peer ["9"] (integral 72))
+
+let process app peer =
+  checked app peer [
+    "6",
+    "3",
+    "run"
+  ] (integral 90) |> Host.bind (fun _ ->
+    checked app peer [
+      "6",
+      "3",
+      "floor"
+    ] (integral 18)) |> Host.bind (fun _ -> checked app peer ["6", "0", "run"] (integral 0))
+
+let large app peer =
+  match ReferenceInt.run "PrngXorshift" 17 with
+  | Err reason -> Err reason
+  | Ok n -> checked app peer ["17", "3", "run"] (BenchAnswer.checksum (integral n) 3)
+
+let pause size repeats mode expected app peer =
+  let check session =
+    Result.map (fun _ -> ()) (BenchWorker.sample session "run" (integral expected))
+  BenchWorker.withWorker app peer [size, repeats, mode] "prepare" check
+
+let accounting item setup =
+  let context = setup.context
+  let check peer =
+    let base = PeerFixture.command peer ["1000", "2", "run"]
+    let spec = { base with
+      edits = List.append base.edits [{ name = "FAI_REPORT_ALLOCATIONS", value = Some "1" }]
+    }
+    match HostProcess.collect context.app 65536 spec with
+    | Err reason -> Err reason
+    | Ok output ->
+      let prefix = "fai-allocation-stats: "
+      let report = String.trim (Option.withDefault "" (Bytes.toString output.stderr))
+      if output.status <> ProcessHost.Exited 0 || Bytes.toString output.stdout <> Some "1998000\n" || not (BenchJson.prefix prefix report) then
+        Err ("invalid allocation reply: " ++ report)
+      else
+        let inspect data =
+          let zero name = BenchJson.int name data = 0
+          require (zero "allocations" && zero "allocatedBytes" && BenchJson.int "baselineLiveBytes" data = BenchJson.int "finalLiveBytes" data) "fused run allocated or retained a workload owner"
+        Host.json (String.drop (String.length prefix) report) |> Host.bind inspect
+  if not context.compiler.counters then
+    Ok ()
+  else
+    match BenchPeers.build setup item memory with
+    | Err reason -> Err reason
+    | Ok (peer :: _) -> check peer
+    | _ -> Err "missing Fai peer"
+
+let isolated item setup =
+  let inspect peer =
+    if peer.side <> "rust" then
+      Ok ()
+    else
+      let nm = BenchHost.command setup.context.root "nm" [HostFiles.spelling peer.executable]
+      let excludes symbols =
+        require (not (List.any (String.contains symbols) [
+          "graph_bfs",
+          "json_serialize",
+          "fannkuch"
+        ])) "unrelated Rust workload"
+      BenchHost.checked setup.context.app nm |> Host.bind excludes
+  let ocaml code =
+    require (String.contains code "let rec fib " && not (String.contains code "let graph_bfs " || String.contains code "let workload =")) "unrelated OCaml workload"
+  BenchProgram.ocaml item worker |> Host.bind ocaml |> Host.bind (fun _ ->
+    BenchPeers.build setup item BenchProgram.Once) |> Host.bind (Host.each inspect)
+
+let invalid name raw expected = Test.test name (reject "MapSum" worker [] raw expected)
+
+let failed setup =
+  let marker = HostFiles.spelling (Host.child setup.temporary "marker")
+  let script =
+    "if test -f \"$1\"; then echo later-output; echo later-error >&2; exit 7; fi; : > \"$1\"; echo 55"
+  let command = BenchHost.command Path.empty "sh" ["-c", script, "fixture", marker]
+  let invoke _ = BenchHost.checked setup.context.app command
+  match invoke () |> Host.bind (verify "initial" (integral 55)) with
+  | Err reason -> Err reason
+  | Ok _ ->
+    match invoke () with
+    | Ok _ -> Err "accepted a later process failure"
+    | Err details ->
+      require (List.all (String.contains details) ["exit 7", "later-output", "later-error"]) details
+
+let encoding setup =
+  let command = BenchHost.command Path.empty "sh" ["-c", "printf '\\377'; echo diagnostics >&2"]
+  match BenchHost.checked setup.context.app command with
+  | Ok _ -> Err "invalid UTF-8 reached the answer check"
+  | Err details ->
+    require (String.contains details "diagnostics" && String.contains details "UTF-8") details
+
+tests : Test.Suite Test.Context { Clock, Concurrency, Env, FileSystem, ProcessHost.Process, SystemHost.System }
+let tests = Test.describe "installed native comparisons" [
+  PeerFixture.group "sample formatting and baked invocation" (fun registry ->
+    registry.memory) sample,
+  PeerFixture.group "isolated native executables" (fun registry ->
+    List.append registry.memory registry.components) once,
+  PeerFixture.group "worker input windows" (fun registry ->
+    List.append registry.algorithms registry.components) warm,
+  Test.test "worker handles empty and supplementary strings" (named "TailViewsUnicode" unicode),
+  Test.test "a delivered program reads changed argv" (withPeers "MapSum" BenchProgram.Once changed),
+  Test.test "process floor and repetition count" (withPeers "MapSum" memory process),
+  Test.test "full width checksums" (withPeers "PrngXorshift" memory large),
+  Test.test "fused allocation window" (named "MapSum" accounting),
+  Test.test "isolated entry excludes unrelated workloads" (named "Fib" isolated),
+  Test.test "later process failures retain status and both streams" (PeerFixture.run failed),
+  Test.test "invalid stdout preserves diagnostics" (PeerFixture.run encoding),
+  invalid "malformed input" "1 bad 2\n" "error: inputs\n",
+  invalid "empty input window" "\n" "error: inputs\n",
+  invalid "too many inputs" (String.joinArray " " (Array.repeat 65 "1") ++ "\n") "error: inputs\n",
+  invalid "negative request" "2\nrun -1\n" "ready\nerror: request\n",
+  invalid "out of range value index" "2\nvalue 1\n" "ready\nerror: request\n",
+  invalid "batch above maximum" "2\nrun 1048577\n" "ready\nerror: request\n",
+  Test.test "floor omits infeasible computation" (withPeers "Fib" footprint (pause "1000000" "3" "floor" 3000000)),
+  Test.test "zero repetitions omit infeasible computation" (withPeers "Fib" footprint (pause "1000000" "0" "run" 0)),
+  Test.test "wrong preparation" (reject "MemoryArrayInt" footprint [
+    "16",
+    "1",
+    "run"
+  ] "wrong\n" "error: expected prepare\n"),
+  Test.test "missing run command" (reject "MemoryArrayInt" footprint [
+    "16",
+    "1",
+    "run"
+  ] "prepare\nwrong\n" "ready\nerror: expected run\n"),
+  Test.test "out of range memory input" (reject "MemoryArrayInt" footprint [
+    "-1",
+    "1",
+    "run"
+  ] "prepare\n" "error: memory arguments out of range\n"),
+  Test.test "extra request after sampling" (reject "MemoryArrayInt" footprint [
+    "16",
+    "1",
+    "run"
+  ] "prepare\nrun\nanother\n" "ready\n136\nerror: expected EOF after footprint result\n")
+]

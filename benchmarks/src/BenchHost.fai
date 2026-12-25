@@ -36,8 +36,12 @@ let checked app spec =
   | Err reason -> Err reason
   | Ok output ->
     if output.status <> ProcessHost.Exited 0 || not (Bytes.isEmpty output.stderr) then
-      let details = Bytes.concat output.stdout output.stderr
-      Err (spec.executable ++ ": " ++ Result.withDefault "invalid process output" (text details))
+      let render bytes = Result.withDefault "invalid UTF-8" (text bytes)
+      let status =
+        match output.status with
+        | ProcessHost.Exited code -> "exit " ++ Int.toString code
+        | _ -> "abnormal termination"
+      Err (spec.executable ++ " (" ++ status ++ ")\nstdout: " ++ render output.stdout ++ "\nstderr: " ++ render output.stderr)
     else
       text output.stdout
 

@@ -1,0 +1,110 @@
+module PeerFixture
+
+let get = ToolData.get
+
+let text = ToolData.text
+
+let native = Host.native
+
+let rust data =
+  match (Host.path (text "archive" data), Host.path (text "directory" data)) with
+  | (Ok archive, Ok directory) -> Ok {
+    archive = archive,
+    build = get "build" data,
+    compiler = text "compiler" data,
+    directory = directory,
+    hash = text "hash" data,
+    revision = text "revision" data,
+    version = text "version" data
+  }
+  | (Err error, _) | (_, Err error) -> Err error
+
+let setup dir data =
+  let installed = get "compiler" data
+  let compiler = {
+    counters = BenchJson.enabled "counters" installed,
+    file = text "file" installed,
+    info = get "info" installed
+  }
+  let selected = get "ocaml" data
+  let ocaml =
+    if selected = Json.Null then
+      None
+    else
+      Some { compiler = text "compiler" selected, info = text "info" selected }
+  match (Host.path (text "root" data), rust (get "rust" data)) with
+  | (Ok root, Ok lib) ->
+    let context = { app = native, compiler = compiler, root = root }
+    if BenchJson.hashFile native.fs lib.archive <> Ok lib.hash then
+      Err "comparison library changed"
+    else
+      Ok {
+        context = context,
+        directory = Host.child dir "programs",
+        ocaml = ocaml,
+        rust = lib,
+        temporary = dir
+      }
+  | (Err error, _) | (_, Err error) -> Err error
+
+internal run : (BenchPeers.Setup -> Result Unit String / 'e) -> Test.Context -> Test.Check / { Env, FileSystem | 'e }
+let run work ctx =
+  let prepared =
+    match native.env.get "FAI_BENCH_PREPARED" with
+    | None -> Err "missing prepared reference library"
+    | Some name -> Host.path name |> Host.bind (Host.read native.fs)
+  match prepared |> Host.bind (setup ctx.tempRoot) |> Host.bind work with
+  | Err reason -> Expect.fail reason
+  | Ok _ -> Test.pass
+
+internal group : String -> (Workloads.Registry -> List Workloads.Case) -> (Workloads.Case -> BenchPeers.Setup -> Result Unit String / 'e) -> Test.Suite Test.Context { Env, FileSystem | 'e }
+let group title select check =
+  let result = Workloads.load () |> Result.map select
+  let registry _ =
+    match result with
+    | Err reason -> Expect.fail reason
+    | Ok items -> Expect.isTrue "nonempty registry" (not (List.isEmpty items))
+  let entry item = Test.test item.name (run (check item))
+  let cases = List.map entry (Result.withDefault [] result)
+  Test.describe title [Test.test "registered workloads" registry, Test.describe "programs" cases]
+
+internal named : String -> (Workloads.Case -> BenchPeers.Setup -> Result Unit String / 'e) -> Test.Context -> Test.Check / { Env, FileSystem | 'e }
+let named name work ctx =
+  match Workloads.load () |> Host.bind (fun registry -> Workloads.find registry name) with
+  | Err error -> Expect.fail error
+  | Ok item -> run (work item) ctx
+
+internal withPeers : String -> BenchProgram.Entry -> (Host.App -> BenchPeers.Peer -> Result Unit String / 'e) -> Test.Context -> Test.Check / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process | 'e }
+let withPeers name form check ctx =
+  let visit item setup =
+    let one peer =
+      check setup.context.app peer |> Result.mapError (fun reason -> peer.side ++ ": " ++ reason)
+    BenchPeers.build setup item form |> Host.bind (Host.each one)
+  named name visit ctx
+
+internal command : BenchPeers.Peer -> List String -> ProcessHost.Command
+let command peer args = BenchHost.command Path.empty (HostFiles.spelling peer.executable) args
+
+internal checked : Host.App -> BenchPeers.Peer -> List String -> BenchAnswer.Value -> Result Unit String / { Clock, ProcessHost.Process }
+let checked app peer args expected =
+  BenchHost.checked app (command peer args) |> Host.bind (BenchAnswer.verify peer.side expected)
+
+internal reject : String -> BenchProgram.Entry -> List String -> String -> String -> Test.Context -> Test.Check / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process }
+let reject name form args input expected =
+  let execute app peer =
+    match HostProcess.withInput app 65536 (command peer args) (Bytes.fromString input) with
+    | Err error -> Err error
+    | Ok result ->
+      let output = Bytes.toString result.stdout
+      let status = if peer.side = "fai" then 0 else if peer.side = "rust" then 1 else 2
+      let response =
+        if form = BenchProgram.Worker || peer.side = "fai" then
+          output = Some expected
+        else
+          let (prefix, message) = Option.withDefault ("", "") (String.splitOnce "error: " expected)
+          let detail =
+            if String.contains message "out of range" then "out of range" else String.trim message
+          let stderr = Option.withDefault "" (Bytes.toString result.stderr)
+          output = Some prefix && detail <> "" && String.contains stderr detail
+      BenchJson.require (result.status = ProcessHost.Exited status && response) "expected a protocol rejection"
+  withPeers name form execute

@@ -11,3 +11,6 @@ license = "MIT"
 
 [dependencies]
 wait-timeout = "=0.2.1"
+
+[dev-dependencies]
+proptest = "=1.11.0"
