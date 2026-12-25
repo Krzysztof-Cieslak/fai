@@ -804,6 +804,9 @@ Ints return `Err` before network activity. Port zero still requests an ephemeral
 port for listen/bind operations.
 On Linux, `Net.listen` uses the network namespace's `somaxconn` limit for
 connections waiting to be accepted. Active connections remain independent.
+`Net.accept` requests `TCP_NODELAY` before publishing a new connection.
+This lets a small reply follow unacknowledged data such as a TLS session
+ticket. A platform that refuses the hint retains its default behavior.
 
 `Net.connect` retains all resolved addresses and tries them in resolver order,
 releasing each failed socket/registration before the next attempt. Cancellation

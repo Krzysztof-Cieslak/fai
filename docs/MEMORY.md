@@ -2510,6 +2510,11 @@ server:
   backlog before registration. This accommodates bursts while a server
   dispatches previously accepted connections. The process never changes
   the network namespace's `somaxconn` setting.
+  New accepted streams request `TCP_NODELAY` before registration. A small
+  response can then follow a TLS session ticket without waiting for a
+  delayed acknowledgement. Separate small sends may use more packets;
+  `Net.sendMany` continues to gather related buffers in one operation.
+  A failed hint does not discard an accepted connection.
   A successfully registered socket immediately has a lifetime owner, including
   while a non-blocking connection is still pending. Failure or cancellation drops
   that owner and removes the reactor's source-table entry; successful completion

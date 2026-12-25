@@ -38,6 +38,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   directly when both their layout and ownership are known.
 - HTTPS handshake and application reads now reuse 15 KiB TCP buffers, avoiding
   a separate memory mapping for each ciphertext read.
+- Accepted TCP connections request `TCP_NODELAY` so a short reply can follow
+  a TLS handshake without waiting for a delayed acknowledgement.
 - On Linux, TCP listeners now use the kernel's configured accept backlog so
   larger connection bursts can queue while the server dispatches clients.
 - Completed `Clock.sleep` calls no longer scan pending timers. Cancellation
