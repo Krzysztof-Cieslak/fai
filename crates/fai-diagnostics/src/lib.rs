@@ -25,8 +25,6 @@ pub use severity::Severity;
 /// changes; additive fields stay within a major version.
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// A contract (`example`/`forall`) body uses a host capability.
-pub const CONTRACT_IMPURE: DiagnosticCode = DiagnosticCode::new("FAI6004");
 /// A structured test check was computed but not observed.
 pub const DISCARDED_TEST_CHECK: DiagnosticCode = DiagnosticCode::new("FAI6011");
 /// A named test returned a failed expectation.
@@ -57,9 +55,6 @@ impl ContractKind {
         }
     }
 }
-
-/// Shared diagnostic values are emitted by their respective callers.
-pub const CODES: &[CodeInfo] = &[];
 
 #[cfg(test)]
 mod tests {

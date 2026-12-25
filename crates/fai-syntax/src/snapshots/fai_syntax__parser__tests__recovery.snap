@@ -1,9 +1,0 @@
----
-source: crates/fai-syntax/src/parser.rs
-expression: "dump(\"module M\\nlet a = 1\\n)\\nlet b = 2\")"
----
-module M
-(let Private a [] (int 1))
-(item-error)
-(let Private b [] (int 2))
-diag FAI1020 expected a declaration

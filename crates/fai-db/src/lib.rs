@@ -3,25 +3,11 @@
 // unsafe, since it is the sole owner of the engine surface.
 #![allow(unsafe_code)]
 
-//! The salsa query-database skeleton.
+//! Source and package inputs shared by native workspace snapshots.
 //!
-//! This crate is the single owner of the incremental engine: it is the only
-//! crate that depends on `salsa` directly. Everything downstream depends on
-//! `fai-db` and uses the engine through the curated re-exports here (the
-//! [`prelude`]) plus `#[fai_db::salsa::tracked]`-style attributes, so a version
-//! bump or engine swap stays localized.
-//!
-//! It provides:
-//!
-//! * [`Db`] — the database trait every query takes as `&dyn Db`.
-//! * [`FaiDatabase`] — the concrete database, with a source-file registry and a
-//!   query-execution event log used for testing/diagnostics.
-//! * [`SourceFile`] — the authoritative source-text input.
-//! * [`PackageEnvironment`] / [`SourceRole`] — package bindings and target-local
-//!   source ownership, independent of paths and display names.
-//! * [`InternedSymbol`] — a demonstration of salsa interning for derived keys.
-//! * [`Diag`] — the diagnostics accumulator deeper phases emit into.
-//! * [`DbSpanResolver`] — a [`fai_span::SpanResolver`] backed by the database.
+//! [`FaiDatabase`] retains a file's identity across removals and edits. Active
+//! membership and package aliases are tracked inputs. The native host can
+//! cancel outdated reads and resolve spans against the original snapshot.
 
 use std::{
     collections::BTreeMap,
@@ -30,18 +16,14 @@ use std::{
 
 mod package;
 use package::PackageRegistry;
-pub use package::{
-    PackageEnvironment, PackageId, SourceRole, automatically_visible,
-    automatically_visible_sources, dependency_package, package_environment, package_environments,
-    package_library_sources,
-};
+pub use package::{PackageEnvironment, PackageId, SourceRole, package_environment};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use fai_diagnostics::Diagnostic;
 use fai_span::{ByteOffset, LineIndex, ResolvedSpan, SourceId, Span, SpanResolver};
 use rustc_hash::FxHashMap;
 
-pub use salsa;
+pub use salsa::Cancelled;
+use salsa::{Durability, Setter};
 
 include!(concat!(env!("OUT_DIR"), "/std_sources.rs"));
 
@@ -60,40 +42,6 @@ pub fn load_std(db: &mut FaiDatabase) -> Vec<SourceId> {
         .collect()
 }
 
-/// Curated re-exports downstream crates use instead of depending on `salsa`.
-pub mod prelude {
-    pub use salsa::{Accumulator, Database, Durability, Setter, Update};
-
-    pub use crate::{Db, Diag, FaiDatabase, SourceFile};
-}
-
-pub use salsa::{Accumulator, Durability, Setter, Update};
-
-/// A single disabled optimization for controlled compiler-allocation experiments.
-/// Normal compilation always uses `Enabled`; this is not a source-language mode.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum AllocationControl {
-    /// Apply every ordinary compiler optimization.
-    #[default]
-    Enabled,
-    /// Preserve sequence combinator boundaries.
-    NoFusion,
-    /// Release data cells normally instead of forwarding reset/reuse tokens.
-    NoReuse,
-    /// Keep aggregate cells and uniform aggregate call boundaries.
-    NoScalarReplacement,
-}
-
-#[salsa::input(singleton, debug)]
-struct CompilerControls {
-    allocation: AllocationControl,
-}
-
-/// Tracked diagnostic control, shared by all queries and cloned database handles.
-pub fn allocation_control(db: &dyn Db) -> AllocationControl {
-    CompilerControls::get(db).allocation(db)
-}
-
 /// The database trait every query operates over.
 ///
 /// Source lookup and workspace enumeration read tracked active membership, so
@@ -105,20 +53,6 @@ pub trait Db: salsa::Database {
 
     /// Returns every active source file, in [`SourceId`] order.
     fn all_source_files(&self) -> Vec<SourceFile>;
-
-    /// An independent handle to the same database, for running queries in
-    /// parallel. salsa databases are `Send` but not `Sync`, so a `&dyn Db`
-    /// cannot be shared across threads; instead each worker takes its own clone,
-    /// which shares the underlying storage (and thus memoization) — salsa
-    /// coordinates concurrent execution. Used with rayon's `map_with` (the seed
-    /// is cloned per worker) so the `&dyn Db` seam is preserved.
-    fn clone_box(&self) -> Box<dyn Db>;
-}
-
-impl Clone for Box<dyn Db> {
-    fn clone(&self) -> Self {
-        self.clone_box()
-    }
 }
 
 /// The authoritative source-text input.
@@ -185,31 +119,6 @@ fn registered_source(db: &dyn Db, file: SourceFile) -> Option<SourceFile> {
 /// and embedded inputs have their own registry so a disk path cannot replace one.
 pub const STD_PATH_PREFIX: &str = "<std>/";
 
-/// An interned string key.
-///
-/// Demonstrates salsa interning, which later phases use for derived keys (module
-/// paths, type keys, …). Identifiers themselves use a separate non-salsa
-/// interner to avoid threading the `'db` lifetime through the lexer.
-#[salsa::interned(debug)]
-pub struct InternedSymbol<'db> {
-    /// The interned text.
-    #[returns(ref)]
-    pub text: String,
-}
-
-/// A diagnostic accumulated during a query computation.
-///
-/// Deeper phases call [`emit`] (or `Diag(..).accumulate(db)`); a caller collects
-/// everything emitted under a query with `query::accumulated::<Diag>(db, ..)`.
-#[salsa::accumulator]
-#[derive(Debug, Clone)]
-pub struct Diag(pub Diagnostic);
-
-/// Emits `diagnostic` into the accumulated stream of the current query.
-pub fn emit(db: &dyn Db, diagnostic: Diagnostic) {
-    Diag(diagnostic).accumulate(db);
-}
-
 /// The line-start byte offsets of `file`, memoized.
 ///
 /// Editing text *within* lines leaves this value unchanged, so dependents (e.g.
@@ -268,10 +177,6 @@ impl Db for FaiDatabase {
     fn all_source_files(&self) -> Vec<SourceFile> {
         SourceRegistry::get(self).slots(self).iter().flatten().copied().collect()
     }
-
-    fn clone_box(&self) -> Box<dyn Db> {
-        Box::new(self.clone())
-    }
 }
 
 impl Default for FaiDatabase {
@@ -307,19 +212,7 @@ impl FaiDatabase {
         };
         let _ = SourceRegistry::builder(Vec::new()).durability(Durability::HIGH).new(&db);
         let _ = PackageRegistry::builder(Vec::new()).durability(Durability::HIGH).new(&db);
-        let _ = CompilerControls::builder(AllocationControl::Enabled)
-            .durability(Durability::HIGH)
-            .new(&db);
         db
-    }
-
-    /// Changes one allocation optimization for a paired diagnostic compilation.
-    /// Updating the tracked input invalidates affected IR, ABI, and object queries.
-    pub fn set_allocation_control(&mut self, control: AllocationControl) {
-        CompilerControls::get(self)
-            .set_allocation(self)
-            .with_durability(Durability::HIGH)
-            .to(control);
     }
 
     /// Registers `path` with `text`, returning its [`SourceId`].
@@ -446,19 +339,6 @@ impl FaiDatabase {
         changed
     }
 
-    /// Copies package environments into an empty scratch database, preserving ids.
-    pub fn copy_package_environments(&mut self, from: &dyn Db) {
-        for package in package_environments(from) {
-            let id = self.register_package(package.key(from).clone());
-            assert_eq!(id, package.id(from), "scratch package ids must be preserved");
-            self.set_package_dependencies(
-                id,
-                package.dependencies(from).clone(),
-                package.development(from).clone(),
-            );
-        }
-    }
-
     fn activate_source(&mut self, id: SourceId, file: SourceFile) {
         let registry = SourceRegistry::get(self);
         if registry.slots(self).get(id.index()) == Some(&Some(file)) {
@@ -579,19 +459,9 @@ impl SpanResolver for DbSpanResolver<'_> {
 
 #[cfg(test)]
 mod tests {
-    use fai_diagnostics::DiagnosticCode;
     use fai_span::TextRange;
 
     use super::*;
-
-    const TEST_CODE: DiagnosticCode = DiagnosticCode::new("FAI0001");
-
-    #[salsa::tracked]
-    fn always_warns(db: &dyn Db, file: SourceFile) -> usize {
-        let span = Span::new(SourceId::new(0), TextRange::empty(ByteOffset::ZERO));
-        emit(db, Diagnostic::error(TEST_CODE, "synthetic", span));
-        file.text(db).len()
-    }
 
     #[salsa::tracked]
     fn registered_count(db: &dyn Db) -> usize {
@@ -731,13 +601,14 @@ mod tests {
     }
 
     #[test]
-    fn interning_returns_stable_ids() {
-        let db = FaiDatabase::new();
-        let a1 = InternedSymbol::new(&db, "alpha".to_owned());
-        let a2 = InternedSymbol::new(&db, "alpha".to_owned());
-        let b = InternedSymbol::new(&db, "beta".to_owned());
-        assert_eq!(a1, a2);
-        assert_ne!(a1, b);
+    fn package_registration_keeps_the_existing_identity_and_aliases() {
+        let mut db = FaiDatabase::new();
+        let app = db.register_package("app".into());
+        let library = db.register_package("library".into());
+        let aliases = BTreeMap::from([("loader".to_owned(), library)]);
+        assert!(db.set_package_dependencies(app, aliases.clone(), BTreeMap::new()));
+        assert_eq!(db.register_package("app".into()), app);
+        assert_eq!(package_environment(&db, app).unwrap().dependencies(&db), &aliases);
     }
 
     #[test]
@@ -751,13 +622,19 @@ mod tests {
     }
 
     #[test]
-    fn accumulator_collects_emitted_diagnostics() {
+    fn changing_a_development_alias_preserves_the_production_bindings() {
         let mut db = FaiDatabase::new();
-        let id = db.add_source("m.fai".into(), "abc".to_owned());
-        let file = db.source_file(id).unwrap();
-        let diags = always_warns::accumulated::<Diag>(&db, file);
-        assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].0.message, "synthetic");
+        let app = db.register_package("app".into());
+        let library = db.register_package("library".into());
+        let helper = db.register_package("helper".into());
+        let normal = BTreeMap::from([("lib".to_owned(), library)]);
+        let dev = BTreeMap::from([("extra".to_owned(), helper)]);
+        let package = package_environment(&db, app).unwrap();
+        assert!(db.set_package_dependencies(app, normal.clone(), BTreeMap::new()));
+        assert!(!db.set_package_dependencies(app, normal.clone(), BTreeMap::new()));
+        assert!(db.set_package_dependencies(app, normal.clone(), dev.clone()));
+        assert_eq!(package.dependencies(&db), &normal);
+        assert_eq!(package.development(&db), &dev);
     }
 
     #[test]

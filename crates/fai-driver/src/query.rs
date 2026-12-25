@@ -1,8 +1,6 @@
 //! CLI and daemon request types for read-only compiler workspace queries.
 //! The installed Fai compiler resolves targets and renders the result.
 
-#[cfg(feature = "rust-reference")]
-use fai_ide::ListOpts;
 use serde::{Deserialize, Serialize};
 
 use crate::Session;
@@ -61,97 +59,5 @@ impl QueryResult {
 /// Runs a query against `session`.
 #[must_use]
 pub fn run_query(session: &Session, request: &QueryRequest) -> QueryResult {
-    #[cfg(feature = "rust-reference")]
-    if !crate::candidate::active() {
-        return reference_query(session, request);
-    }
     crate::candidate::query(session, request)
-}
-
-#[cfg(feature = "rust-reference")]
-fn reference_query(session: &Session, request: &QueryRequest) -> QueryResult {
-    let db = session.db();
-    let files = session.select_files(None);
-    let resolver = session.resolver();
-
-    match request {
-        QueryRequest::Symbols { module, limit } => {
-            let r = fai_ide::symbols(
-                db,
-                &files,
-                module.as_deref(),
-                &resolver,
-                ListOpts { limit: *limit },
-            );
-            QueryResult::from_serializable(&r, true)
-        }
-        QueryRequest::Def { target } => {
-            let r = fai_ide::def(db, target, &resolver);
-            let ok = r.target.is_some();
-            QueryResult::from_serializable(&r, ok)
-        }
-        QueryRequest::Refs { target, limit } => {
-            let r = fai_ide::refs(db, &files, target, &resolver, ListOpts { limit: *limit });
-            let ok = r.target.is_some();
-            QueryResult::from_serializable(&r, ok)
-        }
-        QueryRequest::Type { target } => {
-            let r = fai_ide::type_at(db, target, &resolver);
-            let ok = r.target.is_some();
-            QueryResult::from_serializable(&r, ok)
-        }
-        QueryRequest::Docs { target } => {
-            let r = fai_ide::docs(db, target, &resolver);
-            let ok = r.target.is_some();
-            QueryResult::from_serializable(&r, ok)
-        }
-        QueryRequest::Outline { target } => {
-            let r = fai_ide::outline(db, target, &files, &resolver);
-            QueryResult::from_serializable(&r, true)
-        }
-        QueryRequest::Api { module } => {
-            let r = fai_ide::api(db, module, &files, &resolver);
-            QueryResult::from_serializable(&r, true)
-        }
-        QueryRequest::Dependents { target, transitive, limit } => {
-            let r = fai_ide::dependents(
-                db,
-                &files,
-                target,
-                &resolver,
-                *transitive,
-                ListOpts { limit: *limit },
-            );
-            let ok = r.target.is_some();
-            QueryResult::from_serializable(&r, ok)
-        }
-        QueryRequest::Callers { target } => {
-            let r = fai_ide::callers(db, &files, target, &resolver);
-            let ok = r.target.is_some();
-            QueryResult::from_serializable(&r, ok)
-        }
-        QueryRequest::Callees { target } => {
-            let r = fai_ide::callees(db, target, &resolver);
-            let ok = r.target.is_some();
-            QueryResult::from_serializable(&r, ok)
-        }
-        QueryRequest::Caps { target } => {
-            let r = fai_ide::caps(db, &files, target, &resolver);
-            let ok = r.target.is_some();
-            QueryResult::from_serializable(&r, ok)
-        }
-        QueryRequest::Search { pattern, limit } => {
-            // Search the whole workspace, including the standard library.
-            let all = db.all_source_files();
-            let r = fai_ide::search(db, &all, pattern, &resolver, ListOpts { limit: *limit });
-            QueryResult::from_serializable(&r, true)
-        }
-        QueryRequest::Unsupported { name } => {
-            let body = serde_json::json!({
-                "schemaVersion": fai_diagnostics::SCHEMA_VERSION,
-                "error": format!("`fai query {name}` is not implemented yet"),
-            });
-            QueryResult::from_serializable(&body, false)
-        }
-    }
 }

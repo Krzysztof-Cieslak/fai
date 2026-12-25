@@ -7,10 +7,6 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
-[features]
-# Only the independent Rust assertion runner needs retained closure values.
-test-images = []
-
 [dependencies]
 cranelift-codegen = { workspace = true, features = ["incremental-cache"] }
 cranelift-frontend.workspace = true

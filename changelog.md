@@ -4,6 +4,12 @@
 
 ### Changed
 
+- The compiler now builds exclusively from Fai sources and the pinned Fai
+  installation. The [Rust compiler archive](https://github.com/Krzysztof-Cieslak/fai-old)
+  preserves the previous implementation. Use `python3 scripts/compiler.py
+  fetch-producer` followed by `python3 scripts/compiler.py ensure --profile ci`
+  for a complete development kit. Cargo builds the native services and
+  benchmarks; the optional Rust compiler and its worker entry points are gone.
 - The `test_loop` benchmark uses an installed `FAI_BENCH_COMPILER`, exercises
   a package with a shared module and rejects failed or empty test selections.
   Native list emission tests now exercise the compiler directly from Fai source.

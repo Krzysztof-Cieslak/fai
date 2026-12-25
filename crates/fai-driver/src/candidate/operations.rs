@@ -373,15 +373,8 @@ pub fn image(
     Ok(temp.into_temp_path())
 }
 
-/// The Fai JIT image contains the application's arguments. Only historical
-/// bundles supply them on the command line to a separate entry in the host.
-pub fn worker_command(path: &Path, _program_args: &[String]) -> std::io::Result<Command> {
-    #[cfg(feature = "rust-reference")]
-    if !super::active() {
-        let mut command = Command::new(std::env::current_exe()?);
-        command.arg("__run-worker").arg(path).arg("--").args(_program_args);
-        return Ok(command);
-    }
+/// Launch the installation's adapter. The image already contains the application's arguments.
+pub fn worker_command(path: &Path) -> std::io::Result<Command> {
     let kit = super::current().ok_or_else(|| std::io::Error::other("no active Fai compiler"))?;
     let mut command = Command::new(&kit.adapter);
     command.arg("--jit").arg(path);
@@ -409,6 +402,16 @@ mod tests {
     #[test]
     fn refuse_unknown_diagnostic_names() {
         assert!(code("unknown").is_err());
+    }
+
+    #[test]
+    fn a_well_formed_but_unregistered_diagnostic_is_rejected() {
+        assert_eq!(code("FAI9999").unwrap_err(), "unknown compiler diagnostic FAI9999");
+    }
+
+    #[test]
+    fn a_reserved_diagnostic_still_resolves_to_its_public_spelling() {
+        assert_eq!(code("FAI1030").unwrap().as_str(), "FAI1030");
     }
 
     #[test]

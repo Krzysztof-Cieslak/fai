@@ -82,8 +82,7 @@ def reports(directory):
         check(row["schemaVersion"] == 1 and row["commit"] == revision and row["target"] == info["target"] == host
               and info["profile"] == "ci" and info["debugAssertions"] and info["sourceId"] == source_id
               and row["fixtures"] == sorted(verify.CASES)
-              and {"fai-driver", "fai-cli", "fai-runtime", "fai-clif-adapter"} <= set(row["nativePackages"])
-              and not self_hosted.REFERENCE.intersection(row["nativePackages"]),
+              and row["nativePackages"] == sorted(self_hosted.NATIVE_PACKAGES),
               f"{host}: incorrect source, host or test coverage")
         release.verify_self_build(row)
         proof = row["selfBuild"]

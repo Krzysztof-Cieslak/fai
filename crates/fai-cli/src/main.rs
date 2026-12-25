@@ -1,11 +1,10 @@
-//! Thin entry point for the `fai` binary: forward to [`fai_cli::run`].
+//! Thin entry point for the `fai` binary: activate the kit and call [`fai_cli::run_process`].
 
 use std::io::Write as _;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    // Lowering large higher-order programs needs the same stack budget as the
-    // compiler pool. The process main stack is only 1 MiB on Windows.
+    // Give local workspace requests the same stack budget as daemon and editor requests.
     match std::thread::Builder::new()
         .name("fai-main".into())
         .stack_size(64 * 1024 * 1024)
@@ -20,7 +19,6 @@ fn main() -> ExitCode {
 }
 
 fn run() -> ExitCode {
-    #[cfg(not(feature = "rust-reference"))]
     if let Err(reason) = fai_driver::candidate::activate() {
         eprintln!("fai: invalid compiler installation: {reason}");
         return ExitCode::from(3);

@@ -755,40 +755,11 @@ fn validate_code(
     if contracts {
         for &file in files {
             if matches!(file.role(session.db()), fai_db::SourceRole::Executable(_)) {
-                #[cfg(feature = "rust-reference")]
-                if !crate::candidate::active() {
-                    let bundle = crate::build_run_bundle_with_deps(
-                        session.db(),
-                        file,
-                        &session.native_dependencies(file)?,
-                    );
-                    if bundle.bundle.is_none() {
-                        return Err(validation_error(session, &bundle.diagnostics, name));
-                    }
-                    continue;
-                }
                 crate::candidate::image(session, file, &[])
                     .map_err(|error| code_error(fai_package::PUBLISH_VALIDATION, error))?;
             }
         }
         let options = crate::TestOptions { list: false, deny_focused: true };
-        #[cfg(feature = "rust-reference")]
-        if !crate::candidate::active() {
-            let mut plan = crate::build_test_plan_with_options(
-                session.db(),
-                files,
-                None,
-                crate::TestConfig::default(),
-                options,
-            );
-            crate::configure_test_plan(&mut plan, session);
-            let execution = crate::execute_tests(&plan, &mut |_| {});
-            let outcome = crate::assemble_execution(&plan, &execution);
-            if !outcome.ok {
-                return Err(validation_error(session, &outcome.diagnostics, name));
-            }
-            return Ok(());
-        }
         let run = crate::prepare_candidate_tests(
             session,
             files,
@@ -904,11 +875,6 @@ fn api(
     let mut result = BTreeMap::new();
     let mut complete = true;
     for path in plan.library {
-        #[cfg(feature = "rust-reference")]
-        if !crate::candidate::active() {
-            complete &= reference_api(root, &path, &mut result)?;
-            continue;
-        }
         let surface = publication_surface(root, &path)?;
         complete &= surface.complete;
         result.extend(surface.entries);
@@ -943,68 +909,6 @@ fn publication_surface(root: &Utf8Path, path: &PackagePath) -> Result<Surface, D
         return Err(fail("unsupported compiler API report"));
     }
     Ok(surface)
-}
-
-#[cfg(feature = "rust-reference")]
-fn reference_api(
-    root: &Utf8Path,
-    path: &PackagePath,
-    result: &mut BTreeMap<String, String>,
-) -> Result<bool, DriverError> {
-    let mut complete = true;
-    let text = std::fs::read_to_string(root.join(path.as_str()))
-        .map_err(|error| fail(error.to_string()))?;
-    let parsed = fai_syntax::parse_module(fai_span::SourceId::new(0), &text);
-    if !parsed.diagnostics.is_empty() {
-        return Ok(false);
-    }
-    let module = &parsed.module;
-    let name = module.name.map(|name| name.to_string()).unwrap_or_else(|| path.to_string());
-    let mut items: Vec<_> = module.roots.iter().map(|id| (name.clone(), *id)).collect();
-    while let Some((scope, id)) = items.pop() {
-        use fai_syntax::ast::{ItemKind, Visibility};
-        let item = &module.items[id.index()];
-        let item_name = match &item.kind {
-            ItemKind::Module { name, body } => {
-                items.extend(body.iter().map(|id| (format!("{scope}.{name}"), *id)));
-                continue;
-            }
-            ItemKind::Signature { visibility: Visibility::Public, name, .. }
-            | ItemKind::Interface { visibility: Visibility::Public, name, .. } => Some(*name),
-            ItemKind::Type {
-                visibility: Visibility::Public, name, opaque: true, params, ..
-            } => {
-                result.insert(format!("{scope}.{name}"), format!("opaque {name} {}", params.len()));
-                continue;
-            }
-            ItemKind::Type { visibility: Visibility::Public, name, .. } => Some(*name),
-            _ => None,
-        };
-        if let Some(name) = item_name {
-            let source = &text[item.span.start().to_usize()..item.span.end().to_usize()];
-            let lexed = fai_syntax::lex(fai_span::SourceId::new(0), source);
-            let tokens = lexed
-                .tokens
-                .iter()
-                .filter(|token| token.kind != fai_syntax::TokenKind::Eof)
-                .map(|token| &source[token.range.start().to_usize()..token.range.end().to_usize()])
-                .collect::<Vec<_>>()
-                .join(" ");
-            result.insert(format!("{scope}.{name}"), tokens);
-        }
-    }
-    for import in &module.imports {
-        if import.visibility == fai_syntax::ast::Visibility::Public {
-            complete = false;
-            if let Some(alias) = import.binding() {
-                result.insert(
-                    format!("{name}.{alias}"),
-                    import.path.iter().map(ToString::to_string).collect::<Vec<_>>().join("."),
-                );
-            }
-        }
-    }
-    Ok(complete)
 }
 
 fn read_manifest(path: &Utf8Path) -> Result<ManifestDocument, DriverError> {

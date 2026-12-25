@@ -57,16 +57,13 @@ pub struct SelfHosted {
 #[must_use]
 pub fn build_info() -> BuildInfo {
     let candidate = crate::candidate::current();
-    #[cfg(feature = "rust-reference")]
-    let backend = env!("FAI_COMPILER_BUILD_ID");
-    #[cfg(not(feature = "rust-reference"))]
-    let backend = TOOL_BUILD_ID;
+    let identity = candidate.map_or(TOOL_BUILD_ID, |kit| kit.identity.as_str());
     BuildInfo {
         schema_version: 1,
         version: env!("CARGO_PKG_VERSION"),
         source_id: candidate.map_or(env!("FAI_TOOL_SOURCE_ID"), |kit| kit.sources.as_str()),
-        tool_build_id: running_tool_id(),
-        backend_build_id: candidate.map_or(backend, |kit| kit.identity.as_str()),
+        tool_build_id: identity,
+        backend_build_id: identity,
         target: env!("FAI_TOOL_TARGET"),
         profile: env!("FAI_TOOL_PROFILE"),
         debug_assertions: cfg!(debug_assertions),

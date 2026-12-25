@@ -65,14 +65,9 @@ class BuildSelectionTests(unittest.TestCase):
     def test_external_package_targets_do_not_become_workspace_roots(self):
         self.assertNotIn("external", cross_os.plan(self.metadata, POLICY))
 
-    def test_workspace_members_outside_the_native_build_cannot_be_requested(self):
-        self.metadata["workspace_default_members"].remove("phase-id")
-        with self.assertRaisesRegex(cross_os.SelectionError, "unknown cross-os packages"):
-            cross_os.plan(self.metadata, POLICY)
-
-    def test_binary_lookup_cannot_add_historical_compiler_tests(self):
-        self.metadata["workspace_default_members"].remove("shared-id")
-        with self.assertRaisesRegex(cross_os.SelectionError, "unknown cross-os binaries"):
+    def test_a_member_hidden_from_the_default_build_is_rejected(self):
+        self.metadata["workspace_default_members"].remove("other-id")
+        with self.assertRaisesRegex(cross_os.SelectionError, "invalid native workspace membership"):
             cross_os.plan(self.metadata, POLICY)
 
     def test_runtime_static_and_rust_libraries_use_the_library_selector(self):

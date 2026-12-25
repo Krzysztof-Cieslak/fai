@@ -57,10 +57,8 @@ def target_kind(target):
 
 def plan(metadata, expression):
     selected_packages, selected_binaries, excluded = selectors(expression)
-    # Explicitly naming a historical package would bypass Cargo's default
-    # members and pull the Rust compiler into a platform test build.
-    members = set(metadata["workspace_default_members"])
-    if not members or not members <= set(metadata["workspace_members"]):
+    members = set(metadata["workspace_members"])
+    if not members or members != set(metadata["workspace_default_members"]):
         raise SelectionError("invalid native workspace membership")
     packages = [package for package in metadata["packages"] if package["id"] in members]
     names = {package["name"] for package in packages}

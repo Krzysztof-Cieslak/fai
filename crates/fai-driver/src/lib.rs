@@ -4,23 +4,12 @@
 //! registry. The host verifies the installation, resolves native coordinates
 //! and transfers command facts to the Fai compiler and its report renderers.
 
-#[cfg(feature = "rust-reference")]
-#[allow(unsafe_code)]
-mod backend;
 #[cfg(test)]
 #[path = "../build_identity.rs"]
 mod build_identity;
-#[cfg(all(test, feature = "rust-reference"))]
-mod build_tests;
-#[cfg(feature = "rust-reference")]
-mod cache;
 pub mod candidate;
 mod command;
 mod contracts;
-#[cfg(feature = "rust-reference")]
-mod entry;
-#[cfg(all(test, feature = "rust-reference"))]
-mod entry_tests;
 mod host;
 mod manifest;
 mod query;
@@ -31,9 +20,6 @@ mod tool;
 #[path = "../tool_identity.rs"]
 mod tool_identity;
 
-#[cfg(feature = "rust-reference")]
-use std::fmt::Write as _;
-
 use camino::Utf8PathBuf;
 pub use fai_db::{Db, SourceFile};
 use fai_diagnostics::wire::{DiagnosticWire, to_wire};
@@ -43,15 +29,6 @@ use fai_diagnostics::{
 use fai_span::{ByteOffset, SourceId, Span, SpanResolver, TextRange};
 use serde::Serialize;
 
-#[cfg(feature = "rust-reference")]
-pub use backend::{
-    CompiledProgram, RunBundleResult, RunOutcome, build_library, build_native,
-    build_native_with_deps, build_run_bundle, build_run_bundle_with_deps, bundle_from_slice,
-    compile_pool, jit_compile, jit_run_bundle, jit_run_bundle_with_args, jit_run_program,
-    object_code, reachable_defs, set_bce_shadow, set_object_cache_capacity, test_bundle_from_slice,
-};
-#[cfg(feature = "rust-reference")]
-pub use cache::{cache_stats, reset_stats};
 pub use command::{
     CommandSpec, DirtyFile, EXIT_FAILURES, EXIT_INTERNAL, EXIT_OK, EXIT_WORKSPACE, OutputFormat,
     RenderOpts, Rendered, render_workspace_error, run_command,
@@ -61,16 +38,6 @@ pub use contracts::{
     ContractSource, ContractSourceOrigin, ContractStatus, TestConfig, TestDisplay, TestFailure,
     TestOptions, TestOutcome, TestSummary, junit_error_report, prepare_candidate_tests,
 };
-#[cfg(feature = "rust-reference")]
-pub use contracts::{
-    ContractResult, TestExecution, TestOutput, TestPlan, assemble_execution, assemble_outcome,
-    build_example_plan, build_test_plan, build_test_plan_with_options, check_examples,
-    check_examples_in_process, configure_test_plan, example_failures, execute_tests,
-    jit_test_bundle, named_suite_worker, render_junit, render_test_event_line, run_test_workers,
-    run_test_workers_with_timeout, run_tests,
-};
-#[cfg(feature = "rust-reference")]
-pub use fai_core::{TestWireBundle, WireBundle};
 pub use host::{BuildOutcome, BuildOutput};
 pub use manifest::{MANIFEST_NAME, NativeDeps, read_native_manifest};
 pub use query::{QueryRequest, QueryResult, run_query};
@@ -275,11 +242,11 @@ pub(crate) fn tooling_span() -> Span {
 /// observed state escapes; callers wrap the read in
 /// [`std::panic::AssertUnwindSafe`].
 pub fn catch_cancellation<T>(f: impl FnOnce() -> T + std::panic::UnwindSafe) -> Option<T> {
-    fai_db::salsa::Cancelled::catch(f).ok()
+    fai_db::Cancelled::catch(f).ok()
 }
 
 /// Renders diagnostics to a human-readable string, for paths that report errors
-/// outside the normal result envelope (e.g. a failed `run` bundle).
+/// outside the normal result envelope (e.g. a failed `run` image).
 #[must_use]
 pub fn render_diagnostics(diagnostics: &[Diagnostic], resolver: &dyn SpanResolver) -> String {
     display_diagnostics(diagnostics, resolver, false)
@@ -318,84 +285,11 @@ pub fn error_result(error: &DriverError) -> CommandResult {
     CommandResult { diagnostics: vec![diagnostic], ok: false }
 }
 
-/// Collects the diagnostics produced while parsing `file` (front-end only).
-#[cfg(feature = "rust-reference")]
-fn file_diagnostics(db: &dyn Db, file: SourceFile) -> Vec<Diagnostic> {
-    fai_syntax::parse::accumulated::<fai_db::Diag>(db, file)
-        .into_iter()
-        .map(|diag| diag.0.clone())
-        .collect()
-}
-
-/// Collects the resolution + type diagnostics that belong to `file`.
-///
-/// Accumulators are transitive (a query collects everything emitted by the
-/// queries it calls), and workspace-level queries (e.g. duplicate-module
-/// detection) touch every file. So we filter to diagnostics whose primary span
-/// is in `file`, ensuring only the checked file's own diagnostics are reported.
-#[cfg(feature = "rust-reference")]
-pub(crate) fn semantic_diagnostics(db: &dyn Db, file: SourceFile) -> Vec<Diagnostic> {
-    let source = file.source(db);
-    let mut out = Vec::new();
-    out.extend(
-        fai_resolve::resolve::accumulated::<fai_db::Diag>(db, file)
-            .into_iter()
-            .map(|d| d.0.clone()),
-    );
-    out.extend(
-        fai_types::check_file::accumulated::<fai_db::Diag>(db, file)
-            .into_iter()
-            .map(|d| d.0.clone()),
-    );
-    out.retain(|d| d.primary.source() == source);
-    dedup_diagnostics(&mut out);
-    out
-}
-
-/// Removes exact-duplicate diagnostics (transitive accumulation can surface the
-/// same diagnostic via more than one path).
-#[cfg(feature = "rust-reference")]
-fn dedup_diagnostics(diagnostics: &mut Vec<Diagnostic>) {
-    let mut seen = std::collections::HashSet::new();
-    diagnostics.retain(|d| {
-        seen.insert((
-            d.code.as_str(),
-            d.primary.start().raw(),
-            d.primary.end().raw(),
-            d.message.clone(),
-        ))
-    });
-}
-
 /// Sorts diagnostics deterministically by (byte start, code).
 pub(crate) fn sort_diagnostics(diagnostics: &mut [Diagnostic]) {
     diagnostics.sort_by(|a, b| {
         (a.primary.start().raw(), a.code.as_str()).cmp(&(b.primary.start().raw(), b.code.as_str()))
     });
-}
-
-/// `fai check` — parse, resolve, and type-check `files`, reporting diagnostics.
-///
-/// Resolution and inference run against the whole workspace held by `db` (so
-/// cross-module references resolve), but only the selected `files`' diagnostics
-/// are reported. A file that does not parse skips its semantic passes (so a parse
-/// error does not cascade into spurious resolution/type errors).
-#[must_use]
-#[cfg(feature = "rust-reference")]
-pub fn check(db: &dyn Db, files: &[SourceFile]) -> CommandResult {
-    let files = dependency_validation_files(db, files);
-    let mut diagnostics = Vec::new();
-    for &file in &files {
-        let parse_diags = file_diagnostics(db, file);
-        let has_parse_error = parse_diags.iter().any(|d| d.severity == Severity::Error);
-        diagnostics.extend(parse_diags);
-        if !has_parse_error {
-            diagnostics.extend(semantic_diagnostics(db, file));
-        }
-    }
-    sort_diagnostics(&mut diagnostics);
-    let ok = !diagnostics.iter().any(|diag| diag.severity == Severity::Error);
-    CommandResult { diagnostics, ok }
 }
 
 /// Expands semantic validation to the selected packages' production dependencies.
@@ -432,19 +326,6 @@ pub(crate) fn dependency_validation_files(db: &dyn Db, selected: &[SourceFile]) 
         || (matches!(file.role(db), SourceRole::Library) && matches!(file.origin(db), SourceOrigin::Package(id) if packages.contains(&id)))).collect();
     files.sort_by(|a, b| a.path(db).cmp(b.path(db)));
     files
-}
-
-/// `fai test` — run example/forall contracts over `files`, filtered by
-/// `match_pat` (against the subject symbol / module), with generator `config`.
-#[must_use]
-#[cfg(feature = "rust-reference")]
-pub fn test(
-    db: &dyn Db,
-    files: &[SourceFile],
-    match_pat: Option<&str>,
-    config: TestConfig,
-) -> TestOutcome {
-    run_tests(db, files, match_pat, config)
 }
 
 /// One file's formatting outcome.
@@ -496,18 +377,6 @@ impl FmtResult {
             diagnostics: to_wire(&self.diagnostics, resolver),
         }
     }
-
-    /// Renders the outcome for humans. `check` selects "would reformat" wording.
-    #[cfg(feature = "rust-reference")]
-    #[must_use]
-    pub fn render_human(&self, resolver: &dyn SpanResolver, color: bool, check: bool) -> String {
-        let mut out = render_human(&self.diagnostics, resolver, color);
-        let verb = if check { "would reformat" } else { "reformatted" };
-        for path in self.changed_paths() {
-            let _ = writeln!(out, "{verb} {path}");
-        }
-        out
-    }
 }
 
 /// The JSON envelope for `fai fmt` (`docs/CLI.md` §5, plus `diagnostics`).
@@ -522,61 +391,10 @@ pub struct FmtOutput {
     pub diagnostics: Vec<DiagnosticWire>,
 }
 
-/// `fai fmt` — format `files`. The driver computes the canonical text; writing it
-/// to disk is the client's job.
-#[must_use]
-#[cfg(feature = "rust-reference")]
-pub fn fmt(db: &dyn Db, files: &[SourceFile]) -> FmtResult {
-    let mut formatted = Vec::new();
-    let mut diagnostics = Vec::new();
-    for &file in files {
-        let diags = file_diagnostics(db, file);
-        if diags.iter().any(|diag| diag.severity == Severity::Error) {
-            diagnostics.extend(diags);
-            continue; // a file that does not parse cannot be formatted
-        }
-        let parsed = fai_syntax::parse(db, file);
-        let source = file.text(db);
-        let text = fai_fmt::format(&parsed.module, &parsed.comments, source);
-        let changed = text != *source;
-        formatted.push(FormattedFile {
-            path: Utf8PathBuf::from(file.path(db).as_str()),
-            formatted: text,
-            changed,
-        });
-    }
-    FmtResult { files: formatted, diagnostics }
-}
-
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "rust-reference")]
-    use fai_db::FaiDatabase;
 
     use super::*;
-
-    #[cfg(feature = "rust-reference")]
-    #[test]
-    fn test_with_no_files_is_ok() {
-        let db = FaiDatabase::new();
-        let outcome = test(&db, &[], None, TestConfig::default());
-        assert!(outcome.ok);
-        assert_eq!(outcome.total, 0);
-        assert_eq!(outcome.passed, 0);
-        let resolver = fai_db::DbSpanResolver::new(&db);
-        let output = outcome.to_output(&resolver);
-        assert_eq!(output.schema_version, 2);
-        assert!(output.ok);
-    }
-
-    #[cfg(feature = "rust-reference")]
-    #[test]
-    fn check_with_no_files_is_ok() {
-        let db = FaiDatabase::new();
-        let result = check(&db, &[]);
-        assert!(result.ok);
-        assert!(result.diagnostics.is_empty());
-    }
 
     #[test]
     fn codes_are_well_formed() {

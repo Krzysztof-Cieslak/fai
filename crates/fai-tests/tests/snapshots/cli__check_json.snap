@@ -1,9 +1,0 @@
----
-source: crates/fai-tests/tests/cli.rs
-expression: out
----
-{
-  "schemaVersion": 1,
-  "diagnostics": [],
-  "ok": true
-}

@@ -185,18 +185,16 @@ class CiBuildConfigurationTests(unittest.TestCase):
         assert_project_setup((workflows / "proptest-nightly.yml").read_text())
         self.assertIn("FAI_BOOTSTRAP_TEST_CLIENT={client}", (ROOT / ".github/actions/compiler/action.yml").read_text())
 
-    def test_native_lint_and_tests_preserve_the_default_feature_boundary(self):
+    def test_native_lint_and_tests_verify_the_workspace(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        self.assertIn("run: python scripts/compiler.py check-graph", workflow)
-        runner = (ROOT / "scripts/ci_tests.py").read_text()
-        for name in ("--workspace", "--all-features", "rust-reference", "fai-tests"):
-            self.assertNotIn(name, workflow + runner)
+        self.assertEqual(workflow.count("python scripts/compiler.py check-graph"), 2)
+        self.assertIn("cargo clippy --all-targets --locked -- -D warnings", workflow)
 
-    def test_manually_triggered_workflows_cannot_select_the_reference_compiler(self):
-        contents = "\n".join(file.read_text() for file in (ROOT / ".github/workflows").glob("*.yml"))
-        self.assertNotRegex(contents, r"cargo [^\n]*(--workspace|--all-features|rust-reference|-p fai-tests)")
-        self.assertNotIn("scripts/bootstrap.py qualify", contents)
-        self.assertIn("scripts/qualify_compiler.py benchmark", contents)
+    def test_both_manual_benchmarks_prepare_the_appropriate_compiler(self):
+        workflow = (ROOT / ".github/workflows/bench.yml").read_text()
+        self.assertIn("uses: ./.github/actions/compiler", workflow)
+        self.assertIn("scripts/qualify_compiler.py benchmark", workflow)
+        self.assertIn("scripts/performance.py run", workflow)
 
     def test_required_workflow_and_compiler_misses_use_shared_cache_action(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()

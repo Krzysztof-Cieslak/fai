@@ -1,5 +1,5 @@
 //! End-to-end tests of the `fai` binary's `test` command, spawning the real
-//! executable so the isolated `__test-worker` subprocess and its supervision are
+//! executable so the isolated JIT worker and its supervision are
 //! exercised. The headline guarantee: a contract whose body traps on a generated
 //! input (here, integer division by zero) fails *that* contract and the run
 //! continues — the supervisor records it and resumes the rest.
