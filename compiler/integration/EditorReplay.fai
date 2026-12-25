@@ -1,0 +1,87 @@
+module EditorReplay
+
+// Reuse the same snapshot names on every platform. The substitution is
+// applied to object keys too, since edits are keyed by document URI.
+let get = ToolData.get
+
+let expand root text = String.join root (String.split "$workspace" text)
+
+let frames bytes index reversed =
+  let size = Bytes.length bytes
+  if index = size then
+    Ok (List.reverse reversed)
+  else
+    match Bytes.findIn index size (Bytes.fromString "\r\n\r\n") bytes with
+    | None -> Err "missing header delimiter in editor output"
+    | Some at ->
+      match LspTransport.length (Bytes.slice index at bytes) with
+      | Err reason -> Err reason
+      | Ok length ->
+        let end = at + 4 + length
+        if end > size then
+          Err "incomplete editor output"
+        else
+          match Json.parseBytes (Bytes.slice (at + 4) end bytes) with
+          | Err error -> Err (Json.errorToString error)
+          | Ok message -> frames bytes end (message :: reversed)
+
+let encode message = LspTransport.frame (InstalledFixture.entries message)
+
+let requests data =
+  let init = ToolWire.object [
+    ("id", ToolWire.number 1),
+    ("method", Json.String "initialize"),
+    ("params", get "initialize" data)
+  ]
+  let ready = ToolWire.object [
+    ("method", Json.String "initialized"),
+    ("params", ToolWire.object [])
+  ]
+  let close = ToolWire.tagged "method" (Json.String "exit")
+  let events = List.append (ToolData.list (get "requests" data)) [close]
+  Bytes.concatMany (List.map encode (init :: ready :: events))
+
+let normalize result =
+  let item row =
+    match get "data" row with
+    | Json.Object fields ->
+      let data = get "data" row
+      if get "name" data <> Json.Null && get "file" data <> Json.Null then
+        ToolData.replace "data" (ToolData.replace "file" Json.Null data) row
+      else
+        row
+    | _ -> row
+  match get "result" result with
+  | Json.Array rows -> ToolData.replace "result" (Json.Array (Array.map item rows)) result
+  | Json.Object _ -> ToolData.replace "result" (item (get "result" result)) result
+  | _ -> result
+
+let checkReplies data bytes =
+  match frames bytes 0 [] with
+  | Err error -> Expect.fail error
+  | Ok [] -> Expect.fail "editor returned no messages"
+  | Ok (init :: replies) ->
+    let capabilities = get "capabilities" (get "result" init)
+    let checks =
+      List.map (fun (name, expected) ->
+        InstalledFixture.compareJson expected (get name capabilities)) (InstalledFixture.entries (get "capabilities" data))
+    let responses = ToolWire.array normalize replies
+    let expected = ToolWire.array normalize (ToolData.list (get "replies" data))
+    Expect.all (InstalledFixture.compareJson expected responses :: checks)
+
+let session fixture =
+  let uri = EditorFiles.toUri fixture.root
+  let data = Host.json (expand uri (Json.toString fixture.data))
+  match data with
+  | Err reason -> Expect.fail reason
+  | Ok events ->
+    match InstalledFixture.command fixture ["lsp"] (requests events) with
+    | Err reason -> Expect.fail reason
+    | Ok output ->
+      if InstalledFixture.exit output <> 0 then
+        Expect.fail ("editor process failed: " ++ InstalledFixture.text output.stderr)
+      else
+        checkReplies events output.stdout
+
+internal run : String -> String -> Test.Context -> Test.Check / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process }
+let run suite name ctx = Expect.ok identity session (InstalledFixture.prepare ctx suite name)

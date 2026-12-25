@@ -1,0 +1,302 @@
+{
+  "add missing signature for a nested binding keeps indentation": {
+    "files": {"Main.fai": "module M\n\nmodule Inner =\n  public let answer = 42\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\nmodule Inner =\n  public let answer = 42\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/codeAction", "params": {"context": {"diagnostics": []}, "range": {"end": {"character": 19, "line": 3}, "start": {"character": 13, "line": 3}}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI3003", "message": "public binding `Inner.answer` needs a signature\nadd a signature, e.g. `Inner.answer : Int`", "range": {"end": {"character": 24, "line": 3}, "start": {"character": 2, "line": 3}}, "severity": 1, "source": "fai"}], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"edit": {"changes": {"$workspace/Main.fai": [{"newText": "public answer : Int\n  ", "range": {"end": {"character": 9, "line": 3}, "start": {"character": 2, "line": 3}}}]}}, "kind": "quickfix", "title": "Add the inferred signature"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "add missing signature round trip": {
+    "files": {"Main.fai": "module Main\n\npublic let inc x = x + 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module Main\n\npublic let inc x = x + 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 3, "method": "textDocument/codeAction", "params": {"context": {"diagnostics": []}, "range": {"end": {"character": 14, "line": 2}, "start": {"character": 11, "line": 2}}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"method": "textDocument/didChange", "params": {"contentChanges": [{"text": "module Main\n\npublic inc : Int -> Int\nlet inc x = x + 1\n"}], "textDocument": {"uri": "$workspace/Main.fai", "version": 2}}},
+      {"id": 5, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI3003", "message": "public binding `inc` needs a signature\nadd a signature, e.g. `inc : Int -> Int`", "range": {"end": {"character": 24, "line": 2}, "start": {"character": 0, "line": 2}}, "severity": 1, "source": "fai"}], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 3, "result": [{"edit": {"changes": {"$workspace/Main.fai": [{"newText": "public inc : Int -> Int\n", "range": {"end": {"character": 7, "line": 2}, "start": {"character": 0, "line": 2}}}]}}, "kind": "quickfix", "title": "Add the inferred signature"}]},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 5, "result": null}
+    ]
+  },
+  "no code actions on a clean range": {
+    "files": {"Main.fai": "module Main\n\npublic inc : Int -> Int\nlet inc x = x + 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module Main\n\npublic inc : Int -> Int\nlet inc x = x + 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/codeAction", "params": {"context": {"diagnostics": []}, "range": {"end": {"character": 17, "line": 3}, "start": {"character": 12, "line": 3}}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": []},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "prepare rename rejects a builtin operator": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/prepareRename", "params": {"position": {"character": 14, "line": 3}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": null},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "prepare rename rejects a standard library symbol": {
+    "files": {"Main.fai": "module M\n\npublic f : List Int -> Int\nlet f xs = List.length xs\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic f : List Int -> Int\nlet f xs = List.length xs\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/prepareRename", "params": {"position": {"character": 16, "line": 3}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": null},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "prepare rename reports the range and placeholder": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/prepareRename", "params": {"position": {"character": 10, "line": 6}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"placeholder": "inc", "range": {"end": {"character": 13, "line": 6}, "start": {"character": 10, "line": 6}}}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "qualify offers every exporting module": {
+    "files": {"Main.fai": "module Main\n\npublic ids : List Int -> List Int\nlet ids xs = map identity xs\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module Main\n\npublic ids : List Int -> List Int\nlet ids xs = map identity xs\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/codeAction", "params": {"context": {"diagnostics": []}, "range": {"end": {"character": 16, "line": 3}, "start": {"character": 13, "line": 3}}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI2001", "message": "cannot find `map` in scope", "range": {"end": {"character": 16, "line": 3}, "start": {"character": 13, "line": 3}}, "severity": 1, "source": "fai"}], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"edit": {"changes": {"$workspace/Main.fai": [{"newText": "Array.map", "range": {"end": {"character": 16, "line": 3}, "start": {"character": 13, "line": 3}}}]}}, "kind": "quickfix", "title": "Qualify as `Array.map`"}, {"edit": {"changes": {"$workspace/Main.fai": [{"newText": "Dict.map", "range": {"end": {"character": 16, "line": 3}, "start": {"character": 13, "line": 3}}}]}}, "kind": "quickfix", "title": "Qualify as `Dict.map`"}, {"edit": {"changes": {"$workspace/Main.fai": [{"newText": "HashDict.map", "range": {"end": {"character": 16, "line": 3}, "start": {"character": 13, "line": 3}}}]}}, "kind": "quickfix", "title": "Qualify as `HashDict.map`"}, {"edit": {"changes": {"$workspace/Main.fai": [{"newText": "HashSet.map", "range": {"end": {"character": 16, "line": 3}, "start": {"character": 13, "line": 3}}}]}}, "kind": "quickfix", "title": "Qualify as `HashSet.map`"}, {"edit": {"changes": {"$workspace/Main.fai": [{"newText": "List.map", "range": {"end": {"character": 16, "line": 3}, "start": {"character": 13, "line": 3}}}]}}, "kind": "quickfix", "title": "Qualify as `List.map`"}, {"edit": {"changes": {"$workspace/Main.fai": [{"newText": "Option.map", "range": {"end": {"character": 16, "line": 3}, "start": {"character": 13, "line": 3}}}]}}, "kind": "quickfix", "title": "Qualify as `Option.map`"}, {"edit": {"changes": {"$workspace/Main.fai": [{"newText": "Result.map", "range": {"end": {"character": 16, "line": 3}, "start": {"character": 13, "line": 3}}}]}}, "kind": "quickfix", "title": "Qualify as `Result.map`"}, {"edit": {"changes": {"$workspace/Main.fai": [{"newText": "Set.map", "range": {"end": {"character": 16, "line": 3}, "start": {"character": 13, "line": 3}}}]}}, "kind": "quickfix", "title": "Qualify as `Set.map`"}, {"edit": {"changes": {"$workspace/Main.fai": [{"newText": "Stream.map", "range": {"end": {"character": 16, "line": 3}, "start": {"character": 13, "line": 3}}}]}}, "kind": "quickfix", "title": "Qualify as `Stream.map`"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "qualify unbound name round trip": {
+    "files": {"Main.fai": "module Main\n\npublic ids : List Int -> List Int\nlet ids xs = map identity xs\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module Main\n\npublic ids : List Int -> List Int\nlet ids xs = map identity xs\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 3, "method": "textDocument/codeAction", "params": {"context": {"diagnostics": []}, "range": {"end": {"character": 16, "line": 3}, "start": {"character": 13, "line": 3}}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"method": "textDocument/didChange", "params": {"contentChanges": [{"text": "module Main\n\npublic ids : List Int -> List Int\nlet ids xs = List.map identity xs\n"}], "textDocument": {"uri": "$workspace/Main.fai", "version": 2}}},
+      {"id": 5, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI2001", "message": "cannot find `map` in scope", "range": {"end": {"character": 16, "line": 3}, "start": {"character": 13, "line": 3}}, "severity": 1, "source": "fai"}], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 3, "result": [{"edit": {"changes": {"$workspace/Main.fai": [{"newText": "Array.map", "range": {"end": {"character": 16, "line": 3}, "start": {"character": 13, "line": 3}}}]}}, "kind": "quickfix", "title": "Qualify as `Array.map`"}, {"edit": {"changes": {"$workspace/Main.fai": [{"newText": "Dict.map", "range": {"end": {"character": 16, "line": 3}, "start": {"character": 13, "line": 3}}}]}}, "kind": "quickfix", "title": "Qualify as `Dict.map`"}, {"edit": {"changes": {"$workspace/Main.fai": [{"newText": "HashDict.map", "range": {"end": {"character": 16, "line": 3}, "start": {"character": 13, "line": 3}}}]}}, "kind": "quickfix", "title": "Qualify as `HashDict.map`"}, {"edit": {"changes": {"$workspace/Main.fai": [{"newText": "HashSet.map", "range": {"end": {"character": 16, "line": 3}, "start": {"character": 13, "line": 3}}}]}}, "kind": "quickfix", "title": "Qualify as `HashSet.map`"}, {"edit": {"changes": {"$workspace/Main.fai": [{"newText": "List.map", "range": {"end": {"character": 16, "line": 3}, "start": {"character": 13, "line": 3}}}]}}, "kind": "quickfix", "title": "Qualify as `List.map`"}, {"edit": {"changes": {"$workspace/Main.fai": [{"newText": "Option.map", "range": {"end": {"character": 16, "line": 3}, "start": {"character": 13, "line": 3}}}]}}, "kind": "quickfix", "title": "Qualify as `Option.map`"}, {"edit": {"changes": {"$workspace/Main.fai": [{"newText": "Result.map", "range": {"end": {"character": 16, "line": 3}, "start": {"character": 13, "line": 3}}}]}}, "kind": "quickfix", "title": "Qualify as `Result.map`"}, {"edit": {"changes": {"$workspace/Main.fai": [{"newText": "Set.map", "range": {"end": {"character": 16, "line": 3}, "start": {"character": 13, "line": 3}}}]}}, "kind": "quickfix", "title": "Qualify as `Set.map`"}, {"edit": {"changes": {"$workspace/Main.fai": [{"newText": "Stream.map", "range": {"end": {"character": 16, "line": 3}, "start": {"character": 13, "line": 3}}}]}}, "kind": "quickfix", "title": "Qualify as `Stream.map`"}]},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 5, "result": null}
+    ]
+  },
+  "rename a constructor round trip": {
+    "files": {"Main.fai": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic describe : Color -> Int\nlet describe c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic describe : Color -> Int\nlet describe c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/rename", "params": {"newName": "Crimson", "position": {"character": 15, "line": 7}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"method": "textDocument/didChange", "params": {"contentChanges": [{"text": "module M\n\npublic type Color =\n  | Crimson\n  | Green\n\npublic favorite : Color\nlet favorite = Crimson\n\npublic describe : Color -> Int\nlet describe c =\n  match c with\n  | Crimson -> 0\n  | Green -> 1\n"}], "textDocument": {"uri": "$workspace/Main.fai", "version": 2}}},
+      {"id": 4, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"changes": {"$workspace/Main.fai": [{"newText": "Crimson", "range": {"end": {"character": 7, "line": 3}, "start": {"character": 4, "line": 3}}}, {"newText": "Crimson", "range": {"end": {"character": 18, "line": 7}, "start": {"character": 15, "line": 7}}}, {"newText": "Crimson", "range": {"end": {"character": 7, "line": 12}, "start": {"character": 4, "line": 12}}}]}}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 4, "result": null}
+    ]
+  },
+  "rename a definition round trip": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/rename", "params": {"newName": "bump", "position": {"character": 10, "line": 6}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"method": "textDocument/didChange", "params": {"contentChanges": [{"text": "module M\n\npublic bump : Int -> Int\nlet bump x = x + 1\n\npublic two : Int\nlet two = bump 1\n"}], "textDocument": {"uri": "$workspace/Main.fai", "version": 2}}},
+      {"id": 4, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"changes": {"$workspace/Main.fai": [{"newText": "bump", "range": {"end": {"character": 10, "line": 2}, "start": {"character": 7, "line": 2}}}, {"newText": "bump", "range": {"end": {"character": 7, "line": 3}, "start": {"character": 4, "line": 3}}}, {"newText": "bump", "range": {"end": {"character": 13, "line": 6}, "start": {"character": 10, "line": 6}}}]}}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 4, "result": null}
+    ]
+  },
+  "rename a local round trip": {
+    "files": {"Main.fai": "module M\n\npublic f : Int -> Int\nlet f n =\n  let temp = n + 1\n  temp\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic f : Int -> Int\nlet f n =\n  let temp = n + 1\n  temp\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/rename", "params": {"newName": "result", "position": {"character": 2, "line": 5}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"method": "textDocument/didChange", "params": {"contentChanges": [{"text": "module M\n\npublic f : Int -> Int\nlet f n =\n  let result = n + 1\n  result\n"}], "textDocument": {"uri": "$workspace/Main.fai", "version": 2}}},
+      {"id": 4, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"changes": {"$workspace/Main.fai": [{"newText": "result", "range": {"end": {"character": 10, "line": 4}, "start": {"character": 6, "line": 4}}}, {"newText": "result", "range": {"end": {"character": 6, "line": 5}, "start": {"character": 2, "line": 5}}}]}}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 4, "result": null}
+    ]
+  },
+  "rename a parameter round trip": {
+    "files": {"Main.fai": "module M\n\npublic sq : Int -> Int\nlet sq x = x * x\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic sq : Int -> Int\nlet sq x = x * x\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/rename", "params": {"newName": "n", "position": {"character": 11, "line": 3}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"method": "textDocument/didChange", "params": {"contentChanges": [{"text": "module M\n\npublic sq : Int -> Int\nlet sq n = n * n\n"}], "textDocument": {"uri": "$workspace/Main.fai", "version": 2}}},
+      {"id": 4, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"changes": {"$workspace/Main.fai": [{"newText": "n", "range": {"end": {"character": 8, "line": 3}, "start": {"character": 7, "line": 3}}}, {"newText": "n", "range": {"end": {"character": 12, "line": 3}, "start": {"character": 11, "line": 3}}}, {"newText": "n", "range": {"end": {"character": 16, "line": 3}, "start": {"character": 15, "line": 3}}}]}}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 4, "result": null}
+    ]
+  },
+  "rename a qualified use edits only the member": {
+    "files": {"B.fai": "module B\n\npublic two : Int\nlet two = A.inc 1\n", "A.fai": "module A\n\npublic inc : Int -> Int\nlet inc x = x + 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module A\n\npublic inc : Int -> Int\nlet inc x = x + 1\n", "uri": "$workspace/A.fai", "version": 1}}},
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module B\n\npublic two : Int\nlet two = A.inc 1\n", "uri": "$workspace/B.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/rename", "params": {"newName": "bump", "position": {"character": 12, "line": 3}, "textDocument": {"uri": "$workspace/B.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/A.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/A.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/B.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"changes": {"$workspace/A.fai": [{"newText": "bump", "range": {"end": {"character": 10, "line": 2}, "start": {"character": 7, "line": 2}}}, {"newText": "bump", "range": {"end": {"character": 7, "line": 3}, "start": {"character": 4, "line": 3}}}], "$workspace/B.fai": [{"newText": "bump", "range": {"end": {"character": 15, "line": 3}, "start": {"character": 12, "line": 3}}}]}}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "rename across modules round trip": {
+    "files": {"B.fai": "module B\n\npublic two : Int\nlet two = A.inc 1\n", "A.fai": "module A\n\npublic inc : Int -> Int\nlet inc x = x + 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module A\n\npublic inc : Int -> Int\nlet inc x = x + 1\n", "uri": "$workspace/A.fai", "version": 1}}},
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module B\n\npublic two : Int\nlet two = A.inc 1\n", "uri": "$workspace/B.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/rename", "params": {"newName": "bump", "position": {"character": 4, "line": 3}, "textDocument": {"uri": "$workspace/A.fai"}}},
+      {"method": "textDocument/didChange", "params": {"contentChanges": [{"text": "module A\n\npublic bump : Int -> Int\nlet bump x = x + 1\n"}], "textDocument": {"uri": "$workspace/A.fai", "version": 2}}},
+      {"method": "textDocument/didChange", "params": {"contentChanges": [{"text": "module B\n\npublic two : Int\nlet two = A.bump 1\n"}], "textDocument": {"uri": "$workspace/B.fai", "version": 2}}},
+      {"id": 5, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/A.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/A.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/B.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"changes": {"$workspace/A.fai": [{"newText": "bump", "range": {"end": {"character": 10, "line": 2}, "start": {"character": 7, "line": 2}}}, {"newText": "bump", "range": {"end": {"character": 7, "line": 3}, "start": {"character": 4, "line": 3}}}], "$workspace/B.fai": [{"newText": "bump", "range": {"end": {"character": 15, "line": 3}, "start": {"character": 12, "line": 3}}}]}}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/A.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI2001", "message": "module `A` has no member `inc`", "range": {"end": {"character": 15, "line": 3}, "start": {"character": 10, "line": 3}}, "severity": 1, "source": "fai"}], "uri": "$workspace/B.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/A.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/B.fai"}},
+      {"jsonrpc": "2.0", "id": 5, "result": null}
+    ]
+  },
+  "rename detects capture in an unsaved overlay": {
+    "files": {"Main.fai": "module M\nlet f x = x + 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\nlet f x = x + 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"method": "textDocument/didChange", "params": {"contentChanges": [{"text": "module M\nlet f x =\n  let y = 1\n  x + y\n"}], "textDocument": {"uri": "$workspace/Main.fai", "version": 2}}},
+      {"id": 2, "method": "textDocument/rename", "params": {"newName": "y", "position": {"character": 6, "line": 1}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 4, "method": "textDocument/hover", "params": {"position": {"character": 2, "line": 3}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 5, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "error": {"code": -32602, "message": "rename would change name resolution or duplicate a declaration; all affected references must keep their binding"}},
+      {"jsonrpc": "2.0", "id": 4, "result": {"contents": {"kind": "markdown", "value": "```fai\nx : Int\n```"}, "range": {"end": {"character": 3, "line": 3}, "start": {"character": 2, "line": 3}}}},
+      {"jsonrpc": "2.0", "id": 5, "result": null}
+    ]
+  },
+  "rename rejects a cross namespace name": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/rename", "params": {"newName": "Inc", "position": {"character": 4, "line": 3}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "error": {"code": -32602, "message": "the new name must be a non-keyword identifier in the same value or constructor namespace"}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "rename rejects a malformed name": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/rename", "params": {"newName": "in c", "position": {"character": 4, "line": 3}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "textDocument/rename", "params": {"newName": "", "position": {"character": 4, "line": 3}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 4, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "error": {"code": -32602, "message": "the new name must be a non-keyword identifier in the same value or constructor namespace"}},
+      {"jsonrpc": "2.0", "id": 3, "error": {"code": -32602, "message": "the new name must be a non-keyword identifier in the same value or constructor namespace"}},
+      {"jsonrpc": "2.0", "id": 4, "result": null}
+    ]
+  },
+  "rename reports a keyword error": {
+    "files": {"Main.fai": "module M\nlet value = 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\nlet value = 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/rename", "params": {"newName": "let", "position": {"character": 4, "line": 1}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "error": {"code": -32602, "message": "the new name must be a non-keyword identifier in the same value or constructor namespace"}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  }
+}

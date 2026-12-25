@@ -17,13 +17,13 @@ used by these tools. The launcher has no runtime dependency on a compiler
 checkout, Cargo or an active default compiler. See [Development](../docs/DEVELOPMENT.md)
 for the build and named tests.
 
-The same self-built executable contains the tools under `src/tooling`.
-The native client verifies the installation before opening a private
-line-delimited JSON channel to `fai-compiler tool`. `ToolWire` validates
-inputs and writes one versioned reply per request. Command arguments travel
-on this channel, so empty words, line breaks and the program's own switches
-survive independently of the host shell. The child has its own stdin and
-stdout. The native client retains the caller's streams.
+`host/bin/client.fai` starts the installed `fai` client. It shares modules
+under `src/tooling` with the self-built compiler. After checking the
+installation, `WorkspacePipe` sends immutable source revisions to private
+`fai-compiler` processes. The editor controller uses `ToolWire` to exchange
+versioned JSON messages. Children use independent pipes; the client retains
+the caller's streams. The [installed regression suites](integration/) drive
+these interfaces from isolated projects.
 
 `CliGrammar` is the source of help and valid switches. `CliParse` checks
 operands and conflicts. `CliWorkspace` locates the nearest manifest and
@@ -36,13 +36,12 @@ streams. Program I/O, subscriptions and workspace responses have their
 own transports and do not send this final report.
 
 `CliDiagnostics` renders the resolved diagnostics and command results for
-`check`, `fmt` and `build`. The native host can send a completed result to
-an idle workspace or a separate Fai process. Neither path reads the project
-again. A minimal native diagnostic is still available if a tool cannot start.
+`check`, `fmt` and `build`. `Issues` resolves locations against the request's
+own snapshot. `ClientOutput` reports errors even when a worker cannot start.
 `TestConsole` formats the selection header, live test events, summary and
 versioned JSON envelope.
 `TestJunit` associates inline contracts by source and ordinal, matches named
-failures to their assertion sites and escapes XML output. The native host
+failures to their assertion sites and escapes XML output. `TestRun`
 freezes source coordinates before execution, checks that streamed results
 agree with the final report, and publishes the artifact atomically. A lost
 reply after test submission produces `FAI0008` without repeating the suite.
@@ -54,9 +53,9 @@ as it encounters constraints and keeps a cache scoped to one solution.
 update targets and which new shared pins replace local preferences. A
 target can match a root or transitive alias, a path, or a repository and
 subdirectory. Ambiguity is checked by logical identity within one graph.
-The native provider retains source objects and manifest locations, supplying
-their handles to Fai. A valid lock can be checked without any request for
-new candidates. The provider closes the solver before committing metadata.
+`PackageProvider` retains source objects and manifest locations. A valid lock
+can be checked without any request for new candidates. `ProjectLoad` verifies
+the observed manifests and lock before committing metadata.
 `PackageCommand` handles one metadata command per session. It requests root
 selection, a dependency preview and a name lookup only when required. It
 selects inspection, lock preparation or a vendor snapshot and carries the
@@ -70,10 +69,10 @@ observations. A concurrent change to an input, including the appearance
 of an absent optional file, invalidates publication.
 `PackagePublication` selects members and version intent, the destination,
 portability rules, the prior release for each package and public API changes.
-The host resolves member handles, verifies Git refs and retains the journal.
-The Fai process must finish cleanly before the host publishes the receipt.
+`PublishGit` resolves member handles and verifies Git refs. `PublishReceipt`
+retains the journal through atomic publication.
 `PackageRoots` chooses workspace members, targets and executable identities.
-`PackageLayout` filters directory entries before the native host descends,
+`PackageLayout` filters directory entries before the client descends,
 then assigns the complete inventory to library, test and executable scopes.
 The host checks every returned path against that inventory and maps failures
 to their original manifest fields. A dependency supplies only its library.
@@ -88,7 +87,7 @@ ending, without a linear scan from the start of the line.
 `EditorResults` converts byte spans against their own source identity and
 assembles editor responses. `EditorFormat` aligns complete lines with the
 pinned `Diff` algorithm, groups adjacent edits, and clips the requested
-selection using the document's position encoding. The native host multiplexes the LSP transport and
+selection using the document's position encoding. `LanguageServer` multiplexes the LSP transport and
 background project updates. Neither source storage nor a pending update grants
 permission to publish diagnostics for an older generation.
 
@@ -105,7 +104,7 @@ visibility and selection. The workspace reuses a view only at the same
 database revision and with an identical registry. A document depends on its
 source bytes as well as its typed symbol data, so an edit inside an
 unchanged span can update the text returned by `fai query docs`.
-On a repeated inspection the native host compares the full registration
+On a repeated inspection `WorkspacePipe` compares the full registration
 and import bindings. An unchanged registry permits a `navigate` request
 with just the operation and the keys of the edited files. Fai validates
 those keys and reads all new bytes before replacing the snapshot. A

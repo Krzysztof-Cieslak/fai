@@ -1,0 +1,158 @@
+module InstalledCommandTests
+
+tests : Test.Suite Test.Context { Clock, Concurrency, Env, FileSystem, ProcessHost.Process }
+let tests = Test.describe "InstalledCommand" [
+  Test.describe "commands/async pipe" (List.map (fun name ->
+    Test.test name (CommandReplay.run "commands/async_pipe" name)) [
+    "a consumer can close the channel itself",
+    "a full drain preserves order and result",
+    "an empty producer finishes cleanly",
+    "consumer takes nothing and releases the producer",
+    "consumer takes one and releases a full producer",
+    "early completion cancels a sleeping producer"
+  ]),
+  Test.describe "commands/check" (List.map (fun name ->
+    Test.test name (CommandReplay.run "commands/check" name)) [
+    "correct example passes check",
+    "example in an imported module is evaluated",
+    "exported signature cannot hide effects from a dependent contract",
+    "formatter keeps a same line declaration in the original file",
+    "formatter keeps a stray delimiter in a nested module",
+    "formatter preserves a file with an invalid unicode escape",
+    "invalid unicode escape is rejected without running examples",
+    "json output reports the example failure",
+    "no examples flag restores a pure type check",
+    "non exhaustive array element is rejected before execution",
+    "non exhaustive contract is rejected with examples disabled",
+    "trapping example is isolated and check succeeds",
+    "wrong example is reported by check"
+  ]),
+  Test.describe "commands/opaque aliases" (List.map (fun name ->
+    Test.test name (CommandReplay.run "commands/opaque_aliases" name)) [
+    "contracts generate and consume nominal opaque alias values",
+    "jit preserves opaque scalar aggregate function and generic abis",
+    "native preserves opaque scalar aggregate function and generic abis"
+  ]),
+  Test.describe "commands/pattern results" (List.map (fun name ->
+    Test.test name (CommandReplay.run "commands/pattern_results" name)) [
+    "as pattern keeps a scalar scrutinee unboxed",
+    "jit constructor match returns an unboxed float",
+    "literal pattern returns an unboxed float",
+    "native constructor match returns an unboxed float",
+    "nested list tuple pattern returns an unboxed float",
+    "record pattern returns an unboxed float"
+  ]),
+  Test.describe "commands/run" (List.map (fun name ->
+    Test.test name (CommandReplay.run "commands/run" name)) [
+    "build json envelope reports the artifact",
+    "build produces a runnable binary",
+    "build rejects integer overflow",
+    "build type error exits one with json diagnostic",
+    "cancelled sleeps return in native code",
+    "cancelled sleeps return in the run worker",
+    "check rejects binary integer overflow",
+    "check rejects decimal integer overflow",
+    "check rejects hexadecimal integer overflow",
+    "check rejects octal integer overflow",
+    "const first argument trap prevents second argument effect",
+    "const second argument trap follows first argument effect",
+    "deep tail recursion runs in constant stack via aot",
+    "deep tail recursion runs in constant stack via jit",
+    "deep unconsumed list is dropped without overflow",
+    "float order and negation survive the worker bundle",
+    "local function effects are latent through the run bundle",
+    "negative radix patterns and full width literals run in native code",
+    "negative radix patterns and full width literals run through the worker",
+    "private values are forced at each jit use",
+    "private values are forced at each native use",
+    "run prints via console capability",
+    "run resolves calls across modules",
+    "run without main reports no entry point",
+    "runtime builder and open main run in the supervised worker",
+    "transitive runtime forcing starts the jit scheduler",
+    "transitive runtime forcing starts the native scheduler"
+  ]),
+  Test.describe "commands/streams" (List.map (fun name ->
+    Test.test name (CommandReplay.run "commands/streams" name)) [
+    "a long iterate stream uses constant stack and releases its tail",
+    "a materialized prefix never forces a deferred tail early",
+    "a shared materialized stream can be pulled independently",
+    "four pulls run three successor effects",
+    "iterate head does not compute the next element",
+    "iterate take one does not compute the next element",
+    "one pull runs no successor effects",
+    "requesting the second element does run the successor",
+    "taking no elements does not run the successor",
+    "zero pulls run no effects"
+  ]),
+  Test.describe "commands/suites" (List.map (fun name ->
+    Test.test name (CommandReplay.run "commands/suites" name)) [
+    "a crashed named case does not prevent the next case",
+    "a crashed property does not prevent the next named case",
+    "a timed out case is cancelled and the next case runs",
+    "cancellation masks fixture release operations",
+    "context identity matches the reported case identity",
+    "deny focused checks even filtered and skipped branches",
+    "discarded checks are diagnosed",
+    "duplicate names are discovery errors",
+    "filesystem sample runs in per test temporary storage",
+    "fixture cleanup retains body and cleanup failures",
+    "fixture contexts can have a different type",
+    "focus filters contracts and skip prevents execution",
+    "imported suites report declarations without changing root identity",
+    "imported suites report their declaration source",
+    "junit names do not collide when names contain delimiters",
+    "junit retains named failure error and skip categories",
+    "listing and skipping properties never generates inputs when listed",
+    "listing and skipping properties never generates inputs when skipped",
+    "listing never runs test bodies",
+    "malformed suite sources cannot report an empty success",
+    "mixed effects execute on fresh worker contexts",
+    "named properties shrink and report the original assertion",
+    "named properties use the runner trial count and size --count=1",
+    "named properties use the runner trial count and size --count=2",
+    "named report preserves all stable fields",
+    "named test id is unchanged by a comment edit after edit",
+    "named test id is unchanged by a comment edit before edit",
+    "named tests return structured failures and source locations",
+    "nested skip cannot hide an empty reason",
+    "pure discovery loops are bounded",
+    "runner owned temporary roots are removed after execution",
+    "suite initializers must be pure",
+    "worker control messages are not exposed as application stdin"
+  ]),
+  Test.describe "commands/test" (List.map (fun name ->
+    Test.test name (CommandReplay.run "commands/test" name)) [
+    "a fused search cannot hide a contract trap",
+    "an unused effectful local function keeps a contract pure",
+    "check evaluates a direct match example",
+    "check rejects a hidden helper effect before eager execution",
+    "compilation errors report blocked contracts in json",
+    "cross module shadowed option generates valid values",
+    "direct match contracts run in the worker",
+    "direct match preserves a live property binder",
+    "empty file reports no contracts",
+    "false property reports a shrunk counterexample",
+    "filtered summary counts only contracts in selected files",
+    "forced color applies to progress and summary",
+    "human property failure groups diagnostics and reproduction settings",
+    "human report distinguishes contracts attached to the same binding",
+    "json output has per contract events and seed",
+    "oversized array capacity is rejected in an isolated jit",
+    "passing contracts exit zero",
+    "private reader contract keeps its array check",
+    "private wrapper propagates contract input conservatism",
+    "property reader keeps generated arguments conservative",
+    "shadowed option counterexample names the users constructor",
+    "shadowed option honors custom arbitrary",
+    "shadowed option without a base case is not groundable",
+    "shadowed result uses its own tags and arities",
+    "test rejects a hidden helper effect before starting a worker",
+    "trapping contract is isolated and the run continues",
+    "trapping contract streams live lines in order",
+    "ungeneratable property is not reported as ignored or passed",
+    "unmatched filter reports zero selected without failure",
+    "user option type gets its own constructor generator",
+    "wrapping a live property binder in some preserves its value"
+  ])
+]

@@ -1,0 +1,306 @@
+{
+  "hover includes attached contracts": {
+    "files": {"Main.fai": "module M\n\npublic double : Int -> Int\nlet double x = x + x\nexample: double 2 = 4\n\npublic caller : Int\nlet caller = double 3\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic double : Int -> Int\nlet double x = x + x\nexample: double 2 = 4\n\npublic caller : Int\nlet caller = double 3\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/hover", "params": {"position": {"character": 13, "line": 7}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"contents": {"kind": "markdown", "value": "```fai\ndouble : Int -> Int\n```\n\n```fai\nexample: double 2 = 4\n```"}, "range": {"end": {"character": 19, "line": 7}, "start": {"character": 13, "line": 7}}}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "hover includes doc prose": {
+    "files": {"Main.fai": "module M\n\n/// Doubles its argument.\npublic double : Int -> Int\nlet double x = x + x\n\npublic caller : Int\nlet caller = double 3\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\n/// Doubles its argument.\npublic double : Int -> Int\nlet double x = x + x\n\npublic caller : Int\nlet caller = double 3\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/hover", "params": {"position": {"character": 13, "line": 7}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"contents": {"kind": "markdown", "value": "```fai\ndouble : Int -> Int\n```\n\nDoubles its argument."}, "range": {"end": {"character": 19, "line": 7}, "start": {"character": 13, "line": 7}}}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "hover off a keyword is empty": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/hover", "params": {"position": {"character": 0, "line": 0}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": null},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "hover on a bool literal shows bool": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/hover", "params": {"position": {"character": 11, "line": 33}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"contents": {"kind": "markdown", "value": "```fai\nBool\n```"}, "range": {"end": {"character": 15, "line": 33}, "start": {"character": 11, "line": 33}}}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "hover on a constructor use shows the adt": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/hover", "params": {"position": {"character": 15, "line": 13}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"contents": {"kind": "markdown", "value": "```fai\nRed : Color\n```"}, "range": {"end": {"character": 18, "line": 13}, "start": {"character": 15, "line": 13}}}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "hover on a field access shows the field type": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/hover", "params": {"position": {"character": 21, "line": 16}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"contents": {"kind": "markdown", "value": "```fai\nInt\n```"}, "range": {"end": {"character": 26, "line": 16}, "start": {"character": 16, "line": 16}}}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "hover on a float literal shows float": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/hover", "params": {"position": {"character": 12, "line": 30}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"contents": {"kind": "markdown", "value": "```fai\nFloat\n```"}, "range": {"end": {"character": 15, "line": 30}, "start": {"character": 12, "line": 30}}}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "hover on a function reference shows its type": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/hover", "params": {"position": {"character": 10, "line": 6}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"contents": {"kind": "markdown", "value": "```fai\ninc : Int -> Int\n```"}, "range": {"end": {"character": 13, "line": 6}, "start": {"character": 10, "line": 6}}}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "hover on a list literal shows the list type": {
+    "files": {"Main.fai": "module M\n\npublic xs : List Int\nlet xs = [1, 2, 3]\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic xs : List Int\nlet xs = [1, 2, 3]\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/hover", "params": {"position": {"character": 9, "line": 3}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"contents": {"kind": "markdown", "value": "```fai\nList Int\n```"}, "range": {"end": {"character": 18, "line": 3}, "start": {"character": 9, "line": 3}}}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "hover on a local binding declaration shows its type": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/hover", "params": {"position": {"character": 6, "line": 23}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"contents": {"kind": "markdown", "value": "```fai\nbumped : Int\n```"}, "range": {"end": {"character": 12, "line": 23}, "start": {"character": 6, "line": 23}}}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "hover on a local binding use shows its type": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/hover", "params": {"position": {"character": 2, "line": 24}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"contents": {"kind": "markdown", "value": "```fai\nbumped : Int\n```"}, "range": {"end": {"character": 8, "line": 24}, "start": {"character": 2, "line": 24}}}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "hover on a parameter shows its type": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/hover", "params": {"position": {"character": 12, "line": 3}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"contents": {"kind": "markdown", "value": "```fai\nx : Int\n```"}, "range": {"end": {"character": 13, "line": 3}, "start": {"character": 12, "line": 3}}}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "hover on a qualified call argument shows its type": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/hover", "params": {"position": {"character": 30, "line": 19}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"contents": {"kind": "markdown", "value": "```fai\nitems : List Int\n```"}, "range": {"end": {"character": 35, "line": 19}, "start": {"character": 30, "line": 19}}}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "hover on a qualified member shows its type": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/hover", "params": {"position": {"character": 23, "line": 19}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"contents": {"kind": "markdown", "value": "```fai\nlength : List Int -> Int\n```\n\nThe number of elements in a list."}, "range": {"end": {"character": 29, "line": 19}, "start": {"character": 18, "line": 19}}}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "hover on a record value shows the record type": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/hover", "params": {"position": {"character": 16, "line": 16}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"contents": {"kind": "markdown", "value": "```fai\nrect : { height : Int, width : Int }\n```"}, "range": {"end": {"character": 20, "line": 16}, "start": {"character": 16, "line": 16}}}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "hover on a simple local let binder shows its type": {
+    "files": {"Main.fai": "module M\n\npublic f : Int -> Int\nlet f x =\n  let t = 1\n  x + t\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic f : Int -> Int\nlet f x =\n  let t = 1\n  x + t\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/hover", "params": {"position": {"character": 6, "line": 4}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"contents": {"kind": "markdown", "value": "```fai\nt : Int\n```"}, "range": {"end": {"character": 7, "line": 4}, "start": {"character": 6, "line": 4}}}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "hover on a top level binding name shows its type": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/hover", "params": {"position": {"character": 4, "line": 6}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"contents": {"kind": "markdown", "value": "```fai\ntwo : Int\n```"}, "range": {"end": {"character": 7, "line": 6}, "start": {"character": 4, "line": 6}}}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "hover on a tuple shows the product type": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/hover", "params": {"position": {"character": 13, "line": 27}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"contents": {"kind": "markdown", "value": "```fai\nInt * Int\n```"}, "range": {"end": {"character": 19, "line": 27}, "start": {"character": 13, "line": 27}}}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "hover on an int literal shows int": {
+    "files": {"Main.fai": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n\npublic two : Int\nlet two = inc 1\n\npublic type Color =\n  | Red\n  | Green\n\npublic favorite : Color\nlet favorite = Red\n\npublic area : { width : Int, height : Int } -> Int\nlet area rect = rect.width\n\npublic total : List Int -> Int\nlet total items = List.length items\n\npublic step : Int -> Int\nlet step n =\n  let bumped = n + 1\n  bumped\n\npublic pair : Int -> Int * Int\nlet pair n = (n, n)\n\npublic ratio : Float\nlet ratio = 1.5\n\npublic flag : Bool\nlet flag = true\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/hover", "params": {"position": {"character": 14, "line": 6}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"contents": {"kind": "markdown", "value": "```fai\nInt\n```"}, "range": {"end": {"character": 15, "line": 6}, "start": {"character": 14, "line": 6}}}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "hover reflects a signature edit": {
+    "files": {"Main.fai": "module M\n\npublic f : Int -> Int\nlet f x = x\n\npublic g : Int\nlet g = f 0\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic f : Int -> Int\nlet f x = x\n\npublic g : Int\nlet g = f 0\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/hover", "params": {"position": {"character": 8, "line": 6}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"method": "textDocument/didChange", "params": {"contentChanges": [{"text": "module M\n\npublic f : Int -> Bool\nlet f x = x > 0\n\npublic g : Int\nlet g = f 0\n"}], "textDocument": {"uri": "$workspace/Main.fai", "version": 2}}},
+      {"id": 3, "method": "textDocument/hover", "params": {"position": {"character": 8, "line": 6}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 4, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"contents": {"kind": "markdown", "value": "```fai\nf : Int -> Int\n```"}, "range": {"end": {"character": 9, "line": 6}, "start": {"character": 8, "line": 6}}}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI3004", "message": "the body of `g` does not match its declared type `Int`", "range": {"end": {"character": 11, "line": 6}, "start": {"character": 0, "line": 6}}, "severity": 1, "source": "fai"}], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 3, "result": {"contents": {"kind": "markdown", "value": "```fai\nf : Int -> Bool\n```"}, "range": {"end": {"character": 9, "line": 6}, "start": {"character": 8, "line": 6}}}},
+      {"jsonrpc": "2.0", "id": 4, "result": null}
+    ]
+  }
+}

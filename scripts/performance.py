@@ -403,7 +403,7 @@ def release_timing_cache(run, state, env):
         return
     if shutil.disk_usage(run).free >= 2_000_000_000:
         return
-    command = ["cargo", "clean", "--profile", "release", "-p", "fai-bench", "-p", "fai-driver", "--target-dir", str(run / "build")]
+    command = ["cargo", "clean", "--profile", "release", "-p", "fai-bench", "-p", "fai-clif-adapter", "--target-dir", str(run / "build")]
     output = subprocess.run(command, cwd=run / "source", env=env, check=True, capture_output=True, text=True)
     write_json(run / "build-records/timing-cache-release.json", {
         "command": command, "stdout": output.stdout, "stderr": output.stderr, "finishedAt": utc()})

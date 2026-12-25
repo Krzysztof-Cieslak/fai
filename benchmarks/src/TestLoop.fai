@@ -1,0 +1,137 @@
+module TestLoop
+
+// Workspace creation, startup verification and teardown stay outside the
+// timed interval. A warm sample includes the on-disk edit and client round trip.
+type Mode =
+  | Cold
+  | Focused
+  | All
+
+type Workspace = {
+  context : BenchHost.Context,
+  directory : Path,
+  socket : Path,
+  spec : Corpus.Spec
+}
+
+let label mode =
+  match mode with
+  | Cold -> "cold_test"
+  | Focused -> "warm_edit_test_one_module"
+  | All -> "warm_edit_test_all"
+
+let manifest = "manifest-version = 1\n[package]\nname = 'workload'\nversion = '1.0.0'\n"
+
+let store workspace (name, body) =
+  BenchHost.write workspace.context.app.fs (Host.child workspace.directory ("src/" ++ name)) body
+
+let create workspace =
+  let config = Host.child workspace.directory "fai.toml"
+  match BenchHost.write workspace.context.app.fs config manifest with
+  | Err reason -> Err reason
+  | Ok _ -> Host.each (store workspace) (Corpus.generate workspace.spec)
+
+let run workspace args =
+  let context = workspace.context
+  let root = workspace.directory
+  let setting name value = { name = name, value = Some value }
+  let edits = [
+    setting "FAI_RUNTIME_DIR" (HostFiles.spelling workspace.socket),
+    setting "FAI_CACHE_DIR" (HostFiles.spelling (Host.child root ".cache")),
+    setting "FAI_DAEMON_IDLE_TIMEOUT" "120"
+  ]
+  let spec = BenchHost.command root context.compiler.file ("--offline" :: "--no-local" :: args)
+  HostProcess.output context.app 67108864 { spec with edits = List.append spec.edits edits }
+
+let target workspace = workspace.spec.modules / 2
+
+let args workspace mode =
+  let selected = if mode = Focused then ["src/" ++ Corpus.file (target workspace)] else []
+  "test" :: List.append selected ["--count", "16", "--seed", "0"]
+
+let check workspace mode =
+  let expected = workspace.spec.contracts * (if mode = Focused then 1 else workspace.spec.modules)
+  match run workspace ("--message-format=json" :: args workspace mode) |> Host.bind Host.json with
+  | Err reason -> Err reason
+  | Ok result ->
+    if ToolData.get "passed" result = ToolWire.number expected && ToolData.get "ok" result = Json.Boolean true then
+      Ok ()
+    else
+      Err "unexpected contract count in benchmark workspace"
+
+let output workspace mode sample nanos =
+  let data = ToolWire.object [
+    ("case", Json.String (label mode)),
+    ("modules", ToolWire.number workspace.spec.modules),
+    ("sample", ToolWire.number sample),
+    ("elapsedNs", ToolWire.number nanos)
+  ]
+  ToolWire.send workspace.context.app.console data
+
+let timed workspace mode sample edit =
+  let action u =
+    let changed =
+      match edit with
+      | None -> Ok ()
+      | Some body -> store workspace (Corpus.file (target workspace), body)
+    changed |> Host.bind (fun _ -> run workspace (args workspace mode))
+  match BenchHost.elapsed workspace.context.app.system action with
+  | Err reason -> Err reason
+  | Ok (_, nanos) ->
+    match run workspace ["daemon", "status"] with
+    | Ok text ->
+      if String.contains text "daemon running:" then
+        Ok (output workspace mode sample nanos)
+      else
+        Err "measurement did not use the workspace daemon"
+    | Err reason -> Err reason
+
+let warm workspace mode samples =
+  let edits = Array.init 16 (fun i -> Corpus.edit workspace.spec (target workspace) (i + 1))
+  let measure i = timed workspace mode i (Some (Array.unsafeGet (i % 16) edits))
+  let verify _ = if mode = Focused then check workspace Focused else Ok ()
+  run workspace [
+    "check"
+  ] |> Host.bind (fun _ ->
+    check workspace All) |> Host.bind verify |> Host.bind (fun _ ->
+    Host.each measure (List.range 0 samples))
+
+let measure workspace work =
+  match create workspace with
+  | Err error -> Err error
+  | Ok _ ->
+    let result = work workspace
+    let stopped = run workspace ["daemon", "stop"]
+    match (result, stopped) with
+    | (Err reason, _) | (_, Err reason) -> Err reason
+    | _ -> Ok ()
+
+let withWorkspace context spec work =
+  let staged directory =
+    let apply socket =
+      measure { context = context, directory = directory, socket = socket, spec = spec } work
+    if Host.windows then
+      apply (Host.child directory "runtime")
+    else
+      let short = Result.withDefault Path.empty (Host.path "/tmp")
+      Temp.withDirectory context.app short (fun item -> apply item.path) |> Host.scope
+  BenchHost.temporary context.app staged
+
+let bench context samples (mode, modules) =
+  let spec = Corpus.contracted modules
+  match mode with
+  | Cold ->
+    Host.each (fun i ->
+      withWorkspace context spec (fun workspace ->
+        timed workspace Cold i None)) (List.range 0 samples)
+  | _ -> withWorkspace context spec (fun workspace -> warm workspace mode samples)
+
+internal measureSuite : BenchHost.Context -> Int -> Option Int -> Result Unit String / { Clock, Concurrency, Console, FileSystem, ProcessHost.Process, SystemHost.System }
+let measureSuite context samples only =
+  let select sizes = Option.withDefault sizes (Option.map (fun size -> [size]) only)
+  let cases mode sizes = List.map (fun n -> (mode, n)) (select sizes)
+  let all = List.concat [cases Cold [10, 50], cases Focused [10, 50, 200], cases All [10, 50, 200]]
+  if samples <= 0 || Option.withDefault 1 only <= 0 then
+    Err "expected positive sample and module counts"
+  else
+    Host.each (bench context samples) all

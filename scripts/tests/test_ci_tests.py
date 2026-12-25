@@ -20,7 +20,7 @@ import compiler_tests
 
 class SuiteSelection(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.object(ci_tests.cross_os, "cargo_args", return_value=["--package", "fai-cli"]))
+        self.enterContext(patch.object(ci_tests.cross_os, "cargo_args", return_value=["--package", "fai-runtime"]))
 
     def selection(self, *paths):
         chosen = ci.classify(paths)
@@ -44,10 +44,11 @@ class SuiteSelection(unittest.TestCase):
         jobs = ci_tests.suites(self.selection("std/core/Prelude.fai"), linux=False)
         self.assertEqual(jobs["compiler"], [[sys.executable, "-u", "scripts/compiler_tests.py", "--group", "compiler"]])
         self.assertEqual(jobs["execution"], [[sys.executable, "-u", "scripts/compiler_tests.py", "--group", "execution"]])
-        self.assertEqual(jobs["native"][0][:5], ["cargo", "nextest", "archive", "--package", "fai-cli"])
+        self.assertEqual(jobs["native"][0][:5], ["cargo", "nextest", "archive", "--package", "fai-runtime"])
         self.assertIn(["cargo", "test", "--locked", "--release", "-p", "fai-runtime", "--lib",
                        "migrated_task_reads_the_resuming_threads_context"], jobs["integrations"])
-        self.assertIn("--launcher", jobs["native"][-1])
+        self.assertIn("--launcher", jobs["native"][-2])
+        self.assertEqual(jobs["native"][-1][-1], "--integration")
 
     def test_an_intermediate_linux_run_keeps_the_full_selected_work(self):
         normal = self.selection("compiler/src/Main.fai")
@@ -66,6 +67,10 @@ class SuiteSelection(unittest.TestCase):
         jobs = ci_tests.suites(self.selection("compiler/host/client/Client.fai"), linux=False)
         client = "/compiler kit/bin/fai"
         self.assertIn([sys.executable, "scripts/host_tools.py", "client", "--fai", client, "--test"],
+                      jobs["integrations"])
+        self.assertIn([sys.executable, "scripts/host_tools.py", "client", "--fai", client, "--integration"],
+                      jobs["native"])
+        self.assertIn([sys.executable, "scripts/benchmark.py", "--fai", client, "--test", "test_loop", "--test"],
                       jobs["integrations"])
         for name in ("client_packages", "client_publish", "client_editor", "client_daemon", "client_native"):
             self.assertIn([sys.executable, f"scripts/tests/{name}.py", "--fai", client], jobs["integrations"])

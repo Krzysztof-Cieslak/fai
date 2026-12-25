@@ -1,0 +1,302 @@
+{
+  "formatting an already canonical file is a no op": {
+    "files": {"Main.fai": "module M\n\npublic a : Int\nlet a = 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic a : Int\nlet a = 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/formatting", "params": {"options": {"insertSpaces": true, "tabSize": 2}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"newText": "module M\n\npublic a : Int\nlet a = 1\n", "range": {"end": {"character": 0, "line": 4}, "start": {"character": 0, "line": 0}}}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "full formatting spaces operators": {
+    "files": {"Main.fai": "module M\n\npublic a : Int\nlet a=1+2\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic a : Int\nlet a=1+2\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/formatting", "params": {"options": {"insertSpaces": true, "tabSize": 2}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"newText": "module M\n\npublic a : Int\nlet a = 1 + 2\n", "range": {"end": {"character": 0, "line": 4}, "start": {"character": 0, "line": 0}}}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "inlay hints annotate a local": {
+    "files": {"Main.fai": "module M\n\npublic area : Int -> Int\nlet area w =\n  let n = w + 1\n  n\n\npublic describe : Bool -> Int\nlet describe flag =\n  if flag then 1 else 0\n\npublic unwrap : Option Int -> Int\nlet unwrap o =\n  match o with\n  | Some v -> v\n  | None -> 0\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic area : Int -> Int\nlet area w =\n  let n = w + 1\n  n\n\npublic describe : Bool -> Int\nlet describe flag =\n  if flag then 1 else 0\n\npublic unwrap : Option Int -> Int\nlet unwrap o =\n  match o with\n  | Some v -> v\n  | None -> 0\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/inlayHint", "params": {"range": {"end": {"character": 0, "line": 100000}, "start": {"character": 0, "line": 0}}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"kind": 1, "label": ": Int", "paddingLeft": true, "position": {"character": 10, "line": 3}}, {"kind": 1, "label": ": Int", "paddingLeft": true, "position": {"character": 7, "line": 4}}, {"kind": 1, "label": ": Bool", "paddingLeft": true, "position": {"character": 17, "line": 8}}, {"kind": 1, "label": ": Option Int", "paddingLeft": true, "position": {"character": 12, "line": 12}}, {"kind": 1, "label": ": Int", "paddingLeft": true, "position": {"character": 10, "line": 14}}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "inlay hints annotate a match binder": {
+    "files": {"Main.fai": "module M\n\npublic area : Int -> Int\nlet area w =\n  let n = w + 1\n  n\n\npublic describe : Bool -> Int\nlet describe flag =\n  if flag then 1 else 0\n\npublic unwrap : Option Int -> Int\nlet unwrap o =\n  match o with\n  | Some v -> v\n  | None -> 0\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic area : Int -> Int\nlet area w =\n  let n = w + 1\n  n\n\npublic describe : Bool -> Int\nlet describe flag =\n  if flag then 1 else 0\n\npublic unwrap : Option Int -> Int\nlet unwrap o =\n  match o with\n  | Some v -> v\n  | None -> 0\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/inlayHint", "params": {"range": {"end": {"character": 0, "line": 100000}, "start": {"character": 0, "line": 0}}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"kind": 1, "label": ": Int", "paddingLeft": true, "position": {"character": 10, "line": 3}}, {"kind": 1, "label": ": Int", "paddingLeft": true, "position": {"character": 7, "line": 4}}, {"kind": 1, "label": ": Bool", "paddingLeft": true, "position": {"character": 17, "line": 8}}, {"kind": 1, "label": ": Option Int", "paddingLeft": true, "position": {"character": 12, "line": 12}}, {"kind": 1, "label": ": Int", "paddingLeft": true, "position": {"character": 10, "line": 14}}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "inlay hints annotate a parameter": {
+    "files": {"Main.fai": "module M\n\npublic area : Int -> Int\nlet area w =\n  let n = w + 1\n  n\n\npublic describe : Bool -> Int\nlet describe flag =\n  if flag then 1 else 0\n\npublic unwrap : Option Int -> Int\nlet unwrap o =\n  match o with\n  | Some v -> v\n  | None -> 0\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic area : Int -> Int\nlet area w =\n  let n = w + 1\n  n\n\npublic describe : Bool -> Int\nlet describe flag =\n  if flag then 1 else 0\n\npublic unwrap : Option Int -> Int\nlet unwrap o =\n  match o with\n  | Some v -> v\n  | None -> 0\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/inlayHint", "params": {"range": {"end": {"character": 0, "line": 100000}, "start": {"character": 0, "line": 0}}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"kind": 1, "label": ": Int", "paddingLeft": true, "position": {"character": 10, "line": 3}}, {"kind": 1, "label": ": Int", "paddingLeft": true, "position": {"character": 7, "line": 4}}, {"kind": 1, "label": ": Bool", "paddingLeft": true, "position": {"character": 17, "line": 8}}, {"kind": 1, "label": ": Option Int", "paddingLeft": true, "position": {"character": 12, "line": 12}}, {"kind": 1, "label": ": Int", "paddingLeft": true, "position": {"character": 10, "line": 14}}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "inlay hints respect the range": {
+    "files": {"Main.fai": "module M\n\npublic area : Int -> Int\nlet area w =\n  let n = w + 1\n  n\n\npublic describe : Bool -> Int\nlet describe flag =\n  if flag then 1 else 0\n\npublic unwrap : Option Int -> Int\nlet unwrap o =\n  match o with\n  | Some v -> v\n  | None -> 0\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic area : Int -> Int\nlet area w =\n  let n = w + 1\n  n\n\npublic describe : Bool -> Int\nlet describe flag =\n  if flag then 1 else 0\n\npublic unwrap : Option Int -> Int\nlet unwrap o =\n  match o with\n  | Some v -> v\n  | None -> 0\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/inlayHint", "params": {"range": {"end": {"character": 40, "line": 8}, "start": {"character": 0, "line": 8}}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"kind": 1, "label": ": Bool", "paddingLeft": true, "position": {"character": 17, "line": 8}}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "inlay hints use the type kind": {
+    "files": {"Main.fai": "module M\n\npublic area : Int -> Int\nlet area w =\n  let n = w + 1\n  n\n\npublic describe : Bool -> Int\nlet describe flag =\n  if flag then 1 else 0\n\npublic unwrap : Option Int -> Int\nlet unwrap o =\n  match o with\n  | Some v -> v\n  | None -> 0\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic area : Int -> Int\nlet area w =\n  let n = w + 1\n  n\n\npublic describe : Bool -> Int\nlet describe flag =\n  if flag then 1 else 0\n\npublic unwrap : Option Int -> Int\nlet unwrap o =\n  match o with\n  | Some v -> v\n  | None -> 0\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/inlayHint", "params": {"range": {"end": {"character": 0, "line": 100000}, "start": {"character": 0, "line": 0}}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"kind": 1, "label": ": Int", "paddingLeft": true, "position": {"character": 10, "line": 3}}, {"kind": 1, "label": ": Int", "paddingLeft": true, "position": {"character": 7, "line": 4}}, {"kind": 1, "label": ": Bool", "paddingLeft": true, "position": {"character": 17, "line": 8}}, {"kind": 1, "label": ": Option Int", "paddingLeft": true, "position": {"character": 12, "line": 12}}, {"kind": 1, "label": ": Int", "paddingLeft": true, "position": {"character": 10, "line": 14}}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "no inlay hints for a nullary binding": {
+    "files": {"Main.fai": "module M\n\npublic two : Int\nlet two = 2\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic two : Int\nlet two = 2\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/inlayHint", "params": {"range": {"end": {"character": 0, "line": 100000}, "start": {"character": 0, "line": 0}}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": []},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "on type formatting is a noop on an unparseable buffer": {
+    "files": {"Main.fai": "module M\n\npublic f : Int\nlet f = (\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic f : Int\nlet f = (\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/onTypeFormatting", "params": {"ch": "\n", "options": {"insertSpaces": true, "tabSize": 2}, "position": {"character": 0, "line": 4}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [{"code": "FAI1020", "message": "expected an expression", "range": {"end": {"character": 0, "line": 4}, "start": {"character": 0, "line": 4}}, "severity": 1, "source": "fai"}, {"code": "FAI1020", "message": "expected `)`", "range": {"end": {"character": 0, "line": 4}, "start": {"character": 0, "line": 4}}, "severity": 1, "source": "fai"}], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": null},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "on type formatting leaves other lines untouched": {
+    "files": {"Main.fai": "module M\n\npublic a : Int\nlet a=1+2\n\npublic b : Int\nlet b=2\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic a : Int\nlet a=1+2\n\npublic b : Int\nlet b=2\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/onTypeFormatting", "params": {"ch": "\n", "options": {"insertSpaces": true, "tabSize": 2}, "position": {"character": 0, "line": 4}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"newText": "let a = 1 + 2\n", "range": {"end": {"character": 0, "line": 4}, "start": {"character": 0, "line": 3}}}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "on type formatting reformats the completed line": {
+    "files": {"Main.fai": "module M\n\npublic a : Int\nlet a=1+2\n\npublic b : Int\nlet b=2\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic a : Int\nlet a=1+2\n\npublic b : Int\nlet b=2\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/onTypeFormatting", "params": {"ch": "\n", "options": {"insertSpaces": true, "tabSize": 2}, "position": {"character": 0, "line": 4}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"newText": "let a = 1 + 2\n", "range": {"end": {"character": 0, "line": 4}, "start": {"character": 0, "line": 3}}}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "range formatting touches only the requested lines": {
+    "files": {"Main.fai": "module M\n\npublic a : Int\nlet a=1\n\npublic b : Int\nlet b=2\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic a : Int\nlet a=1\n\npublic b : Int\nlet b=2\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/rangeFormatting", "params": {"options": {"insertSpaces": true, "tabSize": 2}, "range": {"end": {"character": 7, "line": 3}, "start": {"character": 0, "line": 3}}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"newText": "let a = 1\n", "range": {"end": {"character": 0, "line": 4}, "start": {"character": 0, "line": 3}}}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "semantic tokens are well formed": {
+    "files": {"Main.fai": "module M\n\npublic greet : String\nlet greet = \"hello\"\n\npublic count : Int\nlet count = 42\n\npublic type Color =\n  | Red\n\npublic pick : Color\nlet pick = Red\n\npublic inc : Int -> Int\nlet inc n = n + 1\n\npublic two : Int\nlet two = inc 1\n// trailing note\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic greet : String\nlet greet = \"hello\"\n\npublic count : Int\nlet count = 42\n\npublic type Color =\n  | Red\n\npublic pick : Color\nlet pick = Red\n\npublic inc : Int -> Int\nlet inc n = n + 1\n\npublic two : Int\nlet two = inc 1\n// trailing note\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/semanticTokens/full", "params": {"textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"data": [0, 0, 6, 0, 0, 0, 7, 1, 3, 0, 2, 0, 6, 0, 0, 0, 7, 5, 2, 0, 0, 8, 6, 3, 0, 1, 0, 3, 0, 0, 0, 4, 5, 2, 0, 0, 6, 1, 9, 0, 0, 2, 7, 8, 0, 2, 0, 6, 0, 0, 0, 7, 5, 2, 0, 0, 8, 3, 3, 0, 1, 0, 3, 0, 0, 0, 4, 5, 2, 0, 0, 6, 1, 9, 0, 0, 2, 2, 7, 0, 2, 0, 6, 0, 0, 0, 7, 4, 0, 0, 0, 5, 5, 3, 0, 0, 6, 1, 9, 0, 1, 2, 1, 9, 0, 0, 2, 3, 3, 0, 2, 0, 6, 0, 0, 0, 7, 4, 2, 0, 0, 7, 5, 3, 0, 1, 0, 3, 0, 0, 0, 4, 4, 2, 0, 0, 5, 1, 9, 0, 0, 2, 3, 5, 0, 2, 0, 6, 0, 0, 0, 7, 3, 2, 0, 0, 6, 3, 3, 0, 0, 4, 2, 9, 0, 0, 3, 3, 3, 0, 1, 0, 3, 0, 0, 0, 4, 3, 2, 0, 0, 4, 1, 2, 0, 0, 2, 1, 9, 0, 0, 2, 1, 2, 0, 0, 2, 1, 9, 0, 0, 2, 1, 7, 0, 2, 0, 6, 0, 0, 0, 7, 3, 2, 0, 0, 6, 3, 3, 0, 1, 0, 3, 0, 0, 0, 4, 3, 2, 0, 0, 4, 1, 9, 0, 0, 2, 3, 1, 0, 0, 4, 1, 7, 0, 1, 0, 16, 10, 0]}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "semantic tokens mark a comment": {
+    "files": {"Main.fai": "module M\n\npublic greet : String\nlet greet = \"hello\"\n\npublic count : Int\nlet count = 42\n\npublic type Color =\n  | Red\n\npublic pick : Color\nlet pick = Red\n\npublic inc : Int -> Int\nlet inc n = n + 1\n\npublic two : Int\nlet two = inc 1\n// trailing note\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic greet : String\nlet greet = \"hello\"\n\npublic count : Int\nlet count = 42\n\npublic type Color =\n  | Red\n\npublic pick : Color\nlet pick = Red\n\npublic inc : Int -> Int\nlet inc n = n + 1\n\npublic two : Int\nlet two = inc 1\n// trailing note\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/semanticTokens/full", "params": {"textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"data": [0, 0, 6, 0, 0, 0, 7, 1, 3, 0, 2, 0, 6, 0, 0, 0, 7, 5, 2, 0, 0, 8, 6, 3, 0, 1, 0, 3, 0, 0, 0, 4, 5, 2, 0, 0, 6, 1, 9, 0, 0, 2, 7, 8, 0, 2, 0, 6, 0, 0, 0, 7, 5, 2, 0, 0, 8, 3, 3, 0, 1, 0, 3, 0, 0, 0, 4, 5, 2, 0, 0, 6, 1, 9, 0, 0, 2, 2, 7, 0, 2, 0, 6, 0, 0, 0, 7, 4, 0, 0, 0, 5, 5, 3, 0, 0, 6, 1, 9, 0, 1, 2, 1, 9, 0, 0, 2, 3, 3, 0, 2, 0, 6, 0, 0, 0, 7, 4, 2, 0, 0, 7, 5, 3, 0, 1, 0, 3, 0, 0, 0, 4, 4, 2, 0, 0, 5, 1, 9, 0, 0, 2, 3, 5, 0, 2, 0, 6, 0, 0, 0, 7, 3, 2, 0, 0, 6, 3, 3, 0, 0, 4, 2, 9, 0, 0, 3, 3, 3, 0, 1, 0, 3, 0, 0, 0, 4, 3, 2, 0, 0, 4, 1, 2, 0, 0, 2, 1, 9, 0, 0, 2, 1, 2, 0, 0, 2, 1, 9, 0, 0, 2, 1, 7, 0, 2, 0, 6, 0, 0, 0, 7, 3, 2, 0, 0, 6, 3, 3, 0, 1, 0, 3, 0, 0, 0, 4, 3, 2, 0, 0, 4, 1, 9, 0, 0, 2, 3, 1, 0, 0, 4, 1, 7, 0, 1, 0, 16, 10, 0]}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "semantic tokens mark a constructor use": {
+    "files": {"Main.fai": "module M\n\npublic greet : String\nlet greet = \"hello\"\n\npublic count : Int\nlet count = 42\n\npublic type Color =\n  | Red\n\npublic pick : Color\nlet pick = Red\n\npublic inc : Int -> Int\nlet inc n = n + 1\n\npublic two : Int\nlet two = inc 1\n// trailing note\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic greet : String\nlet greet = \"hello\"\n\npublic count : Int\nlet count = 42\n\npublic type Color =\n  | Red\n\npublic pick : Color\nlet pick = Red\n\npublic inc : Int -> Int\nlet inc n = n + 1\n\npublic two : Int\nlet two = inc 1\n// trailing note\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/semanticTokens/full", "params": {"textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"data": [0, 0, 6, 0, 0, 0, 7, 1, 3, 0, 2, 0, 6, 0, 0, 0, 7, 5, 2, 0, 0, 8, 6, 3, 0, 1, 0, 3, 0, 0, 0, 4, 5, 2, 0, 0, 6, 1, 9, 0, 0, 2, 7, 8, 0, 2, 0, 6, 0, 0, 0, 7, 5, 2, 0, 0, 8, 3, 3, 0, 1, 0, 3, 0, 0, 0, 4, 5, 2, 0, 0, 6, 1, 9, 0, 0, 2, 2, 7, 0, 2, 0, 6, 0, 0, 0, 7, 4, 0, 0, 0, 5, 5, 3, 0, 0, 6, 1, 9, 0, 1, 2, 1, 9, 0, 0, 2, 3, 3, 0, 2, 0, 6, 0, 0, 0, 7, 4, 2, 0, 0, 7, 5, 3, 0, 1, 0, 3, 0, 0, 0, 4, 4, 2, 0, 0, 5, 1, 9, 0, 0, 2, 3, 5, 0, 2, 0, 6, 0, 0, 0, 7, 3, 2, 0, 0, 6, 3, 3, 0, 0, 4, 2, 9, 0, 0, 3, 3, 3, 0, 1, 0, 3, 0, 0, 0, 4, 3, 2, 0, 0, 4, 1, 2, 0, 0, 2, 1, 9, 0, 0, 2, 1, 2, 0, 0, 2, 1, 9, 0, 0, 2, 1, 7, 0, 2, 0, 6, 0, 0, 0, 7, 3, 2, 0, 0, 6, 3, 3, 0, 1, 0, 3, 0, 0, 0, 4, 3, 2, 0, 0, 4, 1, 9, 0, 0, 2, 3, 1, 0, 0, 4, 1, 7, 0, 1, 0, 16, 10, 0]}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "semantic tokens mark a function use": {
+    "files": {"Main.fai": "module M\n\npublic greet : String\nlet greet = \"hello\"\n\npublic count : Int\nlet count = 42\n\npublic type Color =\n  | Red\n\npublic pick : Color\nlet pick = Red\n\npublic inc : Int -> Int\nlet inc n = n + 1\n\npublic two : Int\nlet two = inc 1\n// trailing note\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic greet : String\nlet greet = \"hello\"\n\npublic count : Int\nlet count = 42\n\npublic type Color =\n  | Red\n\npublic pick : Color\nlet pick = Red\n\npublic inc : Int -> Int\nlet inc n = n + 1\n\npublic two : Int\nlet two = inc 1\n// trailing note\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/semanticTokens/full", "params": {"textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"data": [0, 0, 6, 0, 0, 0, 7, 1, 3, 0, 2, 0, 6, 0, 0, 0, 7, 5, 2, 0, 0, 8, 6, 3, 0, 1, 0, 3, 0, 0, 0, 4, 5, 2, 0, 0, 6, 1, 9, 0, 0, 2, 7, 8, 0, 2, 0, 6, 0, 0, 0, 7, 5, 2, 0, 0, 8, 3, 3, 0, 1, 0, 3, 0, 0, 0, 4, 5, 2, 0, 0, 6, 1, 9, 0, 0, 2, 2, 7, 0, 2, 0, 6, 0, 0, 0, 7, 4, 0, 0, 0, 5, 5, 3, 0, 0, 6, 1, 9, 0, 1, 2, 1, 9, 0, 0, 2, 3, 3, 0, 2, 0, 6, 0, 0, 0, 7, 4, 2, 0, 0, 7, 5, 3, 0, 1, 0, 3, 0, 0, 0, 4, 4, 2, 0, 0, 5, 1, 9, 0, 0, 2, 3, 5, 0, 2, 0, 6, 0, 0, 0, 7, 3, 2, 0, 0, 6, 3, 3, 0, 0, 4, 2, 9, 0, 0, 3, 3, 3, 0, 1, 0, 3, 0, 0, 0, 4, 3, 2, 0, 0, 4, 1, 2, 0, 0, 2, 1, 9, 0, 0, 2, 1, 2, 0, 0, 2, 1, 9, 0, 0, 2, 1, 7, 0, 2, 0, 6, 0, 0, 0, 7, 3, 2, 0, 0, 6, 3, 3, 0, 1, 0, 3, 0, 0, 0, 4, 3, 2, 0, 0, 4, 1, 9, 0, 0, 2, 3, 1, 0, 0, 4, 1, 7, 0, 1, 0, 16, 10, 0]}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "semantic tokens mark a keyword": {
+    "files": {"Main.fai": "module M\n\npublic greet : String\nlet greet = \"hello\"\n\npublic count : Int\nlet count = 42\n\npublic type Color =\n  | Red\n\npublic pick : Color\nlet pick = Red\n\npublic inc : Int -> Int\nlet inc n = n + 1\n\npublic two : Int\nlet two = inc 1\n// trailing note\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic greet : String\nlet greet = \"hello\"\n\npublic count : Int\nlet count = 42\n\npublic type Color =\n  | Red\n\npublic pick : Color\nlet pick = Red\n\npublic inc : Int -> Int\nlet inc n = n + 1\n\npublic two : Int\nlet two = inc 1\n// trailing note\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/semanticTokens/full", "params": {"textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"data": [0, 0, 6, 0, 0, 0, 7, 1, 3, 0, 2, 0, 6, 0, 0, 0, 7, 5, 2, 0, 0, 8, 6, 3, 0, 1, 0, 3, 0, 0, 0, 4, 5, 2, 0, 0, 6, 1, 9, 0, 0, 2, 7, 8, 0, 2, 0, 6, 0, 0, 0, 7, 5, 2, 0, 0, 8, 3, 3, 0, 1, 0, 3, 0, 0, 0, 4, 5, 2, 0, 0, 6, 1, 9, 0, 0, 2, 2, 7, 0, 2, 0, 6, 0, 0, 0, 7, 4, 0, 0, 0, 5, 5, 3, 0, 0, 6, 1, 9, 0, 1, 2, 1, 9, 0, 0, 2, 3, 3, 0, 2, 0, 6, 0, 0, 0, 7, 4, 2, 0, 0, 7, 5, 3, 0, 1, 0, 3, 0, 0, 0, 4, 4, 2, 0, 0, 5, 1, 9, 0, 0, 2, 3, 5, 0, 2, 0, 6, 0, 0, 0, 7, 3, 2, 0, 0, 6, 3, 3, 0, 0, 4, 2, 9, 0, 0, 3, 3, 3, 0, 1, 0, 3, 0, 0, 0, 4, 3, 2, 0, 0, 4, 1, 2, 0, 0, 2, 1, 9, 0, 0, 2, 1, 2, 0, 0, 2, 1, 9, 0, 0, 2, 1, 7, 0, 2, 0, 6, 0, 0, 0, 7, 3, 2, 0, 0, 6, 3, 3, 0, 1, 0, 3, 0, 0, 0, 4, 3, 2, 0, 0, 4, 1, 9, 0, 0, 2, 3, 1, 0, 0, 4, 1, 7, 0, 1, 0, 16, 10, 0]}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "semantic tokens mark a number": {
+    "files": {"Main.fai": "module M\n\npublic greet : String\nlet greet = \"hello\"\n\npublic count : Int\nlet count = 42\n\npublic type Color =\n  | Red\n\npublic pick : Color\nlet pick = Red\n\npublic inc : Int -> Int\nlet inc n = n + 1\n\npublic two : Int\nlet two = inc 1\n// trailing note\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic greet : String\nlet greet = \"hello\"\n\npublic count : Int\nlet count = 42\n\npublic type Color =\n  | Red\n\npublic pick : Color\nlet pick = Red\n\npublic inc : Int -> Int\nlet inc n = n + 1\n\npublic two : Int\nlet two = inc 1\n// trailing note\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/semanticTokens/full", "params": {"textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"data": [0, 0, 6, 0, 0, 0, 7, 1, 3, 0, 2, 0, 6, 0, 0, 0, 7, 5, 2, 0, 0, 8, 6, 3, 0, 1, 0, 3, 0, 0, 0, 4, 5, 2, 0, 0, 6, 1, 9, 0, 0, 2, 7, 8, 0, 2, 0, 6, 0, 0, 0, 7, 5, 2, 0, 0, 8, 3, 3, 0, 1, 0, 3, 0, 0, 0, 4, 5, 2, 0, 0, 6, 1, 9, 0, 0, 2, 2, 7, 0, 2, 0, 6, 0, 0, 0, 7, 4, 0, 0, 0, 5, 5, 3, 0, 0, 6, 1, 9, 0, 1, 2, 1, 9, 0, 0, 2, 3, 3, 0, 2, 0, 6, 0, 0, 0, 7, 4, 2, 0, 0, 7, 5, 3, 0, 1, 0, 3, 0, 0, 0, 4, 4, 2, 0, 0, 5, 1, 9, 0, 0, 2, 3, 5, 0, 2, 0, 6, 0, 0, 0, 7, 3, 2, 0, 0, 6, 3, 3, 0, 0, 4, 2, 9, 0, 0, 3, 3, 3, 0, 1, 0, 3, 0, 0, 0, 4, 3, 2, 0, 0, 4, 1, 2, 0, 0, 2, 1, 9, 0, 0, 2, 1, 2, 0, 0, 2, 1, 9, 0, 0, 2, 1, 7, 0, 2, 0, 6, 0, 0, 0, 7, 3, 2, 0, 0, 6, 3, 3, 0, 1, 0, 3, 0, 0, 0, 4, 3, 2, 0, 0, 4, 1, 9, 0, 0, 2, 3, 1, 0, 0, 4, 1, 7, 0, 1, 0, 16, 10, 0]}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "semantic tokens mark a string": {
+    "files": {"Main.fai": "module M\n\npublic greet : String\nlet greet = \"hello\"\n\npublic count : Int\nlet count = 42\n\npublic type Color =\n  | Red\n\npublic pick : Color\nlet pick = Red\n\npublic inc : Int -> Int\nlet inc n = n + 1\n\npublic two : Int\nlet two = inc 1\n// trailing note\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic greet : String\nlet greet = \"hello\"\n\npublic count : Int\nlet count = 42\n\npublic type Color =\n  | Red\n\npublic pick : Color\nlet pick = Red\n\npublic inc : Int -> Int\nlet inc n = n + 1\n\npublic two : Int\nlet two = inc 1\n// trailing note\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/semanticTokens/full", "params": {"textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"data": [0, 0, 6, 0, 0, 0, 7, 1, 3, 0, 2, 0, 6, 0, 0, 0, 7, 5, 2, 0, 0, 8, 6, 3, 0, 1, 0, 3, 0, 0, 0, 4, 5, 2, 0, 0, 6, 1, 9, 0, 0, 2, 7, 8, 0, 2, 0, 6, 0, 0, 0, 7, 5, 2, 0, 0, 8, 3, 3, 0, 1, 0, 3, 0, 0, 0, 4, 5, 2, 0, 0, 6, 1, 9, 0, 0, 2, 2, 7, 0, 2, 0, 6, 0, 0, 0, 7, 4, 0, 0, 0, 5, 5, 3, 0, 0, 6, 1, 9, 0, 1, 2, 1, 9, 0, 0, 2, 3, 3, 0, 2, 0, 6, 0, 0, 0, 7, 4, 2, 0, 0, 7, 5, 3, 0, 1, 0, 3, 0, 0, 0, 4, 4, 2, 0, 0, 5, 1, 9, 0, 0, 2, 3, 5, 0, 2, 0, 6, 0, 0, 0, 7, 3, 2, 0, 0, 6, 3, 3, 0, 0, 4, 2, 9, 0, 0, 3, 3, 3, 0, 1, 0, 3, 0, 0, 0, 4, 3, 2, 0, 0, 4, 1, 2, 0, 0, 2, 1, 9, 0, 0, 2, 1, 2, 0, 0, 2, 1, 9, 0, 0, 2, 1, 7, 0, 2, 0, 6, 0, 0, 0, 7, 3, 2, 0, 0, 6, 3, 3, 0, 1, 0, 3, 0, 0, 0, 4, 3, 2, 0, 0, 4, 1, 9, 0, 0, 2, 3, 1, 0, 0, 4, 1, 7, 0, 1, 0, 16, 10, 0]}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "semantic tokens mark a type name": {
+    "files": {"Main.fai": "module M\n\npublic greet : String\nlet greet = \"hello\"\n\npublic count : Int\nlet count = 42\n\npublic type Color =\n  | Red\n\npublic pick : Color\nlet pick = Red\n\npublic inc : Int -> Int\nlet inc n = n + 1\n\npublic two : Int\nlet two = inc 1\n// trailing note\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic greet : String\nlet greet = \"hello\"\n\npublic count : Int\nlet count = 42\n\npublic type Color =\n  | Red\n\npublic pick : Color\nlet pick = Red\n\npublic inc : Int -> Int\nlet inc n = n + 1\n\npublic two : Int\nlet two = inc 1\n// trailing note\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/semanticTokens/full", "params": {"textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": {"data": [0, 0, 6, 0, 0, 0, 7, 1, 3, 0, 2, 0, 6, 0, 0, 0, 7, 5, 2, 0, 0, 8, 6, 3, 0, 1, 0, 3, 0, 0, 0, 4, 5, 2, 0, 0, 6, 1, 9, 0, 0, 2, 7, 8, 0, 2, 0, 6, 0, 0, 0, 7, 5, 2, 0, 0, 8, 3, 3, 0, 1, 0, 3, 0, 0, 0, 4, 5, 2, 0, 0, 6, 1, 9, 0, 0, 2, 2, 7, 0, 2, 0, 6, 0, 0, 0, 7, 4, 0, 0, 0, 5, 5, 3, 0, 0, 6, 1, 9, 0, 1, 2, 1, 9, 0, 0, 2, 3, 3, 0, 2, 0, 6, 0, 0, 0, 7, 4, 2, 0, 0, 7, 5, 3, 0, 1, 0, 3, 0, 0, 0, 4, 4, 2, 0, 0, 5, 1, 9, 0, 0, 2, 3, 5, 0, 2, 0, 6, 0, 0, 0, 7, 3, 2, 0, 0, 6, 3, 3, 0, 0, 4, 2, 9, 0, 0, 3, 3, 3, 0, 1, 0, 3, 0, 0, 0, 4, 3, 2, 0, 0, 4, 1, 2, 0, 0, 2, 1, 9, 0, 0, 2, 1, 2, 0, 0, 2, 1, 9, 0, 0, 2, 1, 7, 0, 2, 0, 6, 0, 0, 0, 7, 3, 2, 0, 0, 6, 3, 3, 0, 1, 0, 3, 0, 0, 0, 4, 3, 2, 0, 0, 4, 1, 9, 0, 0, 2, 3, 1, 0, 0, 4, 1, 7, 0, 1, 0, 16, 10, 0]}},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  }
+}

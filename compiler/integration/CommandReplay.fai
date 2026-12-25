@@ -1,0 +1,119 @@
+module CommandReplay
+
+let get = ToolData.get
+
+let text = ToolData.text
+
+let string = InstalledFixture.text
+
+// Preserve assertions about every reported status, location and generator
+// setting. The summary duration is measured again for each execution.
+let summary data =
+  match get "summary" data with
+  | Json.Object rows ->
+    let summary = get "summary" data
+    match get "elapsedMs" summary with
+    | Json.Number n ->
+      if Result.withDefault (-1) (JsonNumber.toInt n) >= 0 then
+        ToolData.replace "summary" (ToolData.replace "elapsedMs" Json.Null summary) data
+      else
+        data
+    | _ -> data
+  | _ -> data
+
+let stable output =
+  match String.splitOnce "finished in " output with
+  | Some (first, rest) -> first
+  | None -> output
+
+expectXml : InstalledFixture.Fixture -> Test.Check / { FileSystem }
+let expectXml fixture =
+  match get "xml" fixture.data with
+  | Json.String name ->
+    let path = Host.child fixture.root name
+    match Host.file (fixture.app.fs.readFile path) with
+    | Err reason -> Expect.fail reason
+    | Ok xml ->
+      Expect.isTrue "complete JUnit report" (String.contains xml "<testsuites" && String.contains xml "</testsuites>")
+  | _ -> Test.pass
+
+let temporary fs actual =
+  match ToolData.list (get "events" actual) with
+  | [event] ->
+    let name = String.trim (text "output" event)
+    match Host.path name with
+    | Ok path ->
+      if Path.isAbsolute path && FileSystem.entryExists fs path = Ok false then
+        Ok (ToolData.replace "events" (Json.Array [|
+          ToolData.replace "output" (Json.String "$temporary") event
+        |]) actual)
+      else
+        Err "test worker retained its temporary directory"
+    | Err reason -> Err reason
+  | _ -> Err "expected one named test"
+
+let report fixture output =
+  let data = fixture.data
+  match get "report" data with
+  | Json.Null -> Expect.equal identity (text "stdout" data) (stable (string output.stdout))
+  | expected ->
+    let result = Host.json (string output.stdout)
+    let observed =
+      if EditorJson.enabled "temporary" data then
+        result |> Host.bind (temporary fixture.app.fs)
+      else
+        result
+    Expect.ok identity (fun actual ->
+      InstalledFixture.compareJson expected (summary actual)) observed
+
+check : InstalledFixture.Fixture -> HostProcess.Output -> Test.Check / { FileSystem }
+let check fixture output =
+  let data = fixture.data
+  let status = InstalledFixture.exit output
+  let exit = EditorJson.number "exit" data
+  let exact =
+    if EditorJson.enabled "trap" data then
+      Expect.isTrue "worker trap" (status <> 0 && String.contains (string output.stderr) (text "stderr" data))
+    else
+      Expect.all [
+        Expect.equal Int.toString exit status,
+        Expect.equal identity (text "stderr" data) (string output.stderr)
+      ]
+  let unchanged (name, source) =
+    let file = Host.child fixture.root name
+    Expect.ok identity (Expect.equal identity (ToolData.string source)) (Host.file (fixture.app.fs.readFile file))
+  let inputs = InstalledFixture.entries (get "files" data)
+  Expect.all (exact :: report fixture output :: expectXml fixture :: List.map unchanged inputs)
+
+let execute fixture =
+  let path = Host.child fixture.root (Host.binary "program")
+  let args = List.map ToolData.string (ToolData.list (get "args" fixture.data))
+  let native = EditorJson.enabled "execute" fixture.data
+  let arguments =
+    if native then
+      List.append args ["--message-format=json", "--out", HostFiles.spelling path]
+    else
+      args
+  match InstalledFixture.command fixture arguments Bytes.empty with
+  | Err error -> Expect.fail error
+  | Ok output ->
+    if not native then
+      check fixture output
+    else if InstalledFixture.exit output <> 0 then
+      Expect.fail (string output.stdout ++ string output.stderr)
+    else
+      let expected = ToolWire.object [
+        ClientOutput.schema,
+        ("artifact", Json.String (HostFiles.spelling path)),
+        ("diagnostics", Json.Array [||]),
+        ("ok", Json.Boolean true)
+      ]
+      let metadata = Host.json (string output.stdout)
+      let run = InstalledFixture.invoke fixture (HostFiles.spelling path) [] Bytes.empty
+      Expect.all [
+        Expect.ok identity (InstalledFixture.compareJson expected) metadata,
+        Expect.ok identity (check fixture) run
+      ]
+
+internal run : String -> String -> Test.Context -> Test.Check / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process }
+let run suite name ctx = Expect.ok identity execute (InstalledFixture.prepare ctx suite name)

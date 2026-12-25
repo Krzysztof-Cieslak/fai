@@ -25,12 +25,9 @@ PRODUCER = "0cccf59714dc5ca2726de2d79b7e5a8f1c1adc7fb509cbedfba58d395ae13af4"
 RELEASE = f"https://github.com/Krzysztof-Cieslak/fai/releases/download/v{PRODUCER_VERSION}/"
 RELEASE_FILES = ("metadata.json", "LICENSE")
 NATIVE_PACKAGES = frozenset({
-    "fai-span", "fai-diagnostics", "fai-db", "fai-package", "fai-package-store",
-    "fai-toolchain", "fai-cli", "fai-driver", "fai-server", "fai-lsp",
-    "fai-clif-adapter", "fai-runtime", "fai-corpus", "fai-bench-workloads", "fai-bench",
+    "fai-clif-adapter", "fai-runtime", "fai-bench-workloads", "fai-bench",
 })
 NATIVE_FEATURES = {
-    "fai-driver": {"allocation-stats"},
     "fai-runtime": {"allocation-stats", "fuzzing", "native-libraries"},
 }
 

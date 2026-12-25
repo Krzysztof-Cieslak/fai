@@ -1,0 +1,35 @@
+module CorpusTests
+
+let edit revision =
+  let spec = Corpus.contracted 4
+  let changed = Corpus.edit spec 0 revision
+  let added = " + " ++ Int.toString revision ++ " - " ++ Int.toString revision ++ "\n"
+  Expect.all [
+    Expect.isTrue "one modified definition" (List.length (String.split ("let t0 = x + 0" ++ added) changed) = 2),
+    Expect.isTrue "same value" (String.contains changed "example: g0 0 = 0\nforall x: g0 x = g0 x"),
+    Expect.isTrue "changed text" (changed <> Corpus.leaf spec 0)
+  ]
+
+let minimal _ =
+  let spec = { (Corpus.contracted 1) with bodyDepth = 0, core = 1, privateDefs = 0, publicDefs = 1 }
+  let expected = [
+    ("Core.fai", "module Core\n\npublic f0 : Int -> Int\nlet f0 x = x + 0\n\n"),
+    ("M0.fai", "module M0\n\npublic g0 : Int -> Int\nlet g0 x =\n  Core.f0 x + x - x\n\nexample: g0 0 = 0\nforall x: g0 x = g0 x\n")
+  ]
+  Expect.isTrue "source text" (Corpus.generate spec = expected)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "generated workspaces" [
+  Test.property "public body edits preserve both contracts" Test.int edit,
+  Test.test "contracts are optional" (fun _ ->
+    Expect.isTrue "no contracts" (not (String.contains (Corpus.leaf (Corpus.modules 4) 0) "example:"))),
+  Test.test "an empty corpus still has the shared module" (fun _ ->
+    Expect.isTrue "one file" (List.map (fun (name, _) ->
+      name) (Corpus.generate (Corpus.modules 0)) = ["Core.fai"])),
+  Test.test "leaf numbering starts at zero" (fun _ ->
+    Expect.isTrue "file order" (List.map (fun (name, _) ->
+      name) (Corpus.generate (Corpus.contracted 3)) = ["Core.fai", "M0.fai", "M1.fai", "M2.fai"])),
+  Test.test "generation is deterministic" (fun _ ->
+    Expect.isTrue "same" (Corpus.generate (Corpus.contracted 5) = Corpus.generate (Corpus.contracted 5))),
+  Test.test "minimal body has no temporary binding" minimal
+]

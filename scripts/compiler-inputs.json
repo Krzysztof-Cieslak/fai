@@ -18,9 +18,6 @@
     "docs/ERROR_CODES.md"
   ],
   "trees": [
-    "crates/fai-span", "crates/fai-diagnostics", "crates/fai-db",
-    "crates/fai-package", "crates/fai-package-store", "crates/fai-toolchain",
-    "crates/fai-cli", "crates/fai-driver", "crates/fai-server", "crates/fai-lsp",
     "crates/fai-clif-adapter", "crates/fai-runtime",
     "compiler/host", "compiler/sdk", "std", ".cargo"
   ],

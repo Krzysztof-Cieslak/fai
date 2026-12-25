@@ -89,7 +89,7 @@ def stage(root, name, project, *, tests=False, issuer=None):
                 })
 
 
-def build(client, name, destination, *, root=ROOT, tests=False, env=None):
+def build(client, name, destination, *, root=ROOT, tests=False, integration=False, env=None):
     client = Path(client).resolve(strict=True)
     if destination is not None:
         destination = Path(destination).resolve()
@@ -106,9 +106,23 @@ def build(client, name, destination, *, root=ROOT, tests=False, env=None):
         environment = {**(os.environ if env is None else env), "FAI_CACHE_DIR": str(project / "cache")}
         for key in ("FAI_TOOLCHAIN", "FAI_TOOLCHAIN_DISPATCHED", "FAI_TOOLCHAIN_PROBE"):
             environment.pop(key, None)
-        if tests:
-            subprocess.run([*command, "test", "tests", "--deny-focused", "--seed", "42"],
-                           cwd=project, env=environment, timeout=600, check=True)
+        if integration:
+            if tests or name != "client":
+                raise ValueError("installed integration tests require a separate client project")
+            source = root / "compiler/integration"
+            shutil.copytree(source / "fixtures", project / "fixtures")
+            (project / "tests").mkdir()
+            for suite in source.glob("*.fai"):
+                shutil.copyfile(suite, project / "tests" / suite.name)
+            environment["FAI_HOST_TEST_CLIENT"] = str(client)
+        if tests or integration:
+            extra = []
+            reports = Path(environment.get("RUNNER_TEMP", project)) / "fai-junit"
+            if reports.is_dir():
+                label = "installed" if integration else name
+                extra = ["--junit", str(reports / f"host-{label}.xml")]
+            subprocess.run([*command, "test", "tests", "--deny-focused", "--seed", "42", *extra],
+                           cwd=project, env=environment, timeout=2700 if integration else 600, check=True)
             if destination is None:
                 return
         subprocess.run([*command, "build", "--out", destination], cwd=project, env=environment,
@@ -123,11 +137,15 @@ def main():
     parser.add_argument("name", choices=["installer", "client", "sdk"])
     parser.add_argument("--fai", type=Path, required=True)
     parser.add_argument("--out", type=Path)
-    parser.add_argument("--test", action="store_true")
+    checks = parser.add_mutually_exclusive_group()
+    checks.add_argument("--test", action="store_true")
+    checks.add_argument("--integration", action="store_true", help="run the installed command and editor scenarios")
     args = parser.parse_args()
-    if args.out is None and not args.test:
-        parser.error("provide --test or --out")
-    build(args.fai, args.name, args.out, tests=args.test)
+    if args.out is None and not args.test and not args.integration:
+        parser.error("provide --test, --integration or --out")
+    if args.integration and args.name != "client":
+        parser.error("--integration needs the client")
+    build(args.fai, args.name, args.out, tests=args.test, integration=args.integration)
 
 
 if __name__ == "__main__":

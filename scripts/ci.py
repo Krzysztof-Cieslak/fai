@@ -20,7 +20,7 @@ PUBLISHER_INPUTS = {"scripts/package_release.py", "scripts/release.py", "scripts
 def documentation(path):
     path = path.lower()
     if path == "docs/error_codes.md":
-        # The native diagnostic reader embeds the language error catalogue.
+        # The installed client embeds the language error catalogue.
         return False
     return (path in {"agents.md", "readme", "readme.md", "readme.txt", "llms.txt", "llm.txt", "license",
                      "license.md", "license.txt", "code_of_conduct.md", "contributing.md", "security.md", "changelog.md"}

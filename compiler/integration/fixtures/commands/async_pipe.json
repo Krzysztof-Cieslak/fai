@@ -1,0 +1,44 @@
+{
+  "a consumer can close the channel itself": {
+    "files": {"Main.fai": "module Main\nfinish : Concurrency -> Channel Int -> Int / { Concurrency }\nlet finish c ch =\n  let closed = c.close ch\n  9\n\npublic main : Runtime -> Unit / { Concurrency, Console }\nlet main r = r.console.writeLine (Int.toString (Async.pipe r.concurrency 1 (Async.produceList r.concurrency [1, 2, 3]) (finish r.concurrency)))\n"},
+    "args": ["run", "Main.fai"],
+    "env": {"FAI_RUN_TIMEOUT_MS": "5000"},
+    "exit": 0,
+    "stdout": "9\n"
+  },
+  "a full drain preserves order and result": {
+    "files": {"Main.fai": "module Main\n\npublic main : Runtime -> Unit / { Concurrency, Console }\nlet main r = r.console.writeLine (Int.toString (List.sum (Async.pipe r.concurrency 1 (Async.produceList r.concurrency [1, 2, 3]) (Async.collect r.concurrency))))\n"},
+    "args": ["run", "Main.fai"],
+    "env": {"FAI_RUN_TIMEOUT_MS": "5000"},
+    "exit": 0,
+    "stdout": "6\n"
+  },
+  "an empty producer finishes cleanly": {
+    "files": {"Main.fai": "module Main\n\npublic main : Runtime -> Unit / { Concurrency, Console }\nlet main r = r.console.writeLine (Int.toString (Option.withDefault 7 (Async.pipe r.concurrency 1 (Async.produceList r.concurrency []) (fun ch -> r.concurrency.recv ch))))\n"},
+    "args": ["run", "Main.fai"],
+    "env": {"FAI_RUN_TIMEOUT_MS": "5000"},
+    "exit": 0,
+    "stdout": "7\n"
+  },
+  "consumer takes nothing and releases the producer": {
+    "files": {"Main.fai": "module Main\n\npublic main : Runtime -> Unit / { Concurrency, Console }\nlet main r = r.console.writeLine (Int.toString (Async.pipe r.concurrency 1 (Async.produceList r.concurrency [1, 2, 3]) (fun ch -> 42)))\n"},
+    "args": ["run", "Main.fai"],
+    "env": {"FAI_RUN_TIMEOUT_MS": "5000"},
+    "exit": 0,
+    "stdout": "42\n"
+  },
+  "consumer takes one and releases a full producer": {
+    "files": {"Main.fai": "module Main\n\npublic main : Runtime -> Unit / { Concurrency, Console }\nlet main r = r.console.writeLine (Int.toString (Option.withDefault 0 (Async.pipe r.concurrency 1 (Async.produceList r.concurrency [1, 2, 3]) (fun ch -> r.concurrency.recv ch))))\n"},
+    "args": ["run", "Main.fai"],
+    "env": {"FAI_RUN_TIMEOUT_MS": "5000"},
+    "exit": 0,
+    "stdout": "1\n"
+  },
+  "early completion cancels a sleeping producer": {
+    "files": {"Main.fai": "module Main\nproduce : Runtime -> Channel Int -> Unit / { Clock, Concurrency }\nlet produce r ch =\n  let slept = r.clock.sleep 60000\n  Async.produceList r.concurrency [1, 2, 3] ch\n\npublic main : Runtime -> Unit / { Clock, Concurrency, Console }\nlet main r = r.console.writeLine (Int.toString (Async.pipe r.concurrency 1 (produce r) (fun ch -> 12)))\n"},
+    "args": ["run", "Main.fai"],
+    "env": {"FAI_RUN_TIMEOUT_MS": "5000"},
+    "exit": 0,
+    "stdout": "12\n"
+  }
+}

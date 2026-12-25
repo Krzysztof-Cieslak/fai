@@ -339,22 +339,27 @@ contracts. A new module also needs a catalogue entry.
 Run `python3 scripts/compiler_tests.py` with the environment above for the
 named compiler tests, native ownership suite, authenticated library contracts,
 language samples and incremental workspace checks. Linux x86-64 also supports
-`--controls` to measure individual optimizations. For native host changes,
-use `cargo nextest run --locked --cargo-profile ci --profile unit -p fai-cli`
-or select the relevant native crate. Rebuild the installation after a host
-edit; the tests verify the host identity before attaching it.
+`--controls` to measure individual optimizations. For host changes, rebuild
+the installation and run the affected suites:
+
+```sh
+python3 scripts/host_tools.py client --fai "$FAI_BOOTSTRAP_TEST_CLIENT" --test
+python3 scripts/host_tools.py client --fai "$FAI_BOOTSTRAP_TEST_CLIENT" --integration
+python3 scripts/host_tools.py installer --fai "$FAI_BOOTSTRAP_TEST_CLIENT" --test
+python3 scripts/host_tools.py sdk --fai "$FAI_BOOTSTRAP_TEST_CLIENT" --test
+```
 
 The [installed tools](../compiler/README.md#installed-tools) are compiled
 with the compiler. Test the command grammar and dispatch decisions with
 `fai --no-local --frozen -C compiler test tests/ToolCommandTests.fai`.
-The native client and its in-process tests require a matching installation
+The client and its command tests require a matching installation
 even for `--help`. Tooling dependencies are pinned under `compiler/` so
 compiler development remains independent of the `packages/` workspace.
 `ToolDiagnosticTests.fai` checks workspace reports and diagnostic locations.
 `ToolTestReportTests.fai` covers live lines, summaries, JSON and JUnit rendering.
-Use `cargo nextest run --locked --cargo-profile ci --profile unit -p fai-cli
---test daemon --test junit --test suites --test test` for worker, transport
-and artifact checks, including interrupted submissions.
+`python3 scripts/tests/client_daemon.py --fai "$FAI_BOOTSTRAP_TEST_CLIENT"`
+checks live traffic and interrupted submissions. `client_native.py` uses
+the same option to exercise C libraries, argv, project outputs and JUnit.
 
 For package-manager changes, `ToolRootTests.fai` and `ToolLayoutTests.fai`
 exercise membership and source ownership. `ToolPackageCommandTests.fai`
@@ -362,17 +367,18 @@ drives package commands with a pure provider, including interrupted
 previews, target selection and vendoring. `ToolPolicyTests.fai`,
 `ToolPackageTests.fai` and `ToolPublicationTests.fai` cover target selection,
 resolution and publication decisions. With the installed client configured,
-`cargo test --locked --profile ci -p fai-driver --test layout --test
-package_commands` checks the native boundary. `cargo test --locked --profile
-ci -p fai-cli --test publish` uses disposable Git repositories.
+`python3 scripts/tests/client_packages.py --fai "$FAI_BOOTSTRAP_TEST_CLIENT"`
+checks the installed boundary. `client_publish.py` uses the same option
+to test atomic publication and recovery with disposable Git repositories.
 
 For language server changes, run `fai --no-local --frozen -C compiler test
 tests/ToolEditorTests.fai`. `ToolSnapshotTests.fai` compares incremental
 inspections against fresh workspaces, including dependency and alias changes.
-With a rebuilt installation, run `cargo nextest
-run --locked --cargo-profile ci --profile unit -p fai-lsp` to exercise
-protocol sessions, including the native position reference and restoration
-of package-backed projects.
+With a rebuilt installation, run
+`python3 scripts/tests/client_editor.py --fai "$FAI_BOOTSTRAP_TEST_CLIENT"`
+for interleaved protocol sessions and restoration of package-backed projects.
+The [installed Fai tests](../compiler/integration/) cover full editor replies
+in both position encodings.
 
 Once a kit is available, compiler development needs no Rust tools. Use
 `python3 scripts/bootstrap_dev.py --kit "$(dirname "$(dirname "$FAI_BOOTSTRAP_TEST_CLIENT")")" -- run samples/Hello.fai`
@@ -384,12 +390,11 @@ working installation. See [the compiler development guide](../bootstrap/README.m
 Edit [the catalogue](ERROR_CODES.md) together with the code that emits a
 diagnostic. Keep `### FAInnnn — title` headings in numerical order, followed
 by the severity and explanation. The client embeds these headings and rejects
-an unknown diagnostic. Keep retired codes reserved. The native tooling entries
-also match the `CODES` tables in the driver and package crates.
+an unknown diagnostic. Keep retired codes reserved. `scripts/host_tools.py`
+generates the client's code list directly from the catalogue.
 
 ```sh
 python3 -B -m unittest discover -s scripts/tests -p test_self_hosted.py
-cargo test --locked --profile ci -p fai-driver --test catalog
 ```
 
 ## Cached compiler development builds

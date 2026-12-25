@@ -1,0 +1,256 @@
+{
+  "definition crosses a module boundary": {
+    "files": {"B.fai": "module B\n\npublic two : Int\nlet two = A.inc 1\n\nlet four = A.inc (A.inc two)\n", "A.fai": "module A\n\npublic inc : Int -> Int\nlet inc x = x + 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module A\n\npublic inc : Int -> Int\nlet inc x = x + 1\n", "uri": "$workspace/A.fai", "version": 1}}},
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module B\n\npublic two : Int\nlet two = A.inc 1\n\nlet four = A.inc (A.inc two)\n", "uri": "$workspace/B.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/definition", "params": {"position": {"character": 12, "line": 3}, "textDocument": {"uri": "$workspace/B.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/A.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/A.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/B.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"range": {"end": {"character": 17, "line": 3}, "start": {"character": 0, "line": 3}}, "uri": "$workspace/A.fai"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "definition of a constructor pattern jumps to the variant": {
+    "files": {"Main.fai": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic paint : Color -> Int\nlet paint c =\n  let shade = tag c\n  shade + tag Red\n\npublic tag : Color -> Int\nlet tag c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic paint : Color -> Int\nlet paint c =\n  let shade = tag c\n  shade + tag Red\n\npublic tag : Color -> Int\nlet tag c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/definition", "params": {"position": {"character": 4, "line": 14}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"range": {"end": {"character": 7, "line": 3}, "start": {"character": 4, "line": 3}}, "uri": "$workspace/Main.fai"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "definition of a constructor use jumps to the variant": {
+    "files": {"Main.fai": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic paint : Color -> Int\nlet paint c =\n  let shade = tag c\n  shade + tag Red\n\npublic tag : Color -> Int\nlet tag c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic paint : Color -> Int\nlet paint c =\n  let shade = tag c\n  shade + tag Red\n\npublic tag : Color -> Int\nlet tag c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/definition", "params": {"position": {"character": 14, "line": 9}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"range": {"end": {"character": 7, "line": 3}, "start": {"character": 4, "line": 3}}, "uri": "$workspace/Main.fai"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "definition of a local jumps to its binding": {
+    "files": {"Main.fai": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic paint : Color -> Int\nlet paint c =\n  let shade = tag c\n  shade + tag Red\n\npublic tag : Color -> Int\nlet tag c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic paint : Color -> Int\nlet paint c =\n  let shade = tag c\n  shade + tag Red\n\npublic tag : Color -> Int\nlet tag c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/definition", "params": {"position": {"character": 2, "line": 9}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"range": {"end": {"character": 11, "line": 8}, "start": {"character": 6, "line": 8}}, "uri": "$workspace/Main.fai"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "definition of a parameter jumps to the parameter": {
+    "files": {"Main.fai": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic paint : Color -> Int\nlet paint c =\n  let shade = tag c\n  shade + tag Red\n\npublic tag : Color -> Int\nlet tag c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic paint : Color -> Int\nlet paint c =\n  let shade = tag c\n  shade + tag Red\n\npublic tag : Color -> Int\nlet tag c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/definition", "params": {"position": {"character": 18, "line": 8}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"range": {"end": {"character": 11, "line": 7}, "start": {"character": 10, "line": 7}}, "uri": "$workspace/Main.fai"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "definition of a top level function jumps to its binding": {
+    "files": {"Main.fai": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic paint : Color -> Int\nlet paint c =\n  let shade = tag c\n  shade + tag Red\n\npublic tag : Color -> Int\nlet tag c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic paint : Color -> Int\nlet paint c =\n  let shade = tag c\n  shade + tag Red\n\npublic tag : Color -> Int\nlet tag c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/definition", "params": {"position": {"character": 10, "line": 9}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"range": {"end": {"character": 0, "line": 16}, "start": {"character": 0, "line": 12}}, "uri": "$workspace/Main.fai"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "definition off a keyword is empty": {
+    "files": {"Main.fai": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic paint : Color -> Int\nlet paint c =\n  let shade = tag c\n  shade + tag Red\n\npublic tag : Color -> Int\nlet tag c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic paint : Color -> Int\nlet paint c =\n  let shade = tag c\n  shade + tag Red\n\npublic tag : Color -> Int\nlet tag c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/definition", "params": {"position": {"character": 0, "line": 0}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": null},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "find references from a definition in another open file": {
+    "files": {"B.fai": "module B\n\npublic two : Int\nlet two = A.inc 1\n\nlet four = A.inc (A.inc two)\n", "A.fai": "module A\n\npublic inc : Int -> Int\nlet inc x = x + 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module A\n\npublic inc : Int -> Int\nlet inc x = x + 1\n", "uri": "$workspace/A.fai", "version": 1}}},
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module B\n\npublic two : Int\nlet two = A.inc 1\n\nlet four = A.inc (A.inc two)\n", "uri": "$workspace/B.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/definition", "params": {"position": {"character": 12, "line": 3}, "textDocument": {"uri": "$workspace/B.fai"}}},
+      {"id": 3, "method": "textDocument/references", "params": {"context": {"includeDeclaration": false}, "position": {"character": 4, "line": 3}, "textDocument": {"uri": "$workspace/A.fai"}}},
+      {"id": 4, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/A.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/A.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/B.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"range": {"end": {"character": 17, "line": 3}, "start": {"character": 0, "line": 3}}, "uri": "$workspace/A.fai"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": [{"range": {"end": {"character": 15, "line": 3}, "start": {"character": 12, "line": 3}}, "uri": "$workspace/B.fai"}, {"range": {"end": {"character": 16, "line": 5}, "start": {"character": 13, "line": 5}}, "uri": "$workspace/B.fai"}, {"range": {"end": {"character": 23, "line": 5}, "start": {"character": 20, "line": 5}}, "uri": "$workspace/B.fai"}]},
+      {"jsonrpc": "2.0", "id": 4, "result": null}
+    ]
+  },
+  "references of a constructor cover expressions and patterns": {
+    "files": {"Main.fai": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic paint : Color -> Int\nlet paint c =\n  let shade = tag c\n  shade + tag Red\n\npublic tag : Color -> Int\nlet tag c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic paint : Color -> Int\nlet paint c =\n  let shade = tag c\n  shade + tag Red\n\npublic tag : Color -> Int\nlet tag c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/references", "params": {"context": {"includeDeclaration": true}, "position": {"character": 14, "line": 9}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"range": {"end": {"character": 7, "line": 3}, "start": {"character": 4, "line": 3}}, "uri": "$workspace/Main.fai"}, {"range": {"end": {"character": 17, "line": 9}, "start": {"character": 14, "line": 9}}, "uri": "$workspace/Main.fai"}, {"range": {"end": {"character": 7, "line": 14}, "start": {"character": 4, "line": 14}}, "uri": "$workspace/Main.fai"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "references of a function find every call": {
+    "files": {"Main.fai": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic paint : Color -> Int\nlet paint c =\n  let shade = tag c\n  shade + tag Red\n\npublic tag : Color -> Int\nlet tag c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic paint : Color -> Int\nlet paint c =\n  let shade = tag c\n  shade + tag Red\n\npublic tag : Color -> Int\nlet tag c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/references", "params": {"context": {"includeDeclaration": false}, "position": {"character": 10, "line": 9}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"range": {"end": {"character": 17, "line": 8}, "start": {"character": 14, "line": 8}}, "uri": "$workspace/Main.fai"}, {"range": {"end": {"character": 13, "line": 9}, "start": {"character": 10, "line": 9}}, "uri": "$workspace/Main.fai"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "references of a local are its uses": {
+    "files": {"Main.fai": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic paint : Color -> Int\nlet paint c =\n  let shade = tag c\n  shade + tag Red\n\npublic tag : Color -> Int\nlet tag c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic paint : Color -> Int\nlet paint c =\n  let shade = tag c\n  shade + tag Red\n\npublic tag : Color -> Int\nlet tag c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/references", "params": {"context": {"includeDeclaration": false}, "position": {"character": 2, "line": 9}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"range": {"end": {"character": 7, "line": 9}, "start": {"character": 2, "line": 9}}, "uri": "$workspace/Main.fai"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "references of a local with declaration include the binding": {
+    "files": {"Main.fai": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic paint : Color -> Int\nlet paint c =\n  let shade = tag c\n  shade + tag Red\n\npublic tag : Color -> Int\nlet tag c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic paint : Color -> Int\nlet paint c =\n  let shade = tag c\n  shade + tag Red\n\npublic tag : Color -> Int\nlet tag c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/references", "params": {"context": {"includeDeclaration": true}, "position": {"character": 2, "line": 9}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"range": {"end": {"character": 11, "line": 8}, "start": {"character": 6, "line": 8}}, "uri": "$workspace/Main.fai"}, {"range": {"end": {"character": 7, "line": 9}, "start": {"character": 2, "line": 9}}, "uri": "$workspace/Main.fai"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "references of a parameter stay in the body": {
+    "files": {"Main.fai": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic paint : Color -> Int\nlet paint c =\n  let shade = tag c\n  shade + tag Red\n\npublic tag : Color -> Int\nlet tag c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic paint : Color -> Int\nlet paint c =\n  let shade = tag c\n  shade + tag Red\n\npublic tag : Color -> Int\nlet tag c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/references", "params": {"context": {"includeDeclaration": false}, "position": {"character": 18, "line": 8}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"range": {"end": {"character": 19, "line": 8}, "start": {"character": 18, "line": 8}}, "uri": "$workspace/Main.fai"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "references off a symbol are empty": {
+    "files": {"Main.fai": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic paint : Color -> Int\nlet paint c =\n  let shade = tag c\n  shade + tag Red\n\npublic tag : Color -> Int\nlet tag c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module M\n\npublic type Color =\n  | Red\n  | Green\n\npublic paint : Color -> Int\nlet paint c =\n  let shade = tag c\n  shade + tag Red\n\npublic tag : Color -> Int\nlet tag c =\n  match c with\n  | Red -> 0\n  | Green -> 1\n", "uri": "$workspace/Main.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/references", "params": {"context": {"includeDeclaration": true}, "position": {"character": 0, "line": 0}, "textDocument": {"uri": "$workspace/Main.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/Main.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": []},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "references span every module": {
+    "files": {"B.fai": "module B\n\npublic two : Int\nlet two = A.inc 1\n\nlet four = A.inc (A.inc two)\n", "A.fai": "module A\n\npublic inc : Int -> Int\nlet inc x = x + 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module A\n\npublic inc : Int -> Int\nlet inc x = x + 1\n", "uri": "$workspace/A.fai", "version": 1}}},
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module B\n\npublic two : Int\nlet two = A.inc 1\n\nlet four = A.inc (A.inc two)\n", "uri": "$workspace/B.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/references", "params": {"context": {"includeDeclaration": false}, "position": {"character": 4, "line": 3}, "textDocument": {"uri": "$workspace/A.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/A.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/A.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/B.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"range": {"end": {"character": 15, "line": 3}, "start": {"character": 12, "line": 3}}, "uri": "$workspace/B.fai"}, {"range": {"end": {"character": 16, "line": 5}, "start": {"character": 13, "line": 5}}, "uri": "$workspace/B.fai"}, {"range": {"end": {"character": 23, "line": 5}, "start": {"character": 20, "line": 5}}, "uri": "$workspace/B.fai"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  },
+  "references with declaration include signature and binding": {
+    "files": {"B.fai": "module B\n\npublic two : Int\nlet two = A.inc 1\n\nlet four = A.inc (A.inc two)\n", "A.fai": "module A\n\npublic inc : Int -> Int\nlet inc x = x + 1\n"},
+    "initialize": {"capabilities": {}},
+    "capabilities": {"positionEncoding": "utf-16"},
+    "requests": [
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module A\n\npublic inc : Int -> Int\nlet inc x = x + 1\n", "uri": "$workspace/A.fai", "version": 1}}},
+      {"method": "textDocument/didOpen", "params": {"textDocument": {"languageId": "fai", "text": "module B\n\npublic two : Int\nlet two = A.inc 1\n\nlet four = A.inc (A.inc two)\n", "uri": "$workspace/B.fai", "version": 1}}},
+      {"id": 2, "method": "textDocument/references", "params": {"context": {"includeDeclaration": true}, "position": {"character": 4, "line": 3}, "textDocument": {"uri": "$workspace/A.fai"}}},
+      {"id": 3, "method": "shutdown"}
+    ],
+    "replies": [
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/A.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/A.fai"}},
+      {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"diagnostics": [], "uri": "$workspace/B.fai"}},
+      {"jsonrpc": "2.0", "id": 2, "result": [{"range": {"end": {"character": 10, "line": 2}, "start": {"character": 7, "line": 2}}, "uri": "$workspace/A.fai"}, {"range": {"end": {"character": 7, "line": 3}, "start": {"character": 4, "line": 3}}, "uri": "$workspace/A.fai"}, {"range": {"end": {"character": 15, "line": 3}, "start": {"character": 12, "line": 3}}, "uri": "$workspace/B.fai"}, {"range": {"end": {"character": 16, "line": 5}, "start": {"character": 13, "line": 5}}, "uri": "$workspace/B.fai"}, {"range": {"end": {"character": 23, "line": 5}, "start": {"character": 20, "line": 5}}, "uri": "$workspace/B.fai"}]},
+      {"jsonrpc": "2.0", "id": 3, "result": null}
+    ]
+  }
+}
