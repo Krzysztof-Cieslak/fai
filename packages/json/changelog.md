@@ -5,6 +5,9 @@
 ### Changed
 - Valid JSON documents use native UTF-8 validation for byte input and reuse
   the UTF-8 guarantee of text input. Invalid bytes retain exact locations.
+- Compact rendering writes array and object siblings in index order without
+  rebuilding a cursor at each element. Deeper subtrees use the explicit
+  stack after 32 open containers.
 - Rendering reuses unescaped strings and keeps the next value outside the
   container stack. Duplicate validation scans scalar siblings together and
   builds a field path from saved parent positions only when it finds an error.

@@ -349,9 +349,46 @@ let write pretty pending depth cursors output =
         let prefix = quoteInto prefix name ++ (if pretty then ": " else ":")
         write pretty (Some value) depth (WriteObject members (i + 1) :: rest) prefix
 
+// Siblings reuse an index loop and the same growing output. Only entering a
+// nested container consumes a level. Deeper subtrees use the explicit cursor
+// stack, so the maximum call depth is independent of the input.
+let compact remaining value output =
+  match value with
+  | Null -> output ++ "null"
+  | Boolean b -> output ++ (if b then "true" else "false")
+  | Number n -> output ++ JsonNumber.toString n
+  | String s -> quoteInto output s
+  | Array values ->
+    if remaining = 0 then
+      write false (Some value) 0 [] output
+    else
+      compactArray (remaining - 1) values 0 (output ++ "[")
+  | Object members ->
+    if remaining = 0 then
+      write false (Some value) 0 [] output
+    else
+      compactObject (remaining - 1) members 0 (output ++ "{")
+
+let compactArray remaining values i output =
+  if i = Array.length values then
+    output ++ "]"
+  else
+    let prefix = if i = 0 then output else output ++ ","
+    let next = compact remaining (Array.unsafeGet i values) prefix
+    compactArray remaining values (i + 1) next
+
+let compactObject remaining members i output =
+  if i = Array.length members then
+    output ++ "}"
+  else
+    let (key, value) = Array.unsafeGet i members
+    let prefix = if i = 0 then output else output ++ ","
+    let next = compact remaining value (quoteInto prefix key ++ ":")
+    compactObject remaining members (i + 1) next
+
 /// Render compact JSON, preserving number spellings and object member order.
 public toString : Value -> String
-let toString value = write false (Some value) 0 [] ""
+let toString value = compact 32 value ""
 example: toString (Object [| ("x", String "a\nb") |]) = "{\"x\":\"a\\nb\"}"
 
 /// Render JSON with two-space indentation and no trailing newline.

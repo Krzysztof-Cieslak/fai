@@ -272,6 +272,24 @@ let wideObject _ =
   let expected = "{" ++ String.joinArray "," (Array.init 10000 printed) ++ "}"
   Expect.isTrue "all keys and separators in order" (actual = expected)
 
+let compactDepth depth leaf =
+  let repeat text = String.joinArray "" (Array.repeat depth text)
+  let prefix = repeat "{\"\\\"\":-0.0,\"next\":"
+  let suffix = repeat ",\"next\":1.2e+03,\"end\":[]}"
+  let input = prefix ++ leaf ++ suffix
+  match Json.parseWith { maxDepth = depth + 8 } input with
+  | Err error -> Expect.fail (Json.errorToString error)
+  | Ok tree ->
+    Expect.isTrue "all outer fields resume after the nested value" (Json.toString tree = input)
+
+let compactNames text =
+  let field = (text, Json.String text)
+  let value = Json.Object [| field, ("", Json.Array [| Json.Boolean false, Json.Null |]), field |]
+  let quoted = Json.toString (Json.String text)
+  let part = quoted ++ ":" ++ quoted
+  let expected = "{" ++ part ++ ",\"\":[false,null]," ++ part ++ "}"
+  Expect.equal Test.string.show expected (Json.toString value)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "ParseSpec" [
   Test.test "invalid UTF-8 after an earlier syntax error and a Unicode line" invalidAfterUnicode,
@@ -280,6 +298,15 @@ let tests = Test.describe "ParseSpec" [
   Test.test "keys, empty strings and adjacent escapes retain exact spellings" adjacentEscapes,
   Test.test "pretty rendering restores the depth of each sibling" prettySiblings,
   Test.test "wide objects render in constant stack space" wideObject,
+  Test.test "an array in the final direct level hands off a nested object" (fun _ ->
+    compactDepth 31 "[{},1,{\"a\":\"\\n\"}]"),
+  Test.test "an array can start an explicit traversal and return to an object" (fun _ ->
+    compactDepth 32 "[[],{},null,\"λ\"]"),
+  Test.test "an object can start an explicit traversal and return to an object" (fun _ ->
+    compactDepth 32 "{\"x\":true,\"x\":[],\"y\":false}"),
+  Test.test "many open objects resume their following siblings" (fun _ ->
+    compactDepth 4096 "[\"\\u0000\",{},-0]"),
+  Test.property "first and subsequent object names use the same string escaping" Test.string compactNames,
   Test.test "rejected \"\" 0 1 1 \"expected JSON value\"" case001,
   Test.test "rejected \"[1,]\" 3 1 4 \"expected JSON value\"" case002,
   Test.test "rejected \"{\\\"a\\\":1,}\" 7 1 8 \"expected object member name\"" case003,
