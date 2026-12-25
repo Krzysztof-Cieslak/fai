@@ -312,8 +312,10 @@ decision numbers. The compiler in this repository is maintained in Fai.
   tag, source commit, Cargo version, and changelog section. All six native
   Linux/glibc, macOS, and Windows/MSVC x86-64/ARM64 targets qualify before release
   publication. Compiler and installer archives retain final-byte checksums and
-  build identities. `changelog.md` covers every compiler/runtime/tooling/std
-  change; source packages under `packages/` retain independent histories.
+  build identities. `CHANGELOG.md` covers every compiler/runtime/tooling/std
+  change using Keep a Changelog categories plus optional Highlights. Verification
+  compares published notes with the changelog at the tagged commit. Source
+  packages under `packages/` retain independent histories.
 - The public `fai` executable is a native selector over side-by-side compilers.
   `update` manages dependencies, `upgrade` selects the stable compiler globally,
   and `installer upgrade` upgrades the selector. Exact project pins remain hard

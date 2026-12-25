@@ -17,7 +17,7 @@ straightforward to generate, quick to iterate on, and practical to run.
 > [!IMPORTANT]
 > **Early release:** language and library APIs may change. Use a
 > [project toolchain pin](docs/INSTALLATION.md#updates-and-side-by-side-compilers)
-> to keep a chosen compiler version, and consult the [release notes](changelog.md)
+> to keep a chosen compiler version, and consult the [release notes](CHANGELOG.md)
 > when upgrading.
 
 ## Install

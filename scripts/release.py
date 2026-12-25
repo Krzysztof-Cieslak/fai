@@ -23,9 +23,11 @@ import zipfile
 import compiler
 
 ROOT = Path(__file__).resolve().parents[1]
+CHANGELOG = "CHANGELOG.md"
+CATEGORIES = ("Highlights", "Added", "Changed", "Deprecated", "Removed", "Fixed", "Security")
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?\Z")
 HEADING = re.compile(r"^## \[([^\]]+)\](?: - (\d{4}-\d{2}-\d{2}))?\s*$", re.MULTILINE)
-DEFERRED = re.compile(r"^### Deferred[ \t]*(?:\n|\Z).*?(?=^###[ \t]|\Z)", re.MULTILINE | re.DOTALL)
+DEFERRED = re.compile(r"^[-*] +\*\*Deferred:\*\*(.*)$", re.MULTILINE)
 
 
 class ReleaseError(RuntimeError):
@@ -61,11 +63,33 @@ def config(root=ROOT):
     return data
 
 
+def changelog_outline(text):
+    """Hide fenced examples from heading and bullet checks without moving source offsets."""
+    if "```" not in text and "~~~" not in text:
+        return text
+    lines = text.splitlines(keepends=True)
+    fence = ""
+    for index, line in enumerate(lines):
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if not fence:
+            if not marker:
+                continue
+            fence = marker[1]
+        elif marker and marker[1].startswith(fence) and not marker[2].strip():
+            fence = ""
+        if line.strip():
+            lines[index] = "." + line[1:]
+    if fence:
+        raise ReleaseError("unclosed code fence in changelog")
+    return "".join(lines)
+
+
 def sections(text):
-    matches = list(HEADING.finditer(text))
+    outline = changelog_outline(text)
+    matches = list(HEADING.finditer(outline))
     if not matches or matches[0].group(1) != "Unreleased":
         raise ReleaseError("changelog must start with ## [Unreleased]")
-    if len(re.findall(r"^## ", text, re.MULTILINE)) != len(matches):
+    if len(re.findall(r"^## ", outline, re.MULTILINE)) != len(matches):
         raise ReleaseError("invalid changelog version heading")
     result = {}
     previous = None
@@ -90,28 +114,103 @@ def sections(text):
 
 
 def has_entries(body):
-    return bool(re.search(r"^[-*] \S", body, re.MULTILINE))
+    return bool(re.search(r"^[-*] +\S", changelog_outline(body), re.MULTILINE))
+
+
+def compiler_sections(text):
+    """Apply the compiler's category policy independently of package release notes."""
+    parsed = sections(text)
+    preamble = text[:parsed["Unreleased"][1]]
+    if re.search(r"^ {0,3}#{2,6}(?:[ \t]|$)", changelog_outline(preamble), re.MULTILINE):
+        raise ReleaseError("changelog categories cannot appear before Unreleased")
+    for version, (body, _, _) in parsed.items():
+        outline = changelog_outline(body)
+        seen = set()
+        if body and not body.startswith("### "):
+            raise ReleaseError(f"{version} needs a changelog category before its entries")
+        for heading in re.findall(r"^ {0,3}#{1,6}(?:[ \t].*)?$", outline, re.MULTILINE):
+            category = heading.removeprefix("### ").rstrip()
+            if category == "Deferred":
+                raise ReleaseError("put each deferred entry under its category as '- **Deferred:** description'")
+            if category not in CATEGORIES:
+                raise ReleaseError(f"{version}: invalid heading {heading!r}; use {', '.join(CATEGORIES)}")
+            if category in seen:
+                raise ReleaseError(f"{version}: duplicate changelog category {category}")
+            seen.add(category)
+        for marker in DEFERRED.finditer(outline):
+            if version != "Unreleased":
+                raise ReleaseError("Deferred entries belong under Unreleased")
+            if not marker[1].strip():
+                raise ReleaseError("a deferred entry needs a description")
+    return parsed
+
+
+def committed_sections(commit, root=ROOT):
+    """Use the release's exact notes, including the original format of older tags."""
+    name = git("ls-tree", "--name-only", commit, "--", CHANGELOG, "changelog.md", root=root)
+    if name not in (CHANGELOG, "changelog.md"):
+        raise ReleaseError(f"expected one compiler changelog at {commit}")
+    text = git("cat-file", "blob", f"{commit}:{name}", root=root)
+    return compiler_sections(text) if name == CHANGELOG else sections(text)
 
 
 def split_unreleased(body):
-    """Keep one explicitly deferred subsection in the compiler changelog."""
-    groups = list(DEFERRED.finditer(body))
-    if not groups:
+    """Keep each marked bullet and its continuation lines under the same category."""
+    outline = changelog_outline(body)
+    if not DEFERRED.search(outline):
         return body, ""
-    if len(groups) > 1:
-        raise ReleaseError("duplicate Deferred subsection in Unreleased")
-    group = groups[0]
-    if not has_entries(group.group()):
-        raise ReleaseError("Deferred needs at least one changelog entry")
-    return (body[:group.start()] + body[group.end():]).strip(), group.group().strip()
+    ready, deferred = {}, {}
+    heading, destination = None, ready
+    for line, visible in zip(body.splitlines(), outline.splitlines(), strict=True):
+        if visible.startswith("### "):
+            heading, destination = line, ready
+            continue
+        if heading is None:
+            raise ReleaseError("Unreleased needs a changelog category before its entries")
+        if visible.startswith(("- ", "* ")):
+            destination = deferred if DEFERRED.match(visible) else ready
+        destination.setdefault(heading, []).append(line)
+
+    def render(groups):
+        return "\n\n".join(f"{title}\n\n{content}" for title, lines in groups.items()
+                           if (content := "\n".join(lines).strip()))
+
+    return render(ready), render(deferred)
+
+
+def promote_changelog(text, version, date, repository):
+    """Move ready entries into a dated release, keeping comparison links out of its notes."""
+    parsed = compiler_sections(text)
+    body, start, end = parsed["Unreleased"]
+    ready, deferred = split_unreleased(body)
+    if version in parsed or not has_entries(ready):
+        raise ReleaseError("release needs new Unreleased entries and a new version heading")
+    preamble = text[:start]
+    if "[Unreleased]:" in preamble:
+        compare = f"https://github.com/{repository}/compare"
+        previous = next((name for name in parsed if name != "Unreleased"), None)
+        old = f"[Unreleased]: {compare}/v{previous}...main"
+        if previous is None or preamble.splitlines().count(old) != 1:
+            raise ReleaseError("Unreleased comparison must start at the latest changelog version")
+        preamble = preamble.replace(old, f"[Unreleased]: {compare}/v{version}...main\n"
+                                         f"[{version}]: {compare}/v{previous}...v{version}")
+    retained = f"{deferred}\n\n" if deferred else ""
+    updated = (preamble + f"## [Unreleased]\n\n{retained}"
+               + f"## [{version}] - {date}\n\n{ready}\n\n" + text[end:])
+    compiler_sections(updated)
+    return updated
 
 
 def notes(text, version):
+    return section_notes(sections(text), version)
+
+
+def section_notes(parsed, version):
     version_key(version)
-    parsed = sections(text)
     if version not in parsed or not has_entries(parsed[version][0]):
         raise ReleaseError(f"changelog has no nonempty release section for {version}")
-    if DEFERRED.search(parsed[version][0]):
+    outline = changelog_outline(parsed[version][0])
+    if DEFERRED.search(outline) or re.search(r"^### Deferred[ \t]*$", outline, re.MULTILINE):
         raise ReleaseError("Deferred entries belong under Unreleased")
     return parsed[version][0] + "\n"
 
@@ -124,13 +223,13 @@ def requires_changelog(paths):
 
 
 def check_changelog(base, root=ROOT):
-    sections((root / "changelog.md").read_text(encoding="utf-8"))
+    compiler_sections((root / CHANGELOG).read_text(encoding="utf-8"))
     if not base or not base.strip("0"):
         return {"ok": True, "comparison": "initial"}
     baseline = git("merge-base", base, "HEAD", root=root)
     paths = git("diff", "--name-only", "--no-renames", baseline, "HEAD", root=root).splitlines()
-    if requires_changelog(paths) and "changelog.md" not in paths:
-        raise ReleaseError("compiler, tooling, or std changes must update changelog.md under [Unreleased]")
+    if requires_changelog(paths) and CHANGELOG not in paths:
+        raise ReleaseError(f"compiler, tooling, or std changes must update {CHANGELOG} under [Unreleased]")
     return {"ok": True, "base": baseline, "required": requires_changelog(paths)}
 
 
@@ -165,9 +264,8 @@ def validate(version, source_ref="HEAD", root=ROOT, ancestry=False, build_only=F
     locked = {item["name"]: item["version"] for item in lock["package"] if item["name"] in names and "source" not in item}
     if set(locked) != names or any(value != version for value in locked.values()):
         raise ReleaseError("Cargo.lock workspace versions do not match the release")
-    changelog = (root / "changelog.md").read_text(encoding="utf-8")
-    parsed = sections(changelog)
-    release_notes = "" if build_only else notes(changelog, version)
+    parsed = committed_sections(commit, root)
+    release_notes = "" if build_only else section_notes(parsed, version)
     if not build_only and has_entries(split_unreleased(parsed["Unreleased"][0])[0]):
         raise ReleaseError("move all non-deferred Unreleased entries into the release section before publishing")
     tag = f"v{version}"
@@ -248,22 +346,14 @@ def prepare(version, root=ROOT):
                 block = re.sub(r'^version = "[^"]+"', f'version = "{version}"', block, count=1, flags=re.MULTILINE)
             return block
         lock = re.sub(r'\[\[package\]\][\s\S]*?(?=\[\[package\]\]|\Z)', replace_lock, lock)
-        changelog = (root / "changelog.md").read_text(encoding="utf-8")
-        parsed = sections(changelog)
-        body, start, end = parsed["Unreleased"]
-        body, deferred = split_unreleased(body)
-        if version in parsed or not has_entries(body):
-            raise ReleaseError("release needs new Unreleased entries and a new version heading")
         date = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
-        retained = f"{deferred}\n\n" if deferred else ""
-        changelog = (changelog[:start] + f"## [Unreleased]\n\n{retained}"
-                     + f"## [{version}] - {date}\n\n{body}\n\n" + changelog[end:])
-        sections(changelog)
+        changelog = promote_changelog((root / CHANGELOG).read_text(encoding="utf-8"), version, date,
+                                      config(root)["repository"])
         pending = {"version": version, "files": {name: {"before": sha(root / name), "after": content}
-                    for name, content in {"Cargo.toml": cargo, "Cargo.lock": lock, "changelog.md": changelog}.items()}}
+                    for name, content in {"Cargo.toml": cargo, "Cargo.lock": lock, CHANGELOG: changelog}.items()}}
         atomic_write(journal, json.dumps(pending).encode())
     for name, edit in pending["files"].items():
-        if name not in {"Cargo.toml", "Cargo.lock", "changelog.md"}:
+        if name not in {"Cargo.toml", "Cargo.lock", CHANGELOG}:
             raise ReleaseError("invalid release-preparation journal path")
         if sha(root / name) not in {edit["before"], hashlib.sha256(edit["after"].encode()).hexdigest()}:
             raise ReleaseError(f"{name} changed during preparation; journal retained")
@@ -628,7 +718,8 @@ def verify(version, directory=None, root=ROOT):
         asset = next(item for item in release["assets"] if item["name"] == name)
         if asset.get("digest") != f"sha256:{digest}":
             raise ReleaseError(f"published checksum file disagrees with {name}")
-    if (release.get("body") or "").strip() != notes((root / "changelog.md").read_text(encoding="utf-8"), version).strip():
+    expected_notes = section_notes(committed_sections(manifest["commit"], root), version)
+    if (release.get("body") or "").strip() != expected_notes.strip():
         raise ReleaseError("published release notes disagree with changelog")
     if release["prerelease"] != ("-" in version):
         raise ReleaseError("published prerelease status disagrees with version")

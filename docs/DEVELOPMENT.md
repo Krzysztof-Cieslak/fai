@@ -1,5 +1,10 @@
 # Development workflows
 
+For compiler, tooling, runtime and standard library changes, add an entry
+under `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md). The
+[release guide](RELEASING.md#development-and-preparation) explains the
+categories and how to defer individual entries.
+
 Source-package releases use the manual workflow described in
 [RELEASING_PACKAGES.md](RELEASING_PACKAGES.md). Each package owns a README and
 `changelog.md`; prepare version changes in a PR, then qualify the merged source
