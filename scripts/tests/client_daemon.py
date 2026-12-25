@@ -146,6 +146,16 @@ class Daemon(Project):
                 assert result.result().stdout == expected.stdout
         assert int(re.search(r"peak concurrency: (\d+)", self.status())[1]) >= 2
 
+    def large_report(self):
+        write(self.source, HELLO)
+        self.invoke("daemon", "start")
+        pid = self.pid()
+        text = "module Main\n" + "".join(f"let value{i} = missing{i}\n" for i in range(420))
+        write(self.source, text)
+        report = self.compare("check", "--no-examples", code=1)
+        assert len(report["diagnostics"]) == 420 and len(json.dumps(report)) > 65536
+        assert self.pid() == pid
+
     def tap(self):
         write(self.source, HELLO)
         with self.spawn("daemon", "tap") as tap:
@@ -327,7 +337,7 @@ let tests = Test.describe "effects" [Test.test "record" record, Test.test "hold"
             assert b"running in-process" in output.stderr and output.stdout == b"hello\n"
 
 
-CASES = ("revisions", "parallel", "tap", "idle", "duplex", "timeout", "streamed_test", "disconnect",
+CASES = ("revisions", "parallel", "large_report", "tap", "idle", "duplex", "timeout", "streamed_test", "disconnect",
          "lost_run", "lost_test", "fallback")
 
 

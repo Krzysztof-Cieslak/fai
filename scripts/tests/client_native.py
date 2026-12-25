@@ -59,7 +59,8 @@ def arguments(test):
     write(location / "Main.fai", source)
     mixed = ["hello world", "", "café😀", "--help", "--", '"quoted"', "line\nbreak"]
     binary = location / ("args" + SUFFIX)
-    test.run(location, "build", "Main.fai", "--out", binary)
+    result = test.run(location, "build", "Main.fai", "--out", location / "args")
+    assert Path(result["artifact"]) == binary and binary.is_file(), result
     root = [test.client, "-C", location]
 
     def daemon():

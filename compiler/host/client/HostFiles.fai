@@ -9,6 +9,20 @@ let slash text = if Host.windows then String.join "/" (String.split "\\" text) e
 internal label : Path -> String
 let label path = slash (spelling path)
 
+// Git and file URLs use drive and UNC spellings. Keep the original Path for
+// native file operations, including any verbatim Windows prefix.
+internal windowsName : String -> String
+let windowsName text =
+  if String.take 8 text = "//?/UNC/" then
+    "//" ++ String.drop 8 text
+  else if String.take 4 text = "//?/" && String.substring 5 2 text = ":/" then
+    String.drop 4 text
+  else
+    text
+
+internal gitPath : Path -> String
+let gitPath path = if Host.windows then windowsName (label path) else spelling path
+
 internal suffix : String -> String -> Bool
 let suffix needle text =
   let start = String.length text - String.length needle

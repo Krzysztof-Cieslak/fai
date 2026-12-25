@@ -6,8 +6,24 @@ let bad parse text = Expect.isTrue "rejected" (Result.isErr (parse text))
 
 let github = "https://github.com/example/library.git"
 
+let output windows requested expected =
+  let actual = Host.path requested |> Host.bind (Commands.outputPath windows) |> Host.bind Host.text
+  Expect.ok identity (Expect.equal identity expected) actual
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "package identities" [
+  Test.test "Git receives a drive path for a verbatim Windows temp directory" (fun _ ->
+    Expect.equal identity "C:/space λ/repo" (HostFiles.windowsName "//?/C:/space λ/repo")),
+  Test.test "Git receives a network path for a verbatim UNC directory" (fun _ ->
+    Expect.equal identity "//host/share/repo" (HostFiles.windowsName "//?/UNC/host/share/repo")),
+  Test.test "a Windows device prefix is not a drive" (fun _ ->
+    Expect.equal identity "//?/Volume{abc}/dir" (HostFiles.windowsName "//?/Volume{abc}/dir")),
+  Test.test "Windows adds an executable extension to explicit output names" (fun _ ->
+    output true "program" "program.exe"),
+  Test.test "an explicit output extension is retained on Windows" (fun _ ->
+    output true "program.custom" "program.custom"),
+  Test.test "Unix leaves extensionless output names unchanged" (fun _ ->
+    output false "program" "program"),
   Test.test "GitHub HTTPS is canonical" (fun _ ->
     good PackageNames.repository "https://github.com/Example/Library" github),
   Test.test "GitHub SCP is canonical" (fun _ ->

@@ -39,7 +39,7 @@ let environment =
 internal command : Path -> List String -> ProcessHost.Command
 let command directory args =
   let words =
-    if directory = Path.empty then args else "--git-dir" :: HostFiles.spelling directory :: args
+    if directory = Path.empty then args else "--git-dir" :: HostFiles.gitPath directory :: args
   { (HostProcess.capture "git" words) with edits = environment }
 
 internal result : String -> HostProcess.Output -> Result Bytes ProjectIssue.Problems
@@ -72,7 +72,7 @@ let git store directory args =
 
 let clone store repo path stage =
   let transport = Dict.getOr repo repo store.transports
-  let args = ["clone", "--mirror", "--no-hardlinks", "--", transport, HostFiles.spelling stage.path]
+  let args = ["clone", "--mirror", "--no-hardlinks", "--", transport, HostFiles.gitPath stage.path]
   match git store Path.empty args with
   | Err error -> Err error
   | Ok _ -> ProjectIssue.io (Temp.persist store.app.fs stage.resource path false)

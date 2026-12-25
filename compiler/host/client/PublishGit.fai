@@ -36,9 +36,9 @@ let git app directory args index input =
     match index with
     | None -> base.edits
     | Some path -> List.append base.edits [
-      { name = "GIT_INDEX_FILE", value = Some (HostFiles.spelling path) }
+      { name = "GIT_INDEX_FILE", value = Some (HostFiles.gitPath path) }
     ]
-  let spec = { base with directory = HostFiles.spelling directory, edits = edits }
+  let spec = { base with directory = HostFiles.gitPath directory, edits = edits }
   let result =
     match input with
     | Some contents -> HostProcess.withInput app 67108864 spec (Bytes.fromString contents)
@@ -83,8 +83,7 @@ let lines value =
 
 internal fileUrl : Path -> String
 let fileUrl path =
-  let label = HostFiles.label path
-  let absolute = if Host.windows && String.take 4 label = "//?/" then String.drop 4 label else label
+  let absolute = HostFiles.gitPath path
   let component name =
     if Host.windows && String.length name = 2 && String.drop 1 name = ":" then
       name
@@ -296,7 +295,7 @@ let candidate plan offline =
       "--no-hardlinks",
       "--",
       ".",
-      HostFiles.spelling bare
+      HostFiles.gitPath bare
     ]
     let remote u =
       if offline then
