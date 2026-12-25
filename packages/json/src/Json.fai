@@ -29,15 +29,14 @@ let skip bytes i = if whitespace (at bytes i) then skip bytes (i + 1) else i
 
 let continuation b = b >= 128 && b <= 191
 
-// Return the first invalid sequence's starting byte. Validating once lets string
-// scans copy unescaped runs without decoding every Unicode scalar repeatedly.
+// Locate the first invalid sequence only after the native UTF-8 check fails.
 let invalidUtf8 bytes i =
   let a = at bytes i
   let b = at bytes (i + 1)
   let c = at bytes (i + 2)
   let d = at bytes (i + 3)
   if i = Bytes.length bytes then
-    None
+    i
   else if a <= 127 then
     invalidUtf8 bytes (i + 1)
   else if a >= 194 && a <= 223 && continuation b then
@@ -47,7 +46,7 @@ let invalidUtf8 bytes i =
   else if ((a = 240 && b >= 144 && b <= 191) || (a >= 241 && a <= 243 && continuation b) || (a = 244 && b >= 128 && b <= 143)) && continuation c && continuation d then
     invalidUtf8 bytes (i + 4)
   else
-    Some i
+    i
 
 let locate bytes finish i line column =
   if i >= finish then
@@ -228,16 +227,18 @@ let readLoop options bytes position state frames depth =
       else
         failure bytes i "expected comma or closing brace"
 
+let parseDocument options bytes knownUtf8 =
+  if options.maxDepth < 0 then
+    failure bytes 0 "negative maximum JSON depth"
+  else if knownUtf8 || Bytes.isValidUtf8 bytes then
+    readLoop options bytes 0 ReadValue [] 0
+  else
+    failure bytes (invalidUtf8 bytes 0) "invalid UTF-8"
+
 /// Parse a complete UTF-8 document using explicit nesting options. A negative
 /// limit is an error. A leading byte-order mark is not JSON whitespace.
 public parseBytesWith : ParseOptions -> Bytes -> Result Value ParseError
-let parseBytesWith options bytes =
-  if options.maxDepth < 0 then
-    failure bytes 0 "negative maximum JSON depth"
-  else
-    match invalidUtf8 bytes 0 with
-    | Some i -> failure bytes i "invalid UTF-8"
-    | None -> readLoop options bytes 0 ReadValue [] 0
+let parseBytesWith options bytes = parseDocument options bytes false
 example: parseBytesWith { maxDepth = 0 } (Bytes.fromString "null") = Ok Null
 
 /// Parse a complete UTF-8 JSON document.
@@ -247,12 +248,12 @@ example: parseBytes (Bytes.fromString "true") = Ok (Boolean true)
 
 /// Parse a complete JSON document using explicit nesting options.
 public parseWith : ParseOptions -> String -> Result Value ParseError
-let parseWith options source = parseBytesWith options (Bytes.fromString source)
+let parseWith options source = parseDocument options (Bytes.fromString source) true
 example: Result.isErr (parseWith { maxDepth = 0 } "[]")
 
 /// Parse a complete JSON document, allowing surrounding JSON whitespace.
 public parse : String -> Result Value ParseError
-let parse source = parseBytes (Bytes.fromString source)
+let parse source = parseWith defaultOptions source
 example: parse " [true, null] " = Ok (Array [| Boolean true, Null |])
 
 /// Format a parse error for display. The structured fields remain available.
@@ -283,61 +284,77 @@ let escaped b =
     "\\r"
   else if b = 9 then "\\t" else "\\u00" ++ hexDigit (b / 16) ++ hexDigit (b % 16)
 
-let quoteFrom bytes start i output =
+// Keep the original spelling when a whole key or value needs no escapes.
+let nextEscape bytes i =
   if i = Bytes.length bytes then
-    output ++ text bytes start i ++ "\""
+    i
   else
-    let b = at bytes i
-    if b = 34 || b = 92 || b < 32 then
-      quoteFrom bytes (i + 1) (i + 1) (output ++ text bytes start i ++ escaped b)
-    else
-      quoteFrom bytes start (i + 1) output
+    let b = Bytes.unsafeGet i bytes
+    if b = 34 || b = 92 || b < 32 then i else nextEscape bytes (i + 1)
 
-let quoteInto output source = quoteFrom (Bytes.fromString source) 0 0 (output ++ "\"")
+let quoteEscaped bytes start i output =
+  let output = output ++ text bytes start i ++ escaped (Bytes.unsafeGet i bytes)
+  let next = nextEscape bytes (i + 1)
+  if next = Bytes.length bytes then
+    output ++ text bytes (i + 1) next ++ "\""
+  else
+    quoteEscaped bytes (i + 1) next output
+
+let quoteInto output source =
+  let bytes = Bytes.fromString source
+  let first = nextEscape bytes 0
+  if first = Bytes.length bytes then
+    output ++ "\"" ++ source ++ "\""
+  else
+    quoteEscaped bytes 0 first (output ++ "\"")
 
 type WriteTask =
-  | WriteValue Value Int
-  | WriteArray (Array Value) Int Int
-  | WriteObject (Array (String * Value)) Int Int
+  | WriteArray (Array Value) Int
+  | WriteObject (Array (String * Value)) Int
 
 let indent depth output = if depth = 0 then output else indent (depth - 1) (output ++ "  ")
 
 let newline pretty depth output = if pretty then indent depth (output ++ "\n") else output
 
-// Each cursor retains one container, rather than copying all its children onto
-// the work stack. Auxiliary traversal storage is proportional to nesting depth.
-let write pretty tasks output =
-  match tasks with
-  | [] -> output
-  | WriteValue value depth :: rest ->
+// Each open container has one cursor. The next value and current depth travel
+// directly around the loop, including when rendering a wide array of scalars.
+let write pretty pending depth cursors output =
+  match pending with
+  | Some value ->
     match value with
-    | Null -> write pretty rest (output ++ "null")
-    | Boolean b -> write pretty rest (output ++ (if b then "true" else "false"))
-    | Number n -> write pretty rest (output ++ JsonNumber.toString n)
-    | String s -> write pretty rest (quoteInto output s)
-    | Array values -> write pretty (WriteArray values 0 depth :: rest) (output ++ "[")
-    | Object members -> write pretty (WriteObject members 0 depth :: rest) (output ++ "{")
-  | WriteArray values i depth :: rest ->
-    if i = Array.length values then
-      write pretty rest ((if i = 0 then output else newline pretty depth output) ++ "]")
-    else
-      let prefix = newline pretty (depth + 1) (output ++ (if i = 0 then "" else ","))
-      write pretty (WriteValue (Array.unsafeGet i values) (depth + 1) :: WriteArray values (i + 1) depth :: rest) prefix
-  | WriteObject members i depth :: rest ->
-    if i = Array.length members then
-      write pretty rest ((if i = 0 then output else newline pretty depth output) ++ "}")
-    else
-      let (name, value) = Array.unsafeGet i members
-      let prefix = newline pretty (depth + 1) (output ++ (if i = 0 then "" else ","))
-      let prefix = quoteInto prefix name ++ (if pretty then ": " else ":")
-      write pretty (WriteValue value (depth + 1) :: WriteObject members (i + 1) depth :: rest) prefix
+    | Null -> write pretty None depth cursors (output ++ "null")
+    | Boolean b -> write pretty None depth cursors (output ++ (if b then "true" else "false"))
+    | Number n -> write pretty None depth cursors (output ++ JsonNumber.toString n)
+    | String s -> write pretty None depth cursors (quoteInto output s)
+    | Array values -> write pretty None (depth + 1) (WriteArray values 0 :: cursors) (output ++ "[")
+    | Object members ->
+      write pretty None (depth + 1) (WriteObject members 0 :: cursors) (output ++ "{")
+  | None ->
+    match cursors with
+    | [] -> output
+    | WriteArray values i :: rest ->
+      if i = Array.length values then
+        let suffix = if i = 0 then output else newline pretty (depth - 1) output
+        write pretty None (depth - 1) rest (suffix ++ "]")
+      else
+        let prefix = newline pretty depth (if i = 0 then output else output ++ ",")
+        write pretty (Some (Array.unsafeGet i values)) depth (WriteArray values (i + 1) :: rest) prefix
+    | WriteObject members i :: rest ->
+      if i = Array.length members then
+        let suffix = if i = 0 then output else newline pretty (depth - 1) output
+        write pretty None (depth - 1) rest (suffix ++ "}")
+      else
+        let (name, value) = Array.unsafeGet i members
+        let prefix = newline pretty depth (if i = 0 then output else output ++ ",")
+        let prefix = quoteInto prefix name ++ (if pretty then ": " else ":")
+        write pretty (Some value) depth (WriteObject members (i + 1) :: rest) prefix
 
 /// Render compact JSON, preserving number spellings and object member order.
 public toString : Value -> String
-let toString value = write false [WriteValue value 0] ""
+let toString value = write false (Some value) 0 [] ""
 example: toString (Object [| ("x", String "a\nb") |]) = "{\"x\":\"a\\nb\"}"
 
 /// Render JSON with two-space indentation and no trailing newline.
 public toPrettyString : Value -> String
-let toPrettyString value = write true [WriteValue value 0] ""
+let toPrettyString value = write true (Some value) 0 [] ""
 example: toPrettyString (Array [| Boolean true |]) = "[\n  true\n]"

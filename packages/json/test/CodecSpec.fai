@@ -387,8 +387,37 @@ let shrinkTrees children =
   | [] -> []
   | first :: rest -> rest :: [] :: List.map (fun smaller -> smaller :: rest) (treeShrink first)
 
+let firstNestedDuplicate _ =
+  let input = "[{},false,{\"a\":[1,{\"x\":0,\"x\":1}],\"a\":2}]"
+  let expected = "$[2][\"a\"][1][\"x\"]: duplicate object member"
+  Expect.equal (Test.string).show expected (decodeError (JsonDecode.succeed 1) input)
+
+let duplicateAfterGrowth _ =
+  let members = Array.init 64 (fun i -> (Int.toString i, Json.Null))
+  let input = Json.Object (Array.push ("3", Json.Array Array.empty) members)
+  let expected = Err (JsonDecode.Failure [JsonDecode.Field "3"] "duplicate object member")
+  Expect.isTrue "check keys across table growth" (JsonDecode.decode JsonDecode.value input = expected)
+
+let nestedKeysAreLocal _ =
+  let input = "{\"a\":[{\"a\":1},null,{\"a\":2}],\"b\":[],\"c\":{}}"
+  let actual = JsonDecode.fromString (JsonDecode.succeed 7) input
+  Expect.isTrue "siblings and parents have separate sets" (actual = Ok 7)
+
+let deepValidation _ =
+  let brackets token = String.joinArray "" (Array.repeat 2000 token)
+  let input = brackets "[" ++ "{\"id\":1}" ++ brackets "]"
+  match Json.parseWith { maxDepth = 2001 } input with
+  | Err error -> Expect.isTrue (Json.errorToString error) false
+  | Ok tree ->
+    let decoded = JsonDecode.decode (JsonDecode.succeed 42) tree
+    Expect.isTrue "return through all saved array cursors" (decoded = Ok 42)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "CodecSpec" [
+  Test.test "report duplicates in depth-first order before decoding" firstNestedDuplicate,
+  Test.test "duplicate keys remain visible after set growth" duplicateAfterGrowth,
+  Test.test "repeated keys in distinct containers remain valid" nestedKeysAreLocal,
+  Test.test "deep validation uses an explicit traversal stack" deepValidation,
   Test.test "JsonDecode.fromString userDecoder \"{\\\"name\\\":\\\"Ada\\\",\\\"id\\\":42,\\\"extra\\\":true}\" = Ok { id = 42, name = \"Ada\" }" case001,
   Test.test "JsonEncode.toString encodeUser { id = 42, name = \"Ada\" } = Ok \"{\\\"id\\\":42,\\\"name\\\":\\\"Ada\\\"}\"" case002,
   Test.property "property: userRoundTrip id name" (Test.tuple2 Test.int Test.string) case003,
