@@ -441,6 +441,16 @@ let mixedDuplicatePath _ =
   let expected = "$[\"λ\"][2][\"y\"][0][\"k\"]: duplicate object member"
   Expect.equal (Test.string).show expected (decodeError (JsonDecode.succeed ()) input)
 
+let samePathAcrossSizes _ =
+  let tail = "\"λ\":[[],1,{\"k\":1,\"k\":2}]}"
+  let small = "{\"a\":0," ++ tail
+  let large = "{\"a\":0,\"b\":1,\"c\":2,\"d\":3,\"e\":4,\"f\":5,\"g\":6,\"h\":7," ++ tail
+  let expected = "$[\"λ\"][2][\"k\"]: duplicate object member"
+  Expect.all [
+    Expect.equal (Test.string).show expected (decodeError JsonDecode.value small),
+    Expect.equal (Test.string).show expected (decodeError JsonDecode.value large)
+  ]
+
 let resumeSet _ =
   let input =
     "{\"first\":1,\"a\":2,\"b\":[],\"c\":{},\"d\":3,\"e\":4,\"f\":[{},[]],\"g\":5,\"first\":6}"
@@ -464,6 +474,7 @@ tests : Test.Suite Test.Context { }
 let tests = Test.describe "CodecSpec" [
   Test.test "report duplicates in depth-first order before decoding" firstNestedDuplicate,
   Test.test "reconstruct a duplicate path through all three kinds of parent" mixedDuplicatePath,
+  Test.test "the same duplicate path works under both object cursor layouts" samePathAcrossSizes,
   Test.test "resume the same key set after several nested containers" resumeSet,
   Test.test "report a duplicate through thousands of suspended containers" deepFailure,
   Test.test "validate wide scalar arrays in constant stack space" wideValidation,
