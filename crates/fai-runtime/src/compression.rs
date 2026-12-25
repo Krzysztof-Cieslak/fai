@@ -4,10 +4,10 @@
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-use miniz_oxide::deflate::core::{CompressorOxide, TDEFLFlush, TDEFLStatus, compress_to_output};
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
 use serde::Serialize;
+use zlib_rs::{Deflate, DeflateFlush, Status};
 
 use crate::Value;
 
@@ -584,52 +584,54 @@ fn header_byte(
     None
 }
 
+// The deflater and its output window belong to the encoding thread. Only
+// the emitted prefix is copied into a snapshot, even for a one-byte feed.
+struct Scratch {
+    deflater: Deflate,
+    output: Box<[u8]>,
+}
+
 thread_local! {
     // Only a synchronous block encode holds this scratch space. No task
     // suspends here, and an unwind drops the checked-out compressor.
-    static SCRATCH: std::cell::Cell<Option<Box<CompressorOxide>>> = const { std::cell::Cell::new(None) };
+    static SCRATCH: std::cell::Cell<Option<Box<Scratch>>> = const { std::cell::Cell::new(None) };
 }
 
-// Constructing the boxed encoder can require a large temporary for its
-// inline LZ buffer. Keep those stack probes off the path that reuses it.
 #[cold]
 #[inline(never)]
-fn new_compressor() -> Box<CompressorOxide> {
-    Box::default()
+fn new_compressor(level: u8) -> Box<Scratch> {
+    Box::new(Scratch {
+        deflater: Deflate::new(i32::from(level), false, 15),
+        output: vec![0; BLOCK * 2 + 1024].into_boxed_slice(),
+    })
 }
 
 fn encode_block(input: &[u8], level: u8, finish: bool, pending: &mut Vec<u8>) -> Result<(), ()> {
     debug_assert!(pending.is_empty());
-    let mut compressor = if let Some(mut spare) = SCRATCH.take() {
-        spare.reset();
+    let mut scratch = if let Some(mut spare) = SCRATCH.take() {
+        spare.deflater.reset();
+        if spare.deflater.set_level(i32::from(level)) != Ok(Status::Ok) {
+            return Err(());
+        }
         spare
     } else {
-        new_compressor()
+        new_compressor(level)
     };
-    compressor.set_format_and_level(miniz_oxide::DataFormat::Raw, level);
-    // The codec emits whole pieces into its own scratch space. Reuse the
-    // drained pending buffer, leaving room for the largest wrapper trailer.
-    let (status, consumed) = compress_to_output(
-        &mut compressor,
-        input,
-        if finish { TDEFLFlush::Finish } else { TDEFLFlush::Full },
-        |piece| {
-            if piece.len() > BLOCK * 2 + 1024 - pending.len() {
-                return false;
-            }
-            pending.reserve(piece.len() + 8);
-            pending.extend_from_slice(piece);
-            true
-        },
-    );
-    if consumed != input.len()
-        || (finish && status != TDEFLStatus::Done)
-        || (!finish && status != TDEFLStatus::Okay)
+    let flush = if finish { DeflateFlush::Finish } else { DeflateFlush::FullFlush };
+    let expected = if finish { Status::StreamEnd } else { Status::Ok };
+    let status = scratch.deflater.compress(input, &mut scratch.output, flush);
+    let written = scratch.deflater.total_out() as usize;
+    // A full flush ends on a byte boundary. Require spare output space to
+    // distinguish completion from a flush that would need another call.
+    if status != Ok(expected)
+        || scratch.deflater.total_in() != input.len() as u64
+        || written >= scratch.output.len()
     {
-        pending.clear();
         return Err(());
     }
-    SCRATCH.set(Some(compressor));
+    pending.reserve(written + 8);
+    pending.extend_from_slice(&scratch.output[..written]);
+    SCRATCH.set(Some(scratch));
     Ok(())
 }
 
@@ -865,15 +867,14 @@ mod tests {
     }
 
     fn fresh_block(input: &[u8], level: u8, finish: bool) -> Vec<u8> {
-        use miniz_oxide::deflate::core::compress;
-        let mut compressor = Box::<CompressorOxide>::default();
-        compressor.set_format_and_level(miniz_oxide::DataFormat::Raw, level);
+        use flate2::{Compress, Compression, FlushCompress, Status};
+        let mut compressor = Compress::new(Compression::new(level.into()), false);
         let mut output = vec![0; BLOCK * 2 + 1024];
-        let flush = if finish { TDEFLFlush::Finish } else { TDEFLFlush::Full };
-        let (status, used, written) = compress(&mut compressor, input, &mut output, flush);
-        assert_eq!(status, if finish { TDEFLStatus::Done } else { TDEFLStatus::Okay });
-        assert_eq!(used, input.len());
-        output.truncate(written);
+        let flush = if finish { FlushCompress::Finish } else { FlushCompress::Full };
+        let status = compressor.compress(input, &mut output, flush).unwrap();
+        assert_eq!(status, if finish { Status::StreamEnd } else { Status::Ok });
+        assert_eq!(compressor.total_in(), input.len() as u64);
+        output.truncate(compressor.total_out() as usize);
         output
     }
 
@@ -953,6 +954,57 @@ mod tests {
         encode_block(&[], 1, true, &mut output).unwrap();
         assert_eq!(output, fresh_block(&[], 1, true));
     }
+
+    #[test]
+    fn changing_level_after_a_full_flush_produces_fresh_blocks() {
+        let mut output = Vec::new();
+        let input = b"alpha beta gamma delta ".repeat(2200);
+        encode_block(&input, 1, false, &mut output).unwrap();
+        assert_eq!(output, fresh_block(&input, 1, false));
+        output.clear();
+        encode_block(&input, 9, false, &mut output).unwrap();
+        assert_eq!(output, fresh_block(&input, 9, false));
+        output.clear();
+        encode_block(&input, 0, true, &mut output).unwrap();
+        assert_eq!(output, fresh_block(&input, 0, true));
+    }
+
+    #[test]
+    fn incompressible_blocks_survive_small_output_windows() {
+        let mut seed = 0xabcdef42_u32;
+        let input: Vec<_> = (0..BLOCK * 2 + 1)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as u8
+            })
+            .collect();
+        let mut encoder = state(true, 0, 31);
+        encoder.options.level = 1;
+        let encoded = run(&mut encoder, &input, 113).unwrap();
+        assert_eq!(miniz_oxide::inflate::decompress_to_vec(&encoded).unwrap(), input);
+        let mut other = state(true, 0, BLOCK as i64);
+        other.options.level = 1;
+        assert_eq!(run(&mut other, &input, BLOCK).unwrap(), encoded);
+    }
+
+    #[test]
+    fn a_flushed_prefix_and_independent_suffix_form_one_deflate_stream() {
+        let prefix = b"repeat ".repeat(1024);
+        let suffix = b"repeat ".repeat(512);
+        let mut stream = Vec::new();
+        encode_block(&prefix, 6, false, &mut stream).unwrap();
+        let mut output = Vec::new();
+        encode_block(&suffix, 6, true, &mut output).unwrap();
+        assert_eq!(miniz_oxide::inflate::decompress_to_vec(&output).unwrap(), suffix);
+        stream.extend_from_slice(&output);
+        assert_eq!(
+            miniz_oxide::inflate::decompress_to_vec(&stream).unwrap(),
+            [prefix, suffix].concat()
+        );
+    }
+
     #[test]
     fn zlib_rs_reads_our_gzip() {
         let input = vec![b'a'; BLOCK * 3];

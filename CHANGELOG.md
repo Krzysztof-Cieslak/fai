@@ -32,6 +32,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Gzip, zlib and raw DEFLATE encoding reuse one compressor per encoding
   thread and size pending output to the bytes produced. Tasks reserve stack
   space for compressor initialization and snapshot copies only when needed.
+  The encoder now uses zlib-rs at the requested compression level. Encoded
+  bytes and sizes can differ from earlier releases.
 - Native code can load more fields of small records, tuples and unions
   directly when both their layout and ownership are known.
 - HTTPS handshake and application reads now reuse 15 KiB TCP buffers, avoiding

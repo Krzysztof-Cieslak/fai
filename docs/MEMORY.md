@@ -473,13 +473,16 @@ decision numbers. The compiler in this repository is maintained in Fai.
   and update only under exclusive ownership. Canonical independent-history 64 KiB
   encoder blocks keep comparable state bounded without replaying prior input;
   caller chunking does not alter encoded output. Synchronous encoding can
-  borrow one compressor per thread, resetting its history and level before
-  reuse. Only emitted bytes enter the snapshot's pending buffer. Scratch
+  borrow one zlib-rs compressor per thread, resetting its history and level
+  before reuse. A full flush ends each nonfinal block on a byte boundary.
+  A bounded output window stays with the compressor; only the initialized
+  prefix enters the snapshot's pending buffer. Scratch
   storage is independent of snapshot equality and accounting. Keep compressor
   construction and shared snapshot copies out of line: their large temporaries
   can otherwise force stack probes on every feed, committing pages on each
   connection's coroutine even when the worker reuses a compressor.
-  The decoder retains its fixed DEFLATE history and validates each gzip member.
+  The miniz_oxide decoder retains its fixed DEFLATE history and validates each
+  gzip member. Compressed bytes can change across compiler versions.
   Limits are cumulative across members; streaming bytes are provisional until
   successful EOF validation.
   Typed source/callback failures and committed fold state remain separate.

@@ -48,6 +48,7 @@ sha2 = "0.10"
 # Independent compression test oracle and runtime codec support.
 flate2 = "1"
 miniz_oxide = { version = "0.9.1", features = ["serde"] }
+zlib-rs = "0.6.8"
 crc32fast = "1"
 ring = "0.17"
 subtle = "2.6"
