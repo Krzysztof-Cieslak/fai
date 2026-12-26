@@ -135,6 +135,14 @@ fn append_prefix(output: &mut Vec<u8>, rest: &[u8], count: usize) {
     }
 }
 
+// The common literal check compares the whole fixed string. Only a rejected
+// literal needs to locate the first mismatching byte or the end of input.
+#[cold]
+fn literal_error(rest: &[u8], expected: &[u8], start: usize) -> Error {
+    let count = rest.iter().zip(expected).take_while(|(a, b)| a == b).count();
+    (start + count, "invalid JSON literal")
+}
+
 impl Reader<'_> {
     #[inline]
     fn current(&self) -> u8 {
@@ -142,25 +150,40 @@ impl Reader<'_> {
     }
 
     #[inline]
-    fn skip(&mut self) {
+    fn skip_space(&mut self) -> u8 {
         while matches!(self.current(), b' ' | b'\n' | b'\r' | b'\t') {
             self.at += 1;
         }
+        self.current()
     }
 
+    #[inline]
     fn hex(&mut self) -> Result<u32, Error> {
-        let mut n = 0;
-        for _ in 0..4 {
-            let v = match self.current() {
-                b @ b'0'..=b'9' => b - b'0',
-                b @ b'a'..=b'f' => b - b'a' + 10,
-                b @ b'A'..=b'F' => b - b'A' + 10,
-                _ => return Err((self.at, "expected hexadecimal escape digit")),
-            };
-            n = n * 16 + u32::from(v);
-            self.at += 1;
+        const DIGIT: [u8; 256] = {
+            let mut table = [255; 256];
+            let mut n = 0;
+            while n < 10 {
+                table[b'0' as usize + n] = n as u8;
+                n += 1;
+            }
+            while n < 16 {
+                table[b'a' as usize + n - 10] = n as u8;
+                table[b'A' as usize + n - 10] = n as u8;
+                n += 1;
+            }
+            table
+        };
+        let rest = &self.input[self.at..];
+        if let Some(part) = rest.first_chunk::<4>() {
+            let [a, b, c, d] = part.map(|x| u32::from(DIGIT[x as usize]));
+            if a | b | c | d < 16 {
+                self.at += 4;
+                return Ok(a << 12 | b << 8 | c << 4 | d);
+            }
         }
-        Ok(n)
+        // A missing or invalid digit ends this prefix before the fourth byte.
+        let before = rest.iter().take_while(|&&b| b.is_ascii_hexdigit()).count();
+        Err((self.at + before, "expected hexadecimal escape digit"))
     }
 
     fn escape(&mut self) -> Result<char, Error> {
@@ -196,7 +219,7 @@ impl Reader<'_> {
 
     // Source and destination are disjoint. Even an unescaped name or
     // number is copied into the document before the caller drops its input.
-    #[inline]
+    #[inline(always)]
     fn string(&mut self) -> Result<Node, Error> {
         self.at += 1;
         let start = self.text.len();
@@ -261,7 +284,7 @@ impl Reader<'_> {
         if self.at == start { Err((start, missing)) } else { Ok(()) }
     }
 
-    #[inline]
+    #[inline(always)]
     fn number(&mut self) -> Result<Node, Error> {
         let pos = self.at;
         if self.current() == b'-' {
@@ -291,51 +314,50 @@ impl Reader<'_> {
         Ok(Node::new(NUMBER, offset, self.at - pos))
     }
 
-    fn literal(&mut self, literal: &[u8], kind: u64) -> Result<Node, Error> {
-        for &b in literal {
-            if self.current() != b {
-                return Err((self.at, "invalid JSON literal"));
-            }
-            self.at += 1;
+    #[inline(always)]
+    fn literal<const N: usize>(&mut self, expected: &[u8; N], kind: u64) -> Result<Node, Error> {
+        let rest = &self.input[self.at..];
+        if rest.starts_with(expected) {
+            self.at += N;
+            return Ok(Node::new(kind, 0, 0));
         }
-        Ok(Node::new(kind, 0, 0))
+        Err(literal_error(rest, expected, self.at))
     }
 
-    fn name(&mut self) -> Result<(), Error> {
-        if self.current() != b'"' {
+    // Keep the first byte of the value for the next dispatch. It remains
+    // unconsumed at self.at, just like the first element of an array.
+    #[inline(always)]
+    fn name(&mut self, byte: u8) -> Result<u8, Error> {
+        if byte != b'"' {
             return Err((self.at, "expected object member name"));
         }
         let name = self.string()?;
         self.pending.push(name);
-        self.skip();
-        if self.current() != b':' {
+        if self.skip_space() != b':' {
             return Err((self.at, "expected colon after member name"));
         }
         self.at += 1;
-        self.skip();
-        Ok(())
+        Ok(self.skip_space())
     }
 
     fn read(mut self, limit: usize) -> Result<Document, Error> {
         let mut open = Vec::new();
-        self.skip();
+        let mut token = self.skip_space();
         'value: loop {
-            let mut item = match self.current() {
+            let mut item = match token {
                 b @ (b'[' | b'{') => {
                     if open.len() >= limit {
                         return Err((self.at, "maximum JSON nesting exceeded"));
                     }
                     self.at += 1;
-                    self.skip();
+                    let following = self.skip_space();
                     let kind = if b == b'[' { ARRAY } else { OBJECT };
-                    if self.current() == b + 2 {
+                    if following == b + 2 {
                         self.at += 1;
                         Node::new(kind, 0, 0)
                     } else {
                         open.push(Frame { kind, first: self.pending.len() });
-                        if kind == OBJECT {
-                            self.name()?;
-                        }
+                        token = if kind == OBJECT { self.name(following)? } else { following };
                         continue;
                     }
                 }
@@ -347,7 +369,7 @@ impl Reader<'_> {
                 _ => return Err((self.at, "expected JSON value")),
             };
             loop {
-                self.skip();
+                let next = self.skip_space();
                 let Some(frame) = open.last() else {
                     if self.at != self.input.len() {
                         return Err((self.at, "unexpected text after JSON value"));
@@ -357,13 +379,10 @@ impl Reader<'_> {
                 };
                 self.pending.push(item);
                 let kind = frame.kind;
-                let next = self.current();
                 if next == b',' {
                     self.at += 1;
-                    self.skip();
-                    if kind == OBJECT {
-                        self.name()?;
-                    }
+                    let following = self.skip_space();
+                    token = if kind == OBJECT { self.name(following)? } else { following };
                     continue 'value;
                 }
                 if kind == ARRAY && next != b']' {
@@ -452,7 +471,7 @@ pub(super) fn unique(nodes: &[Node], text: &[u8]) -> bool {
     true
 }
 
-fn escaped_byte(byte: u8) -> ([u8; 6], usize) {
+const fn escaped_byte(byte: u8) -> ([u8; 6], usize) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let short = match byte {
         b'"' | b'\\' => byte,

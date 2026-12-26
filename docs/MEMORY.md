@@ -3317,7 +3317,11 @@ server:
   contiguous sibling range per container, and decoded UTF-8 plus exact decimal
   spellings in a separate buffer. Each offset and length fits in 29 bits; the
   input limit is 536,870,911 bytes. The parser validates the entire input and
-  owns all key and string bytes. It has no retained input slices. Navigation
+  owns all key and string bytes. It has no retained input slices. The first
+  byte after JSON whitespace stays unconsumed until the next token dispatch.
+  Fixed literals and complete four-digit hexadecimal escapes take one input
+  window; malformed or short windows count matching bytes to report the
+  original error offset. UTF-8 validation still precedes syntax checking. Navigation
   and checked permutations are Fai operations. Copies of a document can share
   the text, and views retain a particular index. Equality, ordering and hashing
   observe that storage and the selected token, so distinct indexes can render
@@ -3339,6 +3343,13 @@ server:
   quotes, literals and escapes on each call. Views keep their original index;
   copies compare structurally by their independent data, including field order,
   duplicates and exact numeric spellings. Copying a copy reuses the buffer.
+  One byte selects a kind and decoded span length or one of the 34 escaped
+  bytes. Codes follow the original order of the kind and argument pairs.
+  The little-endian prefix still counts both components of each pair, since
+  changing its units would reorder some structural keys. The encoder looks up
+  delimiters, escaping and lengths in a shared table. Each bounded output group
+  needs at most six syntax bytes per token beyond the remaining scalar data
+  and room for a final 24-byte write window.
   Contract generation for the opaque types requires a generator for the
   whole value, since an arbitrary buffer does not establish its index ranges.
   The source package retains its pattern-matchable tree, typed codecs, located

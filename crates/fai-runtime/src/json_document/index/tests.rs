@@ -185,7 +185,57 @@ fn detached_strings_keep_their_decoded_data() {
     let decoded = independent(br#"{"\u00e9":"a\/b"}"#);
     let other = independent("{\"é\":\"a/b\"}".as_bytes());
     assert_eq!(decoded, other);
-    assert_eq!(&decoded[8..decoded.len() - 16], "éa/b".as_bytes());
+    assert_eq!(&decoded[..4], &4_u32.to_le_bytes());
+    assert_eq!(&decoded[6..decoded.len() - 16], "éa/b".as_bytes());
+}
+
+#[test]
+fn detached_empty_names_and_values_cost_one_code_each() {
+    let fields = independent(br#"{"":"","":false,"":null}"#);
+    assert_eq!(fields.len(), 4 + 6 + 16);
+    assert_eq!(&fields[..4], &12_u32.to_le_bytes());
+}
+
+#[test]
+fn detached_escape_codes_cover_every_control_quote_and_backslash() {
+    let escaped: String = (0..=31_u8).chain([b'"', b'\\']).map(char::from).collect();
+    let quoted = serde_json::to_string(&escaped).unwrap();
+    let text = format!("{{{quoted}:[{quoted},{quoted}],{quoted}:{quoted}}}");
+    assert_eq!(detached_text(text.as_bytes()), text.as_bytes());
+}
+
+#[test]
+fn detached_code_order_still_compares_kind_and_length_before_payload() {
+    // Identical count prefixes. Number precedes text, and a shorter
+    // decoded name precedes a longer name even if its first byte is larger.
+    assert!(independent(br#"{"x":0}"#) < independent(br#"{"x":""}"#));
+    assert!(independent(br#"{"z":0}"#) < independent(br#"{"aa":0}"#));
+    assert!(independent(br#"{"x":"\""}"#) < independent(br#"{"x":"\\"}"#));
+}
+
+#[test]
+fn detached_length_order_preserves_the_low_byte_boundary() {
+    // A name, array opening, 125 booleans and array closing give 128
+    // tokens, or 256 logical components in the little-endian prefix.
+    let members = |n| {
+        let text = format!("{{\"a\":[{}]}}", vec!["false"; n].join(","));
+        independent(text.as_bytes())
+    };
+    let last = members(124);
+    let next = members(125);
+    assert_eq!(&last[..4], &[254, 0, 0, 0]);
+    assert_eq!(&next[..4], &[0, 1, 0, 0]);
+    assert!(next < last);
+}
+
+#[test]
+fn detached_maximum_delimiters_fit_the_last_slot_of_a_full_group() {
+    let text = format!("{{\"a\":[{}]}}", vec!["false"; 254].join(","));
+    let fields = independent(text.as_bytes());
+    let mut out = b"prefix:{".to_vec();
+    detached::write(&fields, &mut out);
+    out.push(b'}');
+    assert_eq!(out, format!("prefix:{text}").as_bytes());
 }
 
 #[test]
@@ -224,6 +274,22 @@ mod detached_proptests {
     use proptest::prelude::*;
 
     proptest! {
+        #[test]
+        fn short_names_and_values_match_the_document_writer(
+            left in 0..=17usize,
+            right in 0..=17usize,
+            digits in 1..=18usize,
+            rows in 0..=128usize,
+        ) {
+            let name = "k".repeat(left);
+            let value = "v".repeat(right);
+            let number = "8".repeat(digits);
+            let pair = format!(r#""{name}":["{value}",{number},{number},"{value}"]"#);
+            let text = format!("{{{}}}", vec![pair; rows].join(","));
+            let reference = render(&parse(text.as_bytes(), 8).unwrap());
+            prop_assert_eq!(detached_text(text.as_bytes()), reference);
+        }
+
         #[test]
         fn escaped_strings_match_the_document_writer(
             names in prop::collection::vec((any::<String>(), any::<String>()), 0..12)
@@ -287,6 +353,38 @@ fn literal_mismatch_reports_first_difference() {
 }
 
 #[test]
+fn lookahead_retains_value_bytes_across_names_and_nested_containers() {
+    let text = b" \r[ \ttrue, null, { \"a\" :\n [  ], \"b\" : { }, \"c\" : -7.00e+3 },false ]\n";
+    let expected = br#"[true,null,{"a":[],"b":{},"c":-7.00e+3},false]"#;
+    assert_eq!(render(&parse(text, 3).unwrap()), expected);
+}
+
+#[test]
+fn missing_value_after_a_spaced_colon_reports_eof() {
+    rejected(b"{\"a\" : \r\n  ", 11, "expected JSON value");
+}
+
+#[test]
+fn a_nul_at_an_array_value_is_not_ignored() {
+    rejected(b"[1,\0]", 3, "expected JSON value");
+}
+
+#[test]
+fn form_feed_between_tokens_is_not_whitespace() {
+    rejected(b"[false,  \x0cnull]", 9, "expected JSON value");
+}
+
+#[test]
+fn truncated_literal_only_counts_matching_input_bytes() {
+    rejected(b"  \t[ f", 6, "invalid JSON literal");
+}
+
+#[test]
+fn literal_mismatch_after_a_multibyte_name_has_a_byte_offset() {
+    rejected(r#"{"猫": nulX}"#.as_bytes(), 11, "invalid JSON literal");
+}
+
+#[test]
 fn minus_requires_an_integer() {
     rejected(b"[-]", 2, "expected digit");
 }
@@ -338,6 +436,22 @@ fn malformed_escape_reports_non_hex_digit() {
 }
 
 #[test]
+fn a_truncated_escape_locates_the_first_missing_digit() {
+    rejected(br#""\uAaF"#, 6, "expected hexadecimal escape digit");
+}
+
+#[test]
+fn a_bad_digit_in_the_second_surrogate_uses_its_own_offset() {
+    rejected(br#""\uD83D\uDcx0""#, 11, "expected hexadecimal escape digit");
+}
+
+#[test]
+fn adjacent_mixed_case_escapes_emit_the_exact_scalars() {
+    let doc = parse(br#""\uaBcD\u00eF\uFfFf""#, 0).unwrap();
+    assert_eq!(doc.text, "\u{abcd}ï\u{ffff}".as_bytes());
+}
+
+#[test]
 fn lone_low_surrogate_is_not_a_scalar() {
     rejected(br#""\udc00""#, 3, "unpaired low surrogate");
 }
@@ -363,6 +477,31 @@ mod proptests {
     use proptest::prelude::*;
 
     proptest! {
+        #[test]
+        fn a_hex_window_agrees_with_individual_ascii_digits(
+            prefix in proptest::collection::vec(any::<u8>(), 0..16),
+            digits in proptest::collection::vec(prop_oneof![b'0'..=b'9', b'a'..=b'f', b'A'..=b'F'], 0..=4),
+            rest in proptest::collection::vec(any::<u8>(), 0..12)
+        ) {
+            let at = prefix.len();
+            let input = [prefix, digits, rest].concat();
+            let mut reader = Reader {
+                input: &input,
+                at,
+                text: Vec::new(),
+                nodes: Vec::new(),
+                pending: Vec::new(),
+            };
+            let n = input[at..].iter().take(4).take_while(|b| b.is_ascii_hexdigit()).count();
+            if n == 4 {
+                let value = std::str::from_utf8(&input[at..at+4]).unwrap();
+                prop_assert_eq!(reader.hex(), Ok(u32::from_str_radix(value, 16).unwrap()));
+                prop_assert_eq!(reader.at, at + 4);
+            } else {
+                prop_assert_eq!(reader.hex(), Err((at + n, "expected hexadecimal escape digit")));
+            }
+        }
+
         #[test]
         fn including_members_matches_the_contents_of_full_output(
             key in any::<String>(), value in any::<String>(), number in any::<i64>()

@@ -5,9 +5,9 @@
 
 use super::{ARRAY, ESCAPED, FALSE, NULL, NUMBER, Node, OBJECT, STRING, TRUE};
 
-// Each two-byte entry identifies a value and a length of at most 16.
-// Container boundaries, booleans and null carry no text. A long scalar
-// continues with ordinary data entries, even across a UTF-8 boundary.
+// One byte identifies both a token and its decoded length. The codes for
+// each kind are consecutive, in length order. A long scalar continues
+// with ordinary data entries, even across a UTF-8 boundary.
 #[derive(Clone, Copy)]
 #[repr(u8)]
 enum Kind {
@@ -47,8 +47,10 @@ struct Fields {
 
 impl Fields {
     fn part(&mut self, kind: Kind, bytes: &[u8]) {
-        debug_assert!(bytes.len() <= 16);
-        self.metadata.extend_from_slice(&[kind as u8, bytes.len() as u8]);
+        let tag = kind as usize;
+        let first = ALPHABET.first[tag];
+        debug_assert!(bytes.len() < usize::from(ALPHABET.first[tag + 1] - first));
+        self.metadata.push(first + bytes.len() as u8);
         self.payload.extend_from_slice(bytes);
     }
 
@@ -77,8 +79,8 @@ impl Fields {
                 self.part(first, &[]);
                 first = Kind::Data;
             }
-            // Store the actual decoded ASCII byte. Escaping happens at output.
-            self.metadata.extend_from_slice(&[Kind::Special as u8, byte]);
+            // Controls precede quote and backslash in decoded byte order.
+            self.metadata.push(special_code(byte));
             bytes = remaining;
         }
         self.part(end, &[]);
@@ -88,9 +90,10 @@ impl Fields {
         if self.metadata.is_empty() {
             return Vec::new();
         }
-        // A document contains fewer than 2^29 bytes. Each input byte
-        // accounts for at most one two-byte entry, including delimiters.
-        let size = u32::try_from(self.metadata.len()).expect("bounded member count");
+        // Keep the little-endian count of logical (kind, argument) components
+        // so the shorter encoding preserves structural ordering. Each input
+        // byte accounts for at most one pair in a document below 2^29 bytes.
+        let size = u32::try_from(2 * self.metadata.len()).expect("bounded member count");
         let mut bytes = Vec::with_capacity(4 + self.metadata.len() + self.payload.len() + 16);
         bytes.extend_from_slice(&size.to_le_bytes());
         bytes.extend_from_slice(&self.metadata);
@@ -147,16 +150,21 @@ pub(in super::super) fn copy(nodes: &[Node], text: &[u8], root: Node) -> Vec<u8>
 
 #[derive(Clone, Copy)]
 #[repr(align(16))]
-struct Syntax {
+struct Output {
     left: [u8; 8],
     right: [u8; 2],
-    before: u8,
-    after: u8,
+    begin: u8,
+    end: u8,
+    count: u8,
+    size: u8,
 }
 
-const fn delimit(left: &[u8], right: &[u8]) -> Syntax {
-    let mut entry =
-        Syntax { left: [0; 8], right: [0; 2], before: left.len() as u8, after: right.len() as u8 };
+const fn layout(left: &[u8], count: u8, right: &[u8]) -> Output {
+    assert!(left.len() + right.len() <= 6 && count <= 16 && right.len() <= 2);
+    let begin = left.len() as u8;
+    let end = begin + count;
+    let size = end + right.len() as u8;
+    let mut entry = Output { left: [0; 8], right: [0; 2], begin, end, count, size };
     let mut i = 0;
     while i < left.len() {
         entry.left[i] = left[i];
@@ -170,69 +178,111 @@ const fn delimit(left: &[u8], right: &[u8]) -> Syntax {
     entry
 }
 
-const fn prefix(text: &[u8]) -> Syntax {
-    delimit(text, b"")
+struct Alphabet {
+    first: [u8; Kind::Special as usize + 1],
+    output: [Output; 256],
 }
 
-// Every document uses the same syntax. Map each tag explicitly so the enum
-// declaration and the encoder do not depend on the same ordering.
-static SYNTAX: [Syntax; Kind::Special as usize] = {
-    let mut table = [prefix(b""); Kind::Special as usize];
-    table[Kind::Null as usize] = prefix(b"null");
-    table[Kind::False as usize] = prefix(b"false");
-    table[Kind::True as usize] = prefix(b"true");
-    table[Kind::Text as usize] = delimit(b"\"", b"\"");
-    table[Kind::Array as usize] = prefix(b"[");
-    table[Kind::Object as usize] = prefix(b"{");
-    table[Kind::NextNull as usize] = prefix(b",null");
-    table[Kind::NextFalse as usize] = prefix(b",false");
-    table[Kind::NextTrue as usize] = prefix(b",true");
-    table[Kind::NextNumber as usize] = prefix(b",");
-    table[Kind::NextText as usize] = delimit(b",\"", b"\"");
-    table[Kind::NextArray as usize] = prefix(b",[");
-    table[Kind::NextObject as usize] = prefix(b",{");
-    table[Kind::FirstName as usize] = delimit(b"\"", b"\":");
-    table[Kind::Name as usize] = delimit(b",\"", b"\":");
-    table[Kind::EndArray as usize] = prefix(b"]");
-    table[Kind::EndObject as usize] = prefix(b"}");
-    table[Kind::StartText as usize] = prefix(b"\"");
-    table[Kind::StartNextText as usize] = prefix(b",\"");
-    table[Kind::EndText as usize] = prefix(b"\"");
-    table[Kind::StartFirstName as usize] = prefix(b"\"");
-    table[Kind::StartName as usize] = prefix(b",\"");
-    table[Kind::EndName as usize] = prefix(b"\":");
-    table
+// This table is shared by every document. Field copies contain only the
+// codes and decoded payload. All JSON syntax comes from the encoder.
+static ALPHABET: Alphabet = {
+    // Kind, maximum payload length, left delimiter, right delimiter.
+    let kinds: &[(Kind, u8, &[u8], &[u8])] = &[
+        (Kind::Null, 0, b"null", b""),
+        (Kind::False, 0, b"false", b""),
+        (Kind::True, 0, b"true", b""),
+        (Kind::Number, 16, b"", b""),
+        (Kind::Text, 16, b"\"", b"\""),
+        (Kind::Array, 0, b"[", b""),
+        (Kind::Object, 0, b"{", b""),
+        (Kind::NextNull, 0, b",null", b""),
+        (Kind::NextFalse, 0, b",false", b""),
+        (Kind::NextTrue, 0, b",true", b""),
+        (Kind::NextNumber, 16, b",", b""),
+        (Kind::NextText, 16, b",\"", b"\""),
+        (Kind::NextArray, 0, b",[", b""),
+        (Kind::NextObject, 0, b",{", b""),
+        (Kind::FirstName, 16, b"\"", b"\":"),
+        (Kind::Name, 16, b",\"", b"\":"),
+        (Kind::EndArray, 0, b"]", b""),
+        (Kind::EndObject, 0, b"}", b""),
+        (Kind::StartText, 16, b"\"", b""),
+        (Kind::StartNextText, 16, b",\"", b""),
+        (Kind::EndText, 0, b"\"", b""),
+        (Kind::StartFirstName, 16, b"\"", b""),
+        (Kind::StartName, 16, b",\"", b""),
+        (Kind::EndName, 0, b"\":", b""),
+        (Kind::Data, 16, b"", b""),
+    ];
+    assert!(kinds.len() == Kind::Special as usize);
+    let mut first = [0; Kind::Special as usize + 1];
+    let mut output = [layout(b"", 0, b""); 256];
+    let mut tag = 0;
+    let mut code = 0;
+    while tag < kinds.len() {
+        let (kind, width, left, right) = kinds[tag];
+        assert!(tag == kind as usize);
+        first[tag] = code as u8;
+        let mut n = 0;
+        while n <= width {
+            output[code] = layout(left, n, right);
+            code += 1;
+            n += 1;
+        }
+        tag += 1;
+    }
+    assert!(code + 34 <= output.len());
+    first[Kind::Special as usize] = code as u8;
+    let mut escape = 0;
+    while escape < 34 {
+        let byte = match escape {
+            32 => b'"',
+            33 => b'\\',
+            other => other,
+        };
+        let (text, n) = super::escaped_byte(byte);
+        let (visible, _) = text.split_at(n);
+        output[code] = layout(visible, 0, b"");
+        code += 1;
+        escape += 1;
+    }
+    Alphabet { first, output }
 };
+
+fn special_code(byte: u8) -> u8 {
+    let offset = match byte {
+        0..=31 => byte,
+        b'"' => 32,
+        b'\\' => 33,
+        _ => unreachable!("ordinary string byte"),
+    };
+    ALPHABET.first[Kind::Special as usize] + offset
+}
 
 pub(in super::super) fn write(bytes: &[u8], out: &mut Vec<u8>) {
     if bytes.is_empty() {
         return;
     }
     let (size, body) = bytes.split_first_chunk::<4>().expect("member header");
-    let (codes, mut payload) = body.split_at(u32::from_le_bytes(*size) as usize);
-    // Limit the extra initialized space even for a very large collection.
-    // Each token writes at most six prefix bytes, a 16-byte window and
-    // a two-byte suffix. Only bytes in the true span survive truncation.
-    for group in codes.as_chunks::<2>().0.chunks(256) {
+    let (codes, mut payload) = body.split_at(u32::from_le_bytes(*size) as usize / 2);
+    // Each token fits a 24-byte write window, with at most six bytes
+    // beyond its payload. The last group can use a tighter bound: the
+    // payload includes 16 padding bytes, so eight more cover the window.
+    for group in codes.chunks(256) {
         let start = out.len();
-        out.resize(start + 24 * group.len(), 0);
+        let space = (24 * group.len()).min(payload.len() + 6 * group.len() + 8);
+        out.resize(start + space, 0);
         let mut tail = &mut out[start..];
-        for &[tag, count] in group {
-            if tag == Kind::Special as u8 {
-                let (escape, n) = super::escaped_byte(count);
-                tail[..n].copy_from_slice(&escape[..n]);
-                tail = &mut tail[n..];
-                continue;
-            }
-            let syntax = &SYNTAX[tag as usize];
-            let from = syntax.before as usize;
-            let end = from + count as usize;
+        for &code in group {
+            let item = &ALPHABET.output[code as usize];
+            let from = item.begin as usize;
+            let end = item.end as usize;
             let target = tail.first_chunk_mut::<24>().expect("reserved token window");
-            target[..8].copy_from_slice(&syntax.left);
+            target[..8].copy_from_slice(&item.left);
             target[from..from + 16].copy_from_slice(&payload[..16]);
-            target[end..end + 2].copy_from_slice(&syntax.right);
-            payload = &payload[count as usize..];
-            tail = &mut tail[end + syntax.after as usize..];
+            target[end..end + 2].copy_from_slice(&item.right);
+            payload = &payload[item.count as usize..];
+            tail = &mut tail[item.size as usize..];
         }
         let unused = tail.len();
         out.truncate(out.len() - unused);

@@ -29,6 +29,11 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `JsonDocument` reuses the next input byte across parsing steps and reads
+  complete literals and hexadecimal escapes together. Invalid input still
+  reports the first mismatched or missing byte.
+- `JsonDocument.copyMembers` uses one byte of metadata per token instead of
+  two. Encoding copied fields also initializes less temporary output space.
 - Busy scheduler workers can reuse up to 208 KiB of recently freed page
   mappings. Idle workers release them and all spares are released before
   the scheduler reports completion.

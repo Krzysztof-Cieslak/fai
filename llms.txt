@@ -1237,8 +1237,10 @@ objects if your protocol disallows repeated keys. `JsonDocument.toBytes` and
 `JsonDocument.encode` produce compact JSON for `Http.bytesBody`. Use
 `JsonDocument.rows` to emit JSON objects from typed arrays. To keep a few
 objects from a larger document, use `JsonDocument.copyMembers` on the
-selected groups of fields. The optional
-`json` package supplies typed application decoders and a pattern-matchable tree.
+selected groups of fields. A copy owns compact decoded data. Encoding escapes
+strings afresh and preserves duplicate names, field order and exact number
+spellings. The optional `json` package supplies typed application decoders
+and a pattern-matchable tree.
 
 A clean EOF between requests ends the loop. A partial head or body is an error.
 HTTP/1.0 closes after its response. Cancel the serving task to terminate idle
@@ -1400,6 +1402,8 @@ forall xs: mirror (mirror xs) = xs
 `parse : String -> Result Document Error`, `parseBytes : Bytes -> Result Document Error`
 and `parseBytesWithDepth : Int -> Bytes -> Result Document Error` validate one
 whole document. Errors have `message : String` and a zero-based byte `offset`.
+UTF-8 is checked before JSON syntax. An invalid literal or hexadecimal escape
+reports the first mismatched byte, or the input length for a missing byte at EOF.
 Nesting defaults to 256 open containers; zero permits scalars only. Maximum
 input size is 536,870,911 bytes. Keys retain order and duplicates.
 `hasUniqueNames : Document -> Bool` checks exact decoded names in every object.

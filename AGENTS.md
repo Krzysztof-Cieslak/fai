@@ -967,7 +967,10 @@ case-insensitively; `Web.addHeader` preserves duplicates such as `Set-Cookie`.
 
 The standard `JsonDocument` module owns decoded UTF-8 text and one indexed
 array of tokens. It preserves object order, duplicate names and exact number
-spellings. `hasUniqueNames` checks every object. Views keep the document alive;
+spellings. The reader keeps the next non-whitespace byte at its original offset.
+It checks UTF-8 before JSON syntax and locates the first mismatched byte in
+an invalid literal or hexadecimal escape. `hasUniqueNames` checks every
+object. Views keep the document alive;
 `permuteArrays` checks the requested source positions before returning a new
 document. `encode` writes UTF-8 from values and embedded views, including
 ordered groups of object members. A view's structural identity includes the
@@ -978,6 +981,9 @@ in column order, without constructing the individual objects first.
 `JsonDocument.copyMembers` detaches a selected object's decoded names and
 values from the surrounding document. `Include` and `ObjectColumn` accept
 both views and copies. The representation participates in structural equality.
+Each copied token occupies one metadata byte, identifying its kind and span
+length or decoded control character. A shared table supplies JSON syntax when
+encoding. The component count and token order preserve comparisons of copies.
 
 The optional `packages/json` library is written in Fai. `Json.parse`/`parseBytes`
 read strict UTF-8 JSON into an ordered, duplicate-preserving value tree;
