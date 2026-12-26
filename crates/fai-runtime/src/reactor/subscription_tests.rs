@@ -57,7 +57,7 @@ fn a_failed_registration_retracts_only_its_own_token_and_does_not_park() {
 }
 
 #[test]
-fn input_arriving_before_the_first_subscription_wakes_a_sole_worker() {
+fn the_reactor_thread_delivers_input_already_present_on_subscription() {
     run_driver("subscription:arrive", 1);
 }
 
@@ -86,6 +86,41 @@ fn close_wakes_the_first_waiter_on_a_newly_subscribed_connection() {
     run_driver("subscription:close", 1);
 }
 
+#[test]
+fn input_arriving_before_the_first_subscription_wakes_a_sole_worker() {
+    run_driver("subscription:worker:arrive", 1);
+}
+
+#[test]
+fn the_worker_pool_observes_bytes_queued_before_subscription() {
+    run_driver("subscription:worker:arrive", 4);
+}
+
+#[test]
+fn a_writable_subscription_can_wake_an_idle_worker() {
+    run_driver("subscription:worker:writable", 4);
+}
+
+#[test]
+fn a_worker_adding_write_interest_preserves_another_workers_read() {
+    run_driver("subscription:worker:both", 4);
+}
+
+#[test]
+fn concurrent_pollers_wake_both_readers_from_one_edge() {
+    run_driver("subscription:worker:readers", 4);
+}
+
+#[test]
+fn the_worker_pool_can_reuse_a_subscription_after_cancellation() {
+    run_driver("subscription:worker:cancel", 4);
+}
+
+#[test]
+fn closing_a_subscribed_stream_wakes_a_reader_in_the_worker_pool() {
+    run_driver("subscription:worker:close", 4);
+}
+
 fn reader(connection: &Arc<NetObject>) -> Arc<scheduler::Handle> {
     let socket = Arc::clone(connection);
     scheduler::spawn(Box::new(move || {
@@ -101,6 +136,19 @@ fn reader(connection: &Arc<NetObject>) -> Arc<scheduler::Handle> {
 }
 
 pub(super) fn exercise(mode: &str) {
+    // Creating an IoSource also chooses the poll driver. Install it inside
+    // the task when the worker should drive readiness, before making a token.
+    let mode = if let Some(mode) = mode.strip_prefix("worker:") {
+        scheduler::block_on(Box::new(|| {
+            assert!(reactor().worker_poll.is_some());
+            crate::FAI_UNIT
+        }));
+        assert_eq!(shared_waits(), !scheduler::has_single_worker());
+        mode
+    } else {
+        assert!(reactor().worker_poll.is_none());
+        mode
+    };
     let (stream, mut peer) = connected_pair();
     let src = IoSource::new(UNWATCHED);
     let connection = Arc::new(NetObject::Conn { sock: Mutex::new(stream), src: src.clone() });

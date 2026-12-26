@@ -2123,9 +2123,10 @@ On Linux an accepted TCP stream enters the reactor on its first blocked
 probe. Input can be watched alone until a write needs to park. The socket
 lock serializes these changes, and the token is published before registration.
 Each poll collects due timers and socket waiters, then enqueues them outside
-the wait locks. The scheduler notifies up to the number of workers asleep
-on its condition variable. Once the whole pool is idle, new submissions wake
-it directly. The one-worker blocking poll retains its separate waker.
+the wait locks. An idle poller can take one ready task itself. The scheduler
+reserves wakes for additional workers, forwarding any outstanding requests
+when the kernel combines several notifications. Installing the shared poller
+wakes workers already asleep on the condition variable.
 TCP reads up to 256 bytes use coroutine-stack storage. For 257 bytes through
 4 KiB, Unix workers borrow a private window for each nonblocking attempt.
 The borrow ends before parking. Other platforms keep the stack path.
@@ -2141,15 +2142,16 @@ concatenating chunks and forwarding to their existing send operation.
 Unix vectored sends suppress SIGPIPE per operation. A disconnected peer returns
 an ordinary error under default or custom signal handling; the runtime does not
 change the process-wide signal disposition.
-When the scheduler has one worker at reactor initialization, that worker polls
-network readiness and timers while idle. Off-thread scheduling wakes the poll;
-multi-worker execution retains the dedicated reactor thread.
-The sole worker rechecks runnable work after observing the poll driver, under
-the same idle lock that orders external submissions before their wake check.
-The lock is released before polling. A task queued before reactor startup
-cannot be stranded by the transition from a condition variable to I/O polling.
-The single worker also polls nonblocking after bounded task batches, so a queue
-that stays runnable cannot starve ready sockets or expired timers.
+A sole scheduler worker drives network readiness and timers while idle.
+On Linux, when a task initializes the reactor, idle workers can wait together
+on its epoll descriptor. Each uses private event storage. Other multi-worker
+configurations keep a dedicated reactor thread. Before blocking, a worker
+rechecks the shared queue and every worker queue under the lock that orders
+notifications. A transfer that makes a batch stealable signals waiting
+workers again. The lock is released before polling.
+A worker that leaves a wait to run a task passes responsibility for the next
+deadline to any remaining waiters. Busy workers also check readiness after
+bounded batches, so a continuously runnable queue cannot starve sockets or timers.
 When a task writes to TCP and starts a read on that connection in one turn,
 any busy worker may first serve local or shared runnable work. The task joins
 the tail of the shared queue, so successive handoffs cannot bypass waiting

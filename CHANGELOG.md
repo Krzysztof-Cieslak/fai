@@ -54,6 +54,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Linux, accepted TCP sockets start watching for readiness only when a
   read or write would block. A connection that completes immediately avoids
   the registration and teardown calls.
+- Linux scheduler workers can now share the wait for network readiness and
+  timers. An idle worker can resume a ready task directly, reducing wakeups
+  between the reactor and scheduler.
 - Concurrent sleeps register on separate worker queues, reducing contention
   while preserving deadline order and cancellation across worker migration.
 - Busy Linux workers can submit short TCP replies together with `io_uring`.
