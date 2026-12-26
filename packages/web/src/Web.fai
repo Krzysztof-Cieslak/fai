@@ -168,32 +168,44 @@ let jsonBodyErrorToString error =
   | JsonBodyReadError message -> message
   | InvalidJson error -> JsonDecode.readErrorToString error
 
+jsonBody : HttpContext 'e -> Result Bytes JsonBodyError / 'e
+let jsonBody ctx =
+  let media = header "Content-Type" ctx
+  if not (Option.withDefault false (Option.map jsonMediaType media)) then
+    Err (UnsupportedJsonMediaType media)
+  else
+    Result.mapError JsonBodyReadError (Http.bodyBytes ctx.request.body)
+
 /// Read the request body once and decode JSON. Content-Type must be
 /// application/json or a concrete application subtype ending in +json; matching
 /// is case-insensitive and parameters are allowed. Body bytes must be UTF-8.
 public readJson : JsonDecode.Decoder 'a -> HttpContext 'e -> Result 'a JsonBodyError / 'e
 let readJson decoder ctx =
-  let media = header "Content-Type" ctx
-  if not (Option.withDefault false (Option.map jsonMediaType media)) then
-    Err (UnsupportedJsonMediaType media)
-  else
-    match Http.bodyBytes ctx.request.body with
-    | Err message -> Err (JsonBodyReadError message)
-    | Ok bytes ->
-      Result.mapError (fun error -> InvalidJson error) (JsonDecode.fromBytes decoder bytes)
+  match jsonBody ctx with
+  | Err error -> Err error
+  | Ok bytes -> Result.mapError InvalidJson (JsonDecode.fromBytes decoder bytes)
+
+/// Read JSON using a document reader. The reader must validate the complete
+/// UTF-8 body, including any schema and duplicate-name policy. A reader error
+/// becomes 400 with its public message. Media and transport errors are handled
+/// before invoking the reader.
+public bindJsonUsing : (Bytes -> Result 'a String) -> ('a -> HttpHandler 'e) -> HttpHandler 'e
+let bindJsonUsing read handler ctx =
+  match jsonBody ctx with
+  | Err (JsonBodyReadError message) -> Fail message
+  | Err error -> respond 415 (jsonBodyErrorToString error) ctx
+  | Ok bytes ->
+    match read bytes with
+    | Err message -> badRequest message ctx
+    | Ok value -> handler value ctx
 
 /// Decode a request and invoke a typed handler. Unsupported media types become
 /// 415, invalid JSON/schema becomes 400, and a body transport failure becomes
 /// Fail. The request body's effects and the handler's effects are forwarded.
 public bindJson : JsonDecode.Decoder 'a -> ('a -> HttpHandler 'e) -> HttpHandler 'e
 let bindJson decoder handler ctx =
-  match readJson decoder ctx with
-  | Ok value -> handler value ctx
-  | Err error ->
-    match error with
-    | UnsupportedJsonMediaType _ -> respond 415 (jsonBodyErrorToString error) ctx
-    | InvalidJson _ -> badRequest (jsonBodyErrorToString error) ctx
-    | JsonBodyReadError message -> Fail message
+  let read bytes = Result.mapError JsonDecode.readErrorToString (JsonDecode.fromBytes decoder bytes)
+  bindJsonUsing read handler ctx
 
 // --- Responses -------------------------------------------------------------
 /// The standard reason phrase for an HTTP status code (e.g. `404 -> "Not Found"`),
@@ -312,6 +324,17 @@ let respondJson status value ctx =
 /// Respond 200 OK with a JSON value.
 public json : Json.Value -> HttpHandler 'e
 let json value ctx = respondJson 200 value ctx
+
+/// Serialize with a writer that produces a complete UTF-8 JSON document.
+/// The writer owns validation. The response retains middleware headers and
+/// replaces Content-Type and stale Content-Length as for respondJson.
+public respondJsonUsing : Int -> ('a -> Bytes) -> 'a -> HttpHandler 'e
+let respondJsonUsing status write value ctx =
+  typedReply status "application/json" (Http.bytesBody (write value)) ctx
+
+/// Serialize a value with a JSON document writer and respond 200 OK.
+public jsonUsing : ('a -> Bytes) -> 'a -> HttpHandler 'e
+let jsonUsing write value ctx = respondJsonUsing 200 write value ctx
 
 /// Encode an application value and respond with an explicit status. An encoding
 /// error becomes Fail before a response body is produced.
