@@ -139,7 +139,7 @@ def transfers(client, work):
     """Run known answers under one and two workers, including the negative input."""
     for name, args, expected in (
         ("HigherOrderNumbers", ["unary", "partial", "binary", "unknown"], "ok:ok:ok:wrong\n"),
-        ("RuntimeTransfer", ["λ", "runtime"], "calls:suspension:buffers:fields:keys:tables\n"),
+        ("RuntimeTransfer", ["λ", "runtime"], "calls:suspension:buffers:fields:keys:tables:startup\n"),
         ("HttpsReads", [], "15360:15360\n"),
         ("JsonDocuments", [], "documents:ok\n"),
         ("HttpListenerExit", [], "error:error:cancelled\n"),

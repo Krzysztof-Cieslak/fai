@@ -185,6 +185,26 @@ let tables c scope extra =
     extra
   ] && Headers.get "X" dynamic = Some extra && Headers.getAll "X" stored = previous
 
+// With one worker the cancellation arrives before the child starts. Other
+// workers may already have parked it. Both paths must release the capture
+// after publishing the same reusable result.
+startup : Concurrency -> Nursery -> String -> Bool / { Concurrency }
+let startup c scope text =
+  let gate = c.channel 1
+  let payload = Bytes.fromString (text ++ content)
+  let task =
+    c.spawn scope (fun _ ->
+      match c.recv gate with
+      | None -> append payload
+      | Some () -> Bytes.empty)
+  let _ = c.cancel task
+  let first = c.await task
+  let again = c.await task
+  let indices = List.range 0 512
+  let key i = text ++ Int.toString i
+  let values = Async.mapConcurrent c key indices
+  first = append payload && again = first && values = List.map key indices
+
 public main : Runtime -> Unit / { Concurrency, Console, Env }
 let main rt =
   let c = rt.concurrency
@@ -196,6 +216,7 @@ let main rt =
       report "buffers" (buffers c scope),
       report "fields" (fields c scope text && projections c scope text),
       report "keys" (keys c scope text),
-      report "tables" (tables c scope text)
+      report "tables" (tables c scope text),
+      report "startup" (startup c scope text)
     ])
   rt.console.writeLine (String.join ":" checks)

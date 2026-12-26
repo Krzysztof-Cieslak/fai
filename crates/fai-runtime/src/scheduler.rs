@@ -9,7 +9,7 @@
 //! multiplex onto few threads (the M:N shape) and `await` never blocks a worker.
 //!
 //! Ownership & safety. A task is an `Arc<Task>` whose coroutine sits behind a
-//! `Mutex<Option<…>>`; a worker holds that lock for the *duration* of a resume,
+//! `Mutex<Execution>`; a worker holds that lock for the *duration* of a resume,
 //! so a task can never be resumed on two workers at once and a wake that arrives
 //! mid-run simply blocks until the running worker releases the lock. A parked task
 //! is referenced only by the one synchronization object it waits on (a task handle
@@ -63,10 +63,17 @@ type TaskCoro = Coroutine<(), Suspend, ()>;
 struct SendCoro(TaskCoro);
 unsafe impl Send for SendCoro {}
 
-/// A green task. The coroutine is `None` once the body has returned, so a spurious
-/// wake of a finished task is a no-op.
+// A queued task needs only its entry and completion callbacks. The first
+// worker to run it can use a stack returned since the task was queued.
+enum Execution {
+    Pending { body: Box<dyn FnOnce() -> Value + Send>, done: Box<dyn FnOnce(Value) + Send> },
+    Started(SendCoro),
+    Finished,
+}
+
+/// A green task. The execution lock serializes startup, resumes and retirement.
 struct Task {
-    coro: Mutex<Option<SendCoro>>,
+    coro: Mutex<Execution>,
     /// The coroutine's yielder, published by the coroutine on its first entry and
     /// read by [`run_task`] to re-establish the per-worker yielder before every
     /// resume. Stable for the coroutine's life (it lives at a fixed spot on the
@@ -389,7 +396,7 @@ fn register_child(child: &Arc<Task>) {
 // The global scheduler.
 // ---------------------------------------------------------------------------
 
-/// Finished stacks can move from any worker back to the task creator. Keep
+/// Finished stacks can move from any worker to the next task to start. Keep
 /// their guard pages and cap the number of idle mappings across the pool.
 #[cfg(not(windows))]
 const SPARE_STACKS: usize = 32;
@@ -715,7 +722,10 @@ fn find_task(sched: &Scheduler, local: &Deque<Arc<Task>>) -> Option<Arc<Task>> {
 /// Returns true only when the worker should requeue the runnable task.
 fn run_task(task: &Arc<Task>) -> bool {
     let mut guard = task.coro.lock().expect("task coro lock");
-    let Some(coro) = guard.as_mut() else {
+    if matches!(*guard, Execution::Pending { .. }) {
+        start_task(&mut guard);
+    }
+    let Execution::Started(coro) = &mut *guard else {
         return false; // already finished (a spurious wake)
     };
     let prev = CURRENT_TASK.with(|c| c.replace(Arc::as_ptr(task)));
@@ -735,8 +745,11 @@ fn run_task(task: &Arc<Task>) -> bool {
         }
         CoroutineResult::Return(()) => {
             // Only a returned coroutine has released all its stack frames.
-            // A stale wake must see None even if a new task takes the stack.
-            let completed = guard.take().expect("returned coroutine");
+            // A stale wake must see Finished even if a new task takes the stack.
+            let Execution::Started(completed) = std::mem::replace(&mut *guard, Execution::Finished)
+            else {
+                unreachable!("only a started coroutine can return")
+            };
             drop(guard);
             let sched = scheduler();
             let mut active = sched.active.lock().expect("active lock");
@@ -752,11 +765,12 @@ fn run_task(task: &Arc<Task>) -> bool {
     false
 }
 
-/// Builds a task whose body runs `body` and stores the result via `on_done`.
-fn make_task(
-    body: Box<dyn FnOnce() -> Value + Send>,
-    on_done: Box<dyn FnOnce(Value) + Send>,
-) -> Arc<Task> {
+// The task cannot be resumed again until this worker releases its lock.
+// Even a cancelled task enters its body to observe cancellation and clean up.
+fn start_task(slot: &mut Execution) {
+    let Execution::Pending { body, done } = std::mem::replace(slot, Execution::Finished) else {
+        unreachable!("a task can only start once")
+    };
     let entry = move |yielder: &Yielder<(), Suspend>, ()| {
         let y = std::ptr::from_ref(yielder);
         CURRENT_YIELDER.with(|c| c.set(y));
@@ -769,21 +783,31 @@ fn make_task(
         // resume, which holds an `Arc` to it.
         unsafe { (*task).yielder.store(y.cast_mut(), Ordering::Relaxed) };
         let result = body();
-        on_done(result);
+        done(result);
     };
-    // Count the task before publication. Only the spare lookup shares this
-    // lock; allocate a fresh stack and initialize the coroutine outside it.
-    let mut active = scheduler().active.lock().expect("active lock");
-    active.live += 1;
     #[cfg(not(windows))]
-    let spare = active.spares.pop();
-    drop(active);
-    #[cfg(not(windows))]
-    let coro = Coroutine::with_stack(spare.unwrap_or_default(), entry);
+    let coro = {
+        // Release the pool lock before reserving memory or touching the stack.
+        let spare = scheduler().active.lock().expect("active lock").spares.pop();
+        let stack = spare.unwrap_or_else(|| {
+            DefaultStack::new(1024 * 1024)
+                .unwrap_or_else(|_| crate::fai_panic("cannot allocate a task stack"))
+        });
+        Coroutine::with_stack(stack, entry)
+    };
     #[cfg(windows)]
     let coro = Coroutine::new(entry);
+    *slot = Execution::Started(SendCoro(coro));
+}
+
+/// Count a task before publication, including while it is waiting to start.
+fn make_task(
+    body: Box<dyn FnOnce() -> Value + Send>,
+    on_done: Box<dyn FnOnce(Value) + Send>,
+) -> Arc<Task> {
+    scheduler().active.lock().expect("active lock").live += 1;
     Arc::new(Task {
-        coro: Mutex::new(Some(SendCoro(coro))),
+        coro: Mutex::new(Execution::Pending { body, done: on_done }),
         yielder: AtomicPtr::new(std::ptr::null_mut()),
         cancelled: AtomicBool::new(false),
         cleanup_depth: AtomicUsize::new(0),
@@ -1574,7 +1598,7 @@ pub extern "C" fn fai_block_on(main_thunk: Value) -> Value {
 #[cfg(test)]
 pub(crate) fn idle_waiter() -> Parked {
     Parked(Arc::new(Task {
-        coro: Mutex::new(None),
+        coro: Mutex::new(Execution::Finished),
         yielder: AtomicPtr::new(std::ptr::null_mut()),
         cancelled: AtomicBool::new(false),
         cleanup_depth: AtomicUsize::new(0),
@@ -1853,6 +1877,66 @@ mod tests {
         finish.wait();
         first.join().unwrap();
         assert_eq!(result.load(Ordering::Acquire), imm(1));
+    }
+
+    #[test]
+    fn a_task_acquires_its_stack_at_first_resume_and_keeps_it_while_parked() {
+        let task = make_task(
+            Box::new(|| {
+                let before = current_yielder_ptr();
+                park();
+                assert_eq!(before, current_yielder_ptr());
+                imm(7)
+            }),
+            Box::new(|value| assert_eq!(value, imm(7))),
+        );
+        assert!(matches!(*task.coro.lock().unwrap(), Execution::Pending { .. }));
+        assert!(task.yielder.load(Ordering::Relaxed).is_null());
+        assert!(!run_task(&task));
+        assert!(matches!(*task.coro.lock().unwrap(), Execution::Started(_)));
+        assert!(!run_task(&task));
+        assert!(matches!(*task.coro.lock().unwrap(), Execution::Finished));
+    }
+
+    #[test]
+    fn competing_first_wakes_complete_a_task_exactly_once() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::clone(&calls);
+        let finished = Arc::clone(&calls);
+        let task = make_task(
+            Box::new(move || {
+                assert_eq!(entered.fetch_add(1, Ordering::Relaxed), 0);
+                imm(9)
+            }),
+            Box::new(move |value| {
+                assert_eq!(value, imm(9));
+                assert_eq!(finished.fetch_add(1, Ordering::Relaxed), 1);
+            }),
+        );
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let run = || {
+                start.wait();
+                assert!(!run_task(&task));
+            };
+            scope.spawn(run);
+            run();
+        });
+        assert!(!run_task(&task));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn cancellation_before_first_resume_reaches_the_body_and_completion() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let task = make_task(
+            Box::new(|| imm(i64::from(is_cancelled()))),
+            Box::new(move |value| send.send(value).unwrap()),
+        );
+        cancel_task(&task);
+        assert_eq!(receive.recv_timeout(Duration::from_secs(5)).unwrap(), imm(1));
+        assert!(!run_task(&task));
+        assert!(matches!(*task.coro.lock().unwrap(), Execution::Finished));
     }
 
     #[test]

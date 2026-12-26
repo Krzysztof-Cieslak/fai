@@ -2365,6 +2365,12 @@ server:
   `!Send`, so it is wrapped in a `Send` newtype justified by the task stack holding
   only `Send` data (Fai values are plain words, the runtime is thread-safe). The
   pool starts **lazily** on first use, so a program that never spawns pays nothing.
+  Task registration counts active work before publication. A task awaiting its
+  first turn holds only the callbacks and scheduler state. The first worker
+  to resume it sets up its coroutine or fiber, even for a pre-cancelled task
+  whose body still owns captures and cleanup. The same task lock serializes
+  this transition, later resumes and retirement. Failure to reserve a stack
+  is a runtime fault, so a lost worker cannot strand pending joins.
   On Unix the active-task count also guards up to 32 spare `corosensei` stacks.
   A completed task detaches its coroutine under the resume lock before returning
   the stack. A stale wake therefore observes a finished task. Reuse keeps the
