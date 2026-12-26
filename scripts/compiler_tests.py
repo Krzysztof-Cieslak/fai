@@ -141,6 +141,7 @@ def transfers(client, work):
         ("HigherOrderNumbers", ["unary", "partial", "binary", "unknown"], "ok:ok:ok:wrong\n"),
         ("RuntimeTransfer", ["λ", "runtime"], "calls:suspension:buffers:fields:keys:tables\n"),
         ("HttpsReads", [], "15360:15360\n"),
+        ("JsonDocuments", [], "documents:ok\n"),
     ):
         project = work / name
         project.mkdir()

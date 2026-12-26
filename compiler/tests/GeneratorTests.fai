@@ -121,6 +121,32 @@ let nativeTable moduleName overrides nested =
       else
         Expect.isTrue "a user table keeps its constructor" (Dict.member element graph.helpers && Dict.member Poly.int graph.shapes)
 
+let documentGenerator scope custom =
+  let id = Global.name scope "Document"
+  let ty = Poly.atom (Global.text id)
+  let bytes = Poly.atom "Bytes"
+  let declaration = {
+    arity = 0,
+    form = Algebra.Union [
+      { fields = [Poly.Apply "Array" [Poly.int], bytes], name = Global.name scope "Store" }
+    ],
+    hidden = true,
+    id = id,
+    visibility = Ast.Public
+  }
+  match Algebra.build (Dict.insert (Global.text id) declaration Algebra.defaults) with
+  | Err _ -> Expect.fail "missing document type"
+  | Ok catalog ->
+    let supplied = if custom then entries ty else entries bytes
+    match ArbitraryGraph.build catalog supplied driver (Poly.list ty) with
+    | Err error ->
+      Expect.isTrue "an index needs a document generator" (not custom && scope = "JsonDocument" && error.code = "FAI6002")
+    | Ok graph ->
+      if custom then
+        Expect.isTrue "explicit document generator" (Dict.get ty graph.shapes = Some (ArbitraryGraph.Custom customId))
+      else
+        Expect.isTrue "only a user type can generate its storage" (scope <> "JsonDocument" && Dict.member ty graph.helpers)
+
 let refusal source code message =
   let (_, result) = fresh source
   match result.result with
@@ -195,6 +221,12 @@ let tests = Test.describe "property generators" [
     nativeTable "TextPairs" (entries (Poly.atom "Headers.Headers")) true),
   Test.test "another module may define its own Table and Storage" (fun _ ->
     nativeTable "M.TextPairs" Dict.empty false),
+  Test.test "an arbitrary byte buffer cannot supply an indexed document" (fun _ ->
+    documentGenerator "JsonDocument" false),
+  Test.test "a custom generator may parse a whole document" (fun _ ->
+    documentGenerator "JsonDocument" true),
+  Test.test "a user module may define a distinct Document and Store" (fun _ ->
+    documentGenerator "M.JsonDocument" false),
   Test.test "ambiguous generator errors use the declared type name" ambiguous,
   Test.test "an uninhabited binder names the recursive type" (fun _ ->
     refusal "type Ring = | Loop Ring\nlet visit (Loop r) = true\nforall r: visit r" "FAI6005" "type `Ring` has no finite value (every constructor is recursive)"),

@@ -1,0 +1,32 @@
+module Document
+
+// Attach a revision number to a decoded object. Every original field is
+// emitted from the document, including fields the application does not know.
+let stamp revision text =
+  match JsonDocument.parse text with
+  | Err error -> Err error.message
+  | Ok doc ->
+    if not (JsonDocument.hasUniqueNames doc) then
+      Err "duplicate name"
+    else
+      let row = JsonDocument.root doc
+      match (JsonDocument.members row, JsonDocument.field "revision" row) with
+      | (None, _) -> Err "expected an object"
+      | (_, Some _) -> Err "already stamped"
+      | (Some fields, None) ->
+        let updated = JsonDocument.Object [|
+          JsonDocument.Include fields,
+          JsonDocument.Field "revision" (JsonDocument.Integer revision)
+        |]
+        Ok (JsonDocument.encode updated)
+example: stamp 3 "{\"name\":\"Ada\"}" = Ok (Bytes.fromString "{\"name\":\"Ada\",\"revision\":3}")
+example: stamp 1 "{\"x\":1,\"\\u0078\":2}" = Err "duplicate name"
+example: stamp 2 "{\"revision\":1}" = Err "already stamped"
+
+let latestFirst text =
+  match JsonDocument.parse text with
+  | Err _ -> None
+  | Ok doc ->
+    let reverse count index = count - index - 1
+    JsonDocument.permuteArrays reverse doc |> Result.map JsonDocument.toString |> Result.toOption
+example: latestFirst "{\"events\":[1,2,3]}" = Some "{\"events\":[3,2,1]}"

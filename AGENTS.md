@@ -926,6 +926,15 @@ The optional `packages/web` library preserves middleware headers when a terminal
 `Web` responder supplies the status/body. `Web.setHeader` replaces same-name fields
 case-insensitively; `Web.addHeader` preserves duplicates such as `Set-Cookie`.
 
+The standard `JsonDocument` module owns decoded UTF-8 text and one indexed
+array of tokens. It preserves object order, duplicate names and exact number
+spellings. `hasUniqueNames` checks every object. Views keep the document alive;
+`permuteArrays` checks the requested source positions before returning a new
+document. `encode` writes UTF-8 from values and embedded views, including
+ordered groups of object members. A view's structural identity includes the
+underlying index. Parsing and encoding use explicit stacks. `JsonDocument` is
+a reserved standard module.
+
 The optional `packages/json` library is written in Fai. `Json.parse`/`parseBytes`
 read strict UTF-8 JSON into an ordered, duplicate-preserving value tree;
 `toString`/`toPrettyString` render it with exact number spellings. Parse errors

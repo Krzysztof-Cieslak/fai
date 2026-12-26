@@ -161,6 +161,11 @@ let lookup name =
   | "bytesToString" -> owned "bytes_to_string" [bytes] text
   | "textGraphemes" -> owned "text_graphemes" [text] (array text)
   | "textWidth" -> owned "text_width" [Poly.bool, text] int
+  | "jsonDocumentParse" ->
+    let parsed = result (Poly.Apply "*" [array int, bytes]) (Poly.Apply "*" [int, text])
+    call "json_document_parse_borrowed" [bytes, int] parsed [true, false]
+  | "jsonDocumentUnique" -> read "json_document_unique" [array int, bytes] Poly.bool
+  | "jsonDocumentEncode" -> read "json_document_encode" [Poly.atom "JsonDocument.Value"] bytes
   | "regexCompile" -> owned "regex_compile" [text, array int] (regexResult regex)
   | "regexFindText" -> owned "regex_find_text" [regex, text, array int] (regexResult spans)
   | "regexFindBytes" -> owned "regex_find_bytes" [regex, bytes, array int] (regexResult spans)

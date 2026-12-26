@@ -27,7 +27,7 @@ let frames bytes index reversed =
 
 let encode message = LspTransport.frame (InstalledFixture.entries message)
 
-let requests data =
+let messages data =
   let init = ToolWire.object [
     ("id", ToolWire.number 1),
     ("method", Json.String "initialize"),
@@ -39,7 +39,80 @@ let requests data =
   ]
   let close = ToolWire.tagged "method" (Json.String "exit")
   let events = List.append (ToolData.list (get "requests" data)) [close]
-  Bytes.concatMany (List.map encode (init :: ready :: events))
+  init :: ready :: events
+
+let packet events = Bytes.concatMany (List.map encode events)
+
+// A completion's file ID belongs to the server that returned it. Resolve
+// the actual item in that session, even when adding an embedded module
+// changes the numeric IDs of the project's files.
+let selection bytes request =
+  let responseId = get "fromCompletion" request
+  let label = get "label" (get "params" request)
+  match frames bytes 0 [] with
+  | Err _ -> Ok None
+  | Ok replies ->
+    match List.find (fun row -> get "id" row = responseId) replies with
+    | None -> Ok None
+    | Some reply ->
+      let items = ToolData.list (get "result" reply)
+      match List.filter (fun item -> get "label" item = label) items with
+      | [item] ->
+        Ok (Some (ToolWire.object [
+          ("id", get "id" request),
+          ("method", Json.String "completionItem/resolve"),
+          ("params", item)
+        ]))
+      | _ -> Err "expected a unique completion item to resolve"
+
+receive : ProcessHost.Process -> ProcessHost.Session -> Bytes -> Option (Json.Value * List Json.Value) -> Result Bytes String / { ProcessHost.Process }
+let receive process session bytes pending =
+  match process.next session with
+  | Err error -> Err error.message
+  | Ok None -> if Option.isSome pending then Err "missing completion response" else Ok bytes
+  | Ok (Some chunk) ->
+    if chunk.stderr then
+      Err (InstalledFixture.text chunk.bytes)
+    else if Bytes.length bytes + Bytes.length chunk.bytes > 16777216 then
+      Err "editor output exceeds the size limit"
+    else
+      let next = Bytes.concat bytes chunk.bytes
+      match pending with
+      | None -> receive process session next None
+      | Some (request, rest) ->
+        match selection next request with
+        | Err reason -> Err reason
+        | Ok None -> receive process session next pending
+        | Ok (Some resolve) ->
+          match HostProcess.write process session (packet (resolve :: rest)) 0 with
+          | Err reason -> Err reason
+          | Ok _ ->
+            match process.endInput session with
+            | Err error -> Err error.message
+            | Ok _ -> receive process session next None
+
+resolving : InstalledFixture.Fixture -> List Json.Value -> Json.Value -> List Json.Value -> Result Bytes String / { Clock, ProcessHost.Process }
+let resolving fixture prefix request rest =
+  let directory = HostFiles.spelling fixture.root
+  let spec = { (HostProcess.command fixture.client ["--no-daemon", "-C", directory, "lsp"] 0) with
+    directory = directory
+  }
+  let process = fixture.app.process
+  match HostProcess.start fixture.app 20 spec { HostProcess.options with
+    timeoutMs = Some 60000
+  } with
+  | Err reason -> Err reason
+  | Ok session ->
+    let result =
+      match HostProcess.write process session (packet prefix) 0 with
+      | Err reason -> Err reason
+      | Ok _ -> receive process session Bytes.empty (Some (request, rest))
+    let report = process.close session
+    match (result, report.failure, report.cleanup, report.exits) with
+    | (Err reason, _, _, _) -> Err reason
+    | (_, Some error, _, _) | (_, _, error :: _, _) -> Err error.message
+    | (Ok output, None, [], [Some (ProcessHost.Exited 0)]) -> Ok output
+    | _ -> Err "editor process failed"
 
 let normalize result =
   let item row =
@@ -75,13 +148,19 @@ let session fixture =
   match data with
   | Err reason -> Expect.fail reason
   | Ok events ->
-    match InstalledFixture.command fixture ["lsp"] (requests events) with
-    | Err reason -> Expect.fail reason
-    | Ok output ->
-      if InstalledFixture.exit output <> 0 then
-        Expect.fail ("editor process failed: " ++ InstalledFixture.text output.stderr)
-      else
-        checkReplies events output.stdout
+    let input = messages events
+    let ordinary row = get "fromCompletion" row = Json.Null
+    match List.dropWhile ordinary input with
+    | request :: rest ->
+      Expect.ok identity (checkReplies events) (resolving fixture (List.takeWhile ordinary input) request rest)
+    | [] ->
+      match InstalledFixture.command fixture ["lsp"] (packet input) with
+      | Err reason -> Expect.fail reason
+      | Ok output ->
+        if InstalledFixture.exit output <> 0 then
+          Expect.fail ("editor process failed: " ++ InstalledFixture.text output.stderr)
+        else
+          checkReplies events output.stdout
 
 internal run : String -> String -> Test.Context -> Test.Check / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process }
 let run suite name ctx = Expect.ok identity session (InstalledFixture.prepare ctx suite name)
