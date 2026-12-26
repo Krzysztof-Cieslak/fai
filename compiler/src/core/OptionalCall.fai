@@ -1,0 +1,82 @@
+module OptionalCall
+
+// A reference to a unary definition performs no initialization. A direct
+// call or a pipeline using that reference may evaluate the optional input
+// once and invoke the callback only on the present branch.
+internal type Plan = {
+  argument : Int,
+  callback : Int,
+  map : Bool,
+  name : Global.Name,
+  target : FunctionInfo.Target
+}
+
+let simple typed site =
+  match Dict.get site typed.types with
+  | Some (Poly.Apply "Prelude.Option" [Poly.Apply name []]) -> List.member name [
+    "Int",
+    "String",
+    "Bytes",
+    "Char",
+    "Bool",
+    "Unit"
+  ]
+  | _ -> false
+
+select : FunctionInfo.Typed -> Int -> Global.Name -> Int -> Int -> Option Plan
+let select typed site operation callback argument =
+  if operation.scope <> "Option" || (operation.binding <> "map" && operation.binding <> "andThen") || not (simple typed argument && simple typed site) then
+    None
+  else
+    match (Dict.get operation typed.targets, FunctionalOptimize.direct typed.body callback) with
+    | (Some (FunctionInfo.Function { arity = 2 | _ }), Some name) ->
+      match Dict.get name typed.targets with
+      | Some (FunctionInfo.Function sig as target) ->
+        if sig.arity = 1 && sig.forcing = Poly.pure && List.isEmpty (OffsetEvidence.keys sig.scheme) && name <> typed.body.id then
+          Some {
+            argument = argument,
+            callback = FunctionalOptimize.bare typed.body callback,
+            map = operation.binding = "map",
+            name = name,
+            target = target
+          }
+        else
+          None
+      | _ -> None
+    | _ -> None
+
+internal identify : FunctionInfo.Typed -> Int -> Global.Name -> Int -> Int -> Option Plan
+let identify typed site operation first second =
+  if operation.scope = "Prelude" && operation.binding = "|>" then
+    match Dict.get (FunctionalOptimize.bare typed.body second) typed.body.nodes with
+    | Some (Functional.Application head [callback]) ->
+      match FunctionalOptimize.direct typed.body head with
+      | Some name -> select typed site name callback first
+      | None -> None
+    | _ -> None
+  else
+    select typed site operation first second
+
+// The scalar option layouts are wrapper-free. Extract the uniform payload
+// under its original owner and let the callback's ordinary ABI adapt it.
+// The continuation receives one owned result on either branch.
+internal lower : Int -> Anf.Rep -> Bool -> Int -> (Int -> Anf.Builder -> Int * Anf.Builder) -> Anf.Builder -> Int * Anf.Builder
+let lower site output wrap input invoke builder =
+  let (tag, a) = Anf.add site Anf.Raw (Anf.Tag input TagLayout.General) builder
+  let (one, b) = Anf.add site Anf.Raw (Anf.Literal 1) a
+  let (present, c) = Anf.add site Anf.Word (Anf.Compare "=" tag one) b
+  let (some, d) = Anf.reserve [] c
+  let (none, e) = Anf.reserve [] d
+  let (join, f) = Anf.reserve [output] e
+  let g = Anf.branch present some none f
+  let (payload, h) = Anf.project site input 0 1 (Anf.enter some g)
+  let (result, i) = invoke payload h
+  let (supplied, j) =
+    if wrap then
+      let (word, next) = Anf.coerce site Anf.Word result i
+      Anf.add site output (Anf.Tagged 1 word) next
+    else
+      Anf.coerce site output result i
+  let k = Anf.jump join [supplied] j
+  let (empty, l) = Anf.add site output Anf.EmptyOption (Anf.enter none k)
+  (Option.withDefault (-1) (List.head join.params), Anf.enter join (Anf.jump join [empty] l))

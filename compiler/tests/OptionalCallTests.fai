@@ -1,0 +1,145 @@
+module OptionalCallTests
+
+let prelude = Library.key "Prelude"
+
+let option = Library.key "Option"
+
+let basic =
+  "module Prelude\npublic type Option 'a = | None | Some 'a\npublic (|>) : 'a -> ('a -> 'b / 'e) -> 'b / 'e\nlet (|>) x f = f x"
+
+let functions =
+  "module Option\npublic andThen : ('a -> Option 'b / 'e) -> Option 'a -> Option 'b / 'e\nlet andThen f opt = match opt with | None -> None | Some x -> f x\npublic map : ('a -> 'b / 'e) -> Option 'a -> Option 'b / 'e\nlet map f opt = match opt with | None -> None | Some x -> Some (f x)"
+
+let actions =
+  "module Actions\npublic read : String -> Option Int\nlet read s = if s = \"\" then None else Some 1\npublic text : Int -> String\nlet text n = if n = 0 then \"zero\" else \"nonzero\"\npublic next : Int -> Int\nlet next n = n + 1\npublic unwrap : Option Int -> Int\nlet unwrap n = match n with | None -> 0 | Some x -> x\npublic measure : Float -> Float\nlet measure x = x * 2.0\npublic fromInt : Int -> Float\nlet fromInt x = 0.0\npublic plus : Int -> Int -> Int\nlet plus x y = x + y"
+
+let otherTypes =
+  "\npublic flag : Bool -> Option Char\nlet flag active = if active then Some 'λ' else None\npublic binary : Bytes -> Bytes\nlet binary x = x\npublic done : Unit -> Bool\nlet done _ = true\npublic echo : 'a -> 'a\nlet echo x = x"
+
+let initial settings =
+  let first = FunctionalBackend.configure settings (FunctionalBackend.empty 4096)
+  let second = FunctionalBackend.put prelude (Bytes.fromString basic) first
+  let third = FunctionalBackend.put option (Bytes.fromString functions) second
+  FunctionalBackend.put "Actions" (Bytes.fromString (actions ++ otherTypes)) third
+
+let run source db =
+  let loaded = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ source)) db
+  FunctionalWorkspace.run ScalarWorkspace.Objects [prelude, option, "Actions", "M"] loaded
+
+let enabled = FunctionalOptimize.enabled
+
+let target = Global.name "M" "f"
+
+let direct = "let f input = Option.andThen Actions.read input"
+
+let piped = "let f input = input |> Option.andThen Actions.read"
+
+let both = "let f input = input |> Option.andThen Actions.read |> Option.map Actions.text"
+
+let describe result =
+  String.join "; " (List.map (fun issue -> issue.issue.message) result.output.diagnostics)
+
+let analyze settings source expected =
+  let result = run source (initial settings)
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf target) result.db
+  match reply.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let blocks = def.entry.original.blocks
+    let ops = List.concatMap (fun b -> List.map (fun binding -> binding.op) b.bindings) blocks
+    let direct op =
+      match op with
+      | Anf.Direct name _ -> if name.scope = "Actions" then [name.binding] else []
+      | _ -> []
+    let indirect op =
+      match op with
+      | Anf.Apply _ _ | Anf.GlobalValue _ -> true
+      | Anf.Direct name _ -> name.scope = "Option" || name.scope = "Prelude"
+      | _ -> false
+    let unwrapped op =
+      match op with
+      | Anf.Decode _ | Anf.Encode _ -> false
+      | _ -> true
+    let calls = List.concatMap direct ops
+    let detail = source ++ " : " ++ String.join ", " calls ++ describe result
+    let code =
+      match expected with
+      | None -> List.any indirect ops
+      | Some targets ->
+        let branches =
+          List.filter (fun b ->
+            match b.exit with
+            | Anf.Branch _ _ _ -> true
+            | _ -> false) blocks
+        List.length branches = List.length targets && targets = calls && not (List.any indirect ops) && List.all unwrapped ops
+    Expect.all [
+      Expect.isTrue detail code,
+      Expect.isTrue "the ownership and native plans agree" (OwnershipVerify.check def = Ok () && Result.isOk (NativeBatch.emit def)),
+      Expect.isTrue (describe result) (List.isEmpty result.output.diagnostics && Dict.member "M.f" result.output.objects)
+    ]
+  | _ -> Expect.fail (source ++ ": " ++ describe result)
+
+let optimized = analyze enabled
+
+let changed _ =
+  let code = "let f input = Option.map Actions.next input"
+  let first = run code (initial enabled)
+  let off = { enabled with callbacks = false }
+  let next = run code (FunctionalBackend.configure off first.db)
+  let back = run code (FunctionalBackend.configure enabled next.db)
+  Expect.isTrue "the option call depends on callback lowering" (Dict.member "M.f" first.output.objects && Dict.get "M.f" first.output.objects <> Dict.get "M.f" next.output.objects && next.output = (run code (initial off)).output && back.output = first.output)
+
+let edited _ =
+  let first = run both (initial enabled)
+  let text = "let f input = input |> Option.andThen Actions.read |> Option.map Actions.next"
+  let next = run text first.db
+  let back = run both next.db
+  Expect.isTrue "editing a named callback selects the new result layout" (Dict.member "M.f" first.output.objects && Dict.get "M.f" first.output.objects <> Dict.get "M.f" next.output.objects && next.output = (run text (initial enabled)).output && back.output = first.output)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "direct calls through optional values" [
+  Test.test "a Unicode character and a Boolean both use sentinel layouts" (fun _ ->
+    optimized "let f input = input |> Option.andThen Actions.flag" (Some ["flag"])),
+  Test.test "a binary buffer uses a pointer layout in both positions" (fun _ ->
+    optimized "let f input = Option.map Actions.binary input" (Some ["binary"])),
+  Test.test "the unit value stays distinct from absence" (fun _ ->
+    optimized "let f input = Option.map Actions.done input" (Some ["done"])),
+  Test.test "a generic callback can receive a concrete payload" (fun _ ->
+    optimized "f : Option Int -> Option Int\nlet f input = Option.map Actions.echo input" (Some [
+      "echo"
+    ])),
+  Test.test "an unknown payload stays behind the generic boundary" (fun _ ->
+    optimized "let f input = Option.map Actions.echo input" None),
+  Test.test "a capturing callback keeps the existing path" (fun _ ->
+    optimized "let f n input = Option.map (fun x -> x + n) input" None),
+  Test.test "match a pointer option and return a sentinel option" (fun _ ->
+    optimized direct (Some ["read"])),
+  Test.test "a pipe chooses the same direct callback" (fun _ -> optimized piped (Some ["read"])),
+  Test.test "map from a sentinel option to a pointer option" (fun _ ->
+    optimized "let f input = Option.map Actions.text input" (Some ["text"])),
+  Test.test "a chained call keeps each intermediate layout" (fun _ ->
+    optimized both (Some ["read", "text"])),
+  Test.test "a noncapturing integer callback crosses no uniform boundary" (fun _ ->
+    optimized "let f input = input |> Option.map Actions.next" (Some ["next"])),
+  Test.test "a saved function value keeps ordinary dispatch" (fun _ ->
+    optimized "let f g x = Option.andThen g x" None),
+  Test.test "a function-valued initializer is still forced" (fun _ ->
+    optimized "let saved = if 1 / 0 = 1 then Actions.read else Actions.read\nlet f x = Option.andThen saved x" None),
+  Test.test "a partial callback keeps its capture" (fun _ ->
+    optimized "let f n x = x |> Option.map (Actions.plus n)" None),
+  Test.test "a nested optional input retains its wrapper" (fun _ ->
+    optimized "let f x = Option.map Actions.unwrap x" None),
+  Test.test "a Float payload keeps the normal calling convention" (fun _ ->
+    optimized "let f x = Option.map Actions.measure x" None),
+  Test.test "a Float callback result keeps the normal calling convention" (fun _ ->
+    optimized "let f x = Option.map Actions.fromInt x" None),
+  Test.test "a partial map remains a function" (fun _ ->
+    optimized "let f x = if x then Option.map Actions.text else Option.map Actions.text" None),
+  Test.test "callback lowering can be disabled" (fun _ ->
+    analyze { enabled with callbacks = false } piped None),
+  Test.test "a boxed build keeps ordinary map calls" (fun _ ->
+    analyze { enabled with niche = false } direct None),
+  Test.test "disabling fusion preserves the library call" (fun _ ->
+    analyze { enabled with fusion = false } direct None),
+  Test.test "switching lowering options agrees with a clean query" changed,
+  Test.test "editing and restoring the result type agrees with clean compilation" edited
+]

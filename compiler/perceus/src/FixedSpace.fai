@@ -224,9 +224,26 @@ let foldLoop n total =
 
 let literals n = foldLoop n 0
 
+let increment n = n + 1
+
+// Combine an absent token, a successfully parsed integer and a rejected
+// token. The option changes representation between the two callbacks.
+let parseLoop n total =
+  if n <= 0 then
+    total
+  else
+    let token = if n % 3 = 0 then None else if n % 3 = 1 then Some "41" else Some "?"
+    let number = token |> Option.andThen Int.fromString |> Option.map increment
+    match number with
+    | Some value -> parseLoop (n - 1) (total + value)
+    | None -> parseLoop (n - 1) total
+
+let optionalTokens n = parseLoop n 0
+
 internal select : String -> Option (Int -> Int)
 let select name =
   match name with
+  | "optionalTokens" -> Some optionalTokens
   | "openRecord" -> Some openRecord
   | "points" -> Some points
   | "vectors" -> Some vectors

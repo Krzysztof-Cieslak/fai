@@ -69,6 +69,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   together. A successful byte-class check can lend the source to that append.
 - `Array.map (f k) xs` can pass an already evaluated scalar directly to
   a known two-argument function on each iteration.
+- `Option.map` and `Option.andThen` can call a known unary function
+  directly for scalar, String and Bytes payloads, including in a pipeline.
 - Functions that forward a callback's effects can return eligible pairs
   and `Result` payloads in registers when all value types are concrete.
 - Native callers can keep the final projections of a product returned in

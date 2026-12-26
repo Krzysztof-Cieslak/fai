@@ -540,6 +540,11 @@ retain their ordinary representation; function return ABI eligibility is unchang
 Resource-free projected values can also finish within their
 owner's consecutive cleanup chain, while native-resource finalization stays ordered.
 
+Direct and piped uses of `Option.map` and `Option.andThen` can call a known
+unary definition in the present branch. The scalar, String or Bytes input
+and result retain their wrapper-free layouts. A function-valued initializer
+is still forced in source order, and a missing payload skips the callback.
+
 A runtime function value that is an immortal closure and is exactly saturated
 can use a guarded indirect call to its uniform entry, avoiding `apply_n` dispatch.
 Arguments and results still use the same boxed ABI. Capturing, partial and

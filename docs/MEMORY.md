@@ -2050,6 +2050,15 @@ server:
   payload alias keeps its original interpretation at subsequent comparisons and
   uniform boundaries. The identity instruction is optimized away after emission,
   so this separation adds neither an allocation nor a runtime wrapper.
+  A saturated `Option.map` or `Option.andThen`, including a pipeline with
+  the callback already supplied, can test an input in its native option
+  layout and call a known unary definition on the present branch. The
+  invocation adapts the payload through the usual direct ABI. The absent
+  branch constructs the appropriate empty result. This bounded rewrite
+  requires simple, resource-free scalar, String or Bytes payloads and a
+  function reference with no forcing work or offset evidence. A nullary
+  initializer, a partial callback and an unknown function value retain
+  first-class dispatch and the original evaluation order.
   - **Owned, not borrowed.** A niche `Option` parameter is always passed **owned**
     (the borrow signature never borrows one): a borrowed niche argument would force
     the caller to convert a *duplicate* (the conversion consumes its input), so

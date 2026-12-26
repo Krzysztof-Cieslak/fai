@@ -590,8 +590,20 @@ let reduce ctx names site head args builder =
     let (saved, a) = value ctx names first builder
     let (_, b) = value ctx names second a
     (saved, b)
-  | (Some (Functional.Reference { binding = "|>", scope = "Prelude" }), [input, fn]) ->
-    pipe ctx names site input fn builder
+  | (Some (Functional.Reference ({ binding = "|>", scope = "Prelude" } as op)), [a, b]) | (Some (Functional.Reference ({ scope = "Option" | _ } as op)), [a, b]) ->
+    let available =
+      ctx.options.native && ctx.options.niche && ctx.options.callbacks && ctx.options.fusion && builder.budget >= 8
+    match (if available then OptionalCall.identify ctx.typed site op a b else None) with
+    | Some plan ->
+      let charged = { builder with budget = builder.budget - 8 }
+      let (input, next) = value ctx names plan.argument charged
+      let invoke x = direct ctx names site plan.callback plan.name plan.target [x]
+      OptionalCall.lower site (representation ctx site) plan.map input invoke next
+    | None ->
+      if op.scope = "Prelude" then
+        pipe ctx names site a b builder
+      else
+        ordinaryCall ctx names site head args builder
   | (Some (Functional.Reference { binding = "toString", scope = "Bytes" }), [part]) ->
     // Validate the selected bytes before allocating the String. The three
     // slice arguments keep their original strict evaluation order.

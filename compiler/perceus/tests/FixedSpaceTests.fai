@@ -90,6 +90,8 @@ let tests = Test.describe "space at fixed state size" [
   Test.test "replacing a hash entry never grows its table" replacements,
   Test.test "addition carries a million pending terms in one register" (registerLoop "sumDown" triangle),
   Test.test "a decimal prefix read uses frame scratch" (scalar "decimal" (fun n -> 6 * n)),
+  Test.test "piped optional parsing keeps both results in registers" (scalar "optionalTokens" (fun n ->
+    (n + 2) / 3 * 42)),
   Test.test "searches through both children reuse one borrowed tree" (fixed "searches" searches 32 (32 * cell 4)),
   Test.test "changing recursive inputs release their previous storage" changing,
   Test.test "the invariant unary callback needs no heap environment" (scalar "callback" identity),

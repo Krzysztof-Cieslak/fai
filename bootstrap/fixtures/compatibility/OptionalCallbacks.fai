@@ -1,0 +1,56 @@
+module OptionalCallbacks
+
+// Reading a function-valued initializer must still happen, even if
+// there is no payload. Calling the selected function is conditional.
+let selected =
+  let noted = stdConsole.writeLine "force"
+  Int.fromString
+
+let source name value =
+  let noted = stdConsole.writeLine name
+  value
+
+let announce n =
+  let noted = stdConsole.writeLine "map"
+  let waited = stdClock.sleep 1
+  n + 1
+
+let check n =
+  let noted = stdConsole.writeLine "bind"
+  if n < 0 then None else Some (Int.toString n)
+
+let trap n = 42 / n
+
+let direct value = Option.andThen Int.fromString value
+
+let piped value = value |> Option.andThen Int.fromString |> Option.map Int.toString
+
+let examples input =
+  let minimum = "-9223372036854775808"
+  let maximum = 9223372036854775807
+  let n = direct (Some minimum)
+  let text = piped (Some minimum)
+  let bad = piped (Some input)
+  let high = Option.map Int.toString (Some maximum)
+  let full = List.map direct [Some minimum, None, Some "+1"]
+  n = Some (-9223372036854775808) && text = Some minimum && bad = None && high = Some "9223372036854775807" && full = [
+    n,
+    None,
+    None
+  ]
+
+let compute _ = source "input" (Some 41) |> Option.map announce |> Option.andThen check
+
+public main : Runtime -> Unit / { Clock, Concurrency, Console, Env }
+let main rt =
+  let input = Option.withDefault "invalid" (List.head (rt.env.args ()))
+  let none = Option.andThen selected (source "direct" None)
+  let absent = source "piped" None |> Option.andThen selected
+  let c = rt.concurrency
+  let some = c.scope (fun scope -> c.await (c.spawn scope compute))
+  let skip = Option.map announce (source "skip" None)
+  let discard = Option.andThen check None
+  let quiet = Option.map trap None
+  let valid =
+    none = None && absent = None && some = Some "42" && skip = None && discard = None && quiet = None && examples input
+  rt.console.writeLine (if valid then "optional:ok" else "failed")
