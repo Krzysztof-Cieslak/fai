@@ -1,0 +1,91 @@
+module ComponentTransferTests
+
+let pair =
+  "pair : Int -> String * String\nlet pair n = if n = 0 then (\"x\", \"y\") else (\"a\", \"b\")\n"
+
+let settings = { FunctionalOptimize.enabled with inline = false }
+
+let source = pair ++ "let f n =\n  let (a, b) = pair n\n  a ++ b"
+
+let projected code count =
+  let check fn =
+    let called = ScalarCodeTests.calls fn
+    let times name = List.length (List.filter (fun s -> s = name) called)
+    times "fai_dup" = 0 && times "fai_drop" = count && not (List.member "fai_data_field" called)
+  ScalarCodeTests.configured settings code check
+
+let component owner index id = Owned.Eval { id = id, op = Anf.Part owner index, origin = id } None
+
+let inspect predicate =
+  let db = FunctionalBackend.configure settings (DataTests.source source)
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf (Global.name "M" "f")) db
+  match reply.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let groups = Dict.keys (Dict.filter (fun _ rep -> rep = Anf.Fields 2) def.entry.original.repr)
+    match groups with
+    | [owner] ->
+      Expect.isTrue source (OwnershipVerify.check def = Ok () && predicate def.entry owner)
+    | _ -> Expect.fail "expected two register owners"
+  | _ -> Expect.fail source
+
+let excluded middle =
+  let check fn owner =
+    let read = component owner 0 71
+    Option.isNone (NativeFields.components fn owner [read, middle owner, Owned.Drop owner])
+  inspect check
+
+let reversed _ =
+  let check fn owner =
+    let steps = [component owner 1 71, component owner 0 72, Owned.Drop owner, Owned.Drop 71]
+    NativeFields.components fn owner steps = Some {
+      fields = Dict.fromList [(1, 71), (0, 72)],
+      rest = [Owned.Drop 71]
+    }
+  inspect check
+
+let loan _ =
+  let check fn owner =
+    let lent = { fn with loans = Set.singleton owner }
+    Option.isNone (NativeFields.components lent owner [component owner 1 44, Owned.Drop owner])
+  inspect check
+
+let verify width choices =
+  let indices = List.range 0 width
+  let keep i = Int.and choices (Int.shiftLeft 1 i) <> 0
+  let selected = List.filter keep indices
+  let dropped = List.reverse (List.filter (fun i -> not (keep i)) indices)
+  let taken = { fields = Dict.fromList (List.map (fun i -> (i, i + 10)) selected), rest = [] }
+  let (params, begin) = Flow.begin (List.map (fun _ -> Machine.I64) indices)
+  let (slots, after) = NativeFields.transferParts taken params.params Dict.empty begin
+  let released op =
+    match op with
+    | Machine.Call { name = "fai_drop" | _ } args -> args
+    | _ -> []
+  match Flow.finish (Flow.close (Machine.Return selected) after) with
+  | Ok [body] ->
+    let expected = List.map (fun i -> (i + 10, [i])) selected
+    Expect.isTrue "move exactly the requested slots" (List.concatMap released body.ops = dropped && Dict.toList slots = expected)
+  | _ -> Expect.fail "missing transferred components"
+
+let subsets (size, mask) =
+  let width = Int.and size 7 + 1
+  let selected = Int.and mask (Int.shiftLeft 1 width - 1)
+  verify width (if selected = 0 then 1 else selected)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "ownership of product components in registers" [
+  Test.test "transfer a complete pair without changing its counts" (fun _ -> projected source 0),
+  Test.test "retain the selected field and release its sibling" (fun _ ->
+    projected (pair ++ "let f n =\n  let (_, b) = pair n\n  b") 1),
+  Test.test "match distinct projections in reverse order" reversed,
+  Test.test "drop unselected fields in reverse slot order" (fun _ -> verify 5 10),
+  Test.property "kept and discarded slots partition the group" (Test.tuple2 Test.int Test.int) subsets,
+  Test.test "a repeated slot needs an extra reference" (fun _ ->
+    excluded (fun id -> component id 0 72)),
+  Test.test "do not move a slot across another operation" (fun _ ->
+    excluded (fun _ -> Owned.Eval { id = 5, op = Anf.Immediate 1, origin = 5 } None)),
+  Test.test "a second owner cannot supply a slot" (fun _ ->
+    excluded (fun owner -> component (owner + 1) 1 72)),
+  Test.test "a reuse token is not a register release" (fun _ -> excluded Owned.Reset),
+  Test.test "a loan cannot transfer an owner" loan
+]

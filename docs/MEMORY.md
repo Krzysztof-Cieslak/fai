@@ -166,6 +166,11 @@ decision numbers. The compiler in this repository is maintained in Fai.
   Scalar conventions are unchanged. Direct callers own each result and release
   unused components. First-class wrappers rebuild a standard tuple. An exactly
   returned self-call can carry both owners through a loop under the scheduler.
+  Native emission can transfer distinct final projections immediately before
+  a register group's release. Each selected word already owns a reference;
+  other words still drop in reverse layout order at that release. An intervening
+  instruction, repeated projection or loan keeps its original acquisition.
+  The same rule covers private local products and unpacked Result payloads.
 
 - Direct calls may return monomorphic, resource-free `Result` values as a tag
   and uniform payload components. This extends aggregate scalar replacement

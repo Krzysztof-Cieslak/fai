@@ -5,6 +5,45 @@ module NativeFields
 // changed by recognizing this sequence.
 internal type Group = { fields : List Int, owner : Int, reset : Bool, rest : List Owned.Step }
 
+// An unboxed product already holds an owner for each uniform word.
+// Distinct projections immediately before the group's release can keep
+// those owners instead of taking and then cancelling extra references.
+internal type Parts = { fields : Dict Int Int, rest : List Owned.Step }
+
+parts : Int -> Int -> Dict Int Int -> List Owned.Step -> Option Parts
+let parts owner width fields steps =
+  match steps with
+  | Owned.Eval { id, op = Anf.Part base index | _ } None :: rest ->
+    if base = owner && index >= 0 && index < width && not (Dict.member index fields) then
+      parts owner width (Dict.insert index id fields) rest
+    else
+      None
+  | Owned.Drop root :: rest ->
+    if root = owner && not (Dict.isEmpty fields) then
+      Some { fields = fields, rest = rest }
+    else
+      None
+  | _ -> None
+
+internal components : Owned.Function -> Int -> List Owned.Step -> Option Parts
+let components fn owner steps =
+  match Dict.get owner fn.original.repr with
+  | Some (Anf.Fields width) ->
+    if Set.member owner fn.loans then None else parts owner width Dict.empty steps
+  | _ -> None
+
+// Drop unselected components in reverse layout order at the original
+// release. Equal values in different slots still have independent owners.
+internal transferParts : Parts -> List Int -> Dict Int (List Int) -> Flow.Builder -> Dict Int (List Int) * Flow.Builder
+let transferParts selected values registers builder =
+  let keep pair state =
+    let (index, word) = pair
+    let (reg, next) = state
+    match Dict.get index selected.fields with
+    | Some id -> (Dict.insert id [word] reg, next)
+    | None -> (reg, NativeOps.drop word next)
+  List.foldr keep (registers, builder) (List.zip (List.range 0 (List.length values)) values)
+
 collect : Int -> Int -> Int -> List Int -> List Owned.Step -> Option Group
 let collect root width index fields steps =
   if index = width then
