@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
 use serde::Serialize;
-use zlib_rs::{Deflate, DeflateFlush, Status};
+use sirocco::{
+    Format,
+    deflate::{self, Flush, Level},
+};
 
 use crate::Value;
 
@@ -587,7 +590,7 @@ fn header_byte(
 // The deflater and its output window belong to the encoding thread. Only
 // the emitted prefix is copied into a snapshot, even for a one-byte feed.
 struct Scratch {
-    deflater: Deflate,
+    deflater: deflate::Encoder,
     output: Box<[u8]>,
 }
 
@@ -599,38 +602,43 @@ thread_local! {
 
 #[cold]
 #[inline(never)]
-fn new_compressor(level: u8) -> Box<Scratch> {
-    Box::new(Scratch {
-        deflater: Deflate::new(i32::from(level), false, 15),
-        output: vec![0; BLOCK * 2 + 1024].into_boxed_slice(),
-    })
+fn new_compressor(previous: Option<Box<Scratch>>, level: u8) -> Box<Scratch> {
+    let level = Level::new(level);
+    if let Some(previous) = previous {
+        let Scratch { deflater, output } = *previous;
+        let deflater =
+            deflate::Encoder::with_tables(Format::Deflate, level, deflater.into_tables());
+        Box::new(Scratch { deflater, output })
+    } else {
+        Box::new(Scratch {
+            deflater: deflate::Encoder::new(Format::Deflate, level),
+            output: vec![0; BLOCK * 2 + 1024].into_boxed_slice(),
+        })
+    }
 }
 
+#[inline(never)]
 fn encode_block(input: &[u8], level: u8, finish: bool, pending: &mut Vec<u8>) -> Result<(), ()> {
     debug_assert!(pending.is_empty());
-    let mut scratch = if let Some(mut spare) = SCRATCH.take() {
-        spare.deflater.reset();
-        if spare.deflater.set_level(i32::from(level)) != Ok(Status::Ok) {
-            return Err(());
+    // Reset history even after a nonfinal flush. Constructing the encoder
+    // uses a larger frame, so only enter it on a cold start or level change.
+    let mut scratch = match SCRATCH.take() {
+        Some(mut spare) if spare.deflater.level().get() == level => {
+            spare.deflater.reset();
+            spare
         }
-        spare
-    } else {
-        new_compressor(level)
+        other => new_compressor(other, level),
     };
-    let flush = if finish { DeflateFlush::Finish } else { DeflateFlush::FullFlush };
-    let expected = if finish { Status::StreamEnd } else { Status::Ok };
-    let status = scratch.deflater.compress(input, &mut scratch.output, flush);
-    let written = scratch.deflater.total_out() as usize;
-    // A full flush ends on a byte boundary. Require spare output space to
-    // distinguish completion from a flush that would need another call.
-    if status != Ok(expected)
-        || scratch.deflater.total_in() != input.len() as u64
-        || written >= scratch.output.len()
-    {
+    let flush = if finish { Flush::Finish } else { Flush::Full };
+    let step = scratch.deflater.compress(input, &mut scratch.output, flush);
+    let written = step.output.len();
+    // Every block must complete in the bounded output window. A full
+    // flush at a nonfinal boundary lets the following block start afresh.
+    if step.full || step.done != finish || step.consumed != input.len() {
         return Err(());
     }
     pending.reserve(written + 8);
-    pending.extend_from_slice(&scratch.output[..written]);
+    pending.extend_from_slice(step.output);
     SCRATCH.set(Some(scratch));
     Ok(())
 }
@@ -867,12 +875,12 @@ mod tests {
     }
 
     fn fresh_block(input: &[u8], level: u8, finish: bool) -> Vec<u8> {
-        use flate2::{Compress, Compression, FlushCompress, Status};
-        let mut compressor = Compress::new(Compression::new(level.into()), false);
+        let mut compressor = deflate::Encoder::new(Format::Deflate, Level::new(level));
         let mut output = vec![0; BLOCK * 2 + 1024];
-        let flush = if finish { FlushCompress::Finish } else { FlushCompress::Full };
-        let status = compressor.compress(input, &mut output, flush).unwrap();
-        assert_eq!(status, if finish { Status::StreamEnd } else { Status::Ok });
+        let flush = if finish { Flush::Finish } else { Flush::Full };
+        let progress = compressor.compress(input, &mut output, flush);
+        assert_eq!(progress.done, finish);
+        assert!(!progress.full);
         assert_eq!(compressor.total_in(), input.len() as u64);
         output.truncate(compressor.total_out() as usize);
         output
@@ -967,6 +975,34 @@ mod tests {
         output.clear();
         encode_block(&input, 0, true, &mut output).unwrap();
         assert_eq!(output, fresh_block(&input, 0, true));
+    }
+
+    #[test]
+    fn switching_levels_keeps_the_table_and_output_allocations() {
+        let old = new_compressor(None, 6);
+        let output = old.output.as_ptr();
+        let Scratch { deflater, output: window } = *old;
+        let tables = deflater.into_tables();
+        let storage = tables.as_ptr();
+        let deflater = deflate::Encoder::with_tables(Format::Deflate, Level::new(6), tables);
+        let original = Box::new(Scratch { deflater, output: window });
+        let next = new_compressor(Some(original), 1);
+        assert_eq!(next.deflater.level(), Level::FASTEST);
+        assert_eq!(next.output.as_ptr(), output);
+        let tables = next.deflater.into_tables();
+        assert_eq!(tables.as_ptr(), storage);
+    }
+
+    #[test]
+    fn reset_restarts_an_unfinished_stream_at_the_same_level() {
+        let input = b"pending, flushed, then restarted; ".repeat(1111);
+        let mut output = Vec::new();
+        encode_block(&input, 6, false, &mut output).unwrap();
+        let expected = fresh_block(&input, 6, true);
+        output.clear();
+        encode_block(&input, 6, true, &mut output).unwrap();
+        assert_eq!(output, expected);
+        assert_eq!(miniz_oxide::inflate::decompress_to_vec(&output).unwrap(), input);
     }
 
     #[test]
@@ -1245,9 +1281,10 @@ mod tests {
                 first in prop::collection::vec(any::<u8>(), 0..2048),
                 second in prop::collection::vec(any::<u8>(), 1..4096),
                 old_level in 0u8..10, level in 0u8..10, finish in any::<bool>(),
+                finish_first in any::<bool>(),
             ) {
                 let mut output = Vec::new();
-                encode_block(&first, old_level, true, &mut output).unwrap();
+                encode_block(&first, old_level, finish_first, &mut output).unwrap();
                 output.clear();
                 encode_block(&second, level, finish, &mut output).unwrap();
                 prop_assert_eq!(output, fresh_block(&second, level, finish));
