@@ -123,6 +123,50 @@ let deep _ =
 
 let encode value = Bytes.toString (JsonDocument.encode value)
 
+let noRows _ =
+  Expect.isTrue "empty table" (Option.andThen encode (JsonDocument.rows 0 Array.empty) = Some "[]")
+
+let missingColumn _ = Expect.isTrue "missing column" (JsonDocument.rows 1 Array.empty = None)
+
+let invalidCount n =
+  let columns = [| JsonDocument.BoolColumn "live" [| true |] |]
+  Expect.isTrue "count outside column" (JsonDocument.rows n columns = None)
+
+let shortColumn _ =
+  let columns = [|
+    JsonDocument.StringColumn "name" [| "Anna", "Sam" |],
+    JsonDocument.IntColumn "age" [| 5 |],
+    JsonDocument.ValueColumn "extra" [| JsonDocument.Null, JsonDocument.Null |]
+  |]
+  Expect.isTrue "all columns must cover the requested prefix" (JsonDocument.rows 2 columns = None)
+
+let combinedRows _ =
+  let details = JsonDocument.rows 1 [| JsonDocument.IntColumn "n" [| -9223372036854775808 |] |]
+  let check items =
+    let get i = Option.andThen JsonDocument.members (JsonDocument.element i items)
+    match (get 0, get 1, details) with
+    | (Some empty, Some fields, Some nested) ->
+      let columns = [|
+        JsonDocument.ObjectColumn [| empty, fields |],
+        JsonDocument.BoolColumn "ok" [| true, false, true |],
+        JsonDocument.ValueColumn "more" [| nested, JsonDocument.Embedded items |],
+        JsonDocument.StringColumn "k\"" [| "é\n", "" |],
+        JsonDocument.ObjectColumn [| fields, empty |]
+      |]
+      let expected =
+        "[{\"ok\":true,\"more\":[{\"n\":-9223372036854775808}],\"k\\\"\":\"é\\n\",\"ok\":1.00},{\"ok\":1.00,\"ok\":false,\"more\":[{},{\"ok\":1.00}],\"k\\\"\":\"\"}]"
+      Expect.isTrue "first and last empty group and mixed values" (Option.andThen encode (JsonDocument.rows 2 columns) = Some expected)
+    | _ -> Expect.fail "expected decoded members and checked rows"
+  withRoot "[{}, {\"ok\":1.00}]" check
+
+let columnValues numbers =
+  let fields n = JsonDocument.Object [| JsonDocument.Field "t" (JsonDocument.Integer n) |]
+  let column = JsonDocument.IntColumn "t" numbers
+  let n = Array.length numbers
+  let expected = JsonDocument.encode (JsonDocument.Array (Array.map fields numbers))
+  let actual = Option.map JsonDocument.encode (JsonDocument.rows n [| column |])
+  Expect.isTrue "equivalent object array" (actual = Some expected)
+
 let objectParts _ =
   let check root =
     let get i = Option.andThen JsonDocument.members (JsonDocument.element i root)
@@ -202,6 +246,13 @@ let tests = Test.describe "owned JSON documents" [
   Test.test "deep document" deep,
   Test.test "empty and repeated included fields" objectParts,
   Test.test "construct and encode mixed values" constructed,
+  Test.test "an empty table is an empty array" noRows,
+  Test.test "a positive row count needs columns" missingColumn,
+  Test.test "negative row count" (fun _ -> invalidCount (-1)),
+  Test.test "full-width row count" (fun _ -> invalidCount 9223372036854775807),
+  Test.test "short middle column" shortColumn,
+  Test.test "include object fields and nested tables in column order" combinedRows,
+  Test.property "integer columns match individual objects" (Test.array Test.int) columnValues,
   Test.test "empty input" (fun _ -> rejected Bytes.empty 256 0 "expected JSON value"),
   Test.test "invalid UTF-8 takes precedence over syntax" (fun _ ->
     rejected (Bytes.fromList [63, 255]) 256 1 "invalid UTF-8"),

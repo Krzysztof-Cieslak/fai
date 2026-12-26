@@ -1226,7 +1226,8 @@ For a JSON body, `JsonDocument.parseBytes` accepts the result of `Http.bodyBytes
 directly. It validates a whole UTF-8 document and copies decoded strings and
 keys into its own storage. Use `JsonDocument.hasUniqueNames` before accepting
 objects if your protocol disallows repeated keys. `JsonDocument.toBytes` and
-`JsonDocument.encode` produce compact JSON for `Http.bytesBody`. The optional
+`JsonDocument.encode` produce compact JSON for `Http.bytesBody`. Use
+`JsonDocument.rows` to emit JSON objects from typed arrays. The optional
 `json` package supplies typed application decoders and a pattern-matchable tree.
 
 A clean EOF between requests ends the loop. A partial head or body is an error.
@@ -1414,9 +1415,18 @@ new UTF-8 document from `Null`, `Boolean`, `Integer`, `String`, `Array`,
 `Object` and `Embedded view` values. An `Object` takes an `Array Field`;
 use `Field name value` for a field or `Include fields` for all fields of
 an existing object (`members : View -> Option Members`). Fields are emitted
-in order, including duplicate names. For `forall` on a `Document`, `View` or
-`Members` value, supply an explicit `Test.Arbitrary` that uses the public
-constructors. See `samples/Document.fai` for an example of editing an object.
+in order, including duplicate names.
+
+`rows : Int -> Array Column -> Option Value` constructs a `Rows` value from
+checked `Columns`. Each `IntColumn`, `StringColumn`, `BoolColumn` or
+`ValueColumn` takes a field name and a typed array. `ObjectColumn` takes an
+`Array Members` and contributes the fields of each object. Encoding writes one
+object per row in column order, preserving duplicate fields. All columns must
+contain at least the requested number of rows. A negative count fails; zero
+columns are allowed only for zero rows. The result keeps the full input arrays
+alive. See `samples/Document.fai` for examples of object edits and rows.
+For `forall` on a `Document`, `View`, `Members` or `Columns` value, supply
+an explicit `Test.Arbitrary` that uses the public operations.
 
 ### CompressionEngine — pure native codec bridge
 

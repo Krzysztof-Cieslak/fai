@@ -27,7 +27,13 @@ let check doc =
       |]
       let bytes = JsonDocument.encode obj
       let text = "{\"value\":\"é\\t\",\"active\":true,\"n\":-9223372036854775808}"
-      JsonDocument.hasUniqueNames doc && bytes = Bytes.fromString text && JsonDocument.toBytes doc = make (-9223372036854775808)
+      let columns = [|
+        JsonDocument.ObjectColumn [| fields |],
+        JsonDocument.ValueColumn "n" [| JsonDocument.Embedded last |]
+      |]
+      let table = Option.map JsonDocument.encode (JsonDocument.rows 1 columns)
+      let valid = table = Some (Bytes.fromString ("[" ++ text ++ "]"))
+      valid && JsonDocument.hasUniqueNames doc && bytes = Bytes.fromString text && JsonDocument.toBytes doc = make (-9223372036854775808)
     | _ -> false
 
 run : Concurrency -> JsonDocument.Document -> Nursery -> Bool / { Concurrency }
