@@ -2376,6 +2376,13 @@ server:
   the stack. A stale wake therefore observes a finished task. Reuse keeps the
   guard page and constructs a new coroutine, including new task and yielder
   state. The last completion releases all spares before notifying the host.
+  On Linux with `MADV_GUARD_INSTALL`, a task owns an anonymous writable
+  reservation with an inaccessible first page. The kernel can merge adjacent
+  ranges without losing the per-stack guard. Each mapping is still released
+  independently. The usable stack size, page alignment and Valgrind registration
+  are unchanged. An unsupported probe or unsuccessful installation keeps the
+  default `corosensei` guard mechanism. This reduces pressure on the kernel's
+  mapping limit; each touched stack still needs physical pages and page tables.
   Windows retains its native fiber lifecycle.
   The **worker count** is the host's available parallelism — which on Linux already
   honors the process's cgroup CPU quota and scheduler affinity, so a containerized

@@ -633,6 +633,10 @@ the task lock. Cancellation before that point still reaches the body. A parked
 task retains its own stack, and only a returned coroutine can surrender it.
 Unix workers share at most 32 spare stacks through the active-task lock.
 The final task releases the spare mappings before signalling quiescence.
+When Linux supports `MADV_GUARD_INSTALL`, each new stack protects its low
+page inside a writable reservation. Adjacent reservations can then share a
+virtual memory area. A failed guard installation discards the reservation
+and uses the ordinary protected stack.
 
 Cancellation tracks children through weak references. Registration prunes in
 batches proportional to the number of surviving children; cancellation takes a

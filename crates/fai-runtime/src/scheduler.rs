@@ -29,8 +29,14 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
+#[cfg(all(target_os = "linux", not(miri)))]
+mod linux_stack;
+#[cfg(all(not(windows), any(not(target_os = "linux"), miri)))]
+use corosensei::stack::DefaultStack as TaskStack;
 #[cfg(not(windows))]
-use corosensei::{Coroutine, CoroutineResult, Yielder, stack::DefaultStack};
+use corosensei::{Coroutine, CoroutineResult, Yielder};
+#[cfg(all(target_os = "linux", not(miri)))]
+use linux_stack::TaskStack;
 #[cfg(windows)]
 #[path = "windows_coroutine.rs"]
 mod windows_coroutine;
@@ -51,7 +57,10 @@ enum Suspend {
 /// The coroutine type backing a task: resumed with `()`, yields a [`Suspend`]
 /// reason, and returns `()` once the body has completed (the body writes its Fai
 /// result into the task's handle before returning).
+#[cfg(windows)]
 type TaskCoro = Coroutine<(), Suspend, ()>;
+#[cfg(not(windows))]
+type TaskCoro = Coroutine<(), Suspend, (), TaskStack>;
 
 /// A `Send` wrapper over the `!Send` coroutine.
 ///
@@ -405,7 +414,7 @@ const SPARE_STACKS: usize = 32;
 struct Activity {
     live: usize,
     #[cfg(not(windows))]
-    spares: Vec<DefaultStack>,
+    spares: Vec<TaskStack>,
 }
 
 impl Activity {
@@ -790,7 +799,7 @@ fn start_task(slot: &mut Execution) {
         // Release the pool lock before reserving memory or touching the stack.
         let spare = scheduler().active.lock().expect("active lock").spares.pop();
         let stack = spare.unwrap_or_else(|| {
-            DefaultStack::new(1024 * 1024)
+            TaskStack::new(1024 * 1024)
                 .unwrap_or_else(|_| crate::fai_panic("cannot allocate a task stack"))
         });
         Coroutine::with_stack(stack, entry)
@@ -1795,7 +1804,7 @@ mod tests {
         use super::*;
         use corosensei::stack::Stack;
 
-        fn returned(stack: DefaultStack) -> SendCoro {
+        fn returned(stack: TaskStack) -> SendCoro {
             let mut coro = Coroutine::with_stack(stack, |_, ()| ());
             assert!(matches!(coro.resume(()), CoroutineResult::Return(())));
             SendCoro(coro)
@@ -1804,7 +1813,7 @@ mod tests {
         #[test]
         fn a_completed_stack_can_run_a_new_suspending_body_on_another_thread() {
             let mut activity = Activity { live: 2, ..Activity::default() };
-            let first = DefaultStack::default();
+            let first = TaskStack::new(1024 * 1024).unwrap();
             let base = first.base();
             let completed = std::thread::spawn(move || returned(first)).join().unwrap();
             activity.finish(completed);
@@ -1822,7 +1831,7 @@ mod tests {
         fn spare_capacity_is_bounded_across_a_burst() {
             let mut activity = Activity { live: SPARE_STACKS + 3, ..Activity::default() };
             while activity.live > 1 {
-                activity.finish(returned(DefaultStack::default()));
+                activity.finish(returned(TaskStack::new(1024 * 1024).unwrap()));
             }
             assert_eq!(activity.spares.len(), SPARE_STACKS);
         }
@@ -1830,9 +1839,9 @@ mod tests {
         #[test]
         fn quiescence_releases_all_spares() {
             let mut activity = Activity { live: 2, ..Activity::default() };
-            activity.finish(returned(DefaultStack::default()));
+            activity.finish(returned(TaskStack::new(1024 * 1024).unwrap()));
             assert_eq!(activity.spares.len(), 1);
-            activity.finish(returned(DefaultStack::default()));
+            activity.finish(returned(TaskStack::new(1024 * 1024).unwrap()));
             assert!(activity.spares.is_empty());
             assert_eq!(activity.live, 0);
         }
