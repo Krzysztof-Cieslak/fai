@@ -121,6 +121,48 @@ fn closing_a_subscribed_stream_wakes_a_reader_in_the_worker_pool() {
     run_driver("subscription:worker:close", 4);
 }
 
+#[test]
+fn a_cancelled_cached_receive_leaves_the_other_reader_subscribed() {
+    run_driver("subscription:worker:window", 4);
+}
+
+fn cached_readers(connection: &Arc<NetObject>, peer: &mut std::net::TcpStream) {
+    let baseline = (crate::live_count(), crate::live_bytes());
+    let NetObject::Conn { src, .. } = &**connection else { unreachable!() };
+    let first = Arc::clone(connection);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancelled = scheduler::spawn(Box::new(move || {
+        let NetObject::Conn { sock, src } = &*first else { unreachable!() };
+        let err = recv_value(sock, src, crate::receive_cache::CAPACITY).unwrap_err();
+        assert_eq!(err, scheduler::CANCELLED_MESSAGE);
+        tx.send(()).unwrap();
+        crate::FAI_UNIT
+    }));
+    wait_for_registrations(&src.read, 1);
+    let second = Arc::clone(connection);
+    let incoming = scheduler::spawn(Box::new(move || {
+        let NetObject::Conn { sock, src } = &*second else { unreachable!() };
+        recv_value(sock, src, crate::receive_cache::CAPACITY).unwrap()
+    }));
+    wait_for_registrations(&src.read, 2);
+    assert_eq!(src.watched.load(Ordering::Relaxed), WATCH_READ);
+    assert_eq!((crate::live_count(), crate::live_bytes()), baseline);
+    scheduler::cancel_handle(&cancelled);
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(src.read.lock().unwrap().waiters.len(), 1);
+    assert!(published(src));
+    peer.write_all(b"x").unwrap();
+    scheduler::block_on(Box::new(move || {
+        assert_eq!(scheduler::await_handle(&cancelled), crate::FAI_UNIT);
+        let bytes = scheduler::await_handle(&incoming);
+        // SAFETY: the completed task returned one owned Bytes reference.
+        assert_eq!(unsafe { crate::bytes_bytes(bytes) }, b"x");
+        crate::fai_drop(bytes);
+        crate::FAI_UNIT
+    }));
+    assert_eq!((crate::live_count(), crate::live_bytes()), baseline);
+}
+
 fn reader(connection: &Arc<NetObject>) -> Arc<scheduler::Handle> {
     let socket = Arc::clone(connection);
     scheduler::spawn(Box::new(move || {
@@ -154,7 +196,10 @@ pub(super) fn exercise(mode: &str) {
     let connection = Arc::new(NetObject::Conn { sock: Mutex::new(stream), src: src.clone() });
     let NetObject::Conn { sock, .. } = &*connection else { unreachable!() };
     let task = Arc::clone(&connection);
-    if mode == "arrive" || mode == "writable" {
+    if mode == "window" {
+        cached_readers(&task, &mut peer);
+        drop(task);
+    } else if mode == "arrive" || mode == "writable" {
         let write = mode == "writable";
         scheduler::block_on(Box::new(move || {
             let NetObject::Conn { sock, src } = &*task else { unreachable!() };

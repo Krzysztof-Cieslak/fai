@@ -2131,8 +2131,10 @@ TCP reads up to 256 bytes use coroutine-stack storage. For 257 bytes through
 4 KiB, Unix workers borrow a private window for each nonblocking attempt.
 The borrow ends before parking. Other platforms keep the stack path.
 All these reads return independent Bytes values.
-Larger TCP reads own their final byte buffer during suspension, publishing only
-the initialized prefix and compacting reads below one quarter of its capacity.
+Larger TCP reads publish only the initialized prefix and compact reads below
+one quarter of the buffer's capacity. On Unix a 15 KiB receive returns its
+empty window to the worker cache before parking. Other large reads retain
+their private buffer during suspension.
 `Net.sendMany` reserves a small stack frame for lists up to four chunks.
 It writes ordered chunks in bounded vectors (up to 128 nonempty
 buffers on Linux, 16 elsewhere), retaining their owners through partial writes.
