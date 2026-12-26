@@ -34,6 +34,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   directly, avoiding a temporary buffer and validating just the chosen range.
 - On Unix, consecutive tasks can reuse up to 32 completed coroutine stacks.
   The scheduler releases all spare stacks when the last task finishes.
+- Short TCP reads and vectored writes use less coroutine stack space.
+  On Unix each worker can reuse one 4 KiB receive window across connections.
 - The network reactor batches worker notifications for ready sockets and
   timers. A fully idle scheduler can wait without a periodic wakeup.
 - Busy multi-worker servers can run other ready tasks between a TCP write

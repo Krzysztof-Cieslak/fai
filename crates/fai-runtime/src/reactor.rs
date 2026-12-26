@@ -885,10 +885,33 @@ unsafe fn byte_chunk<'a>(cell: Value) -> (&'a [u8], Value) {
 
 fn send_many_chunks(
     chunks: Value,
+    write: impl FnMut(&[io::IoSlice<'_>]) -> io::Result<usize>,
+) -> Result<(), String> {
+    // A short list needs only a few iovecs on the suspended task's stack.
+    // Count at most four cons cells, including any empty payloads, before
+    // entering the frame for the normal platform limit.
+    let mut cursor = chunks;
+    for _ in 0..4 {
+        if !crate::is_boxed(cursor) {
+            break;
+        }
+        // SAFETY: chunks remains live until the send returns.
+        cursor = unsafe { byte_chunk(cursor) }.1;
+    }
+    if crate::is_boxed(cursor) {
+        send_groups::<GATHER_BATCH>(chunks, write)
+    } else {
+        send_groups::<4>(chunks, write)
+    }
+}
+
+#[inline(never)]
+fn send_groups<const LIMIT: usize>(
+    chunks: Value,
     mut write: impl FnMut(&[io::IoSlice<'_>]) -> io::Result<usize>,
 ) -> Result<(), String> {
     let mut cursor = chunks;
-    let mut batch = [MaybeUninit::uninit(); GATHER_BATCH];
+    let mut batch = [MaybeUninit::uninit(); LIMIT];
     while crate::is_boxed(cursor) {
         let mut used = 0;
         while crate::is_boxed(cursor) && used < batch.len() {
@@ -958,7 +981,14 @@ fn recv_value(
     if capacity <= 256 {
         recv_stack::<256>(sock, src, capacity)
     } else if capacity <= 4096 {
-        recv_stack::<4096>(sock, src, capacity)
+        #[cfg(unix)]
+        {
+            receive_ready(src, || receive_short(sock, capacity))
+        }
+        #[cfg(not(unix))]
+        {
+            recv_stack::<4096>(sock, src, capacity)
+        }
     } else {
         let mut buffer = ReceiveBuffer::new(capacity);
         let count = recv_into(sock, src, buffer.storage())?.len();
@@ -1046,6 +1076,38 @@ impl Drop for ReceiveBuffer {
     }
 }
 
+#[cfg(unix)]
+fn receive_once(sock: &Mutex<TcpStream>, buffer: &mut [MaybeUninit<u8>]) -> io::Result<usize> {
+    use std::os::fd::AsRawFd;
+    let socket = sock.lock().expect("connection lock");
+    socket.try_io(|| {
+        // SAFETY: recv only writes to the supplied storage, which stays
+        // live for this syscall. With flags zero on a TCP stream the
+        // returned byte count is the initialized prefix, including EOF.
+        let n =
+            unsafe { libc::recv(socket.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len(), 0) };
+        if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
+    })
+}
+
+// Keep the window on the worker for one nonblocking probe only. Both
+// success and failure end the borrow before the caller can park. A task
+// resumed elsewhere must reacquire the current worker's window.
+#[cfg(unix)]
+#[inline(never)]
+fn receive_short(sock: &Mutex<TcpStream>, capacity: usize) -> io::Result<Value> {
+    thread_local! {
+        static WINDOW: std::cell::RefCell<Box<[MaybeUninit<u8>]>> =
+            std::cell::RefCell::new(Box::<[u8]>::new_uninit_slice(4096));
+    }
+    WINDOW.with_borrow_mut(|window| {
+        let count = receive_once(sock, &mut window[..capacity])?;
+        // SAFETY: recv initialized this prefix on success. Only an
+        // independent Bytes value leaves the worker's scratch space.
+        Ok(crate::make_bytes(unsafe { window[..count].assume_init_ref() }))
+    })
+}
+
 /// Borrow only the prefix filled by a successful receive. Failed probes and
 /// suspensions never lend uninitialized memory to a Rust `Read` implementation.
 fn recv_into<'a>(
@@ -1054,36 +1116,32 @@ fn recv_into<'a>(
     buffer: &'a mut [MaybeUninit<u8>],
 ) -> Result<&'a [u8], String> {
     #[cfg(unix)]
-    let mut receive = || {
-        use std::os::fd::AsRawFd;
-        let socket = sock.lock().expect("connection lock");
-        socket.try_io(|| {
-            // SAFETY: recv only writes to the supplied storage, which stays
-            // live for this syscall. With flags zero on a TCP stream the
-            // returned byte count is the initialized prefix, including EOF.
-            let n = unsafe {
-                libc::recv(socket.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len(), 0)
-            };
-            if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
-        })
-    };
+    let receive = || receive_once(sock, buffer);
     #[cfg(not(unix))]
-    let mut receive = {
+    let receive = {
         use std::io::Read;
         buffer.fill(MaybeUninit::new(0));
         // SAFETY: the complete requested window is initialized for Read.
         let initialized = unsafe { buffer.assume_init_mut() };
         move || sock.lock().expect("connection lock").read(initialized)
     };
+    let n = receive_ready(src, receive)?;
+    // SAFETY: a successful probe initialized at least the first n
+    // bytes. The remainder stays private, even on a short read.
+    Ok(unsafe { buffer[..n].assume_init_ref() })
+}
+
+fn receive_ready<T>(
+    src: &IoSource,
+    mut receive: impl FnMut() -> io::Result<T>,
+) -> Result<T, String> {
     loop {
         if scheduler::is_cancelled() {
             return Err(scheduler::CANCELLED_MESSAGE.to_owned());
         }
         let res = try_io(&src.read, &mut receive);
         match res {
-            // SAFETY: a successful probe initialized at least the first n
-            // bytes. The remainder stays private, even on a short read.
-            Ok(n) => return Ok(unsafe { buffer[..n].assume_init_ref() }),
+            Ok(value) => return Ok(value),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e.to_string()),
@@ -1388,6 +1446,29 @@ mod tests {
     }
 
     #[test]
+    fn a_fifth_chunk_still_shares_the_first_write() {
+        let _guard = crate::tests::lock();
+        let chunks = crate::cons_list(&[
+            crate::make_bytes(b"a"),
+            crate::make_bytes(b"bb"),
+            crate::make_bytes(b"ccc"),
+            crate::make_bytes(b"dd"),
+            crate::make_bytes(b"e"),
+        ]);
+        let mut calls = 0;
+        send_many_chunks(chunks, |batch| {
+            calls += 1;
+            assert_eq!(batch.len(), 5);
+            let sent: Vec<_> = batch.iter().flat_map(|s| s.iter().copied()).collect();
+            assert_eq!(sent, b"abbcccdde");
+            Ok(sent.len())
+        })
+        .unwrap();
+        crate::fai_drop(chunks);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
     fn gather_write_bounds_each_vector_batch() {
         let _guard = crate::tests::lock();
         let values: Vec<_> = (0u8..193).map(|byte| crate::make_bytes(&[byte])).collect();
@@ -1636,6 +1717,51 @@ mod tests {
         run_worker_driver_case("timer");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn parked_receivers_release_the_worker_read_window() {
+        run_driver("short-read-window", 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receivers_on_a_worker_pool_copy_only_their_own_input() {
+        run_driver("short-read-window", 4);
+    }
+
+    #[cfg(unix)]
+    fn simultaneous_reads() {
+        let mut waiting = Vec::new();
+        for id in 0u8..32 {
+            let (mut socket, peer) = connected_pair();
+            let source = register(&mut socket).unwrap();
+            let watch = Arc::clone(&source);
+            let receiver = scheduler::spawn(Box::new(move || {
+                let mut socket = Mutex::new(socket);
+                let value = recv_value(&socket, &source, 4096).unwrap();
+                deregister(&source, socket.get_mut().unwrap());
+                value
+            }));
+            waiting.push((id, peer, watch, receiver));
+        }
+        for (_, _, source, _) in &waiting {
+            wait_for_registrations(&source.read, 1);
+        }
+        for (id, peer, _, _) in waiting.iter_mut().rev() {
+            peer.write_all(&[*id]).unwrap();
+        }
+        let checked = block_on(Box::new(move || {
+            for (id, _peer, _, receiver) in waiting {
+                let bytes = scheduler::await_handle(&receiver);
+                // SAFETY: the task returned one owned Bytes, still live here.
+                assert_eq!(unsafe { crate::bytes_bytes(bytes) }, [id]);
+                crate::fai_drop(bytes);
+            }
+            imm(1)
+        }));
+        assert_eq!(checked, imm(1));
+    }
+
     #[test]
     fn external_work_wakes_a_polling_worker() {
         run_worker_driver_case("external");
@@ -1796,6 +1922,10 @@ mod tests {
     #[test]
     fn worker_driver_child() {
         let Ok(case) = std::env::var("FAI_WORKER_DRIVER_CASE") else { return };
+        #[cfg(unix)]
+        if case == "short-read-window" {
+            return simultaneous_reads();
+        }
         if case.starts_with("pool-") {
             return pool_handoffs(&case);
         }
@@ -2431,12 +2561,12 @@ mod tests {
     }
 
     #[test]
-    fn receive_at_large_stack_limit_returns_independent_bytes() {
+    fn receive_at_scratch_limit_returns_independent_bytes() {
         receive_snapshot(4096);
     }
 
     #[test]
-    fn receive_above_stack_limit_returns_independent_bytes() {
+    fn receive_above_scratch_limit_returns_independent_bytes() {
         receive_snapshot(4097);
     }
 

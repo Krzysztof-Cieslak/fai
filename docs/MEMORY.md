@@ -2817,9 +2817,15 @@ server:
     position to a scalar index before slicing.
     HTTP removes IPv6 authority brackets at the socket/TLS handoff, shared by
     one-shot and pooled connections, while retaining them in the Host header.
-  - TCP reads up to 4 KiB use bounded scratch storage in their coroutine frame,
-    with a smaller frame for reads up to 256 bytes. Larger reads keep the heap
-    path; returned Bytes never borrow scratch storage or expose unused bytes.
+  - TCP reads up to 4 KiB use bounded scratch storage, with a small stack
+    frame for reads up to 256 bytes. On Unix a worker can serve the other
+    reads in that range from one 4 KiB window. Only a single nonblocking
+    attempt borrows the window; release it before parking, and reacquire it
+    on the worker that resumes the task. The portable implementation keeps
+    the window in the coroutine frame. Larger reads keep the heap path;
+    returned Bytes never borrow scratch storage or expose unused bytes.
+    Up to four chunks need only four vector slots when sending. Longer
+    lists use the full gathering limit, preserving grouping and order.
   - A single-worker scheduler drives network readiness and timers at its idle
     point. External scheduling interrupts the poll with its waker. A reactor
     initialized outside that mode keeps its dedicated thread; socket readiness
