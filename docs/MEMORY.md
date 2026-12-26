@@ -1607,9 +1607,17 @@ server:
     The runtime inlines the cached free-list pop into allocation callers and
     keeps refill out of line, avoiding the refill frame and register saves on
     cache hits.
-    Objects of at least 16 KiB use independent OS page mappings so final drop
-    returns their pages instead of retaining them in host-allocator arenas. A
-    fixed prefix aligns the common array/string payload to 64 bytes. Smaller
+    Objects of at least 16 KiB use independent OS page mappings. A fixed
+    prefix aligns the common array/string payload to 64 bytes. A busy worker
+    can reuse two dead reservations in each of four classes, rounding the
+    object plus prefix to 20, 24, 28 or 32 KiB without changing the object's
+    visible capacity. Prefer the exact class and allow one step larger;
+    the alignment prefix records the complete reservation across reuses.
+    This bounds spare mappings at 208 KiB per worker.
+    Backing counters include the full reservations until the worker idles
+    or all tasks finish. Quiescence synchronizes with any simultaneous
+    idle trim. Larger and excess mappings release immediately, as do drops
+    outside a scheduled task. Smaller
     blocks retain the existing allocation policy; Miri and unsupported platforms
     use a matching standard-allocator fallback. Ownership and header sizes stay
     unchanged, including cross-thread final release.

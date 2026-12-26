@@ -25,6 +25,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Busy scheduler workers can reuse up to 208 KiB of recently freed page
+  mappings. Idle workers release them and all spares are released before
+  the scheduler reports completion.
 - Growing a `String` avoids a separate memory mapping when only its spare
   capacity would take the allocation to 16 KiB or more.
 - Native code can check a `String` against a byte class directly when a

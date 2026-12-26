@@ -1,7 +1,9 @@
 //! Opt-in accounting for allocator-owned storage, including dead recycling cells.
 //!
 //! Slabs remain counted until their last cell/cursor owner releases the mapping.
-//! Large mappings include their alignment prefix; system allocations count the
+//! Large mappings include their alignment prefix and space in the reserved
+//! size class. Dead mappings still owned by a worker remain charged until
+//! unmapped. System allocations count the
 //! requested layout. OS page rounding and the host allocator's own arenas are
 //! outside these counters, so process RSS remains a separate measurement.
 
@@ -13,7 +15,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 pub struct Storage {
     /// Complete small-object slabs, including unused space and recycling lists.
     pub slab_bytes: i64,
-    /// Requested large-object mappings, including the alignment prefix.
+    /// Requested large-object mappings, including aligned reservations and spares.
     pub mapped_bytes: i64,
     /// System allocations below the mapping threshold, including cached TCP buffers.
     pub system_bytes: i64,

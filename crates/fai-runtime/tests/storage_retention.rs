@@ -68,6 +68,116 @@ fn a_transferred_large_array_retains_only_its_mapping() {
     assert_eq!(retained.total(), retained.mapped_bytes);
 }
 
+#[test]
+fn a_worker_reuses_compatible_reservations_until_quiescence() {
+    let _guard = LOCK.lock().unwrap();
+    empty();
+    rt::reset_allocations();
+    let (send, receive) = std::sync::mpsc::channel();
+    let result = rt::block_on_cancellable(
+        Box::new(move || {
+            let first = array(2048);
+            rt::fai_drop(first);
+            let idle = storage::current().mapped_bytes;
+            let next = array(2304);
+            let same = first == next;
+            let other = array(2304);
+            let separate = other != next;
+            let len = rt::read_int(rt::fai_array_length_borrowed(next));
+            rt::fai_drop(next);
+            rt::fai_drop(other);
+            send.send((idle, same, separate, len, storage::current().mapped_bytes)).unwrap();
+            rt::FAI_UNIT
+        }),
+        None,
+    );
+    assert_eq!(result, rt::FAI_UNIT);
+    assert_eq!(receive.recv().unwrap(), (20 * 1024, true, true, 2304, 40 * 1024));
+    empty();
+}
+
+#[test]
+fn worker_spares_stay_bounded_as_the_live_width_changes() {
+    let _guard = LOCK.lock().unwrap();
+    empty();
+    let result = rt::block_on_cancellable(
+        Box::new(|| {
+            let lengths = [2048, 2560, 3072, 3584];
+            for i in 0..1024 {
+                let n = lengths[i % lengths.len()];
+                let a = array(n);
+                let b = array(n + 10);
+                let c = array(n + 20);
+                rt::fai_drop(a);
+                rt::fai_drop(b);
+                rt::fai_drop(c);
+            }
+            rt::make_int(storage::current().mapped_bytes)
+        }),
+        None,
+    );
+    assert_eq!(rt::read_int(result), 2 * (20 + 24 + 28 + 32) * 1024);
+    rt::fai_drop(result);
+    empty();
+}
+
+#[test]
+fn an_escaped_array_keeps_only_its_own_region() {
+    let _guard = LOCK.lock().unwrap();
+    empty();
+    let result = rt::block_on_cancellable(
+        Box::new(|| {
+            let held = array(2048);
+            rt::fai_drop(array(2048));
+            rt::fai_drop(array(2560));
+            rt::fai_mark_shared(held)
+        }),
+        None,
+    );
+    assert_eq!(storage::current().mapped_bytes, 20 * 1024);
+    assert_eq!(rt::read_int(rt::fai_array_length_borrowed(result)), 2048);
+    std::thread::spawn(move || rt::fai_drop(result)).join().unwrap();
+    empty();
+}
+
+#[test]
+fn a_smaller_reuse_preserves_the_mapping_size_through_transfer() {
+    let _guard = LOCK.lock().unwrap();
+    empty();
+    let (send, receive) = std::sync::mpsc::channel();
+    let held = rt::block_on_cancellable(
+        Box::new(move || {
+            let first = array(2560);
+            rt::fai_drop(first);
+            let reused = array(2048);
+            send.send(first == reused).unwrap();
+            rt::fai_mark_shared(reused)
+        }),
+        None,
+    );
+    assert!(receive.recv().unwrap());
+    assert_eq!(storage::current().mapped_bytes, 24 * 1024);
+    assert_eq!(rt::read_int(rt::fai_array_length_borrowed(held)), 2048);
+    std::thread::spawn(move || rt::fai_drop(held)).join().unwrap();
+    empty();
+}
+
+#[test]
+fn an_oversized_reservation_is_released_during_the_task() {
+    let _guard = LOCK.lock().unwrap();
+    empty();
+    let result = rt::block_on_cancellable(
+        Box::new(|| {
+            rt::fai_drop(array(4096));
+            rt::make_int(storage::current().mapped_bytes)
+        }),
+        None,
+    );
+    assert_eq!(rt::read_int(result), 0);
+    rt::fai_drop(result);
+    empty();
+}
+
 fn headers(size: i64) {
     let _guard = LOCK.lock().unwrap();
     let observe = |rounds| {
