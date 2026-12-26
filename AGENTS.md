@@ -308,6 +308,8 @@ after the same checks. Functions, handles and unknown payloads keep their
 original ownership and release positions.
 First-class boundaries reconstruct the normal values. Resource-bearing results
 stay boxed so later tag-only observations retain the original resource lifetime.
+Variables that occur in effect rows are erased and do not prevent an otherwise
+concrete direct pair or Result return. Value type variables still prevent it.
 Reconstruction passes the `Result` header and its owned payload directly to
 the compact constructor. A split tuple or record uses the same convention
 when its fields fit; larger payloads keep the ordinary field array.

@@ -37,6 +37,9 @@ CASES = {
     "TextValidation": ("1\n0\n-1\n-6\n-1\n-200\n20000\n100\n", "no-fusion"),
     "MapArguments": ("30006\n6\n-9223372036854775808\n42\n42\n-9223372036854775808\n-9223372036854775808\n"
                      "λ🦀\nsource\n3\n4\n17\nprefix\n0\n27\n", "no-callbacks"),
+    "EffectReturns": ("k42\nk4242k42\nk-9223372036854775808\n"
+                      "k-9223372036854775808:-9223372036854775808\nk7\nk7k7\n"
+                      "k8\nk9\nk8:k9\nk10\nk11\nk11:k10\n40000\n", "no-results"),
     "PermanentCalls": ("840000\n42\n43\n44\n", "no-static"),
     "TreeRotations": ("393984\n393984\n393984\n", "no-tokens"),
     "CursorOwners": ("-1\n-1\n9223372036854775807\n99999\n80000\n60000\n1\n2893\n2894\n"
@@ -432,6 +435,14 @@ def controls(name, enabled, disabled):
         check(fast["entry"]["params"] == ["i64", "i64"] and "fai_reuse" in fast["imports"]
               and slow["entry"]["params"] == ["i64"] and "fai_reuse" not in slow["imports"]
               and "fai_make_data" in slow["imports"], "missing reuse control for the five returned words")
+    elif name == "EffectReturns":
+        for member, width in (("readRow", 4), ("pair", 2)):
+            symbol = f"{name}.{member}"
+            on = enabled["native"][symbol]["entry"]
+            off = disabled["native"][symbol]["entry"]
+            check(on["returns"] == ["i64"] * width and off["returns"] == ["i64"],
+                  f"{symbol}: erased callback effect changed the result layout")
+        check(savings >= 39_900, "expected a result and triple per iteration without splitting")
     elif name == "OwnedReturns":
         check(savings >= 199_900, "missing result and payload allocation savings")
         for member, width in (("words", 8), ("choose", 4), ("both", 3), ("pair", 2)):

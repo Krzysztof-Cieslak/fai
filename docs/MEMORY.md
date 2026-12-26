@@ -176,6 +176,9 @@ decision numbers. The compiler in this repository is maintained in Fai.
   A bounded scan checks branch tails. A local merge uses its own Result layout
   even inside a function returning a different shape. A selected result forwarded
   unchanged can instead flow directly into the function's return convention.
+  Erased effect variables in arrows and forwarded through interfaces leave
+  direct return layouts unchanged. Ordinary type parameters, hidden row offsets
+  and resource-bearing payloads retain their existing restrictions.
   The chosen branch retains its argument order, effects and independent owners.
   A caller owns each initializer it lends to the callee, including a direct
   reference to a top-level value. Ordinary and multi-result calls use the

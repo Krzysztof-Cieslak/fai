@@ -81,6 +81,16 @@ let tests = Test.describe "native resource boundaries" [
     boxed "make : Io.Reader -> String * Option Io.Reader\nlet make r = (\"file\", Some r)"),
   Test.test "a callback can own a resource" (fun _ -> boxed (result "(Int -> Int)")),
   Test.test "a generic Result payload stays boxed" (fun _ -> boxed (result "'a")),
+  Test.test "a callback effect does not change a concrete result layout" (fun _ ->
+    inspect "make : (Unit -> String / 'e) -> Result (String * Int) String / 'e\nlet make read = Ok (read (), 1)" (Anf.Split 2 0)),
+  Test.test "a transport can forward an effect in a fixed return" (fun _ ->
+    inspect "interface Source 'e =\n  read : Unit -> String / 'e\nmake : Source 'e -> Result (String * Bool * Int) String / 'e\nlet make source = Ok (source.read (), true, 9)" (Anf.Split 3 0)),
+  Test.test "an ordinary argument type variable keeps the generic entry" (fun _ ->
+    boxed "make : ('a -> String / 'e) -> 'a -> Result String String / 'e\nlet make convert x = Ok (convert x)"),
+  Test.test "effectful operations returning a reader preserve its owner" (fun _ ->
+    boxed "make : (Unit -> Io.Reader / 'e) -> Result Io.Reader String / 'e\nlet make read = Ok (read ())"),
+  Test.test "a concrete pair can be produced with an open effect row" (fun _ ->
+    inspect "make : (Int -> String / 'e) -> String * String / 'e\nlet make read = (read 1, read 2)" (Anf.Fields 2)),
   Test.test "an opaque application union retains its nominal payload" (fun _ ->
     inspect "public opaque type Handle = | Storage Int\nmake : Int -> Result Handle String\nlet make n = Ok (Storage n)" Anf.Outcome),
   Test.test "calendar data can transfer its ordinary payload" (fun _ ->

@@ -1,0 +1,50 @@
+module EffectReturns
+
+interface Reader 'e =
+  read : Int -> String / 'e
+
+readRow : Reader 'e -> Int -> Result (String * Int * String) (String * Int) / 'e
+let readRow source n =
+  let word = source.read n
+  if n < 0 then Err (word, n) else Ok (word, n, word)
+
+pair : (Int -> String / 'e) -> Int -> String * String / 'e
+let pair f i = (f i, f (i + 1))
+
+let throughPair f i =
+  let (left, right) = f i
+  right ++ ":" ++ left
+
+let direct reader n =
+  match readRow reader n with
+  | Ok (left, size, right) -> left ++ Int.toString size ++ right
+  | Err (label, code) -> label ++ ":" ++ Int.toString code
+
+let through f x =
+  match f x with
+  | Ok (a, _, b) -> a ++ b
+  | Err (a, _) -> a
+
+let accumulate reader n total =
+  if n = 0 then
+    total
+  else
+    match readRow reader n with
+    | Ok (a, _, b) -> accumulate reader (n - 1) (total + String.length a + String.length b)
+    | Err _ -> -1
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let report n =
+    let label = "k" ++ Int.toString n
+    let _ = rt.console.writeLine label
+    label
+  let actual = { Reader with read = report }
+  let constant = { Reader with read _ = "λ" }
+  let _ = rt.console.writeLine (direct actual 42)
+  let _ = rt.console.writeLine (direct actual (-9223372036854775808))
+  let _ = rt.console.writeLine (through (readRow actual) 7)
+  let (a, b) = pair report 8
+  let _ = rt.console.writeLine (a ++ ":" ++ b)
+  let _ = rt.console.writeLine (throughPair (pair report) 10)
+  rt.console.writeLine (Int.toString (accumulate constant 20000 0))

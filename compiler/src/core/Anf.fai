@@ -244,10 +244,15 @@ let argument known options ty =
   | Outcome | IntState | Split _ _ | Fields _ -> Word
   | other -> other
 
-let concrete ty =
+// An effect row may also appear as the argument of a transport or stream
+// type. Its variable never changes a value representation at a call site.
+let concreteWith effects ty =
   match ty with
-  | Poly.Apply _ fields -> List.all concrete fields
-  | _ -> false
+  | Poly.Apply _ fields -> List.all (concreteWith effects) fields
+  | Poly.Parameter id -> List.member id effects
+  | Poly.Shared _ -> false
+
+let concrete ty = concreteWith [] ty || concreteWith (Poly.effects [ty]) ty
 
 returned : FunctionInfo.Layouts -> FunctionalOptimize.Options -> FunctionInfo.Signature -> List Poly.Ty -> List Rep -> Poly.Ty -> Rep
 let returned known options signature args offsets result =
