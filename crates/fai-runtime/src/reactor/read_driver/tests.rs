@@ -60,14 +60,25 @@ pub(in crate::reactor) fn exercise(mode: &str) {
     let (mut stream, mut peer) = connected_pair();
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
+    let deferred = mode == "deferred";
     let handle = scheduler::spawn(Box::new(move || {
-        let src = register(&mut stream).unwrap();
+        let src = if deferred {
+            crate::reactor::IoSource::new(crate::reactor::UNWATCHED)
+        } else {
+            register(&mut stream).unwrap()
+        };
         tx.send(src.clone()).unwrap();
         let conn = net_handle_value(NetObject::Conn { sock: Mutex::new(stream), src });
         scheduler::fai_scope(closure(start, &[conn]))
     }));
     let source = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     wait_for_registrations(&source.read, 1);
+    if deferred {
+        assert_eq!(
+            source.watched.load(std::sync::atomic::Ordering::Relaxed),
+            crate::reactor::WATCH_READ
+        );
+    }
     if mode != "cancel-initial" {
         for n in 0..32 {
             let mut bytes = [0; 11];
@@ -131,6 +142,12 @@ fn an_unrelated_wake_cannot_release_or_repeat_a_queued_response() {
 #[test]
 fn eof_joins_the_same_reader_after_repeated_idle_periods() {
     run_driver("read-driver:close", 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_deferred_reader_registers_before_returning_its_stack() {
+    run_driver("read-driver:deferred", 4);
 }
 
 #[test]

@@ -51,6 +51,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sessions and TLS retain their ordinary suspension behavior.
 - The network reactor batches worker notifications for ready sockets and
   timers. A fully idle scheduler can wait without a periodic wakeup.
+- On Linux, accepted TCP sockets start watching for readiness only when a
+  read or write would block. A connection that completes immediately avoids
+  the registration and teardown calls.
 - Concurrent sleeps register on separate worker queues, reducing contention
   while preserving deadline order and cancellation across worker migration.
 - Busy Linux workers can submit short TCP replies together with `io_uring`.

@@ -2563,6 +2563,13 @@ server:
   operation removes its own registration on cancellation or a spurious wake and
   never clears a newer latched edge. Read and write queues are independent, and
   close/error notifications wake the affected operations.
+  Linux accepted TCP streams start with a token and no poll interest.
+  The first blocked read subscribes to input. A blocked write subscribes
+  to both directions, preserving pending reads. Both transitions hold
+  the socket mutex and the failed probe's direction lock. The token is
+  in the table before epoll checks the current state. A registration
+  error retracts the new table entry and returns to the caller without
+  parking. Other platforms and outbound connections register eagerly.
   Each poll transfers expired timers and detached socket waiters to the
   injector in a batch, then checks for sleeping workers once. The scratch
   vector retains at most 512 waiter slots after dispatch. The sleep count and
