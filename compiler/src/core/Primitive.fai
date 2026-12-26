@@ -61,6 +61,14 @@ let concat = {
   symbol = "fai_string_concat"
 }
 
+internal appendBetween : Spec
+let appendBetween = {
+  borrowed = [false, true, true, true],
+  inputs = [text, text, text, text],
+  output = text,
+  symbol = "fai_string_append_between"
+}
+
 internal reversePrefix : Spec
 let reversePrefix = {
   borrowed = [false, false],

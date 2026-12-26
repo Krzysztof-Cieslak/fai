@@ -55,6 +55,127 @@ fn concat_appends_in_place_when_unique_with_spare() {
 }
 
 #[test]
+fn delimited_append_keeps_the_existing_prefix_and_borrows_the_pieces() {
+    let _guard = lock();
+    let base = live_count();
+    let output = make_str("a");
+    let before = make_str("[");
+    let text = make_str("xyz");
+    let after = make_str("]");
+    let count = allocations();
+    let result = fai_string_append_between(output, before, text, after);
+    assert_eq!(result, output);
+    assert_eq!(allocations(), count);
+    assert_eq!(contents(result), "a[xyz]");
+    assert_eq!(contents(before), "[");
+    assert_eq!(contents(text), "xyz");
+    assert_eq!(contents(after), "]");
+    // SAFETY: the append returned a live String.
+    assert!(unsafe { string_is_ascii(result) });
+    fai_drop(result);
+    fai_drop(before);
+    fai_drop(text);
+    fai_drop(after);
+    assert_eq!(live_count(), base);
+}
+
+#[test]
+fn delimited_append_grows_once_for_both_delimiters_and_the_text() {
+    let _guard = lock();
+    let base = live_count();
+    let output = make_str("12345678");
+    let before = make_str("«");
+    let after = make_str("»");
+    let text = make_str("123456789");
+    let count = allocations();
+    let result = fai_string_append_between(output, before, text, after);
+    assert_eq!(allocations() - count, 1);
+    assert_eq!(contents(result), "12345678«123456789»");
+    assert_eq!(cap_of(result), 32);
+    // SAFETY: the append returned a live String.
+    assert!(!unsafe { string_is_ascii(result) });
+    fai_drop(result);
+    fai_drop(before);
+    fai_drop(after);
+    fai_drop(text);
+    assert_eq!(live_count(), base);
+}
+
+#[test]
+fn delimited_append_updates_the_ascii_fact_on_an_in_place_write() {
+    let _guard = lock();
+    let base = live_count();
+    let output = make_str("a");
+    let quote = make_str("\"");
+    let text = make_str("🌿");
+    let result = fai_string_append_between(output, quote, text, quote);
+    assert_eq!(result, output);
+    assert_eq!(contents(result), "a\"🌿\"");
+    // SAFETY: the append returned a live String.
+    assert!(!unsafe { string_is_ascii(result) });
+    fai_drop(result);
+    fai_drop(quote);
+    fai_drop(text);
+    assert_eq!(live_count(), base);
+}
+
+#[test]
+fn the_borrowed_middle_can_alias_the_prefix() {
+    let _guard = lock();
+    let base = live_count();
+    let word = make_str("ab");
+    let fence = make_str("|");
+    let result = fai_string_append_between(fai_dup(word), fence, word, fence);
+    assert_ne!(result, word);
+    assert_eq!(contents(result), "ab|ab|");
+    assert_eq!(contents(word), "ab");
+    fai_drop(word);
+    fai_drop(fence);
+    fai_drop(result);
+    assert_eq!(live_count(), base);
+}
+
+#[test]
+fn delimited_append_keeps_a_view_of_the_consumed_prefix() {
+    let _guard = lock();
+    let base = live_count();
+    let source = "xy".repeat(64);
+    let output = make_str(&source);
+    let view = fai_string_substring(imm_int(1), imm_int(64), fai_dup(output));
+    // SAFETY: the substring result is a live String.
+    assert!(unsafe { is_string_slice(view) });
+    let quote = make_str("'");
+    let result = fai_string_append_between(output, quote, view, quote);
+    assert_eq!(contents(view), &source[1..65]);
+    assert_eq!(contents(result), format!("{source}'{}'", &source[1..65]));
+    fai_drop(view);
+    fai_drop(quote);
+    fai_drop(result);
+    assert_eq!(live_count(), base);
+}
+
+#[test]
+fn delimited_append_accepts_a_shared_slice_prefix_and_an_empty_middle() {
+    let _guard = lock();
+    let base = live_count();
+    let source = make_str(&"a".repeat(128));
+    let view = fai_string_substring(imm_int(3), imm_int(49), source);
+    fai_mark_shared(view);
+    let before = make_str("open");
+    let empty = make_str("");
+    let after = make_str("]");
+    let result = fai_string_append_between(fai_dup(view), before, empty, after);
+    assert_eq!(contents(view), "a".repeat(49));
+    assert_eq!(contents(result), format!("{}open]", "a".repeat(49)));
+    fai_drop(view);
+    fai_drop(before);
+    fai_drop(empty);
+    fai_drop(after);
+    fai_drop(result);
+    assert_eq!(live_count(), base);
+}
+
+#[test]
 fn concat_grows_with_doubled_capacity_when_unique_but_full() {
     let _g = lock();
     let base = live_count();

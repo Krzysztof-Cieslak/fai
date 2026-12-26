@@ -6,6 +6,7 @@ module TextChain
 internal type Part =
   | Value Int
   | Decimal Int Int String
+  | Between Int Int Int
 
 let flatten body pending reversed =
   match pending with
@@ -32,6 +33,19 @@ let decimal body site =
       None
   | _ -> None
 
+// Absorb a local between two literal delimiters into the current
+// accumulator. Reading the local cannot run code, force an initializer
+// or trap between the appends. Keep computed expressions in order.
+let between body first rest =
+  let node id = Dict.get (FunctionalOptimize.bare body id) body.nodes
+  match rest with
+  | item :: last :: more ->
+    match (node first, node item, node last) with
+    | (Some (Functional.Constant (Functional.Text left)), Some (Functional.Local _), Some (Functional.Constant (Functional.Text right))) ->
+      if left = "" || right = "" then None else Some (Between first item last, more)
+    | _ -> None
+  | _ -> None
+
 let collect body ids reversed =
   match ids with
   | [] -> List.reverse reversed
@@ -40,7 +54,10 @@ let collect body ids reversed =
     | Some number ->
       let (literal, after) = suffix body rest
       collect body after (Decimal id number literal :: reversed)
-    | None -> collect body rest (Value id :: reversed)
+    | None ->
+      match between body id rest with
+      | Some (part, more) -> collect body more (part :: reversed)
+      | None -> collect body rest (Value id :: reversed)
 
 internal parts : Functional.Body -> Int -> Int -> Int * List Part
 let parts body left right =

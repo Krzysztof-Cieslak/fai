@@ -175,6 +175,42 @@ let render plain args result fn =
       else
         None
 
+// Whole-text validation can defer an owning byte conversion to the
+// failure branch. The successful branch appends directly from the
+// checked text. Only the conversion needs a separate reference.
+checkedText : Anf.Function -> Option Anf.Scan
+let checkedText fn =
+  let accepts id =
+    let checks binding =
+      match binding.op with
+      | Anf.Native DataOp.TextClass (source :: _) -> id = source
+      | _ -> false
+    let appends binding =
+      match binding.op with
+      | Anf.Intrinsic (FunctionInfo.Builtin spec) [output, _, source, _] ->
+        id = source && output <> id && spec = Primitive.appendBetween
+      | _ -> false
+    let allowed binding =
+      match binding.op with
+      | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_bytes_from_string" | _ }) [_] -> true
+      | Anf.Direct { binding = "fromString", scope = "Bytes" } [_] -> true
+      | op -> not (List.member id (Anf.inputs op)) || checks binding || appends binding
+    let eligible block =
+      match block.exit with
+      | Anf.Link _ _ | Anf.Recur _ -> false
+      | exit -> not (List.member id (Anf.operands exit)) && List.all allowed block.bindings
+    let contains predicate = List.any (fun b -> List.any predicate b.bindings) fn.blocks
+    contains checks && contains appends && List.all eligible fn.blocks
+  if List.foldl cost 0 fn.blocks <= 128 then
+    Option.map (fun id -> {
+      cursors = Set.empty,
+      forward = [],
+      root = id,
+      tree = false
+    }) (List.find accepts fn.arguments)
+  else
+    None
+
 internal infer : Set Poly.Ty -> FunctionInfo.Signature -> Anf.Function -> Option Anf.Scan
 let infer plain signature fn =
   if signature.arity <> List.length fn.arguments || signature.arity = 0 then
@@ -184,6 +220,8 @@ let infer plain signature fn =
     | Some (args, effects, result) ->
       if effects <> Poly.pure then
         None
+      else if result = Poly.atom "String" && args = [result, result] then
+        checkedText fn
       else if result = Poly.atom "String" || result = Poly.atom "Bytes" then
         render plain args result fn
       else

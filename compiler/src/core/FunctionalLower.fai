@@ -676,6 +676,11 @@ let concat ctx names site left right builder =
     | TextChain.Value id ->
       let (item, next) = value ctx names id first
       intrinsic site (FunctionInfo.Builtin Primitive.concat) [prefix, item] next
+    | TextChain.Between left middle right ->
+      let (before, a) = value ctx names left first
+      let (text, b) = value ctx names middle a
+      let (after, c) = value ctx names right b
+      intrinsic site (FunctionInfo.Builtin Primitive.appendBetween) [prefix, before, text, after] c
     | TextChain.Decimal at arg suffix ->
       let (n, a) = value ctx names arg first
       let (literal, b) = Anf.literal at (Functional.Text suffix) a
