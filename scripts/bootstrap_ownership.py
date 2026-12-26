@@ -492,6 +492,33 @@ def payload_guards(blocks):
               "invalid nested payload discriminator")
 
 
+def compact_fields(fn, types, blocks):
+    """Validate constant-offset field loads against physical storage and known parameter slots."""
+    items = fn.get("compactFields", [])
+    if not items:
+        return
+    direct = dict(items)
+    check(len(direct) == len(items) and all(type(reg) is int and types.get(reg) == "word"
+                                            and kind in ("int", "immediate", "uniform")
+                                            for reg, kind in items), "invalid compact field evidence")
+    counts = dict(fn.get("counts", []))
+    # The original register metadata can include discarded projections.
+    # Every live definition with this metadata must still be a field load.
+    for block in blocks.values():
+        check(direct.keys().isdisjoint(block["params"]), "compact field used as a block parameter")
+        for step in block["steps"]:
+            if step[0] != "eval" or step[1] not in direct:
+                continue
+            op, inputs = step[3:5]
+            check(len(op) == 3 and op[0] == "field" and len(inputs) == 1
+                  and types.get(inputs[0]) == "word" and type(op[1]) is int
+                  and type(op[2]) is int and 0 <= op[1] < op[2] <= 8, "invalid compact field load")
+            parent = counts.get(inputs[0])
+            if isinstance(parent, list) and parent[0] == "fixed":
+                check(len(parent) == op[2] + 1 and parent[op[1] + 1] in ("dynamic", direct[step[1]]),
+                      "compact field disagrees with parameter layout")
+
+
 def project(fn, calls):
     types = dict(fn["registers"])
     blocks = {b["label"]: b for b in fn["blocks"]}
@@ -504,6 +531,7 @@ def project(fn, calls):
     check(len(counts) == len(dict(counts)) and all(slot in fn["parameters"] and types[slot] == "word"
                                                    for slot, _ in counts),
           "invalid release classification target")
+    compact_fields(fn, types, blocks)
     sig = fn["signature"]
     check(storage(blocks[0]) == ({} if sig["reuse"] is None else {INCOMING: sig["reuse"]}),
           "entry storage differs from the reuse convention")

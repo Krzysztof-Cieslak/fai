@@ -135,7 +135,7 @@ def allocation_report(stderr):
     return stats
 
 
-def shapes(row):
+def shapes(row, *, ownership=False):
     """Retain the native interfaces and dependencies of each isolated miss."""
     result = {}
     for obj in row["objects"]:
@@ -150,6 +150,12 @@ def shapes(row):
             "imports": [entry["name"] for entry in batch["imports"]],
             "blocks": sum(len(fn["blocks"]) for fn in batch["functions"]),
         }
+        if ownership:
+            # Only the entry executes the typed body. A first-class adapter
+            # can also need a reference when converting a uniform argument.
+            result[obj["name"]]["dupCalls"] = sum(
+                op["call"][0] == "fai_dup"
+                for block in entry["blocks"] for op in block["ops"] if "call" in op)
     return result
 
 

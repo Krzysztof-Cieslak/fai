@@ -118,6 +118,92 @@ class NativeControls(unittest.TestCase):
                     "counters": {"allocations": 450069}}
         verify.controls("Ranges", enabled, disabled)
 
+    def borrowed_slots(self):
+        def sample(borrow):
+            readers = ["fai_equal_borrowed", "fai_string_length_borrowed"]
+            if not borrow:
+                readers.append("fai_dup")
+            native = {"BorrowedSlots.probe": {"imports": readers, "dupCalls": 0 if borrow else 4},
+                      "BorrowedSlots.reader": {"imports": ["fai_make_closure", "fai_dup"],
+                                               "dupCalls": 2 if borrow else 4}}
+            return {"native": native, "counters": {"allocations": 44}, "signatures": "t", "locals": "l"}
+        return sample(True), sample(False)
+
+    def test_compact_fields_acquire_only_owned_results(self):
+        verify.controls("BorrowedSlots", *self.borrowed_slots())
+
+    def test_inspecting_compact_fields_cannot_retain_an_extra_owner(self):
+        enabled, disabled = self.borrowed_slots()
+        enabled["native"]["BorrowedSlots.probe"]["imports"].append("fai_dup")
+        with self.assertRaisesRegex(ValueError, "single root owner"):
+            verify.controls("BorrowedSlots", enabled, disabled)
+
+    def test_a_control_must_exercise_the_owned_path(self):
+        enabled, disabled = self.borrowed_slots()
+        disabled["native"]["BorrowedSlots.probe"]["imports"].remove("fai_dup")
+        with self.assertRaisesRegex(ValueError, "single root owner"):
+            verify.controls("BorrowedSlots", enabled, disabled)
+
+    def test_a_runtime_projection_does_not_prove_a_compact_load(self):
+        enabled, disabled = self.borrowed_slots()
+        enabled["native"]["BorrowedSlots.probe"]["imports"].append("fai_data_peek")
+        with self.assertRaisesRegex(ValueError, "single root owner"):
+            verify.controls("BorrowedSlots", enabled, disabled)
+
+    def test_a_skipped_payload_read_does_not_prove_borrowing(self):
+        enabled, disabled = self.borrowed_slots()
+        enabled["native"]["BorrowedSlots.probe"]["imports"].remove("fai_equal_borrowed")
+        with self.assertRaisesRegex(ValueError, "single root owner"):
+            verify.controls("BorrowedSlots", enabled, disabled)
+
+    def test_a_closure_cannot_capture_an_unowned_slot(self):
+        enabled, disabled = self.borrowed_slots()
+        enabled["native"]["BorrowedSlots.reader"]["imports"].remove("fai_dup")
+        with self.assertRaisesRegex(ValueError, "escaped closure"):
+            verify.controls("BorrowedSlots", enabled, disabled)
+
+    def test_both_fields_escape_through_the_closure(self):
+        enabled, disabled = self.borrowed_slots()
+        enabled["native"]["BorrowedSlots.reader"]["dupCalls"] = 1
+        with self.assertRaisesRegex(ValueError, "escaped closure"):
+            verify.controls("BorrowedSlots", enabled, disabled)
+
+    def tree_readers(self):
+        def sample(borrow):
+            search = {"entry": {"name": "search_ib_n" if borrow else "search_iv_n"},
+                      "imports": ["fai_dup"], "dupCalls": 2 if borrow else 4}
+            escaping = {"entry": {"name": "escape_iv_v"}, "imports": ["fai_dup"], "dupCalls": 3}
+            return {"native": {"TreeReaders.find": search, "TreeReaders.subtree": escaping},
+                    "counters": {"allocations": 23}, "signatures": "t", "locals": "l"}
+        return sample(True), sample(False)
+
+    def test_only_full_width_integers_need_references_in_a_borrowed_search(self):
+        verify.controls("TreeReaders", *self.tree_readers())
+
+    def test_a_borrowed_search_cannot_acquire_a_child(self):
+        enabled, disabled = self.tree_readers()
+        enabled["native"]["TreeReaders.find"]["dupCalls"] += 1
+        with self.assertRaisesRegex(ValueError, "borrow its descendants"):
+            verify.controls("TreeReaders", enabled, disabled)
+
+    def test_the_control_requires_both_child_references(self):
+        enabled, disabled = self.tree_readers()
+        disabled["native"]["TreeReaders.find"]["dupCalls"] -= 1
+        with self.assertRaisesRegex(ValueError, "borrow its descendants"):
+            verify.controls("TreeReaders", enabled, disabled)
+
+    def test_a_borrowed_search_must_lend_its_input(self):
+        enabled, disabled = self.tree_readers()
+        enabled["native"]["TreeReaders.find"]["entry"]["name"] = "search_iv_n"
+        with self.assertRaisesRegex(ValueError, "borrow its descendants"):
+            verify.controls("TreeReaders", enabled, disabled)
+
+    def test_the_escaping_subtree_still_owns_its_result(self):
+        enabled, disabled = self.tree_readers()
+        enabled["native"]["TreeReaders.subtree"]["dupCalls"] -= 1
+        with self.assertRaisesRegex(ValueError, "escaping subtree"):
+            verify.controls("TreeReaders", enabled, disabled)
+
     def wide_fields(self):
         def sample(reuse):
             main = {"imports": ["fai_make_data_scalar", "fai_apply_n", "fai_box_float"]}
