@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+- `Web.bindJsonUsing` accepts a document reader that consumes UTF-8 bytes.
+  `Web.jsonUsing` and `Web.respondJsonUsing` accept a document writer.
+  The codecs own JSON validation; Web handles the media type, request
+  stream, status and middleware headers.
+
 ## [0.2.1] - 2026-12-22
 
 ### Added

@@ -177,6 +177,28 @@ For custom error handling, use `readJson` directly. `JsonBodyError` distinguishe
 `InvalidJson JsonDecode.ReadError`. `jsonBodyErrorToString` renders them while
 their structured byte locations and field/index paths remain available.
 
+For a codec that works directly on bytes, `Web.bindJsonUsing read handler`
+applies the same media check and collects the body before calling
+`read : Bytes -> Result 'a String`. A successful read supplies the value to the
+handler. The reader validates the entire document, including UTF-8 and object
+name policy. Its error message becomes the **400** body, so return only public
+diagnostics. A transport failure still produces `Fail`.
+
+`Web.jsonUsing write value` and `Web.respondJsonUsing status write value`
+use a total writer of type `'a -> Bytes`. The writer must produce one valid
+UTF-8 JSON value. Web sends its output directly with `application/json`,
+preserving middleware headers. For a fallible writer, handle the error before
+constructing the response or use `Web.jsonWith`.
+
+```fai
+let read bytes =
+  Result.mapError JsonDecode.readErrorToString (JsonDecode.fromBytes JsonDecode.value bytes)
+
+let write value = Bytes.fromString (Json.toString value)
+
+let normalize = Web.bindJsonUsing read (Web.jsonUsing write)
+```
+
 ### Server-sent events
 
 The shared `sse` package provides validated frames and the wire codec.

@@ -210,8 +210,69 @@ let case028 _ =
     }))
   Expect.isTrue "read JsonDecode.int media (jsonBody \"?\") = Err (Web.InvalidJson (JsonDecode.Syntax { column = 1, line = 1, message = \"expected JSON value\", offset = 0 }))" testActual
 
+let readNumber bytes =
+  Result.mapError JsonDecode.readErrorToString (JsonDecode.fromBytes JsonDecode.int bytes)
+
+let writeNumber n = Bytes.fromString (Int.toString n)
+
+let nextNumber = Web.bindJsonUsing readNumber (fun n -> Web.jsonUsing writeNumber (n + 1))
+
+let customReader _ =
+  let parts = Stream.fromList [Bytes.fromString "4", Bytes.fromString "1"]
+  let result = run nextNumber (Some "Application/vnd.test+Json; charset=UTF-8") parts
+  Expect.isTrue "read all chunks and use the selected writer" (status result = 200 && body result = Ok "42")
+
+let rejectUnsupported _ =
+  let result = run nextNumber (Some "application/*+json") (Stream.failed "unread")
+  Expect.isTrue "media check precedes reading" (status result = 415)
+
+let failedSource _ =
+  let result = run nextNumber media (Stream.failed "broken source")
+  Expect.isTrue "transport errors stay separate" (failed "broken source" result)
+
+let readerError _ =
+  let reader _ = Err "invalid measurement"
+  let result =
+    run (Web.bindJsonUsing reader (fun _ -> Web.text "unreachable")) media (jsonBody "null")
+  Expect.isTrue "reader error is the public 400 response" (status result = 400 && body result = Ok "invalid measurement")
+
+let invalidBytes _ =
+  let result = run nextNumber media (Http.bytesBody (Bytes.fromList [255]))
+  Expect.isTrue "reader sees the original bytes" (status result = 400 && body result = Ok "line 1, column 1: invalid UTF-8")
+
+let customWriter _ =
+  let write s = Bytes.fromString (Json.toString (Json.String s))
+  let handler = Web.chain [
+    Web.addHeader "Set-Cookie" "a=1",
+    Web.addHeader "Set-Cookie" "b=2",
+    Web.setHeader "Content-Length" "3",
+    Web.setHeader "Content-Type" "old",
+    Web.respondJsonUsing 201 write "é\n"
+  ]
+  let result = run handler None Http.emptyBody
+  let sent = headers result
+  Expect.isTrue "serialized output and headers" (status result = 201 && body result = Ok "\"é\\n\"" && Headers.getAll "Set-Cookie" sent = [
+    "a=1",
+    "b=2"
+  ] && Headers.getAll "Content-Type" sent = [
+    "application/json"
+  ] && not (Headers.contains "Content-Length" sent))
+
+let customSkip _ =
+  let handler = Web.bindJsonUsing readNumber (fun _ _ -> Web.Skip)
+  match run handler media (jsonBody "42") with
+  | Web.Skip -> Test.pass
+  | _ -> Expect.fail "changed the handler outcome"
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "WebJsonSpec" [
+  Test.test "a document reader gets the complete request" customReader,
+  Test.test "an unsupported type leaves the source untouched" rejectUnsupported,
+  Test.test "a reader does not intercept transport failures" failedSource,
+  Test.test "a document reader can reject a request" readerError,
+  Test.test "a document reader receives malformed UTF-8 unchanged" invalidBytes,
+  Test.test "a document writer retains unrelated middleware headers" customWriter,
+  Test.test "binding preserves the handler outcome" customSkip,
   Test.test "status (run increment media (jsonBody \"{\\\"n\\\":1}\")) = 200" case001,
   Test.test "body (run increment media (jsonBody \"{\\\"n\\\":1}\")) = Ok \"2\"" case002,
   Test.test "status (run increment media (jsonBody \"{\\\"n\\\":false}\")) = 400" case003,
