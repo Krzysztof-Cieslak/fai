@@ -3186,6 +3186,28 @@ server:
   applications with a different response policy. The packages share a source
   workspace and each owns its contracts and integration fixtures.
 
+  For applications that inspect and rearrange arbitrary JSON, the standard
+  `JsonDocument` module supplies an owned index. Its immutable storage is an
+  ordinary `Array Int` and `Bytes`, with one immediate per value or key, a
+  contiguous sibling range per container, and decoded UTF-8 plus exact decimal
+  spellings in a separate buffer. Each offset and length fits in 29 bits; the
+  input limit is 536,870,911 bytes. The parser validates the entire input and
+  owns all key and string bytes. It has no retained input slices. Navigation
+  and checked permutations are Fai operations. Copies of a document can share
+  the text, and views retain a particular index. Equality, ordering and hashing
+  observe that storage and the selected token, so distinct indexes can render
+  the same text. Native encoding borrows the output tree once and uses explicit
+  cursors for both constructed containers and embedded subtrees. Output objects
+  preserve duplicate names, including across groups of included members.
+  A bounded filter can rule out duplicate names in a medium-sized object;
+  a collision always requires exact comparison. Larger objects use a hash
+  set. Included short name/value pairs can use a single output window. Their
+  decoded text remains independent of any surrounding JSON punctuation.
+  Contract generation for the opaque types requires a generator for the
+  whole value, since an arbitrary buffer does not establish its index ranges.
+  The source package retains its pattern-matchable tree, typed codecs, located
+  path errors, configurable nesting and pretty printer.
+
 - **D150 Portable compiler bundles and executable identity.** Compiler builds use
   cached, optimized `ci` or `package-dev` bundles with assertions and runtime leak
   checking. A declared source manifest is hashed identically by the build script

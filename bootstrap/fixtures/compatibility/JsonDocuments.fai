@@ -1,0 +1,52 @@
+module JsonDocuments
+
+let make n =
+  let values = [|
+    JsonDocument.Integer n,
+    JsonDocument.Object [|
+      JsonDocument.Field "value" (JsonDocument.String "é\t"),
+      JsonDocument.Field "active" (JsonDocument.Boolean true)
+    |],
+    JsonDocument.Null
+  |]
+  JsonDocument.encode (JsonDocument.Array values)
+
+let reverse n i = n - 1 - i
+
+let check doc =
+  match JsonDocument.permuteArrays reverse doc with
+  | Err _ -> false
+  | Ok result ->
+    let root = JsonDocument.root result
+    let members = Option.andThen JsonDocument.members (JsonDocument.element 1 root)
+    match (members, JsonDocument.element 2 root) with
+    | (Some fields, Some last) ->
+      let obj = JsonDocument.Object [|
+        JsonDocument.Include fields,
+        JsonDocument.Field "n" (JsonDocument.Embedded last)
+      |]
+      let bytes = JsonDocument.encode obj
+      let text = "{\"value\":\"é\\t\",\"active\":true,\"n\":-9223372036854775808}"
+      JsonDocument.hasUniqueNames doc && bytes = Bytes.fromString text && JsonDocument.toBytes doc = make (-9223372036854775808)
+    | _ -> false
+
+run : Concurrency -> JsonDocument.Document -> Nursery -> Bool / { Concurrency }
+let run c doc scope =
+  let inbox = c.channel 1
+  let task = c.spawn scope (fun _ -> Option.map check (c.recv inbox))
+  let _ = c.send inbox doc
+  let local = check doc
+  let remote = c.await task
+  let _ = c.close inbox
+  local && remote = Some true
+
+public main : Runtime -> Unit / { Concurrency, Console }
+let main runtime =
+  let bytes = make (-9223372036854775808)
+  let c = runtime.concurrency
+  match JsonDocument.parseBytesWithDepth 9223372036854775807 bytes with
+  | Err e -> runtime.console.writeLine e.message
+  | Ok doc ->
+    let shared = c.scope (run c doc)
+    let valid = shared && JsonDocument.toBytes doc = bytes && JsonDocument.hasUniqueNames doc
+    runtime.console.writeLine (if valid then "documents:ok" else "mismatch")

@@ -1,0 +1,273 @@
+module JsonDocument
+
+/// An immutable, indexed JSON tree. Strings and keys have been decoded into
+/// owned UTF-8 storage. Numbers retain their exact validated spelling.
+public opaque type Document =
+  | Store (Array Int) Bytes
+
+/// A view of a value in a document. Keeping a view retains the document.
+public opaque type View =
+  | At (Array Int) Bytes Int
+
+/// The fields of an object, in source order including duplicate names.
+public opaque type Members =
+  | Fields View
+
+/// A zero-based byte offset and a description of the parse failure.
+public type Error = { message : String, offset : Int }
+
+/// The type of a value without materializing its children.
+public type Kind =
+  | NullKind
+  | BooleanKind
+  | NumberKind
+  | StringKind
+  | ArrayKind
+  | ObjectKind
+
+/// A JSON value for output. Embedded subtrees retain their decoded data.
+public type Value =
+  | Null
+  | Boolean Bool
+  | Integer Int
+  | String String
+  | Array (Array Value)
+  | Object (Array Field)
+  | Embedded View
+
+/// A single field or the fields of an existing object. All entries are
+/// emitted in order, including duplicate names.
+public type Field =
+  | Field String Value
+  | Include Members
+
+/// Read one complete UTF-8 document with at most the given number of open
+/// containers. Zero allows scalars. The input limit is 536870911 bytes.
+public parseBytesWithDepth : Int -> Bytes -> Result Document Error
+let parseBytesWithDepth limit bytes =
+  match Prim.jsonDocumentParse bytes limit with
+  | Err (offset, message) -> Err { message = message, offset = offset }
+  | Ok (items, text) -> Ok (Store items text)
+example: parseBytesWithDepth 0 (Bytes.fromString "[]") |> Result.isErr
+
+/// Read one complete document, allowing up to 256 levels of nesting.
+public parseBytes : Bytes -> Result Document Error
+let parseBytes bytes = parseBytesWithDepth 256 bytes
+example: parseBytes (Bytes.fromString "[true,null]") |> Result.isOk
+
+/// Parse a JSON string with the default depth limit of 256 containers.
+public parse : String -> Result Document Error
+let parse text = parseBytes (Bytes.fromString text)
+example: parse " 0.2e-3 " |> Result.isOk
+
+/// The top-level value.
+public root : Document -> View
+let root (Store items text) = At items text (Array.unsafeGet (Array.length items - 1) items)
+
+// Each immediate slot contains a tag, a start offset and a length. Children
+// precede their container. Keys occupy alternate slots of an object's range.
+let tag token = Int.and token 7
+
+let start token = Int.and (Int.shiftRightLogical token 3) 0x1fffffff
+
+let width token = Int.shiftRightLogical token 32
+
+let read text token =
+  let first = start token
+  Option.withDefault "" (Bytes.toString (Bytes.slice first (first + width token) text))
+
+/// Inspect the type of a value.
+public kind : View -> Kind
+let kind (At _ _ token) =
+  match tag token with
+  | 0 -> NullKind
+  | 1 | 2 -> BooleanKind
+  | 3 -> NumberKind
+  | 4 | 5 -> StringKind
+  | 6 -> ArrayKind
+  | _ -> ObjectKind
+example: Result.map (root >> kind) (parse "false") = Ok BooleanKind
+
+/// Read the Boolean value, if present.
+public asBool : View -> Option Bool
+let asBool (At _ _ token) =
+  match tag token with
+  | 1 -> Some false
+  | 2 -> Some true
+  | _ -> None
+example: Result.map (root >> asBool) (parse "true") = Ok (Some true)
+
+/// Read the exact spelling of a JSON number.
+public numberText : View -> Option String
+let numberText (At _ text token) = if tag token = 3 then Some (read text token) else None
+example: Result.map (root >> numberText) (parse "-0.00E+04") = Ok (Some "-0.00E+04")
+
+/// Read the decoded text of a string.
+public asString : View -> Option String
+let asString (At _ text token) =
+  if tag token = 4 || tag token = 5 then Some (read text token) else None
+example: Result.map (root >> asString) (parse "\"\\u00e9\"") = Ok (Some "é")
+
+/// The number of array elements or object members. A scalar has no length.
+public length : View -> Option Int
+let length (At _ _ token) =
+  match tag token with
+  | 6 -> Some (width token)
+  | 7 -> Some (width token / 2)
+  | _ -> None
+example: Result.map (root >> length) (parse "{\"a\":1,\"a\":2}") = Ok (Some 2)
+
+/// Read an array element by its zero-based position.
+public element : Int -> View -> Option View
+let element i (At items text token) =
+  if tag token = 6 && i >= 0 && i < width token then
+    Some (At items text (Array.unsafeGet (start token + i) items))
+  else
+    None
+example: Result.map (root >> element 1 >> Option.andThen asBool) (parse "[1,false]") = Ok (Some false)
+
+/// Get a reference to the fields of an object.
+public members : View -> Option Members
+let members value = if kind value = ObjectKind then Some (Fields value) else None
+example: Result.map (root >> members >> Option.isSome) (parse "{}") = Ok true
+
+/// Read a name and its value at a zero-based object position.
+public member : Int -> View -> Option (String * View)
+let member i (At items text token) =
+  if tag token = 7 && i >= 0 && i < width token / 2 then
+    let pos = start token + i * 2
+    Some (read text (Array.unsafeGet pos items), At items text (Array.unsafeGet (pos + 1) items))
+  else
+    None
+
+let find name items text pos finish =
+  if pos >= finish then
+    None
+  else if read text (Array.unsafeGet pos items) = name then
+    Some (At items text (Array.unsafeGet (pos + 1) items))
+  else
+    find name items text (pos + 2) finish
+
+/// Read the first field with this exact decoded name.
+public field : String -> View -> Option View
+let field name (At items text token) =
+  if tag token = 7 then find name items text (start token) (start token + width token) else None
+example: Result.map (root >> field "a" >> Option.andThen numberText) (parse "{\"a\":1,\"a\":2}") = Ok (Some "1")
+
+/// Check every object for duplicate decoded names, including nested objects.
+public hasUniqueNames : Document -> Bool
+let hasUniqueNames (Store items text) = Prim.jsonDocumentUnique items text
+example: Result.map hasUniqueNames (parse "[{\"a\":1,\"\\u0061\":2}]") = Ok false
+
+/// A permutation must use each source position exactly once. The first
+/// argument is the array length; the second is the invalid source index.
+public type PermutationError =
+  | OutOfRange Int Int
+  | Repeated Int Int
+
+// Table row n starts after rows of lengths 1 through n - 1.
+let planLimit = 16
+
+let planStart n = n * (n - 1) / 2
+
+// For small widths, turn the pure position function into a sequence of
+// swaps once per distinct length. Only entries at or after i still need
+// their original position. Searching this suffix also checks uniqueness.
+let locate source i positions =
+  if i = Array.length positions || Array.unsafeGet i positions = source then
+    i
+  else
+    locate source (i + 1) positions
+
+let plan f first n i positions table =
+  if i = n then
+    Ok table
+  else
+    let source = f n i
+    if source < 0 || source >= n then
+      Err (OutOfRange n source)
+    else
+      let from = locate source i positions
+      if from = n then
+        Err (Repeated n source)
+      else
+        let rest = Array.unsafeSet from (Array.unsafeGet i positions) positions
+        plan f first n (i + 1) rest (Array.unsafeSet (first + i) from table)
+
+let swaps table base first n i items =
+  if i >= n - 1 then
+    items
+  else
+    let from = Array.unsafeGet (base + i) table
+    if i = from then
+      swaps table base first n (i + 1) items
+    else
+      let left = Array.unsafeGet (first + i) items
+      let right = Array.unsafeGet (first + from) items
+      let next = Array.unsafeSet (first + from) left (Array.unsafeSet (first + i) right items)
+      swaps table base first n (i + 1) next
+
+let wide f original first n i seen output =
+  if i = n then
+    Ok output
+  else
+    let source = f n i
+    if source < 0 || source >= n then
+      Err (OutOfRange n source)
+    else if Array.unsafeGet source seen then
+      Err (Repeated n source)
+    else
+      let value = Array.unsafeGet source original
+      wide f original first n (i + 1) (Array.unsafeSet source true seen) (Array.unsafeSet (first + i) value output)
+
+// Child ranges are disjoint and always precede the parent slot. Swapping
+// in a finished range cannot change the unvisited suffix.
+let reorder f items pos table =
+  if pos = Array.length items then
+    Ok items
+  else
+    let token = Array.unsafeGet pos items
+    let n = width token
+    if tag token <> 6 || n = 0 then
+      reorder f items (pos + 1) table
+    else if n <= planLimit then
+      let base = planStart n
+      if Array.unsafeGet base table >= 0 then
+        let next = swaps table base (start token) n 0 items
+        reorder f next (pos + 1) table
+      else
+        match plan f base n 0 (Array.range 0 n) table with
+        | Err error -> Err error
+        | Ok ready -> reorder f items pos ready
+    else
+      let first = start token
+      let original = Array.init n (fun i -> Array.unsafeGet (first + i) items)
+      match wide f original first n 0 (Array.repeat n false) items with
+      | Err error -> Err error
+      | Ok next -> reorder f next (pos + 1) table
+
+/// Change the order of all arrays, including the root and nested arrays.
+/// `source length position` selects the source index for an output position.
+/// The first invalid selection fails the operation without changing the input.
+/// Small arrays of the same length share a validated order during this call.
+public permuteArrays : (Int -> Int -> Int) -> Document -> Result Document PermutationError
+let permuteArrays source (Store items text) =
+  let size = if Array.length items = 1 then 0 else planStart (planLimit + 1)
+  match reorder source items 0 (Array.repeat size (-1)) with
+  | Ok updated -> Ok (Store updated text)
+  | Err error -> Err error
+
+/// Encode a fresh UTF-8 JSON document from values and embedded subtrees.
+public encode : Value -> Bytes
+let encode value = Prim.jsonDocumentEncode value
+example: Bytes.toString (encode (Object [| Field "price" (Integer 17) |])) = Some "{\"price\":17}"
+
+/// Render the entire document with compact whitespace and exact number text.
+public toBytes : Document -> Bytes
+let toBytes document = encode (Embedded (root document))
+example: Result.map (toBytes >> Bytes.toString) (parse "[1, 2, 3]") = Ok (Some "[1,2,3]")
+
+/// Render a document to a String.
+public toString : Document -> String
+let toString document = Option.withDefault "" (Bytes.toString (toBytes document))
+example: Result.map toString (parse " {\"a\" : 1.00 } ") = Ok "{\"a\":1.00}"

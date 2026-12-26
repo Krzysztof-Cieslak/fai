@@ -1222,6 +1222,13 @@ Request-body chunk boundaries are unspecified; use `Http.bodyBytes`/`bodyText`
 to combine them when needed. Chunked messages use the same buffered cursor as
 request heads. The server hands the handler an immutable stream over fully
 decoded chunks. Retaining a request is safe across subsequent reads.
+For a JSON body, `JsonDocument.parseBytes` accepts the result of `Http.bodyBytes`
+directly. It validates a whole UTF-8 document and copies decoded strings and
+keys into its own storage. Use `JsonDocument.hasUniqueNames` before accepting
+objects if your protocol disallows repeated keys. `JsonDocument.toBytes` and
+`JsonDocument.encode` produce compact JSON for `Http.bytesBody`. The optional
+`json` package supplies typed application decoders and a pattern-matchable tree.
+
 A clean EOF between requests ends the loop. A partial head or body is an error.
 HTTP/1.0 closes after its response. Cancel the serving task to terminate idle
 connections as well; there is no implicit idle timeout.
@@ -1372,6 +1379,44 @@ forall xs: mirror (mirror xs) = xs
 ---
 
 ## 13. Standard library reference
+
+### JsonDocument — owned, indexed JSON
+
+`parse : String -> Result Document Error`, `parseBytes : Bytes -> Result Document Error`
+and `parseBytesWithDepth : Int -> Bytes -> Result Document Error` validate one
+whole document. Errors have `message : String` and a zero-based byte `offset`.
+Nesting defaults to 256 open containers; zero permits scalars only. Maximum
+input size is 536,870,911 bytes. Keys retain order and duplicates.
+`hasUniqueNames : Document -> Bool` checks exact decoded names in every object.
+
+`root : Document -> View` starts navigation. For a `View`, `kind` returns
+`NullKind`, `BooleanKind`, `StringKind`, `NumberKind`, `ArrayKind` or `ObjectKind`.
+`asBool`, `asString` and `numberText` return `Option` values; number text
+preserves the exact spelling. `length` returns `Some n` for either container.
+`element i view`, `field name view` (first exact match), and `member i view`
+(name and child by position) use zero-based indexes and return `None` on
+missing values or wrong types. A view keeps the full index alive. Structural
+equality includes that index; compare compact output to compare rendered text.
+
+```fai
+let lookup text =
+  match JsonDocument.parse text with
+  | Ok doc ->
+    JsonDocument.field "city" (JsonDocument.root doc) |> Option.andThen JsonDocument.asString
+  | Err _ -> None
+```
+
+`permuteArrays source doc` selects the source index `source length i` at each
+output position `i` in every array. It returns `Ok document` or an error
+(`Repeated length index` or `OutOfRange length index`), preserving the original.
+`toBytes` and `toString` render a document. `encode : Value -> Bytes` builds a
+new UTF-8 document from `Null`, `Boolean`, `Integer`, `String`, `Array`,
+`Object` and `Embedded view` values. An `Object` takes an `Array Field`;
+use `Field name value` for a field or `Include fields` for all fields of
+an existing object (`members : View -> Option Members`). Fields are emitted
+in order, including duplicate names. For `forall` on a `Document`, `View` or
+`Members` value, supply an explicit `Test.Arbitrary` that uses the public
+constructors. See `samples/Document.fai` for an example of editing an object.
 
 ### CompressionEngine — pure native codec bridge
 

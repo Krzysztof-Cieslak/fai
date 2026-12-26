@@ -1,0 +1,223 @@
+module JsonDocumentTests
+
+let withDocument source check =
+  match JsonDocument.parse source with
+  | Err error -> Expect.fail (error.message ++ " at " ++ Int.toString error.offset)
+  | Ok doc -> check doc
+
+let withRoot source check = withDocument source (JsonDocument.root >> check)
+
+let compact input expected =
+  withDocument input (fun doc ->
+    Expect.equal (Test.string).show expected (JsonDocument.toString doc))
+
+let rejected bytes maxDepth offset message =
+  Expect.isTrue message (JsonDocument.parseBytesWithDepth maxDepth bytes = Err {
+    message = message,
+    offset = offset
+  })
+
+let first _ =
+  let check root =
+    let field = JsonDocument.field "x" root |> Option.andThen JsonDocument.numberText
+    let last = JsonDocument.member 2 root
+    match last with
+    | None -> Expect.fail "missing last field"
+    | Some (key, node) ->
+      Expect.isTrue "order" (key = "x" && field = Some "1" && JsonDocument.numberText node = Some "2" && JsonDocument.length root = Some 3)
+  withRoot "{\"x\":1,\"y\":null,\"\\u0078\":2}" check
+
+let bounds _ =
+  let check root =
+    let kind = Option.map JsonDocument.kind (JsonDocument.element 0 root)
+    Expect.all [
+      Expect.isTrue "null element" (kind = Some JsonDocument.NullKind),
+      Expect.isTrue "negative" (JsonDocument.element (-1) root = None),
+      Expect.isTrue "past the end" (JsonDocument.element 1 root = None),
+      Expect.isTrue "full-width index" (JsonDocument.element 9223372036854775807 root = None),
+      Expect.isTrue "no member" (JsonDocument.member 0 root = None),
+      Expect.isTrue "no fields" (JsonDocument.members root = None)
+    ]
+  withRoot "[null]" check
+
+let objectBounds _ =
+  withRoot "{\"\":false}" (fun root -> Expect.all [
+    Expect.isTrue "minimum index" (JsonDocument.member (-9223372036854775808) root = None),
+    Expect.isTrue "past the end" (JsonDocument.member 1 root = None),
+    Expect.isTrue "maximum index" (JsonDocument.member 9223372036854775807 root = None),
+    Expect.isTrue "no array element" (JsonDocument.element 0 root = None),
+    Expect.isTrue "missing name" (JsonDocument.field "missing" root = None),
+    Expect.isTrue "empty name" (Option.andThen JsonDocument.asBool (JsonDocument.field "" root) = Some false)
+  ])
+
+let scalar _ =
+  withRoot "0" (fun root -> Expect.all [
+    Expect.isTrue "number" (JsonDocument.kind root = JsonDocument.NumberKind),
+    Expect.isTrue "no string" (JsonDocument.asString root = None),
+    Expect.isTrue "no Boolean" (JsonDocument.asBool root = None),
+    Expect.isTrue "no length" (JsonDocument.length root = None),
+    Expect.isTrue "exact spelling" (JsonDocument.numberText root = Some "0")
+  ])
+
+let duplicates _ =
+  withDocument "[{\"a\":0,\"b\":1,\"c\":2,\"d\":3,\"e\":4,\"f\":5,\"g\":6,\"h\":7,\"\\u0061\":8}]" (fun doc ->
+    Expect.isTrue "wide nested duplicate" (not (JsonDocument.hasUniqueNames doc)))
+
+let distinct _ =
+  withDocument "{\"a\":1,\"A\":2,\"é\":3,\"e\\u0301\":4,\"b\":{\"a\":5}}" (fun doc ->
+    Expect.isTrue "case, spelling and scope" (JsonDocument.hasUniqueNames doc))
+
+let reverse length i = length - 1 - i
+
+let permuted _ =
+  let check doc =
+    let saved = JsonDocument.element 0 (JsonDocument.root doc)
+    match JsonDocument.permuteArrays reverse doc with
+    | Err _ -> Expect.fail "valid reverse"
+    | Ok other -> Expect.all [
+      Expect.equal identity "[[],{\"a\":[5,4,3]},[2,1]]" (JsonDocument.toString other),
+      Expect.equal identity "[[1,2],{\"a\":[3,4,5]},[]]" (JsonDocument.toString doc),
+      Expect.isTrue "saved view" (saved = JsonDocument.element 0 (JsonDocument.root doc)),
+      Expect.isTrue "inverse" (JsonDocument.permuteArrays reverse other = Ok doc)
+    ]
+  withDocument "[[1,2],{\"a\":[3,4,5]},[]]" check
+
+let invalid _ =
+  let choose n i = if n = 1 then 9223372036854775807 else reverse n i
+  withDocument "[[1,2],[3]]" (fun doc ->
+    Expect.isTrue "no partial change" (JsonDocument.permuteArrays choose doc = Err (JsonDocument.OutOfRange 1 9223372036854775807) && JsonDocument.toString doc = "[[1,2],[3]]"))
+
+let repeated _ =
+  withDocument "[1,2]" (fun doc ->
+    Expect.isTrue "repeated index" (JsonDocument.permuteArrays (fun _ _ ->
+      0) doc = Err (JsonDocument.Repeated 2 0)))
+
+let rotated _ =
+  let forward n i = (i + 1) % n
+  let backward n i = (i + n - 1) % n
+  let check doc =
+    match JsonDocument.permuteArrays forward doc with
+    | Err _ -> Expect.fail "valid rotation rejected"
+    | Ok after -> Expect.all [
+      Expect.equal identity "[[5,6,4],[],[2,3,1]]" (JsonDocument.toString after),
+      Expect.isTrue "restore repeated widths" (JsonDocument.permuteArrays backward after = Ok doc)
+    ]
+  withDocument "[[1,2,3],[4,5,6],[]]" check
+
+let wide n =
+  let values = Array.init n Int.toString
+  let array items = "[" ++ String.joinArray "," items ++ "]"
+  let check doc =
+    let result = JsonDocument.permuteArrays reverse doc |> Result.map JsonDocument.toString
+    let duplicate = JsonDocument.permuteArrays (fun _ _ -> n - 1) doc
+    Expect.isTrue "seen-index boundary" (result = Ok (array (Array.reverse values)) && duplicate = Err (JsonDocument.Repeated n (n - 1)))
+  withDocument (array values) check
+
+let deep _ =
+  let many token = String.joinArray "" (Array.repeat 10000 token)
+  let text = many "[" ++ "false" ++ many "]"
+  match JsonDocument.parseBytesWithDepth 10000 (Bytes.fromString text) with
+  | Err e -> Expect.fail e.message
+  | Ok doc ->
+    Expect.isTrue "bounded native stack" (JsonDocument.toString doc = text && JsonDocument.permuteArrays reverse doc = Ok doc)
+
+let encode value = Bytes.toString (JsonDocument.encode value)
+
+let objectParts _ =
+  let check root =
+    let get i = Option.andThen JsonDocument.members (JsonDocument.element i root)
+    match (get 0, get 1) with
+    | (Some empty, Some fields) ->
+      let value = JsonDocument.Object [|
+        JsonDocument.Include empty,
+        JsonDocument.Include fields,
+        JsonDocument.Include empty,
+        JsonDocument.Field "a\n" (JsonDocument.Boolean false),
+        JsonDocument.Include fields,
+        JsonDocument.Include empty
+      |]
+      Expect.isTrue "separators" (encode value = Some "{\"é\":[null,{}],\"a\\n\":false,\"é\":[null,{}]}")
+    | _ -> Expect.fail "expected objects"
+  withRoot "[{}, {\"é\":[null,{}]}]" check
+
+let constructed _ =
+  let value = JsonDocument.Array [|
+    JsonDocument.Integer (-9223372036854775808),
+    JsonDocument.Integer 9223372036854775807,
+    JsonDocument.String "a\u{0}\"\\b",
+    JsonDocument.Boolean true,
+    JsonDocument.Null,
+    JsonDocument.Object Array.empty,
+    JsonDocument.Array Array.empty
+  |]
+  Expect.isTrue "all constructor layouts" (encode value = Some "[-9223372036854775808,9223372036854775807,\"a\\u0000\\\"\\\\b\",true,null,{},[]]")
+
+let textRoundTrip s =
+  let bytes = JsonDocument.encode (JsonDocument.String s)
+  let actual =
+    Result.map (JsonDocument.root >> JsonDocument.asString) (JsonDocument.parseBytes bytes)
+  Expect.isTrue "preserve Unicode scalars" (actual = Ok (Some s))
+
+let intRoundTrip values =
+  let original = JsonDocument.Array (Array.map JsonDocument.Integer values)
+  let bytes = JsonDocument.encode original
+  match JsonDocument.parseBytes bytes with
+  | Err e -> Expect.fail e.message
+  | Ok doc ->
+    let other = JsonDocument.Array (Array.reverse (Array.map JsonDocument.Integer values))
+    let result = JsonDocument.permuteArrays reverse doc |> Result.map JsonDocument.toBytes
+    Expect.isTrue "reverse all integers" (result = Ok (JsonDocument.encode other) && JsonDocument.toBytes doc = bytes)
+
+// Sorting (priority, source index) gives a total permutation, including
+// when all priorities tie. The expected array is built independently.
+let priorities keys =
+  let n = Array.length keys
+  let indices = Array.range 0 n
+  let sorted = Array.sort (Array.zip keys indices)
+  let order = Array.map (fun (_, index) -> index) sorted
+  let position size i = if size = n then Array.unsafeGet i order else -1
+  let render items = JsonDocument.encode (JsonDocument.Array (Array.map JsonDocument.Integer items))
+  let input = render indices
+  match JsonDocument.parseBytes input with
+  | Err error -> Expect.fail error.message
+  | Ok doc ->
+    let changed = Result.map JsonDocument.toBytes (JsonDocument.permuteArrays position doc)
+    Expect.isTrue "honor every requested position" (changed = Ok (render order) && JsonDocument.toBytes doc = input)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "owned JSON documents" [
+  Test.test "member order and first exact lookup" first,
+  Test.test "array bounds and null" bounds,
+  Test.test "object bounds and empty keys" objectBounds,
+  Test.test "scalar access is type specific" scalar,
+  Test.test "duplicate names are compared after decoding" duplicates,
+  Test.test "names are local and case sensitive" distinct,
+  Test.test "nested array order and retained views" permuted,
+  Test.test "invalid index after an earlier edit" invalid,
+  Test.test "duplicate index fails" repeated,
+  Test.test "rotation with repeated widths and a nontrivial inverse" rotated,
+  Test.test "last small permutation" (fun _ -> wide 16),
+  Test.test "first wide permutation" (fun _ -> wide 17),
+  Test.test "long permutation" (fun _ -> wide 10000),
+  Test.test "deep document" deep,
+  Test.test "empty and repeated included fields" objectParts,
+  Test.test "construct and encode mixed values" constructed,
+  Test.test "empty input" (fun _ -> rejected Bytes.empty 256 0 "expected JSON value"),
+  Test.test "invalid UTF-8 takes precedence over syntax" (fun _ ->
+    rejected (Bytes.fromList [63, 255]) 256 1 "invalid UTF-8"),
+  Test.test "negative depth takes precedence over UTF-8" (fun _ ->
+    rejected (Bytes.fromList [255]) (-9223372036854775808) 0 "negative maximum JSON depth"),
+  Test.test "depth includes empty containers" (fun _ ->
+    rejected (Bytes.fromString "[[]]") 1 1 "maximum JSON nesting exceeded"),
+  Test.test "multibyte text before a missing colon" (fun _ ->
+    rejected (Bytes.fromString "{\"λ\" 0}") 256 6 "expected colon after member name"),
+  Test.test "invalid low surrogate" (fun _ ->
+    rejected (Bytes.fromString "\"\\ud800\\u0000\"") 256 9 "expected low surrogate"),
+  Test.test "decode surrogate pairs and controls" (fun _ ->
+    compact "\"\\uD83D\\uDE00\\u000b\\u000d\\/\"" "\"😀\\u000b\\r/\""),
+  Test.test "retain exact number spelling" (fun _ ->
+    compact " [ -0, -0.00E+22 , 1e99999999999999999 ] " "[-0,-0.00E+22,1e99999999999999999]"),
+  Test.property "string round trip" Test.string textRoundTrip,
+  Test.property "array permutation round trip" (Test.array Test.int) intRoundTrip,
+  Test.property "arbitrary array ordering" (Test.array Test.int) priorities
+]

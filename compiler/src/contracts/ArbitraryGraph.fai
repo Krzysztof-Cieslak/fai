@@ -117,11 +117,17 @@ let structural catalog overrides ty name args =
   match (Poly.fields ty, Dict.get name catalog.definitions) with
   | (Some { fields, tail = None }, _) ->
     if Dict.size fields <= 32 then Ok (Record (Dict.toList fields)) else Err limit
-  | (_, Some { form = Algebra.Union cases, id | _ }) ->
+  | (_, Some { form = Algebra.Union cases, hidden, id | _ }) ->
     // The native table's Storage constructor describes its type only.
     // Generate, shrink and render its logical ordered pairs through the SDK.
     if id = Global.name "TextPairs" "Table" && List.isEmpty args then
       Ok (Custom textPairs)
+    else if hidden && id.scope = "JsonDocument" then
+      // Index positions, text boundaries and their owner are validated
+      // together. A generator for any individual field cannot establish
+      // that relationship. An explicit generator for the whole type wins
+      // before structural synthesis reaches this point.
+      unsupported ty
     else if List.length cases <= 64 then variants catalog overrides args cases [] else Err limit
   | _ -> unsupported ty
 

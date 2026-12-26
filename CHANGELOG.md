@@ -14,6 +14,13 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `JsonDocument` parses UTF-8 JSON into an immutable index with owned text.
+  Inspect values, check duplicate names, change array order, and encode
+  documents or selected subtrees directly to UTF-8. The new standard module
+  reserves the name `JsonDocument`; rename any local module with that name.
+
 ### Changed
 
 - Growing a `String` avoids a separate memory mapping when only its spare
