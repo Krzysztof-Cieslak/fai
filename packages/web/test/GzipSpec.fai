@@ -1,5 +1,6 @@
 module GzipSpec
 
+import compression.Compression
 import compression.Gzip
 import json.Json
 import sse.Sse
@@ -11,20 +12,62 @@ let request method target accepts =
     request = { ctx.request with headers = fields }
   }) (Web.mockContext method target)
 
-inspect : List String -> Web.HttpHandler { } -> (Http.Response { } -> Test.Check) -> Test.Check
-let inspect accepts handler check =
+inspectWith : (Web.HttpHandler { } -> Web.HttpHandler { }) -> List String -> Web.HttpHandler { } -> (Http.Response { } -> Test.Check) -> Test.Check
+let inspectWith wrap accepts handler check =
   match request Http.GET "/" accepts with
   | Err error -> Expect.fail error
   | Ok ctx ->
-    match Web.gzip handler ctx with
+    match wrap handler ctx with
     | Web.Halt done -> check done.response
     | _ -> Expect.fail "expected a completed response"
+
+let inspect accepts handler check = inspectWith Web.gzip accepts handler check
 
 let header name expected headers =
   Expect.equal (Test.list Test.string).show expected (Headers.getAll name headers)
 
 let original bytes encoded =
   Expect.isTrue "decodes to the original bytes" (Gzip.decompress encoded = Ok bytes)
+
+let atLevel level =
+  let body = String.joinArray "" (Array.repeat 200 "repeated data")
+  let bytes = Bytes.fromString body
+  let options = { Compression.encodeOptions with level = level }
+  let check response =
+    match (Gzip.compressWith options bytes, Http.bodyBytes response.body) with
+    | (Ok expected, Ok actual) -> Expect.all [
+      header "Content-Encoding" ["gzip"] response.headers,
+      Expect.isTrue "uses the selected level" (expected = actual),
+      original bytes actual
+    ]
+    | _ -> Expect.fail "expected a gzip body"
+  inspectWith (Web.gzipWith options) ["gzip"] (Web.text body) check
+
+let checkedLimits _ =
+  let limits = { Compression.limits with maxInputBytes = 4 }
+  let options = { Compression.encodeOptions with limits = limits }
+  let body = Stream.fromList [Bytes.fromString "1234", Bytes.fromString "5"]
+  inspectWith (Web.gzipWith options) [
+    "gzip"
+  ] (Web.byteStream body) (fun response ->
+    Expect.isTrue "input limit applies across chunks" (Http.bodyBytes response.body = Err "compression input limit exceeded at input byte 4"))
+
+let invalidOptions _ =
+  let wrap = Web.gzipWith { Compression.encodeOptions with level = 10 }
+  let check response =
+    match Http.bodyBytes response.body with
+    | Ok _ -> Expect.fail "expected an invalid compression level"
+    | Err message -> Expect.equal identity "invalid compression options" message
+  inspectWith wrap ["gzip"] (Web.byteStream (Stream.failed "source")) check
+
+let noEncoding _ =
+  let wrap = Web.gzipWith { Compression.encodeOptions with level = -1 }
+  inspectWith wrap [
+    "identity"
+  ] (Web.text "plain") (fun response -> Expect.all [
+    header "Content-Encoding" [] response.headers,
+    Expect.isTrue "options are unused" (Http.bodyText response.body = Ok "plain")
+  ])
 
 let negotiated accepts compressed _ =
   inspect accepts (Web.text "hello") (fun response -> Expect.all [
@@ -202,6 +245,12 @@ let onWire method chunked ctx =
 
 tests : Test.Suite Test.Context { Concurrency, Net, Tls }
 let tests = Test.describe "Web.gzip" [
+  Test.test "store uncompressed blocks at level zero" (fun _ -> atLevel 0),
+  Test.test "fast compression at level one" (fun _ -> atLevel 1),
+  Test.test "highest compression level" (fun _ -> atLevel 9),
+  Test.test "custom input limit" checkedLimits,
+  Test.test "invalid level fails the selected body" invalidOptions,
+  Test.test "identity ignores invalid gzip options" noEncoding,
   Test.test "no preference serves identity" (negotiated [] false),
   Test.test "empty field serves identity" (negotiated [""] false),
   Test.test "match whole coding tokens" (negotiated ["mygzip, br"] false),

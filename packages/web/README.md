@@ -136,6 +136,23 @@ Already encoded, partial, bodyless, `Cache-Control: no-transform`, event-stream
 and scoped producer responses bypass compression. Other handler outcomes pass
 through unchanged. Avoid compressing secrets together with user-controlled text.
 
+`Web.gzipWith` accepts `Compression.EncodeOptions` for one handler or router.
+For example, use a faster level for frequently generated responses when a
+larger payload is acceptable. Add `compression` as a direct dependency to
+import its defaults:
+
+```fai
+import compression.Compression
+import web.Web
+
+let fast = { Compression.encodeOptions with level = 1 }
+let listing catalog = Web.gzipWith fast (Web.json catalog)
+```
+
+Levels run from 0 (uncompressed blocks) to 9; `Web.gzip` uses level 6.
+The limits cover the whole stream, across chunk boundaries. Invalid options
+fail the gzip stream on its first pull. An identity response ignores them.
+
 ### JSON
 
 `json value` responds 200 with a `Json.Value`; `jsonWith encoder value` uses a
