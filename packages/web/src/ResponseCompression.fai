@@ -94,16 +94,16 @@ let transformed headers =
     | _ -> true
   Headers.fromList (List.filter keep (Headers.toList headers))
 
-encode : Stream Bytes 'e -> Stream Bytes 'e
-let encode body =
+encode : Compression.EncodeOptions -> Stream Bytes 'e -> Stream Bytes 'e
+let encode options body =
   Stream.defer (fun _ ->
-    match CompressionStream.compress Compression.Gzip Compression.encodeOptions body with
+    match CompressionStream.compress Compression.Gzip options body with
     | Ok encoded -> encoded
     | Err error -> Stream.failed (Compression.errorToString error))
 
 /// Select the representation without consuming the response stream.
-internal gzip : Headers -> Http.Response 'e -> Http.Response 'e
-let gzip request response =
+internal gzip : Compression.EncodeOptions -> Headers -> Http.Response 'e -> Http.Response 'e
+let gzip options request response =
   if response.status = 304 then
     { response with headers = vary response.headers }
   else if not (eligible response.status response.headers) then
@@ -113,7 +113,7 @@ let gzip request response =
     match choose request with
     | Identity -> { response with headers = headers }
     | Gzip -> { response with
-      body = encode response.body,
+      body = encode options response.body,
       headers = Headers.set "Content-Encoding" "gzip" (transformed headers)
     }
     | NotAcceptable -> {

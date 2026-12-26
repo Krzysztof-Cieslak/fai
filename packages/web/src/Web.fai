@@ -1,5 +1,6 @@
 module Web
 
+import compression.Compression
 import json.Json
 import json.JsonDecode
 import json.JsonEncode
@@ -80,15 +81,21 @@ let choose handlers ctx =
 public continue : HttpHandler 'e
 let continue ctx = Continue ctx
 
+/// Negotiate gzip with an explicit compression level and resource limits.
+/// The options apply only when the negotiated gzip stream is consumed.
+/// Invalid options and limits reached during encoding fail that stream.
+public gzipWith : Compression.EncodeOptions -> HttpHandler 'e -> HttpHandler 'e
+let gzipWith options handler ctx =
+  match handler ctx with
+  | Halt done -> Halt { done with
+    response = ResponseCompression.gzip options ctx.request.headers done.response
+  }
+  | other -> other
+
 /// Negotiate gzip on a completed response. Wrap the terminal handler or router;
 /// intermediate outcomes and scoped producers pass through unchanged.
 public gzip : HttpHandler 'e -> HttpHandler 'e
-let gzip handler ctx =
-  match handler ctx with
-  | Halt done -> Halt { done with
-    response = ResponseCompression.gzip ctx.request.headers done.response
-  }
-  | other -> other
+let gzip handler = gzipWith Compression.encodeOptions handler
 
 /// Require the request to use `method`, otherwise skip. Used to gate a handler on
 /// an HTTP verb.

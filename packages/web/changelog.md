@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Added
+- `Web.gzipWith` selects a compression level and limits for a handler or
+  router. `Web.gzip` keeps the default options.
 - `Web.bindJsonUsing` accepts a document reader that consumes UTF-8 bytes.
   `Web.jsonUsing` and `Web.respondJsonUsing` accept a document writer.
   The codecs own JSON validation; Web handles the media type, request
