@@ -39,6 +39,9 @@ use crate::scheduler::{self, Parked};
 #[cfg(target_os = "linux")]
 pub(crate) mod small_writes;
 
+mod read_driver;
+pub use read_driver::{fai_net_driver_available, fai_net_start_reader};
+
 /// The reserved poll token for the reactor's own [`Waker`], used to break an
 /// in-progress `poll` when a newly registered timer's deadline is sooner than the
 /// current poll timeout (so it is not missed). Socket tokens start at 1.
@@ -2150,6 +2153,10 @@ mod tests {
         #[cfg(target_os = "linux")]
         if let Some(mode) = case.strip_prefix("batch-send:") {
             return small_writes::tests::exercise(mode);
+        }
+        #[cfg(unix)]
+        if let Some(mode) = case.strip_prefix("read-driver:") {
+            return read_driver::tests::exercise(mode);
         }
         if case.starts_with("pool-") {
             return pool_handoffs(&case);

@@ -46,6 +46,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   in one virtual memory area, reducing pressure on the process mapping limit.
 - Short TCP reads and vectored writes use less coroutine stack space.
   On Unix each worker can reuse one 4 KiB receive window across connections.
+- On Unix, an idle plaintext HTTP connection can give its stack back to the
+  scheduler between requests. Active handlers, partial requests, pipelined
+  sessions and TLS retain their ordinary suspension behavior.
 - The network reactor batches worker notifications for ready sockets and
   timers. A fully idle scheduler can wait without a periodic wakeup.
 - Concurrent sleeps register on separate worker queues, reducing contention

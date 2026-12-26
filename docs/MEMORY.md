@@ -2405,6 +2405,20 @@ server:
   are unchanged. An unsupported probe or unsuccessful installation keeps the
   default `corosensei` guard mechanism. This reduces pressure on the kernel's
   mapping limit; each touched stack still needs physical pages and page tables.
+  A managed plaintext connection can also return its entire coroutine after
+  a handler has finished and the next read registers a waiter. A voluntary
+  handoff to another runnable task keeps the reader's frames. A task-owned
+  driver carries the connection and callback across input waits.
+  Returning a coroutine clears its yielder under the same resume lock; even
+  a wake arriving before the return can enter only the next step. The task
+  keeps its nursery membership and cancellation state throughout. A cancelled
+  step retracts its wait and closes the connection before the nursery joins.
+  A complete Linux reply handed to the worker queue can also release its
+  stack. The task owns its message until the send result is published.
+  Only the unaccepted suffix may use the ordinary socket write path.
+  On Unix this path requires the exact default receive, sendMany, close and spawn
+  methods. A partial request, a suspended handler or an active pipeline
+  keeps its frames. TLS uses the ordinary task throughout the session.
   Windows retains its native fiber lifecycle.
   The **worker count** is the host's available parallelism — which on Linux already
   honors the process's cgroup CPU quota and scheduler affinity, so a containerized

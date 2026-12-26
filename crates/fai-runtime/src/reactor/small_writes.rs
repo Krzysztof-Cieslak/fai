@@ -209,15 +209,19 @@ pub(crate) fn flush() -> bool {
     })
 }
 
-pub(super) fn send(
-    socket: &Arc<NetObject>,
-    bytes: &[io::IoSlice<'_>],
-) -> Option<io::Result<usize>> {
+pub(super) fn start(socket: &Arc<NetObject>, bytes: &[io::IoSlice<'_>]) -> Option<()> {
     let NetObject::Conn { src, .. } = &**socket else { return None };
     if !reply(src.token) || !fits(bytes) || !scheduler::more_runnable() || !scheduler::in_task() {
         return None;
     }
-    queue(socket, bytes)?;
+    queue(socket, bytes)
+}
+
+pub(super) fn send(
+    socket: &Arc<NetObject>,
+    bytes: &[io::IoSlice<'_>],
+) -> Option<io::Result<usize>> {
+    start(socket, bytes)?;
     outcome(scheduler::finish_send(), scheduler::is_cancelled())
 }
 
@@ -230,7 +234,7 @@ fn unavailable(n: i32) -> bool {
     )
 }
 
-fn outcome(n: i32, cancelled: bool) -> Option<io::Result<usize>> {
+pub(super) fn outcome(n: i32, cancelled: bool) -> Option<io::Result<usize>> {
     if n == RETRY || unavailable(n) || matches!(n.saturating_neg(), libc::EAGAIN | libc::EINTR) {
         return if cancelled {
             Some(Err(io::Error::other(scheduler::CANCELLED_MESSAGE)))

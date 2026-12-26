@@ -1,0 +1,164 @@
+//! End-to-end checks of a task that can return its stack between steps.
+
+use std::io::{Read, Write};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use super::*;
+use crate::reactor::tests::{connected_pair, run_driver, wait_for_registrations};
+use crate::reactor::{net_handle_value, register};
+
+fn closure(
+    code: unsafe extern "C" fn(*const Value, *const Value) -> Value,
+    captures: &[Value],
+) -> Value {
+    // SAFETY: the supplied functions have the uniform single-argument
+    // ABI. Each capture transfers to the new closure.
+    unsafe {
+        crate::fai_make_closure(code as *const u8, 1, captures.len() as u64, captures.as_ptr())
+    }
+}
+
+unsafe extern "C" fn echo(env: *const Value, args: *const Value) -> Value {
+    // SAFETY: the callback receives one owned Bytes and borrows its
+    // connection environment. Keep it alive through a direct write.
+    let (connection, input) = unsafe { (*env, *args) };
+    // SAFETY: input is a live Bytes owned throughout this access.
+    let byte = unsafe { crate::bytes_bytes(input) }[0];
+    if byte.is_multiple_of(2) {
+        let sent = crate::fai_net_send(fai_dup(connection), input);
+        let ok = crate::data_tag_of(sent) == 0;
+        fai_drop(sent);
+        from_bool(ok)
+    } else {
+        // Give the worker a runnable peer, making a batch possible.
+        let _task = scheduler::spawn(Box::new(|| FAI_UNIT));
+        let chunks = crate::cons_list(&[input]);
+        // SAFETY: the list transfers into the single field of WriteThenRead.
+        unsafe { crate::fai_make_data(2, 1, &chunks) }
+    }
+}
+
+unsafe extern "C" fn init(_env: *const Value, args: *const Value) -> Value {
+    // SAFETY: the driver supplies one owned connection.
+    closure(echo, &[unsafe { *args }])
+}
+
+unsafe extern "C" fn start(env: *const Value, args: *const Value) -> Value {
+    // SAFETY: the scope transfers one nursery. The captured connection
+    // needs an independent owner for the reader.
+    let (nursery, conn) = unsafe { (*args, fai_dup(*env)) };
+    fai_net_start_reader(nursery, conn, closure(init, &[]))
+}
+
+pub(in crate::reactor) fn exercise(mode: &str) {
+    #[cfg(target_os = "linux")]
+    if mode == "pending" {
+        return pending();
+    }
+    let base = (crate::live_count(), crate::live_bytes());
+    let (mut stream, mut peer) = connected_pair();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = scheduler::spawn(Box::new(move || {
+        let src = register(&mut stream).unwrap();
+        tx.send(src.clone()).unwrap();
+        let conn = net_handle_value(NetObject::Conn { sock: Mutex::new(stream), src });
+        scheduler::fai_scope(closure(start, &[conn]))
+    }));
+    let source = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    wait_for_registrations(&source.read, 1);
+    if mode != "cancel-initial" {
+        for n in 0..32 {
+            let mut bytes = [0; 11];
+            peer.write_all(&[n; 11]).unwrap();
+            peer.read_exact(&mut bytes).unwrap();
+            assert_eq!(bytes, [n; 11]);
+            wait_for_registrations(&source.read, 1);
+        }
+    }
+    if mode == "close" {
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+    } else {
+        scheduler::cancel_handle(&handle);
+    }
+    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    let status = scheduler::block_on(Box::new(move || scheduler::await_handle(&handle)));
+    assert_eq!(status, FAI_UNIT);
+    assert_eq!(source.read.lock().unwrap().waiters.len(), 0);
+    assert!(!crate::reactor::reactor().sources.lock().unwrap().contains_key(&source.token));
+    assert_eq!((crate::live_count(), crate::live_bytes()), base);
+}
+
+#[cfg(target_os = "linux")]
+fn pending() {
+    let base = (crate::live_count(), crate::live_bytes());
+    let (mut stream, mut peer) = connected_pair();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let result = scheduler::block_on(Box::new(move || {
+        let src = register(&mut stream).unwrap();
+        let conn = net_handle_value(NetObject::Conn { sock: Mutex::new(stream), src });
+        let chunks = crate::cons_list(&[crate::make_bytes(b"payload")]);
+        let mut reader = Reader {
+            conn,
+            callback: FAI_UNIT,
+            fresh: false,
+            waiting: false,
+            pending: Some((chunks, 7)),
+        };
+        // A previous packet has completed. Entering the new wait must
+        // invalidate that result before an unrelated wake can observe it.
+        let completion = scheduler::current_parked().complete_send(7);
+        scheduler::begin_send();
+        assert!(reader.step().is_pending());
+        assert_eq!(reader.pending, Some((chunks, 7)));
+        let _published = completion.complete_send(-libc::EPIPE);
+        assert!(reader.step().is_ready());
+        assert!(reader.pending.is_none());
+        FAI_UNIT
+    }));
+    assert_eq!(result, FAI_UNIT);
+    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    assert_eq!((crate::live_count(), crate::live_bytes()), base);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unrelated_wake_cannot_release_or_repeat_a_queued_response() {
+    run_driver("read-driver:pending", 1);
+}
+
+#[test]
+fn eof_joins_the_same_reader_after_repeated_idle_periods() {
+    run_driver("read-driver:close", 1);
+}
+
+#[test]
+fn cancellation_wakes_an_idle_connection_before_the_first_request() {
+    run_driver("read-driver:cancel-initial", 4);
+}
+
+#[test]
+fn cancellation_after_processing_retracts_the_read_waiter() {
+    run_driver("read-driver:cancel-later", 4);
+}
+
+#[test]
+fn a_different_writer_requires_ordinary_dispatch() {
+    let _guard = crate::tests::lock();
+    let before = crate::live_count();
+    let method = closure(init, &[]);
+    let other = closure(init, &[]);
+    let selected = fai_net_driver_available(
+        fai_dup(method),
+        fai_dup(method),
+        fai_dup(method),
+        fai_dup(method),
+        fai_dup(method),
+        fai_dup(method),
+        method,
+        other,
+    );
+    assert_eq!(selected, from_bool(false));
+    assert_eq!(crate::live_count(), before);
+}

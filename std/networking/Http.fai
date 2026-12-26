@@ -2208,6 +2208,7 @@ let renderScopedHead start fields closeConn removeLength removeTransfer computed
 // a negative Int, which the queue rejects before comparing its byte limit.
 type PreparedResponse 'e =
   | CompleteResponse Bool Int (List Bytes)
+  | HeadResponse Bool Bytes
   | StreamingResponse Bool Bytes (Stream Bytes 'e)
   | PreparationFailed String
 
@@ -2282,7 +2283,7 @@ let prepareDetailed requestedClose mode status start input body =
       | Ok framing ->
         if not hasBody then
           let head = renderScopedHead start fields closeConn removeLength true None
-          CompleteResponse closeConn (Bytes.length head) [head]
+          HeadResponse closeConn head
         else
           match framing with
           | Chunked ->
@@ -2304,12 +2305,16 @@ let sendOpenChunks sender chunks =
   | Err error -> Err error
 
 sendPrepared : ChunkSender -> Transport { Net, Tls } -> Bool -> PreparedResponse 'e -> Result Bool String / { Net, Tls | 'e }
-let sendPrepared sender transport gather response =
+let sendPrepared sender transport queued response =
   match response with
   | PreparationFailed error -> Err error
   | CompleteResponse close _ chunks ->
+    match sender.send chunks with
+    | Err error -> Err error
+    | Ok _ -> Ok close
+  | HeadResponse close head ->
     // Direct bodyless responses use the transport's single head write.
-    let sent = if gather then sender.send chunks else transport.send (Bytes.concatMany chunks)
+    let sent = if queued then sender.send [head] else transport.send head
     match sent with
     | Err error -> Err error
     | Ok _ -> Ok close
@@ -2318,20 +2323,19 @@ let sendPrepared sender transport gather response =
     | Err error -> Err error
     | Ok _ -> Result.map (fun _ -> close) (sendChunkedBody transport body)
 
-sendScopedResponse : ChunkSender -> Bool -> Method -> Transport { Net, Tls } -> Response 'e -> Result Bool String / { Net, Tls | 'e }
-let sendScopedResponse sender requestedClose method transport response =
+prepareResponse : Bool -> Method -> Response 'e -> PreparedResponse 'e / 'e
+let prepareResponse requestedClose method response =
   match response with
   | { body, headers, reason, status } ->
     match responseFields requestedClose method status reason headers with
-    | Err error -> Err error
+    | Err error -> PreparationFailed error
     | Ok (start, input, mode) ->
       if mode = SimpleFields then
         match prepareSimple start input body with
-        | Err error -> Err error
-        | Ok (_, chunks) -> sendOpenChunks sender chunks
+        | Err error -> PreparationFailed error
+        | Ok (size, chunks) -> CompleteResponse false size chunks
       else
-        let prepared = prepareDetailed requestedClose mode status start input body
-        sendPrepared sender transport (mode <> SuppressedBody) prepared
+        prepareDetailed requestedClose mode status start input body
 
 sendResponse : Method -> Transport { Net, Tls } -> Response 'h -> Result Unit String / { Net, Tls | 'h }
 let sendResponse method t resp =
@@ -2480,7 +2484,8 @@ let sendPlanned requestedClose c method transport response =
 sendPlannedWith : ChunkSender -> Bool -> Concurrency -> Method -> Transport { Net, Tls } -> ServerResponse 'e -> Result Bool String / { Concurrency, Net, Tls | 'e }
 let sendPlannedWith sender requestedClose c method transport response =
   match response with
-  | Ready response -> sendScopedResponse sender requestedClose method transport response
+  | Ready response ->
+    sendPrepared sender transport false (prepareResponse requestedClose method response)
   | Produced head produce ->
     let closeConn = requestedClose || hasConnectionClose head.headers || head.status < 200
     Result.map (fun _ -> closeConn) (sendProduced closeConn c method transport head produce)
@@ -2514,11 +2519,55 @@ let handleManaged env connection tlsConfig handler =
       match tlsConfig with
       | None -> plainChunkSender env.net connection
       | Some _ -> bufferedChunkSender transport
-    let result = serveBatchDetect sender env.concurrency transport Bytes.empty handler
+    let result = serveBatchDetect sender env.concurrency transport handler
     transport.close ()
 
-acceptManaged : { concurrency : Concurrency, net : Net, tls : Tls | 'r } -> Listener -> Option (Bytes * Bytes) -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Nursery -> Result Unit String / { Concurrency, Net, Tls | 'e }
-let acceptManaged env listener tlsConfig handler nursery =
+// A native reader can wait for the first bytes of a new request without
+// retaining a stack. All reads inside a request still use the transport.
+// A custom implementation of any operation it replaces keeps normal dispatch.
+type Receive = Connection -> Int -> Result Bytes String / { Net }
+
+type Close = Connection -> Unit / { Net }
+
+type Spawn = Nursery -> (Unit -> Unit) -> Task Unit / { Concurrency }
+
+type SendMany = Connection -> List Bytes -> Result Unit String / { Net }
+
+type ReadAction =
+  | EndInput
+  | NextInput
+  | WriteThenRead (List Bytes)
+
+foreign "fai_net_driver_available" canDrive : Receive -> Receive -> Close -> Close -> Spawn -> Spawn -> SendMany -> SendMany -> Bool / { Concurrency, Net }
+
+foreign "fai_net_start_reader" startReader : Nursery -> Connection -> (Connection -> (Bytes -> ReadAction / 'e)) -> Unit / { Concurrency, Net | 'e }
+
+let nextInput sent =
+  match sent with
+  | Ok false -> NextInput
+  | _ -> EndInput
+
+// A complete response can transfer its chunks to the reader. It will
+// finish writing them before starting another request. Streaming and
+// suppressed responses keep the ordinary transport and close policy.
+answerReader : ChunkSender -> Concurrency -> Transport { Net, Tls } -> Method -> Bool -> ServerResponse 'e -> ReadAction / { Concurrency, Net, Tls | 'e }
+let answerReader sender c transport method close response =
+  match response with
+  | Produced _ _ -> nextInput (sendPlannedWith sender close c method transport response)
+  | Ready message ->
+    let ready = prepareResponse close method message
+    match ready with
+    | CompleteResponse false _ chunks -> WriteThenRead chunks
+    | _ -> nextInput (sendPrepared sender transport false ready)
+
+reader : Net -> Concurrency -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Connection -> Bytes -> ReadAction / { Concurrency, Net, Tls | 'e }
+let reader net c handler connection =
+  let transport = plainTransport { net = net } connection
+  let sender = plainChunkSender net connection
+  fun bytes -> serveAvailable sender c transport bytes handler
+
+acceptManaged : { concurrency : Concurrency, net : Net, tls : Tls | 'r } -> Listener -> Option (Bytes * Bytes) -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Nursery -> Bool -> Result Unit String / { Concurrency, Net, Tls | 'e }
+let acceptManaged env listener tlsConfig handler nursery driven =
   match env.net.accept listener with
   | Err "operation cancelled" ->
     // Net reports cooperative cancellation with the scheduler's reserved
@@ -2526,16 +2575,26 @@ let acceptManaged env listener tlsConfig handler nursery =
     Ok ()
   | Err reason -> Err reason
   | Ok connection ->
-    let task =
-      env.concurrency.spawn nursery (fun _ -> handleManaged env connection tlsConfig handler)
-    acceptManaged env listener tlsConfig handler nursery
+    let started =
+      if driven then
+        startReader nursery connection (reader env.net env.concurrency handler)
+      else
+        let task =
+          env.concurrency.spawn nursery (fun _ -> handleManaged env connection tlsConfig handler)
+        ()
+    acceptManaged env listener tlsConfig handler nursery driven
 
 // Keep the accept task alive until it cancels its own connection children. This
 // also terminates idle reads when accept fails without external cancellation.
 acceptOwned : { concurrency : Concurrency, net : Net, tls : Tls | 'r } -> Listener -> Option (Bytes * Bytes) -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Nursery -> Channel (Task (Result Unit String)) -> Unit -> Result Unit String / { Concurrency, Net, Tls | 'e }
 let acceptOwned env listener tlsConfig handler nursery self _ =
   let owner = env.concurrency.recv self
-  let result = acceptManaged env listener tlsConfig handler nursery
+  let driven =
+    match tlsConfig with
+    | Some _ -> false
+    | None ->
+      canDrive env.net.recv stdNet.recv env.net.close stdNet.close env.concurrency.spawn stdConcurrency.spawn env.net.sendMany stdNet.sendMany
+  let result = acceptManaged env listener tlsConfig handler nursery driven
   let stopped =
     match owner with
     | None -> ()
@@ -2727,23 +2786,16 @@ let serveBatchOne sender c queue transport request close handler =
     | Ok response -> response
     | Err error -> Ready (errorResponse 500 error)
   match response with
-  | Ready { body, headers, reason, status } ->
-    match responseFields close method status reason headers with
-    | Err error -> Err error
-    | Ok (start, input, mode) ->
-      if mode = SimpleFields then
-        match prepareSimple start input body with
-        | Err error -> Err error
-        | Ok (size, chunks) -> enqueueComplete sender c queue size chunks
-      else
-        let prepared = prepareDetailed close mode status start input body
-        match prepared with
-        | PreparationFailed error -> Err error
-        | CompleteResponse false size chunks -> enqueueComplete sender c queue size chunks
-        | _ ->
-          match outputFlush c queue with
-          | Err error -> Err error
-          | Ok _ -> sendPrepared sender transport true prepared
+  | Ready message ->
+    let prepared = prepareResponse close method message
+    match prepared with
+    | PreparationFailed error -> Err error
+    | CompleteResponse false size chunks -> enqueueComplete sender c queue size chunks
+    | HeadResponse false head -> enqueueComplete sender c queue (Bytes.length head) [head]
+    | _ ->
+      match outputFlush c queue with
+      | Err error -> Err error
+      | Ok _ -> sendPrepared sender transport true prepared
   | Produced _ _ ->
     match outputFlush c queue with
     | Err error -> Err error
@@ -2771,11 +2823,23 @@ let serveBatchScope sender c transport initial handler nursery =
   | Err error -> Err error
   | Ok _ -> flushed
 
-serveBatchDetect : ChunkSender -> Concurrency -> Transport { Net, Tls } -> Bytes -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Result Unit String / { Concurrency, Net, Tls | 'e }
-let serveBatchDetect sender c transport buffered handler =
+// Both connection drivers close on EOF, read failure or send failure.
+// A custom or TLS transport completes all writes through its own methods.
+serveBatchDetect : ChunkSender -> Concurrency -> Transport { Net, Tls } -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Unit / { Concurrency, Net, Tls | 'e }
+let serveBatchDetect sender c transport handler =
+  match serveAvailable sender c transport Bytes.empty handler with
+  | EndInput -> ()
+  | NextInput -> serveBatchDetect sender c transport handler
+  | WriteThenRead chunks ->
+    match sender.send chunks with
+    | Ok _ -> serveBatchDetect sender c transport handler
+    | Err _ -> ()
+
+// Surplus bytes transfer the whole remaining session to the ordered writer.
+serveAvailable : ChunkSender -> Concurrency -> Transport { Net, Tls } -> Bytes -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> ReadAction / { Concurrency, Net, Tls | 'e }
+let serveAvailable sender c transport buffered handler =
   match parseRequestAfter transport buffered 0 with
-  | Err (ReadFailed error) -> Err error
-  | Err EndOfRequests -> Ok ()
+  | Err _ -> EndInput
   | Ok { chunks, close, headers, method, next, rest, url } ->
     let request = receivedRequest method url headers chunks
     if not (Bytes.isEmpty rest) && not close then
@@ -2783,9 +2847,11 @@ let serveBatchDetect sender c transport buffered handler =
       // Otherwise its body and headers stay captured for the connection's life.
       let initial = c.channel 1
       let seeded = c.send initial (request, close, rest, next)
-      c.scope (serveBatchScope sender c transport initial handler)
+      let completed = c.scope (serveBatchScope sender c transport initial handler)
+      EndInput
     else
-      match serveDirect sender c transport request close handler with
-      | Err error -> Err error
-      | Ok true -> Ok ()
-      | Ok false -> serveBatchDetect sender c transport rest handler
+      let response =
+        match handler request with
+        | Ok message -> message
+        | Err error -> Ready (errorResponse 500 error)
+      answerReader sender c transport method close response

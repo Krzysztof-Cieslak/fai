@@ -1,0 +1,162 @@
+module HttpIdleWrites
+
+// A custom receive method changes the first byte of each GET. The server
+// must use it for every new request, including requests on a reused socket.
+replaceGet : Net -> Connection -> Int -> Result Bytes String / { Net }
+let replaceGet net conn limit =
+  match net.recv conn limit with
+  | Err e -> Err e
+  | Ok bytes ->
+    if Bytes.get 0 bytes = Some 71 then
+      Ok (Bytes.concat (Bytes.fromString "X") (Bytes.slice 1 (Bytes.length bytes) bytes))
+    else
+      Ok bytes
+
+replaceBody : Net -> Connection -> List Bytes -> Result Unit String / { Net }
+let replaceBody net conn parts =
+  let message = Bytes.concatMany parts
+  match Bytes.toString message |> Option.andThen (String.splitOnce "\r\n\r\nGET/item/") with
+  | Some (head, rest) -> net.send conn (Bytes.fromString (head ++ "\r\n\r\nPUT/item/" ++ rest))
+  | None -> Err "unexpected gathered response"
+
+methods : Net -> (Connection -> List Bytes -> Result Unit String / { Net }) -> (Connection -> Int -> Result Bytes String / { Net }) -> (Connection -> Unit / { Net }) -> Net
+let methods net sendMany receive close = { Net with
+  accept = net.accept,
+  close = close,
+  connect = net.connect,
+  listen = net.listen,
+  localPort = net.localPort,
+  recv = receive,
+  send = net.send,
+  sendMany = sendMany,
+  udpBind = net.udpBind,
+  udpClose = net.udpClose,
+  udpLocalPort = net.udpLocalPort,
+  udpRecv = net.udpRecv,
+  udpSend = net.udpSend
+}
+
+countedSpawn : Concurrency -> Channel Unit -> Nursery -> (Unit -> 'a / 'e) -> Task 'a / { Concurrency | 'e }
+let countedSpawn c events owner thunk =
+  let noted = c.send events ()
+  c.spawn owner thunk
+
+counting : Concurrency -> Channel Unit -> Concurrency
+let counting c events = { Concurrency with
+  await = c.await,
+  cancel = c.cancel,
+  channel = c.channel,
+  close = c.close,
+  recv = c.recv,
+  scope = c.scope,
+  send = c.send,
+  spawn owner thunk = countedSpawn c events owner thunk
+}
+
+handle : Clock -> Http.Request 'e -> Result (Http.Response 'e) String / { Clock }
+let handle clock req =
+  let waited = clock.sleep 1
+  let prefix =
+    match req.method with
+    | Http.GET -> "GET"
+    | Http.Custom s -> s
+    | _ -> "unknown"
+  Ok (Http.textResponse 200 (prefix ++ Url.path req.url))
+
+requests : Runtime -> Http.Client -> String -> String -> Int -> Bool / { Concurrency, Net, Tls }
+let requests runtime client base prefix n =
+  if n = 0 then
+    true
+  else
+    let path = "/item/" ++ Int.toString n
+    match Url.parse (base ++ path) with
+    | Err _ -> false
+    | Ok url ->
+      let req = { body = Http.emptyBody, headers = Headers.empty, method = Http.GET, url = url }
+      let result =
+        Http.withResponseOn runtime client req (fun response -> Http.bodyText response.body)
+      result = Ok (Ok (prefix ++ path)) && requests runtime client base prefix (n - 1)
+
+// Join the listener while the pool still holds its last connection.
+pooled : Runtime -> Runtime -> Listener -> String -> Nursery -> Bool / { Clock, Concurrency, Net, Tls }
+let pooled runtime env listener prefix scope =
+  let c = runtime.concurrency
+  let base = "http://127.0.0.1:" ++ Int.toString (runtime.net.localPort listener)
+  let server = c.spawn scope (fun _ -> Http.serveListener env listener (handle runtime.clock))
+  let check client =
+    let ok = requests runtime client base prefix 24
+    let stopped = c.cancel server
+    let joined = c.await server
+    ok && joined = Ok ()
+  Http.withClient runtime check
+
+untilClosed : Net -> Connection -> Bytes -> Bool / { Net }
+let untilClosed net conn prefix =
+  match net.recv conn 4096 with
+  | Err _ -> false
+  | Ok chunk ->
+    if Bytes.isEmpty chunk then
+      match String.splitOnce "\r\n\r\n" (Option.withDefault "" (Bytes.toString prefix)) with
+      | Some (_, body) -> body = "GET/close"
+      | None -> false
+    else
+      untilClosed net conn (Bytes.concat prefix chunk)
+
+finish : Runtime -> Listener -> Connection -> Nursery -> Bool / { Clock, Concurrency, Net, Tls }
+let finish runtime listener report scope =
+  let net = runtime.net
+  let close conn =
+    let notified = net.send report (Bytes.fromString "x")
+    net.close conn
+  let env = { runtime with net = methods net net.sendMany net.recv close }
+  let c = runtime.concurrency
+  let server = c.spawn scope (fun _ -> Http.serveListener env listener (handle runtime.clock))
+  let response =
+    match net.connect "127.0.0.1" (net.localPort listener) with
+    | Err _ -> false
+    | Ok client ->
+      let message =
+        Bytes.fromString "GET /close HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+      net.send client message = Ok () && untilClosed net client Bytes.empty
+  let stopped = c.cancel server
+  let joined = c.await server
+  response && joined = Ok ()
+
+closed : Runtime -> Listener -> Bool / { Clock, Concurrency, Net, Tls }
+let closed runtime listener =
+  let net = runtime.net
+  match net.listen 0 with
+  | Err _ -> false
+  | Ok monitor ->
+    match net.connect "127.0.0.1" (net.localPort monitor) with
+    | Err _ -> false
+    | Ok report ->
+      match net.accept monitor with
+      | Err _ -> false
+      | Ok observer ->
+        let served = runtime.concurrency.scope (finish runtime listener report)
+        let stopped = net.close report
+        served && net.recv observer 1 = Ok (Bytes.fromString "x")
+
+test : Runtime -> Listener -> Bool / { Clock, Concurrency, Net, Tls }
+let test runtime listener =
+  let c = runtime.concurrency
+  let net = runtime.net
+  let first = c.scope (pooled runtime runtime listener "GET")
+  let wrapped = { runtime with net = methods net net.sendMany (replaceGet net) net.close }
+  let second = c.scope (pooled runtime wrapped listener "XET")
+  let events = c.channel 64
+  let tracked = { runtime with concurrency = counting c events }
+  let third = c.scope (pooled runtime tracked listener "GET")
+  let stopped = c.close events
+  let spawns = Async.collect c events
+  let usingCustom = { runtime with net = methods net (replaceBody net) net.recv net.close }
+  let fourth = c.scope (pooled runtime usingCustom listener "PUT")
+  first && second && third && fourth && List.length spawns = 2 && closed runtime listener
+
+public main : Runtime -> Unit / { Clock, Concurrency, Console, Net, Tls }
+let main runtime =
+  match runtime.net.listen 0 with
+  | Err error -> runtime.console.writeLine error
+  | Ok listener ->
+    runtime.console.writeLine (if test runtime listener then "readers:ok" else "failed")

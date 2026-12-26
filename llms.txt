@@ -1242,6 +1242,8 @@ selected groups of fields. The optional
 A clean EOF between requests ends the loop. A partial head or body is an error.
 HTTP/1.0 closes after its response. Cancel the serving task to terminate idle
 connections as well; there is no implicit idle timeout.
+On Unix, idle native plaintext connections can release their stacks between
+requests. Their task and connection stay alive until the session ends.
 Check the server's `Result`: cancellation returns `Ok ()`, and a failed
 listener returns `Err reason` after its connection tasks have finished.
 Ordinary response headers are validated and classified once during each send;
@@ -2311,6 +2313,11 @@ Deferred: IANA time zones / `ZonedDateTime` with DST rules (this is offset-only)
    Cancellation joins the writer and may discard pending output.
    HTTP/1.0 requests close after their response. Cancel the serving task to shut
    down, including idle connections; no implicit idle timeout is imposed.
+   Native Unix plaintext readers can return their stack to the scheduler at
+   an empty request boundary. A suspended handler, partial request or active
+   pipeline keeps its stack. On Linux a queued complete reply can also
+   release the stack. Custom `recv`, `sendMany`, `close` or `spawn` methods keep
+   normal capability dispatch, as do TLS listeners.
    Server request streams contain independent byte chunks. All chunks are read
    before dispatch; surplus bytes stay with the next request. A client `resp.body` is a
    **lazy `Stream Bytes`** decoded on demand (chunked / Content-Length / read-to-EOF),
