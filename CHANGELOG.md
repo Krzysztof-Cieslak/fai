@@ -38,6 +38,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   directly when both their layout and ownership are known.
 - `Array.map (f k) xs` can pass an already evaluated scalar directly to
   a known two-argument function on each iteration.
+- Functions that forward a callback's effects can return eligible pairs
+  and `Result` payloads in registers when all value types are concrete.
 - HTTPS handshake and application reads now reuse 15 KiB TCP buffers, avoiding
   a separate memory mapping for each ciphertext read.
 - Accepted TCP connections request `TCP_NODELAY` so a short reply can follow
