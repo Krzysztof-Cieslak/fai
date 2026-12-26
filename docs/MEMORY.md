@@ -2939,9 +2939,13 @@ server:
   - On Linux the first write after a TCP receive in the same task turn can
     use the handoff to gather nonblocking sends on a busy worker. The hint
     names the registration token, expires on a task switch, and is consumed
-    by any attempted send. A private io_uring keeps 64 stable 512-byte slots
-    per participating worker. Only complete packets of at most eight chunks
-    fit. Flush at the next 64-resume boundary or before the worker waits.
+    by any attempted send. A private io_uring keeps 32 KiB of packet bytes
+    and up to 64 pending sends per participating worker. Pack complete
+    messages of up to eight chunks consecutively, flushing the previous
+    batch before a new packet would exceed either bound. Ordinary sends
+    retain their 512-byte limit. A reader can return its stack while its
+    complete response of up to four chunks and 2 KiB waits for completion.
+    Flush at the next 64-resume boundary or before the worker waits.
     `MSG_NOSIGNAL` and `MSG_DONTWAIT` apply to each operation.
     The issuing worker holds each socket and slot until completion. Cancellation
     or an unrelated wake cannot substitute for that result. Partial progress

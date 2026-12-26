@@ -66,17 +66,15 @@ impl Drop for Reader {
 fn start_reply(socket: &std::sync::Arc<NetObject>, mut chunks: Value) -> Option<usize> {
     let mut segments = [io::IoSlice::new(&[]); 4];
     let mut count = 0;
-    let mut size = 0;
     while crate::is_boxed(chunks) {
         let slot = segments.get_mut(count)?;
         // SAFETY: the caller owns the entire list throughout the operation.
         let (bytes, tail) = unsafe { super::byte_chunk(chunks) };
-        size = usize::checked_add(size, bytes.len())?;
         *slot = io::IoSlice::new(bytes);
         chunks = tail;
         count += 1;
     }
-    super::small_writes::start(socket, &segments[..count])?;
+    let size = super::small_writes::start_reply(socket, &segments[..count])?;
     scheduler::begin_send();
     Some(size)
 }

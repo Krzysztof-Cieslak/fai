@@ -33,7 +33,18 @@ unsafe extern "C" fn echo(env: *const Value, args: *const Value) -> Value {
     } else {
         // Give the worker a runnable peer, making a batch possible.
         let _task = scheduler::spawn(Box::new(|| FAI_UNIT));
-        let chunks = crate::cons_list(&[input]);
+        let chunks = if byte >= 129 {
+            let length = match byte {
+                129 => 512,
+                131 => 513,
+                133 => 2049,
+                _ => 2048,
+            };
+            let body = crate::make_bytes(&vec![byte; length - 1]);
+            crate::cons_list(&[input, crate::make_bytes(&[]), body])
+        } else {
+            crate::cons_list(&[input])
+        };
         // SAFETY: the list transfers into the single field of WriteThenRead.
         unsafe { crate::fai_make_data(2, 1, &chunks) }
     }
@@ -52,6 +63,10 @@ unsafe extern "C" fn start(env: *const Value, args: *const Value) -> Value {
 }
 
 pub(in crate::reactor) fn exercise(mode: &str) {
+    #[cfg(target_os = "linux")]
+    if mode == "packed" {
+        return packed();
+    }
     #[cfg(target_os = "linux")]
     if mode == "pending" {
         return pending();
@@ -99,6 +114,64 @@ pub(in crate::reactor) fn exercise(mode: &str) {
     assert_eq!(source.read.lock().unwrap().waiters.len(), 0);
     assert!(!crate::reactor::reactor().sources.lock().unwrap().contains_key(&source.token));
     assert_eq!((crate::live_count(), crate::live_bytes()), base);
+}
+
+#[cfg(target_os = "linux")]
+fn packed() {
+    let base = (crate::live_count(), crate::live_bytes());
+    let mut peers = Vec::new();
+    let mut sockets = Vec::new();
+    // Make the whole batch readable before starting any handlers. Mixing
+    // complete and oversized replies also checks the direct fallback.
+    for n in 0..96_u8 {
+        let (mut stream, mut peer) = connected_pair();
+        let marker = 129 + (n % 64) * 2;
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        peer.write_all(&[marker]).unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let src = register(&mut stream).unwrap();
+        sockets.push(NetObject::Conn { sock: Mutex::new(stream), src });
+        peers.push((peer, marker));
+    }
+    let result = scheduler::block_on(Box::new(move || {
+        let workers: Vec<_> = sockets
+            .into_iter()
+            .map(|socket| {
+                scheduler::spawn(Box::new(move || {
+                    scheduler::fai_scope(closure(start, &[net_handle_value(socket)]))
+                }))
+            })
+            .collect();
+        for worker in workers {
+            assert_eq!(scheduler::await_handle(&worker), FAI_UNIT);
+        }
+        FAI_UNIT
+    }));
+    assert_eq!(result, FAI_UNIT);
+    for (mut peer, byte) in peers {
+        let mut data = Vec::new();
+        peer.read_to_end(&mut data).unwrap();
+        let length = match byte {
+            129 => 512,
+            131 => 513,
+            133 => 2049,
+            _ => 2048,
+        };
+        assert_eq!(data, vec![byte; length]);
+    }
+    assert_eq!((crate::live_count(), crate::live_bytes()), base);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_busy_reader_batch_can_fill_the_byte_buffer_several_times() {
+    run_driver("read-driver:packed", 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reader_can_resume_on_another_worker_after_a_byte_limit_flush() {
+    run_driver("read-driver:packed", 4);
 }
 
 #[cfg(target_os = "linux")]

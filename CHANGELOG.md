@@ -67,6 +67,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Concurrent sleeps register on separate worker queues, reducing contention
   while preserving deadline order and cancellation across worker migration.
 - Busy Linux workers can submit short TCP replies together with `io_uring`.
+  A plaintext HTTP reader can batch a complete reply of up to 2 KiB and
+  release its stack while waiting. Packet storage stays at 32 KiB per worker.
   The ordinary send path remains available where the kernel or process
   policy restricts `io_uring`.
 - Busy multi-worker servers can run other ready tasks between a TCP write
