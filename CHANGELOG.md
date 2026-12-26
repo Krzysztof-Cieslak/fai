@@ -40,6 +40,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Tasks acquire a stack on their first turn, reducing peak memory when many
   short tasks are queued together. On Unix, workers can reuse up to 32
   completed stacks and release all spares when the last task finishes.
+- Linux kernels with lightweight guard pages can keep adjacent task stacks
+  in one virtual memory area, reducing pressure on the process mapping limit.
 - Short TCP reads and vectored writes use less coroutine stack space.
   On Unix each worker can reuse one 4 KiB receive window across connections.
 - The network reactor batches worker notifications for ready sockets and
