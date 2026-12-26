@@ -3053,8 +3053,12 @@ server:
     private buffer on failure. Full 15 KiB TCP receive allocations have a distinct
     Bytes descriptor. At final release, up to 64 can be recycled on the releasing
     thread (under 1 MiB of backing storage, charged to system bytes through thread
-    exit). Reuse resets sharing and visible length. On Unix, `recv` initializes
-    only the returned prefix of private stack or heap storage. The readiness
+    exit). Reuse resets sharing and visible length. On Unix, a 15 KiB probe
+    releases the empty buffer before a readiness wait. A retry obtains a
+    buffer on the resuming worker. Only a successful probe transfers the
+    buffer and its initialized byte count together. Other large reads keep
+    their allocation across retries. On Unix, `recv` initializes only the
+    returned prefix of private stack or heap storage. The readiness
     lock and `mio` probe still cover each attempt. Other platforms initialize
     the full requested window once for `Read`. EOF, errors and cancellation
     expose no spare bytes. Other sizes, ordinary Bytes, retagged Strings and

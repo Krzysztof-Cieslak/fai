@@ -1298,6 +1298,19 @@ fn recv_value(
             recv_stack::<4096>(sock, src, capacity)
         }
     } else {
+        #[cfg(unix)]
+        if capacity == crate::receive_cache::CAPACITY {
+            // Check out a cached window for one probe. On WouldBlock the
+            // guard returns it before parking; a retry can run on any worker.
+            let (buffer, count) = receive_ready(src, || {
+                let mut buffer = ReceiveBuffer::new(capacity);
+                let count = receive_once(sock, src, buffer.storage())?;
+                Ok((buffer, count))
+            })?;
+            // SAFETY: only a successful recv transfers its initialized
+            // prefix and the buffer it wrote into out of the probe.
+            return Ok(unsafe { buffer.finish(count) });
+        }
         let mut buffer = ReceiveBuffer::new(capacity);
         let count = recv_into(sock, src, buffer.storage())?.len();
         // SAFETY: the socket initialized exactly this prefix of the private buffer.
@@ -2236,7 +2249,61 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn simultaneous_reads() {
+    #[test]
+    fn parked_receivers_release_unfilled_cached_buffers() {
+        run_driver("cached-read-window", 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_pool_can_resume_reads_without_retaining_unfilled_buffers() {
+        run_driver("cached-read-window", 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_a_cached_read_leaves_the_next_receive_intact() {
+        run_driver("cached-read-cancel", 4);
+    }
+
+    #[cfg(unix)]
+    fn cancel_cached_read() {
+        let (mut socket, mut peer) = connected_pair();
+        let source = register(&mut socket).unwrap();
+        let socket = Arc::new(Mutex::new(socket));
+        let blocked = {
+            let socket = Arc::clone(&socket);
+            let source = Arc::clone(&source);
+            scheduler::spawn(Box::new(move || {
+                let err = recv_value(&socket, &source, crate::receive_cache::CAPACITY).unwrap_err();
+                assert_eq!(err, scheduler::CANCELLED_MESSAGE);
+                imm(1)
+            }))
+        };
+        wait_for_registrations(&source.read, 1);
+        scheduler::cancel_handle(&blocked);
+        block_on(Box::new(move || {
+            assert_eq!(scheduler::await_handle(&blocked), imm(1));
+            assert_eq!(pending_waiters(&source.read), 0);
+            peer.write_all(b"x").unwrap();
+            peer.shutdown(Shutdown::Write).unwrap();
+            let bytes = recv_value(&socket, &source, crate::receive_cache::CAPACITY).unwrap();
+            let end = recv_value(&socket, &source, crate::receive_cache::CAPACITY).unwrap();
+            // SAFETY: both receive results remain owned throughout the checks.
+            unsafe {
+                assert_eq!(crate::bytes_bytes(bytes), b"x");
+                assert!(crate::bytes_bytes(end).is_empty());
+            }
+            crate::fai_drop(bytes);
+            crate::fai_drop(end);
+            deregister(&source, &mut *socket.lock().unwrap());
+            imm(0)
+        }));
+    }
+
+    #[cfg(unix)]
+    fn simultaneous_reads(capacity: usize) {
+        let baseline = (crate::live_count(), crate::live_bytes());
         let mut waiting = Vec::new();
         for id in 0u8..32 {
             let (mut socket, peer) = connected_pair();
@@ -2244,7 +2311,7 @@ mod tests {
             let watch = Arc::clone(&source);
             let receiver = scheduler::spawn(Box::new(move || {
                 let mut socket = Mutex::new(socket);
-                let value = recv_value(&socket, &source, 4096).unwrap();
+                let value = recv_value(&socket, &source, capacity).unwrap();
                 deregister(&source, socket.get_mut().unwrap());
                 value
             }));
@@ -2253,6 +2320,9 @@ mod tests {
         for (_, _, source, _) in &waiting {
             wait_for_registrations(&source.read, 1);
         }
+        // No peer has supplied any bytes. All the failed probes have finished,
+        // so the parked tasks should own no receive storage.
+        assert_eq!((crate::live_count(), crate::live_bytes()), baseline);
         for (id, peer, _, _) in waiting.iter_mut().rev() {
             peer.write_all(&[*id]).unwrap();
         }
@@ -2446,7 +2516,15 @@ mod tests {
         }
         #[cfg(unix)]
         if case == "short-read-window" {
-            return simultaneous_reads();
+            return simultaneous_reads(4096);
+        }
+        #[cfg(unix)]
+        if case == "cached-read-window" {
+            return simultaneous_reads(crate::receive_cache::CAPACITY);
+        }
+        #[cfg(unix)]
+        if case == "cached-read-cancel" {
+            return cancel_cached_read();
         }
         #[cfg(target_os = "linux")]
         if let Some(mode) = case.strip_prefix("batch-send:") {
