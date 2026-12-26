@@ -2,8 +2,7 @@ module JsonNumber
 
 /// A validated JSON number. Its spelling is retained exactly, including exponent
 /// notation and negative zero; equality compares that spelling.
-public opaque type Number =
-  | MkNumber String
+public opaque type Number = String
 
 /// A zero-based byte offset and a description of an invalid number.
 public type Error = { message : String, offset : Int }
@@ -59,28 +58,26 @@ let read bytes start =
     | Ok finish ->
       match Bytes.toString (Bytes.slice start finish bytes) with
       | None -> failure start "invalid number text"
-      | Some text -> Ok (MkNumber text, finish)
+      | Some text -> Ok (text, finish)
 
 /// Validate a complete JSON number, without surrounding whitespace.
 public fromString : String -> Result Number Error
 let fromString text =
   let bytes = Bytes.fromString text
-  match read bytes 0 with
+  match numberEnd bytes 0 with
   | Err e -> Err e
-  | Ok (number, finish) ->
-    if finish = Bytes.length bytes then Ok number else failure finish "unexpected text after number"
+  | Ok finish ->
+    if finish = Bytes.length bytes then Ok text else failure finish "unexpected text after number"
 example: Result.isErr (fromString "01")
 
 /// The exact validated spelling.
 public toString : Number -> String
-let toString number =
-  match number with
-  | MkNumber text -> text
+let toString number = number
 example: Result.map toString (fromString "-0.00e+12") = Ok "-0.00e+12"
 
 /// Construct an exact integer number.
 public fromInt : Int -> Number
-let fromInt value = MkNumber (Int.toString value)
+let fromInt value = Int.toString value
 example: toString (fromInt 42) = "42"
 
 /// Construct a number from a finite Float, preserving its binary value on a
@@ -90,7 +87,7 @@ let fromFloat value =
   if Int.and (Float.toBits value) 0x7ff0000000000000 = 0x7ff0000000000000 then
     Err "non-finite Float is not a JSON number"
   else
-    Ok (MkNumber (Float.toString value))
+    Ok (Float.toString value)
 example: Result.map toString (fromFloat 1.5) = Ok "1.5"
 
 // A decimal significand without leading or trailing zeroes, times 10^exponent.
