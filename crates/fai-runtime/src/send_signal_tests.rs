@@ -18,6 +18,7 @@ fn run_child(mode: &str) {
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "reactor::send_signal_tests::signal_worker", "--nocapture"])
         .env("FAI_SEND_SIGNAL_CASE", mode)
+        .env("FAI_WORKERS", "1")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -40,6 +41,12 @@ fn broken_vectored_send_preserves_custom_sigpipe_handler() {
     run_child("handler");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn broken_scheduled_send_survives_default_sigpipe() {
+    run_child("scheduled");
+}
+
 #[test]
 fn signal_worker() {
     let Ok(mode) = std::env::var("FAI_SEND_SIGNAL_CASE") else { return };
@@ -55,6 +62,9 @@ fn signal_worker() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let sender = StdTcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (_peer, _) = listener.accept().unwrap();
+    if mode == "scheduled" {
+        (&_peer).write_all(b"?").unwrap();
+    }
     // A local write shutdown deterministically produces EPIPE, without racing
     // remote FIN/RST delivery. The ordinary vectored write would raise SIGPIPE.
     sender.shutdown(Shutdown::Write).unwrap();
@@ -64,7 +74,19 @@ fn signal_worker() {
     let before = (crate::live_count(), crate::live_bytes());
     let connection = net_handle_value(NetObject::Conn { sock: Mutex::new(sender), src: source });
     let chunks = crate::cons_list(&[crate::make_bytes(b"header"), crate::make_bytes(b"body")]);
-    let result = fai_net_send_many(connection, chunks);
+    let result = if mode == "scheduled" {
+        scheduler::block_on(Box::new(move || {
+            let marker = scheduler::spawn(Box::new(|| crate::FAI_UNIT));
+            let read = fai_net_recv(crate::fai_dup(connection), crate::imm_int(1));
+            assert_eq!(crate::fai_data_tag(read), crate::imm_int(0));
+            crate::fai_drop(read);
+            let result = fai_net_send_many(connection, chunks);
+            scheduler::await_handle(&marker);
+            result
+        }))
+    } else {
+        fai_net_send_many(connection, chunks)
+    };
     assert_eq!(crate::read_int(crate::fai_data_tag(result)), 1);
     let message = crate::fai_data_field(result, 0);
     assert!(!crate::read_string(message).is_empty());

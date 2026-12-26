@@ -2858,6 +2858,20 @@ server:
     before every resume. The single worker polls on a voluntary handoff after
     sixteen resumes, or after 64 resumes unconditionally. Reads still probe
     before a readiness wait, and check cancellation after the handoff.
+  - On Linux the first write after a TCP receive in the same task turn can
+    use the handoff to gather nonblocking sends on a busy worker. The hint
+    names the registration token, expires on a task switch, and is consumed
+    by any attempted send. A private io_uring keeps 64 stable 512-byte slots
+    per participating worker. Only complete packets of at most eight chunks
+    fit. Flush at the next 64-resume boundary or before the worker waits.
+    `MSG_NOSIGNAL` and `MSG_DONTWAIT` apply to each operation.
+    The issuing worker holds each socket and slot until completion. Cancellation
+    or an unrelated wake cannot substitute for that result. Partial progress
+    advances the normal send loop; backpressure returns to the locked socket
+    probe before readiness registration. After a submission failure, reap
+    every consumed entry and return only unsubmitted slots to direct I/O.
+    Refused operations disable further batching on the worker. Kernel support
+    and permission to use a ring are optional.
   - URL decoding returns an unescaped component directly. Shared strings remain
     immutable, and escaped/malformed input retains the existing byte decoder.
   - Request field scanning also collects framing, expectation and connection
