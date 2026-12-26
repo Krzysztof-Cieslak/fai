@@ -819,6 +819,10 @@ Ints return `Err` before network activity. Port zero still requests an ephemeral
 port for listen/bind operations.
 On Linux, `Net.listen` uses the network namespace's `somaxconn` limit for
 connections waiting to be accepted. Active connections remain independent.
+`Wire.reusePortNet` is a native `Net` with Linux `SO_REUSEPORT` enabled for
+TCP listeners. All listeners must opt in before binding the same port, under
+the same effective user. Ordinary `stdNet` listeners remain exclusive.
+On other platforms `Wire.reusePortNet.listen` returns `Err`. UDP is unchanged.
 `Net.accept` requests `TCP_NODELAY` before publishing a new connection.
 This lets a small reply follow unacknowledged data such as a TLS session
 ticket. A platform that refuses the hint retains its default behavior.

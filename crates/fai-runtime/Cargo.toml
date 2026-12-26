@@ -53,6 +53,7 @@ corosensei.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring.workspace = true
+socket2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, optional = true }

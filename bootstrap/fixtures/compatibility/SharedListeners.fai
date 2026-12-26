@@ -1,0 +1,28 @@
+module SharedListeners
+
+// Retain both shared handles across the exclusive bind attempt.
+check : Net -> Net -> Listener -> String / { Net }
+let check exclusive shared first =
+  let port = shared.localPort first
+  match shared.listen port with
+  | Err reason -> reason
+  | Ok second ->
+    match exclusive.listen port with
+    | Ok _ -> "unexpected exclusive listener"
+    | Err _ ->
+      if port > 0 && shared.localPort first = port && shared.localPort second = port then
+        "shared"
+      else
+        "unexpected port"
+
+public main : Runtime -> Unit / { Console, Net }
+let main runtime =
+  let net = Wire.reusePortNet
+  let result =
+    match net.listen 9223372036854775807 with
+    | Err "port must be in 0..65535" ->
+      match net.listen 0 with
+      | Err reason -> reason
+      | Ok first -> check runtime.net net first
+    | _ -> "unexpected port validation"
+  runtime.console.writeLine result

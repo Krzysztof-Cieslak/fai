@@ -13,6 +13,11 @@ module NetDemo
 // operations return `Result _ String`. This demo runs a one-shot loopback echo: a
 // spawned server task accepts a connection and echoes what it reads, while the
 // client connects, sends, and reads the reply back.
+// Linux servers may each pass the same port to this native capability. The
+// kernel assigns each incoming connection to one of the separate listeners.
+sharedListener : Int -> Result Listener String / { Net }
+let sharedListener port = Wire.reusePortNet.listen port
+
 // Accept one connection and echo the bytes it sends, then let the connection close.
 serve : { net : Net | _ } -> Listener -> Unit / { Net }
 let serve env listener =

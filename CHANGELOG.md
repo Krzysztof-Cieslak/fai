@@ -16,6 +16,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `Wire.reusePortNet` lets Linux services share a TCP port across processes.
+  Each listener opts in. On other platforms `listen` returns `Err`.
 - `JsonDocument` parses UTF-8 JSON into an immutable index with owned text.
   Inspect values, check duplicate names, change array order, and encode
   documents or selected subtrees directly to UTF-8. The new standard module
