@@ -6,6 +6,7 @@ internal type Callback =
   | Literal Int FreeVariables.Lambda
   | Named Int Global.Name
   | Indirect Int
+  | Partial Int Int Global.Name Int
 
 internal type Stage =
   | Map Callback
@@ -44,7 +45,7 @@ internal type Context = {
 internal site : Callback -> Int
 let site callback =
   match callback with
-  | Literal i _ | Named i _ | Indirect i -> i
+  | Literal i _ | Named i _ | Indirect i | Partial i _ _ _ -> i
 
 let stageCallback stage =
   match stage with
@@ -60,6 +61,7 @@ let callbacks loop =
 let capture known f =
   match f with
   | Literal _ lambda -> Set.union known (Set.fromList lambda.captures)
+  | Partial _ _ _ slot -> Set.insert slot known
   | Named _ _ | Indirect _ -> known
 
 internal captures : Loop -> List Int
@@ -230,7 +232,7 @@ let requests options typed =
 
 let total ctx f =
   match f with
-  | Indirect _ -> false
+  | Indirect _ | Partial _ _ _ _ -> false
   | Literal _ lambda -> tree ctx.typed true 64 [lambda.body]
   | Named _ { binding = "length", scope = "String" } -> true
   | Named _ name ->
@@ -312,7 +314,7 @@ let builder ctx site name f source =
   let kind = DataOp.element result
   let (input, stages) =
     match f with
-    | Indirect _ -> (material ctx true source, [Map f])
+    | Indirect _ | Partial _ _ _ _ -> (material ctx true source, [Map f])
     | _ -> chain ctx "Array" source 8 [stage name f]
   let ordinary = Collect kind
   let consumer =
@@ -322,6 +324,29 @@ let builder ctx site name f source =
       if ctx.options.mapReuse && element ctx source = result then Replace kind rep else ordinary
     | _ -> ordinary
   Some { consumer = consumer, source = input, stages = stages }
+
+// A known binary function partially applied to an already evaluated
+// scalar can take it in a loop slot. The loop also carries the caller's
+// row offsets, so the direct call can supply ordinary record evidence.
+let partialMap ctx callback =
+  let body = ctx.typed.body
+  match node body callback with
+  | Some (Functional.Application head [arg]) ->
+    match (FunctionalOptimize.direct body head, node body arg) with
+    | (Some target, Some (Functional.Local slot)) ->
+      match Dict.get target ctx.typed.targets with
+      | Some (FunctionInfo.Function sig) ->
+        if sig.arity = 2 && sig.forcing = Poly.pure && scalar (typeAt ctx arg) then
+          let source = FunctionalOptimize.bare body head
+          match OffsetEvidence.arguments sig.scheme (typeAt ctx source) with
+          | Some evidence ->
+            if List.length evidence <= 8 then Some (Partial callback source target slot) else None
+          | None -> None
+        else
+          None
+      | _ -> None
+    | _ -> None
+  | _ -> None
 
 // A same-type map only needs a callable value to transfer the input
 // slots. Keep the source materialized and evaluate the callback once
@@ -464,7 +489,12 @@ let identify ctx site =
       if name = "map" || name = "filter" then
         match resolve ctx 1 callback with
         | Some f -> builder ctx site name f source
-        | None -> indirectMap ctx site name callback source
+        | None ->
+          let saved =
+            if name = "map" && ctx.options.callbacks then partialMap ctx callback else None
+          match saved with
+          | Some f -> builder ctx site name f source
+          | None -> indirectMap ctx site name callback source
       else
         search ctx "Array" name callback source
     | Some (scope, "foldl", [callback, initial, source]) -> fold ctx scope callback initial source
@@ -507,7 +537,7 @@ let unroll ctx loop budget =
           match callback with
           | Named _ _ -> true
           | Literal _ fn -> tree ctx.typed false 16 [fn.body]
-          | Indirect _ -> false
+          | Indirect _ | Partial _ _ _ _ -> false
         if count <= 8 && cost <= budget && List.all small steps && Anf.resourceFree (element ctx source) then
           Some (items, cost)
         else

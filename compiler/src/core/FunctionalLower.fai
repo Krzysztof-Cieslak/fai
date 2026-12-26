@@ -273,6 +273,10 @@ let invoke ctx failure env callback args builder =
     let nested = { ctx with failure = failure, self = false }
     match callback with
     | Pipeline.Indirect _ -> apply id (argument env id) args builder
+    | Pipeline.Partial _ head name slot ->
+      match Dict.get name ctx.typed.targets with
+      | Some target -> direct nested env id head name target (argument env slot :: args) builder
+      | None -> Anf.error "missing partially applied callback" builder
     | Pipeline.Literal _ lambda ->
       let (bound, next) = MatchLower.parameters (matching nested) env lambda.parameters args builder
       value nested bound lambda.body next

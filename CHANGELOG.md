@@ -36,6 +36,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   bytes and sizes can differ from earlier releases.
 - Native code can load more fields of small records, tuples and unions
   directly when both their layout and ownership are known.
+- `Array.map (f k) xs` can pass an already evaluated scalar directly to
+  a known two-argument function on each iteration.
 - HTTPS handshake and application reads now reuse 15 KiB TCP buffers, avoiding
   a separate memory mapping for each ciphertext read.
 - Accepted TCP connections request `TCP_NODELAY` so a short reply can follow
