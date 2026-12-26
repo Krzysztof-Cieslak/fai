@@ -2773,7 +2773,14 @@ server:
     deadline and registration sequence. A new earliest deadline wakes the
     poll. Expiry clears the task's pending bit under the queue lock before
     scheduling it. Normal completion needs no second lookup, while cancellation
-    can remove one key in logarithmic time. `Clock.sleep` parks a task (or sleeps the thread when run
+    can remove one key in logarithmic time. A pool uses up to 32 queues,
+    selected by the worker registering the deadline. The registration remembers
+    its queue across migration. A shared index holds just the minimum of each
+    nonempty queue. Updates take the queue lock before the index lock; expiry
+    releases the index lock before entering a queue and rechecks its deadlines.
+    It merges the due tasks by deadline and global sequence before scheduling.
+    A single queue operates without the index.
+    `Clock.sleep` parks a task (or sleeps the thread when run
     inline, so a non-scheduler program still works). A sleep checks sticky
     cancellation before registering and after every wake, keeping its timer
     across unrelated wakes until the actual deadline. Each registration is

@@ -24,7 +24,7 @@
 //!
 //! The reactor starts lazily on the first socket registration or timer.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -128,6 +128,105 @@ impl Timers {
     }
 }
 
+#[derive(Default)]
+#[repr(align(64))]
+struct TimerLane(Mutex<Timers>);
+
+// While a worker keeps adding later deadlines, only its own queue changes.
+// At most one deadline per queue is visible to the reactor's poll decision.
+struct TimerQueues {
+    lanes: Box<[TimerLane]>,
+    earliest: Mutex<BTreeSet<(Instant, usize)>>,
+    sequence: AtomicU64,
+}
+
+impl TimerQueues {
+    fn new(count: usize) -> Self {
+        Self {
+            lanes: (0..count).map(|_| TimerLane::default()).collect(),
+            earliest: Mutex::new(BTreeSet::new()),
+            sequence: AtomicU64::new(0),
+        }
+    }
+
+    fn first(&self) -> Option<Instant> {
+        if self.lanes.len() == 1 {
+            self.lanes[0].0.lock().expect("reactor timers").first()
+        } else {
+            self.earliest.lock().expect("timer deadlines").first().map(|key| key.0)
+        }
+    }
+
+    // Called under the lane lock. Never hold the deadline index while
+    // acquiring a lane, including when expiry races cancellation.
+    fn update(&self, index: usize, before: Option<Instant>, after: Option<Instant>) -> bool {
+        if before == after {
+            return false;
+        }
+        let mut first = self.earliest.lock().expect("timer deadlines");
+        let earlier = after.is_some_and(|new| first.first().is_none_or(|old| new < old.0));
+        if let Some(old) = before {
+            let removed = first.remove(&(old, index));
+            debug_assert!(removed);
+        }
+        if let Some(new) = after {
+            first.insert((new, index));
+        }
+        earlier
+    }
+
+    fn register(&self, deadline: Instant, task: Parked) -> (TimerRegistration<'_>, bool) {
+        if self.lanes.len() == 1 {
+            return TimerRegistration::new(&self.lanes[0].0, deadline, task);
+        }
+        self.register_at(scheduler::timer_queue_index() % self.lanes.len(), deadline, task)
+    }
+
+    fn register_at(
+        &self,
+        index: usize,
+        deadline: Instant,
+        task: Parked,
+    ) -> (TimerRegistration<'_>, bool) {
+        let queue = &self.lanes[index].0;
+        let mut lane = queue.lock().expect("reactor timers");
+        let old = lane.first();
+        let key = (deadline, self.sequence.fetch_add(1, Ordering::Relaxed));
+        lane.pending.insert(key, task.arm_timer());
+        let earlier =
+            old.is_none_or(|time| time > deadline) && self.update(index, old, Some(deadline));
+        (TimerRegistration { queue, key, task, source: Some((self, index)) }, earlier)
+    }
+
+    fn expire(&self, now: Instant, ready: &mut Vec<Parked>) {
+        if self.lanes.len() == 1 {
+            self.lanes[0].0.lock().expect("reactor timers").expire(now, ready);
+            return;
+        }
+        let mut due = Vec::new();
+        loop {
+            let first = self.earliest.lock().expect("timer deadlines").first().copied();
+            let Some((deadline, index)) = first else { break };
+            if deadline > now {
+                break;
+            }
+            let mut lane = self.lanes[index].0.lock().expect("reactor timers");
+            let old = lane.first();
+            while let Some(entry) = lane.pending.first_entry() {
+                if entry.key().0 > now {
+                    break;
+                }
+                let (key, waiter) = entry.remove_entry();
+                waiter.disarm_timer();
+                due.push((key, waiter));
+            }
+            self.update(index, old, lane.first());
+        }
+        due.sort_unstable_by_key(|entry| entry.0);
+        ready.extend(due.into_iter().map(|(_, task)| task));
+    }
+}
+
 /// The global reactor: a poll driver plus a cloned `Registry`
 /// (used by workers to register their sockets), a `Waker` (to interrupt a poll when
 /// a sooner timer arrives), the token→source table, and the pending timers.
@@ -136,7 +235,7 @@ struct Reactor {
     waker: Waker,
     sources: Mutex<HashMap<usize, Arc<IoSource>>>,
     next_token: AtomicUsize,
-    timers: Mutex<Timers>,
+    timers: TimerQueues,
     worker_poll: Option<Mutex<WorkerPoll>>,
 }
 
@@ -173,7 +272,7 @@ fn reactor() -> &'static Reactor {
             waker,
             sources: Mutex::new(HashMap::new()),
             next_token: AtomicUsize::new(1),
-            timers: Mutex::new(Timers::default()),
+            timers: TimerQueues::new(scheduler::timer_queue_count()),
             worker_poll,
         }
     })
@@ -218,12 +317,12 @@ fn poll_worker(block: bool) -> bool {
 /// The duration until the earliest pending timer's deadline (zero if one is already
 /// due), or `None` if there are no timers — the poll timeout for the next iteration.
 fn next_timeout() -> Option<Duration> {
-    let timers = reactor().timers.lock().expect("reactor timers");
-    timers.first().map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    reactor().timers.first().map(|deadline| deadline.saturating_duration_since(Instant::now()))
 }
 
 struct TimerRegistration<'a> {
     queue: &'a Mutex<Timers>,
+    source: Option<(&'a TimerQueues, usize)>,
     key: TimerKey,
     task: Parked,
 }
@@ -232,7 +331,7 @@ impl<'a> TimerRegistration<'a> {
     fn new(queue: &'a Mutex<Timers>, deadline: Instant, task: Parked) -> (Self, bool) {
         let (key, earlier) =
             queue.lock().expect("reactor timers").insert(deadline, task.arm_timer());
-        (Self { queue, key, task }, earlier)
+        (Self { queue, key, task, source: None }, earlier)
     }
 }
 
@@ -242,8 +341,12 @@ impl Drop for TimerRegistration<'_> {
         // can beat the reactor. Only retract a still-pending registration.
         if self.task.timer_waiting() {
             let mut timers = self.queue.lock().expect("reactor timers");
+            let old = timers.first();
             if let Some(waiter) = timers.pending.remove(&self.key) {
                 waiter.disarm_timer();
+                if let Some((queues, index)) = self.source {
+                    queues.update(index, old, timers.first());
+                }
             }
         }
     }
@@ -257,8 +360,7 @@ pub fn sleep_until(deadline: Instant) {
         return;
     }
     let r = reactor();
-    let (_registration, earlier) =
-        TimerRegistration::new(&r.timers, deadline, scheduler::current_parked());
+    let (_registration, earlier) = r.timers.register(deadline, scheduler::current_parked());
     if earlier {
         let _ = r.waker.wake();
     }
@@ -309,7 +411,7 @@ fn reactor_loop(mut poll: Poll) -> ! {
 }
 
 fn dispatch_events(events: &Events, ready: &mut Vec<Parked>) {
-    reactor().timers.lock().expect("reactor timers").expire(Instant::now(), ready);
+    reactor().timers.expire(Instant::now(), ready);
     for event in events.iter() {
         let token = event.token().0;
         if token == WAKER_TOKEN.0 {
@@ -1688,9 +1790,56 @@ mod tests {
     mod proptests {
         use proptest::prelude::*;
 
-        use super::{GATHER_BATCH, send_many_chunks};
+        use super::{GATHER_BATCH, TimerQueues, scheduler, send_many_chunks};
 
         proptest! {
+            #[test]
+            fn worker_timers_match_one_ordered_set(
+                lanes in 1usize..=32,
+                events in prop::collection::vec((0u8..6, any::<u8>(), 0u8..16), 1..160),
+            ) {
+                use std::collections::BTreeSet;
+                use std::time::{Duration, Instant};
+                let now = Instant::now();
+                let queues = TimerQueues::new(lanes);
+                let mut held = Vec::new();
+                let mut expected = BTreeSet::new();
+                for (action, index, tick) in events {
+                    let deadline = now + Duration::from_nanos(u64::from(tick));
+                    let position = usize::from(index);
+                    if action < 3 {
+                        let waiter = scheduler::idle_waiter();
+                        let (guard, wake) = if lanes == 1 {
+                            queues.register(deadline, waiter)
+                        } else {
+                            queues.register_at(position % lanes, deadline, waiter)
+                        };
+                        prop_assert_eq!(wake, expected.first().is_none_or(|&(t, _)| t > deadline));
+                        expected.insert((deadline, held.len()));
+                        held.push(Some(guard));
+                    } else if action == 3 && !held.is_empty() {
+                        let id = position % held.len();
+                        if let Some(guard) = held[id].take() {
+                            prop_assert_eq!(guard.task.timer_waiting(), expected.remove(&(guard.key.0, id)));
+                        }
+                    } else {
+                        let mut ready = Vec::new();
+                        queues.expire(deadline, &mut ready);
+                        for task in ready {
+                            let (t, id) = expected.pop_first().expect("unexpected timer");
+                            prop_assert!(t <= deadline);
+                            prop_assert!(task.same_task(&held[id].as_ref().unwrap().task));
+                            prop_assert!(!task.timer_waiting());
+                        }
+                        prop_assert!(expected.first().is_none_or(|&(t, _)| t > deadline));
+                    }
+                    prop_assert_eq!(queues.first(), expected.first().map(|&(t, _)| t));
+                }
+                drop(held);
+                prop_assert_eq!(queues.first(), None);
+                prop_assert!(queues.earliest.lock().unwrap().is_empty());
+            }
+
             #[test]
             fn gather_write_preserves_bytes_under_arbitrary_short_writes(
                 chunks in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..9), 0..160),
@@ -2156,11 +2305,8 @@ mod tests {
                         }
                         imm(0)
                     }));
-                    let (_registration, _) = TimerRegistration::new(
-                        &reactor().timers,
-                        Instant::now(),
-                        scheduler::current_parked(),
-                    );
+                    let (_registration, _) =
+                        reactor().timers.register(Instant::now(), scheduler::current_parked());
                     scheduler::park();
                     fired.store(true, Ordering::Release);
                     scheduler::await_handle(&busy)
@@ -3206,6 +3352,100 @@ mod tests {
     }
 
     #[test]
+    fn first_timer_in_another_queue_needs_a_globally_earlier_deadline_to_wake() {
+        let now = Instant::now();
+        let queues = TimerQueues::new(3);
+        let register = |queue, ms| {
+            queues.register_at(queue, now + Duration::from_millis(ms), scheduler::idle_waiter())
+        };
+        let (first, wake) = register(0, 2);
+        assert!(wake);
+        let (later, wake) = register(1, 4);
+        assert!(!wake);
+        let (same, wake) = register(2, 2);
+        assert!(!wake);
+        let (before, wake) = register(1, 1);
+        assert!(wake);
+        assert_eq!(queues.first(), Some(before.key.0));
+        drop(before);
+        assert_eq!(queues.first(), Some(first.key.0));
+        drop(first);
+        assert_eq!(queues.first(), Some(same.key.0));
+        drop(same);
+        assert_eq!(queues.first(), Some(later.key.0));
+        drop(later);
+        assert_eq!(queues.first(), None);
+    }
+
+    #[test]
+    fn expiry_merges_equal_deadlines_in_registration_order_after_cancellation() {
+        let now = Instant::now();
+        let queues = TimerQueues::new(4);
+        let late = now + Duration::from_millis(1);
+        let (first, _) = queues.register_at(3, now, scheduler::idle_waiter());
+        let (later, _) = queues.register_at(0, late, scheduler::idle_waiter());
+        let (second, _) = queues.register_at(0, now, scheduler::idle_waiter());
+        let (cancel, _) = queues.register_at(3, now, scheduler::idle_waiter());
+        let (third, _) = queues.register_at(1, now, scheduler::idle_waiter());
+        std::thread::scope(|scope| {
+            scope.spawn(move || drop(cancel));
+        });
+        let mut ready = Vec::new();
+        queues.expire(now, &mut ready);
+        assert_eq!(ready.len(), 3);
+        assert!(ready[0].same_task(&first.task));
+        assert!(ready[1].same_task(&second.task));
+        assert!(ready[2].same_task(&third.task));
+        assert!(ready.iter().all(|task| !task.timer_waiting()));
+        assert!(later.task.timer_waiting());
+        assert_eq!(queues.first(), Some(late));
+        queues.expire(late, &mut ready);
+        assert_eq!(ready.len(), 4);
+        assert!(ready[3].same_task(&later.task));
+        assert_eq!(queues.first(), None);
+    }
+
+    #[test]
+    fn a_busy_timer_queue_does_not_block_registration_in_another() {
+        let now = Instant::now();
+        let queues = TimerQueues::new(2);
+        let lock = queues.lanes[0].0.lock().unwrap();
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let queue = &queues;
+            scope.spawn(move || {
+                let (_reg, earlier) = queue.register_at(1, now, scheduler::idle_waiter());
+                tx.send(earlier).unwrap();
+            });
+            let result = rx.recv_timeout(Duration::from_secs(5));
+            drop(lock);
+            assert!(result.unwrap());
+        });
+        assert_eq!(queues.first(), None);
+    }
+
+    #[test]
+    fn an_expired_registration_can_drop_while_its_worker_queue_is_busy() {
+        let queues = TimerQueues::new(2);
+        let now = Instant::now();
+        let (guard, _) = queues.register_at(1, now, scheduler::idle_waiter());
+        let mut ready = Vec::new();
+        queues.expire(now, &mut ready);
+        assert_eq!(ready.len(), 1);
+        let lock = queues.lanes[1].0.lock().unwrap();
+        std::thread::scope(|scope| {
+            let (done, result) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                drop(guard);
+                done.send(()).unwrap();
+            });
+            let status = result.recv_timeout(Duration::from_secs(5));
+            drop(lock);
+            status.unwrap();
+        });
+    }
+
+    #[test]
     fn only_an_earlier_timer_interrupts_the_poll() {
         let queue = Mutex::new(Timers::default());
         let now = Instant::now();
@@ -3398,7 +3638,7 @@ mod tests {
                     crate::fai_sleep(crate::make_int(millis));
                     imm(0)
                 }));
-                while reactor().timers.lock().unwrap().pending.is_empty() {
+                while reactor().timers.first().is_none() {
                     std::thread::yield_now();
                 }
                 scheduler::cancel_handle(&task);
@@ -3413,7 +3653,7 @@ mod tests {
             }
             _ => panic!("unknown sleep case"),
         }
-        assert!(reactor().timers.lock().unwrap().pending.is_empty());
+        assert!(reactor().timers.first().is_none());
         assert_eq!(crate::live_count(), baseline);
     }
 
