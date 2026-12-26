@@ -235,6 +235,56 @@ class BackendTests(unittest.TestCase):
                           {"eval": {"result": 1, "raw": False, "operands": [[2, False]], "reuse": ownership.RESET}}],
                 "paths": [{"drops": [], "transfers": [1]}]}]})
 
+    def test_direct_load_preserves_the_field_transfer(self):
+        self.entry["counts"] = [[0, ["fixed", "int"]]]
+        before = ownership.project(self.entry, {})
+        self.entry["compactFields"] = [[2, "int"]]
+        self.assertEqual(before, ownership.project(self.entry, {}))
+
+    def test_a_boxed_integer_cannot_use_an_immediate_field_class(self):
+        self.entry.update(counts=[[0, ["fixed", "int"]]], compactFields=[[2, "immediate"]])
+        with self.assertRaisesRegex(ValueError, "parameter layout"):
+            ownership.project(self.entry, {})
+
+    def test_a_projection_cannot_use_conflicting_compact_field_classes(self):
+        self.entry["compactFields"] = [[2, "uniform"], [2, "immediate"]]
+        with self.assertRaisesRegex(ValueError, "invalid compact field evidence"):
+            ownership.project(self.entry, {})
+
+    def test_a_dynamic_field_needs_runtime_layout_decoding(self):
+        self.entry["compactFields"] = [[2, "dynamic"]]
+        with self.assertRaisesRegex(ValueError, "invalid compact field evidence"):
+            ownership.project(self.entry, {})
+
+    def test_a_raw_float_result_cannot_be_a_uniform_load(self):
+        self.entry["compactFields"] = [[2, "uniform"]]
+        self.entry["registers"][-1][1] = "float"
+        with self.assertRaisesRegex(ValueError, "invalid compact field evidence"):
+            ownership.project(self.entry, {})
+
+    def test_a_constructor_is_not_a_direct_projection(self):
+        self.entry["compactFields"] = [[1, "uniform"]]
+        with self.assertRaisesRegex(ValueError, "invalid compact field load"):
+            ownership.project(self.entry, {})
+
+    def test_a_parameter_cannot_bypass_counting_as_an_immediate_field(self):
+        self.entry["compactFields"] = [[0, "immediate"]]
+        with self.assertRaisesRegex(ValueError, "block parameter"):
+            ownership.project(self.entry, {})
+
+    def test_ninth_bit_can_force_an_extended_header(self):
+        self.entry["compactFields"] = [[2, "uniform"]]
+        self.read_at(0, 9)
+
+    def test_direct_load_stays_within_the_declared_product(self):
+        self.entry["compactFields"] = [[2, "uniform"]]
+        self.read_at(1, 1)
+
+    def read_at(self, slot, width):
+        self.block["steps"][0][3] = ["field", slot, width]
+        with self.assertRaisesRegex(ValueError, "invalid compact field load"):
+            ownership.project(self.entry, {})
+
     def split(self):
         self.block["steps"].pop()
         self.block.update(exit=["branch", 2, 1, 2], yes=[], no=[], free=[[], [0]])

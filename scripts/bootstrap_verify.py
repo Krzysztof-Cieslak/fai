@@ -165,7 +165,7 @@ def native(tools, folder, file, expected, mode="default"):
     return {"executable": compiler.file_digest(Path(row["program"])), "output": output.decode(),
             "objects": {o["name"]: compiler.file_digest(Path(o["object"])) for o in row["objects"]},
             "signatures": rebuild.digest(row["signatures"]), "locals": rebuild.digest(row["locals"]),
-            "native": services.shapes(row), **usage}
+            "native": services.shapes(row, ownership=True), **usage}
 
 
 def controls(name, enabled, disabled):
@@ -281,11 +281,20 @@ def controls(name, enabled, disabled):
     elif name == "BorrowedSlots":
         symbol = "BorrowedSlots.probe"
         on, off = (set(result["native"][symbol]["imports"]) for result in (enabled, disabled))
-        check("fai_data_peek" in on and "fai_data_peek" not in off
-              and "fai_data_field" in off and "fai_data_field" not in on,
+        # The constructors have compact uniform slots even when Key's
+        # parameter is generic. The load is direct on both paths. Only an
+        # owned result needs to acquire a reference after the load.
+        dynamic = {"fai_data_peek", "fai_data_field"}
+        check(dynamic.isdisjoint(on | off) and "fai_dup" not in on and "fai_dup" in off
+              and enabled["native"][symbol]["dupCalls"] == 0 and disabled["native"][symbol]["dupCalls"] == 4
+              and {"fai_equal_borrowed", "fai_string_length_borrowed"} <= on & off,
               "expected the array and the nested fields to keep a single root owner")
-        check("fai_data_field" in enabled["native"]["BorrowedSlots.reader"]["imports"],
-              "an escaped closure must own the captured payloads")
+        for result, expected in ((enabled, 2), (disabled, 4)):
+            reader = result["native"]["BorrowedSlots.reader"]
+            captures = set(reader["imports"])
+            check(dynamic.isdisjoint(captures) and {"fai_make_closure", "fai_dup"} <= captures
+                  and reader["dupCalls"] == expected,
+                  "an escaped closure must own the captured payloads")
     elif name == "FieldReads":
         for function in ("FieldReads.read", "FieldReads.tail"):
             symbols = enabled["native"][function]["imports"]
@@ -474,15 +483,19 @@ def controls(name, enabled, disabled):
               "literal producer survived its single immediate fold")
     elif name == "TreeReaders":
         find = "TreeReaders.find"
-        on, off = (set(result["native"][find]["imports"]) for result in (enabled, disabled))
-        check("fai_data_peek" not in on | off and "fai_dup" not in on and "fai_dup" in off,
-              "a scalar search must borrow its descendants only with the proof enabled")
-        for result in (enabled, disabled):
+        # Both full-width integer loads have a guarded box acquisition.
+        # Disabling borrowing also acquires the left and right subtrees.
+        dynamic = {"fai_data_peek", "fai_data_field"}
+        for result, suffix, expected in ((enabled, "_ib_n", 2), (disabled, "_iv_n", 4)):
+            search = result["native"][find]
+            check(search["entry"]["name"].endswith(suffix) and dynamic.isdisjoint(search["imports"])
+                  and search["dupCalls"] == expected,
+                  "a scalar search must borrow its descendants only with the proof enabled")
             for member in (find, "TreeReaders.subtree"):
                 body = result["native"][member]
                 check(body["entry"]["name"] not in body["imports"], "recursive tree search left a call")
-            escaping = result["native"]["TreeReaders.subtree"]["imports"]
-            check("fai_data_peek" not in escaping and "fai_dup" in escaping,
+            escaping = result["native"]["TreeReaders.subtree"]
+            check(dynamic.isdisjoint(escaping["imports"]) and escaping["dupCalls"] == 3,
                   "an escaping subtree must keep its own reference")
     elif name == "Ranges":
         materialized = {"List.range", "List.filter", "List.map"}
