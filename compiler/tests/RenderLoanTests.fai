@@ -1,0 +1,171 @@
+module RenderLoanTests
+
+let target = Global.name "M" "f"
+
+let parts = "type Item = | Empty | Text String | Count Int\n"
+
+// A helper call makes the projection ineligible for the ordinary
+// inspection-only rule. Keep the call boundary when comparing masks.
+let render =
+  "let append text output = output ++ text\nlet f item output = match item with | Text s -> append s output | Empty -> output | _ -> output ++ \"n\""
+
+let settings = { FunctionalOptimize.enabled with inline = false }
+
+let inspect source enabled expected =
+  let db = FunctionalBackend.configure enabled (DataTests.source source)
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf target) db
+  match reply.result with
+  | Ok (FunctionalBackend.Function definition) ->
+    let entry = definition.entry
+    let readable = entry.signature.borrowed = expected && Set.isEmpty entry.cursors
+    let display mask = String.join ", " (List.map (fun b -> if b then "loan" else "owner") mask)
+    Expect.all [
+      Expect.equal display expected entry.signature.borrowed,
+      Expect.isTrue source (readable && OwnershipVerify.check definition = Ok () && Result.isOk (NativeBatch.emit definition))
+    ]
+  | _ -> Expect.fail ("could not compile: " ++ source)
+
+let refuses source = inspect source settings [false, false]
+
+let effect _ =
+  let call = "foreign \"observe\" observe : Int -> Unit / { Console }\n"
+  let helper = "let emit n out =\n  let _ = observe n\n  out ++ \"!\"\n"
+  refuses (parts ++ call ++ helper ++ "let f item out = match item with | Count n -> emit n out | _ -> out")
+
+let competing _ =
+  let helper = "let emit value out = match value with | Text s -> out ++ s | _ -> out\n"
+  let source =
+    parts ++ helper ++ "let f first second out = match first with | Count n -> emit second (out ++ \"!\") | Text s -> emit second (out ++ s) | _ -> out"
+  let db = FunctionalBackend.configure settings (DataTests.source source)
+  let (_, reply) = Query.get (FunctionalBackend.Lower target) db
+  match reply.result with
+  | Ok (FunctionalBackend.Body def) ->
+    Expect.isTrue "two potential input owners" (Option.isNone def.scan)
+  | _ -> Expect.fail source
+
+let acquired first steps =
+  match steps with
+  | Owned.Dup root :: Owned.Eval { op = Anf.Tagged 1 base | _ } _ :: _ ->
+    root = base && first = Some root
+  | _ :: rest -> acquired first rest
+  | [] -> false
+
+let fallback _ =
+  let source =
+    parts ++ "let emit item out = match item with | Some (Text s) -> out ++ s | _ -> out ++ \"?\"\nlet f x out = match x with | Text s -> out ++ s | Empty -> out | Count _ -> emit (Some x) out"
+  let db = FunctionalBackend.configure settings (DataTests.source source)
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf target) db
+  match reply.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let first = List.head def.entry.original.arguments
+    Expect.isTrue "acquire the optional owner only in its branch" (def.entry.signature.borrowed = [
+      true,
+      false
+    ] && List.any (fun b ->
+      acquired first b.steps) def.entry.blocks && OwnershipVerify.check def = Ok ())
+  | _ -> Expect.fail source
+
+let resource _ =
+  let source = "type Item = | Empty | Text String | Native (Array (Option Io.Reader))\n" ++ render
+  let key = Library.key "Io"
+  let reader = Bytes.fromString "module Io\npublic opaque type Reader = | ReaderCell Int"
+  let loaded = FunctionalBackend.put key reader (DataTests.source source)
+  let db = FunctionalBackend.configure settings (FunctionalBackend.members ["M", key] loaded)
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf target) db
+  match reply.result with
+  | Ok (FunctionalBackend.Function definition) ->
+    Expect.isTrue "an unread native reader retains its release point" (definition.entry.signature.borrowed = [
+      false,
+      false
+    ] && OwnershipVerify.check definition = Ok ())
+  | _ -> Expect.fail source
+
+let stable _ =
+  let load text db =
+    let source =
+      Bytes.fromString ("module M\n" ++ parts ++ render ++ "\ntype Extra = | Extra " ++ text)
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] (FunctionalBackend.put "M" source db)
+  let initial = FunctionalBackend.configure settings (FunctionalBackend.empty 2048)
+  let start = load "String" initial
+  let next = load "(Unit -> Int)" start.db
+  let back = load "String" next.db
+  let reused run =
+    not (List.member (FunctionalBackend.OwnershipOf target) run.trace.runs || List.member (FunctionalBackend.Object target) run.trace.runs)
+  Expect.isTrue "unrelated types leave the builder and its ownership cached" (List.isEmpty next.output.diagnostics && Dict.member "M.f" start.output.objects && reused next && reused back && next.output = (load "(Unit -> Int)" initial).output && start.output = back.output)
+
+let edit _ =
+  let first = parts ++ render
+  let second = "type Item = | Empty | Text String | Count Int | Callback (Int -> Int)\n" ++ render
+  let fresh text =
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      "M"
+    ] (FunctionalBackend.configure settings (DataTests.source text))
+  let start = fresh first
+  let update text db =
+    let source = Bytes.fromString ("module M\n" ++ text)
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] (FunctionalBackend.put "M" source db)
+  let changed = update second start.db
+  let clean = fresh second
+  let back = update first changed.db
+  let mask result =
+    let (_, answer) = Query.get (FunctionalBackend.Borrow target) result.db
+    answer.result
+  Expect.isTrue "a new resource alternative changes the caller's loan" (mask start = Ok (FunctionalBackend.Borrowed [
+    true,
+    false
+  ]) && mask changed = Ok (FunctionalBackend.Borrowed [
+    false,
+    false
+  ]) && changed.output = clean.output && back.output = start.output)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "borrowing tagged inputs in buffer builders" [
+  Test.test "append a selected text field" (fun _ -> inspect (parts ++ render) settings [
+    true,
+    false
+  ]),
+  Test.test "a binary buffer also carries its own output owner" (fun _ -> inspect "type Part = | Skip | Chunk Bytes | End Bytes\nlet retain bytes = bytes\nf : Part -> Bytes -> Bytes\nlet f part out = match part with | Chunk b -> retain b | End b -> b | Skip -> out" settings [
+    true,
+    false
+  ]),
+  Test.test "a recursive type with an ordinary payload is eligible" (fun _ -> inspect ("type Item = | Empty | Text String | Branch (Array Item)\n" ++ render) settings [
+    true,
+    false
+  ]),
+  Test.test "a scalar parameter can precede the inspected input" (fun _ -> inspect (parts ++ "let f n item output = if n < 0 then output else match item with | Text s -> output ++ s | _ -> output ++ \"!\"") settings [
+    false,
+    true,
+    false
+  ]),
+  Test.test "a function field can retain a resource" (fun _ ->
+    refuses ("type Item = | Empty | Text String | Callback (Int -> Int)\n" ++ render)),
+  Test.test "an unused alternative holds nested native resources" resource,
+  Test.test "a hidden ordinary field can live through an append" (fun _ -> inspect ("public opaque type Data = | Stored String\ntype Item = | Empty | Text String | Hidden Data\n" ++ render) settings [
+    true,
+    false
+  ]),
+  Test.test "a hidden alternative still checks its callback" (fun _ ->
+    refuses ("public opaque type Data = | Stored String | Action (Unit -> Int)\ntype Item = | Empty | Text String | Hidden Data\n" ++ render)),
+  Test.test "a generic field is unknown" (fun _ ->
+    refuses ("type Item 'a = | Empty | Text String | Data 'a\n" ++ render)),
+  Test.test "a changing back edge cannot borrow its initial owner" (fun _ ->
+    refuses "type Item = | Empty | Text String | Next Item\nlet f item out = match item with | Next rest -> f rest out | Empty -> out | Text s -> out ++ s"),
+  Test.test "a call receiving the whole input keeps its ownership requirement" (fun _ ->
+    refuses (parts ++ "let consume x = match x with | Text s -> s | _ -> \"?\"\nlet f x out = match x with | Text s -> out ++ s | _ -> out ++ consume x")),
+  Test.test "a new wrapper can take the old root" (fun _ ->
+    refuses (parts ++ "type Box = | Hold Item\nlet read (Hold x) = match x with | Text s -> s | _ -> \"?\"\nlet f x out = match x with | Text s -> out ++ s | _ -> out ++ read (Hold x)")),
+  Test.test "a second text parameter leaves the choice of output ambiguous" (fun _ ->
+    Expect.isTrue "two text parameters" (PlainData.renderedInput [
+      Poly.atom "String",
+      Poly.atom "M.Item",
+      Poly.atom "String"
+    ] (Poly.atom "String") = None)),
+  Test.test "a fallback can pass an owned optional copy" fallback,
+  Test.test "an effectful helper keeps ordinary release timing" effect,
+  Test.test "multiple tagged parameters keep ordinary borrowing" competing,
+  Test.test "disabled borrowing owns both inputs" (fun _ -> inspect (parts ++ render) { settings with
+    borrow = false
+  } [false, false]),
+  Test.test "invalidate and restore on an unused alternative edit" edit,
+  Test.test "cut off after an unrelated declaration edit" stable
+]

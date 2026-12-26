@@ -12,6 +12,37 @@ let parts n = if n <= 0 then [] else Int.toString n :: parts (n - 1)
 
 let folded n = String.length (List.foldl (++) "" (parts n))
 
+type Fragment =
+  | Empty
+  | Word String
+  | Wrapped String
+
+let fallback item out =
+  match item with
+  | Some (Wrapped text) -> out ++ "<" ++ text ++ ">"
+  | _ -> out
+
+// The source array keeps its elements across all passes. Only the prefix
+// produced by the previous step should ever be updated in place.
+let render item out =
+  match item with
+  | Empty -> out
+  | Word text -> out ++ text
+  | Wrapped _ -> fallback (Some item) out
+
+let renderMany items n out =
+  if n = 0 then
+    out
+  else
+    let next = Array.foldl (fun buffer item -> render item buffer) out items
+    renderMany items (n - 1) next
+
+let fragments n =
+  let content = Int.toString (n % 10)
+  let items = [| Word content, Empty, Wrapped content |]
+  let output = renderMany items n (Int.toString 0)
+  if items = [| Word content, Empty, Wrapped content |] then String.length output else -1
+
 let text n fragment = String.joinArray "" (Array.repeat n fragment)
 
 let prefix n = String.length (String.take n (text 96 "x"))
@@ -38,6 +69,7 @@ let select name =
   | "privateText" -> Some unique
   | "decimalText" -> Some decimal
   | "foldedText" -> Some folded
+  | "fragments" -> Some fragments
   | "prefixText" -> Some prefix
   | "unicodeText" -> Some unicode
   | "suffixText" -> Some suffix

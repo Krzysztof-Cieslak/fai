@@ -114,26 +114,31 @@ let uniform ty =
     ] || FieldRow.record name
   | _ -> false
 
+let plainValue catalog field =
+  Option.isSome (visit {
+    active = Set.empty,
+    catalog = catalog,
+    remaining = 256,
+    visible = false
+  } field)
+
 internal eligible : Option Algebra.Catalog -> Poly.Ty -> Bool
 let eligible catalog ty =
-  let plain field =
-    Option.isSome (visit {
-      active = Set.empty,
-      catalog = catalog,
-      remaining = 256,
-      visible = false
-    } field)
   match ty with
   | Poly.Apply "Prelude.Result" [ok, error] ->
     let raw = Poly.atom "Float"
-    ok <> raw && error <> raw && plain ok && plain error
-  | Poly.Apply "*" [a, b] -> uniform a && uniform b && plain ty
+    ok <> raw && error <> raw && plainValue catalog ok && plainValue catalog error
+  | Poly.Apply "*" [a, b] -> uniform a && uniform b && plainValue catalog ty
   | _ -> false
 
 // Collect the questions asked by a typed definition and its callees.
 // The catalog supplies the answers separately so a new declaration does
 // not force another walk of every typed body in the workspace.
-internal opaque type Requests = { boxed : List String, plain : List Poly.Ty }
+internal opaque type Requests = {
+  boxed : List String,
+  plain : List Poly.Ty,
+  rendered : Option Poly.Ty
+}
 
 type Collected = { boxed : Set String, plain : Set Poly.Ty }
 
@@ -174,6 +179,26 @@ let scan facts ty =
   | Poly.Apply _ [] -> Set.insert ty facts
   | _ -> facts
 
+// One output buffer, one concrete union and otherwise scalar inputs.
+// The union may contain opaque data. Only the root can be lent, so its
+// fields need the lifetime check used for intact values in direct returns.
+internal renderedInput : List Poly.Ty -> Poly.Ty -> Option Poly.Ty
+let renderedInput args result =
+  let composite ty =
+    match ty with
+    | Poly.Apply name [] -> name = "String" || name = "Bytes" || not (ordinary name)
+    | _ -> true
+  let candidate ty =
+    match ty with
+    | Poly.Apply name [] -> if ordinary name then None else Some ty
+    | _ -> None
+  if result = Poly.atom "String" || result = Poly.atom "Bytes" then
+    match List.filter composite args with
+    | [a, b] -> if a = result then candidate b else if b = result then candidate a else None
+    | _ -> None
+  else
+    None
+
 internal requests : FunctionInfo.Typed -> Requests
 let requests typed =
   let collect _ target known =
@@ -188,19 +213,20 @@ let requests typed =
     | _ -> known
   let initial = request typed.signature { boxed = Set.empty, plain = Set.empty }
   let facts = Dict.foldl collect initial typed.targets
-  let (parameters, plain) =
+  let (parameters, plain, rendered) =
     match Poly.split typed.signature.arity typed.signature.scheme with
-    | Some (args, effect, _) ->
+    | Some (args, effect, result) ->
       let plain =
         if effect = Poly.pure && List.member typed.body.id typed.body.globals then
           List.foldl scan facts.plain args
         else
           facts.plain
-      (List.foldl pointer facts.boxed args, plain)
-    | _ -> (facts.boxed, facts.plain)
+      let rendered = if effect = Poly.pure then renderedInput args result else None
+      (List.foldl pointer facts.boxed args, plain, rendered)
+    | _ -> (facts.boxed, facts.plain, None)
   let pointers = Dict.foldl (fun _ ty names -> boxed names ty) parameters typed.types
   // Query keys must not depend on the insertion order of either set.
-  { boxed = Set.toList pointers, plain = Set.toList plain }
+  { boxed = Set.toList pointers, plain = Set.toList plain, rendered = rendered }
 
 // A union is always boxed exactly when every constructor has fields.
 // A scan over a nullary type and the transfer of a pair or Result use
@@ -216,7 +242,9 @@ let resolve table requested =
     match ty with
     | Poly.Apply name [] -> traversableUnion table name
     | _ -> eligible (Some table) ty
-  {
-    boxed = Set.fromList (List.filter pointer requested.boxed),
-    plain = Set.fromList (List.filter plain requested.plain)
-  }
+  let selected = Set.fromList (List.filter plain requested.plain)
+  let inputs =
+    match requested.rendered with
+    | None -> selected
+    | Some ty -> if plainValue (Some table) ty then Set.insert ty selected else selected
+  { boxed = Set.fromList (List.filter pointer requested.boxed), plain = inputs }

@@ -201,8 +201,8 @@
   {
     "module": "PlainData",
     "fault": "Allow one excess type in a product lifetime proof",
-    "before": "remaining = 256,\n      visible = false",
-    "after": "remaining = 257,\n      visible = false",
+    "before": "remaining = 256,\n    visible = false",
+    "after": "remaining = 257,\n    visible = false",
     "tests": {
       "OwnedReturnTests": [
         "the aggregate proof stops at its budget"

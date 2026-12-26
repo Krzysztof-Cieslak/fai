@@ -142,6 +142,39 @@ let optional result =
   | Poly.Apply "Prelude.Option" [item] -> scalar item
   | _ -> false
 
+// A caller can retain the inspected sum while the callee owns the output
+// buffer. This lends just the root; no projection automatically becomes a
+// cursor. A constructor still acquires a reference to any field it stores.
+render : Set Poly.Ty -> List Poly.Ty -> Poly.Ty -> Anf.Function -> Option Anf.Scan
+let render plain args result fn =
+  match PlainData.renderedInput args result with
+  | None -> None
+  | Some ty ->
+    match List.find (fun (arg, _) -> arg = ty) (List.zip args fn.arguments) with
+    | None -> None
+    | Some (_, id) ->
+      let tested binding =
+        match binding.op with
+        | Anf.Tag base _ -> base = id
+        | _ -> false
+      let allowed binding =
+        match binding.op with
+        | Anf.Tag _ _ | Anf.Field _ _ _ -> true
+        | Anf.Tagged 1 base ->
+          // Some carries a uniform owner even when its wrapper is erased.
+          // The ordinary consuming use acquires a reference for that path.
+          base <> id || Anf.niche (Dict.getOr Anf.Word binding.id fn.repr)
+        | op -> not (List.member id (Anf.inputs op))
+      let eligible block =
+        match block.exit with
+        | Anf.Recur _ | Anf.Link _ _ -> false
+        | exit -> not (List.member id (Anf.operands exit)) && List.all allowed block.bindings
+      if Set.member ty plain && Dict.get id fn.repr = Some Anf.Word && List.foldl cost 0 fn.blocks <= 256 && List.any (fun b ->
+        List.any tested b.bindings) fn.blocks && List.all eligible fn.blocks then
+        Some { cursors = Set.empty, forward = [], root = id, tree = false }
+      else
+        None
+
 internal infer : Set Poly.Ty -> FunctionInfo.Signature -> Anf.Function -> Option Anf.Scan
 let infer plain signature fn =
   if signature.arity <> List.length fn.arguments || signature.arity = 0 then
@@ -151,6 +184,8 @@ let infer plain signature fn =
     | Some (args, effects, result) ->
       if effects <> Poly.pure then
         None
+      else if result = Poly.atom "String" || result = Poly.atom "Bytes" then
+        render plain args result fn
       else
         match input plain args 0 None with
         | Some (index, primitive, tree) ->
