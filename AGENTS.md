@@ -2070,11 +2070,14 @@ Each poll collects due timers and socket waiters, then enqueues them outside
 the wait locks. The scheduler notifies up to the number of workers asleep
 on its condition variable. Once the whole pool is idle, new submissions wake
 it directly. The one-worker blocking poll retains its separate waker.
-TCP reads up to 4 KiB use bounded coroutine-stack scratch storage. The stack
-remains owned across suspension; only an independent Bytes value is returned.
+TCP reads up to 256 bytes use coroutine-stack storage. For 257 bytes through
+4 KiB, Unix workers borrow a private window for each nonblocking attempt.
+The borrow ends before parking. Other platforms keep the stack path.
+All these reads return independent Bytes values.
 Larger TCP reads own their final byte buffer during suspension, publishing only
 the initialized prefix and compacting reads below one quarter of its capacity.
-`Net.sendMany` writes ordered chunks in bounded vectors (up to 128 nonempty
+`Net.sendMany` reserves a small stack frame for lists up to four chunks.
+It writes ordered chunks in bounded vectors (up to 128 nonempty
 buffers on Linux, 16 elsewhere), retaining their owners through partial writes.
 Managed plain-HTTP buffered responses use it after the
 body has completed. Custom Net instances supply the new method, optionally by
