@@ -1234,7 +1234,9 @@ directly. It validates a whole UTF-8 document and copies decoded strings and
 keys into its own storage. Use `JsonDocument.hasUniqueNames` before accepting
 objects if your protocol disallows repeated keys. `JsonDocument.toBytes` and
 `JsonDocument.encode` produce compact JSON for `Http.bytesBody`. Use
-`JsonDocument.rows` to emit JSON objects from typed arrays. The optional
+`JsonDocument.rows` to emit JSON objects from typed arrays. To keep a few
+objects from a larger document, use `JsonDocument.copyMembers` on the
+selected groups of fields. The optional
 `json` package supplies typed application decoders and a pattern-matchable tree.
 
 A clean EOF between requests ends the loop. A partial head or body is an error.
@@ -1425,6 +1427,12 @@ new UTF-8 document from `Null`, `Boolean`, `Integer`, `String`, `Array`,
 use `Field name value` for a field or `Include fields` for all fields of
 an existing object (`members : View -> Option Members`). Fields are emitted
 in order, including duplicate names.
+`copyMembers : Members -> Members` copies a selected object's decoded fields
+in one traversal. A copy can outlive the document without retaining the
+other rows. `Include` and `ObjectColumn` accept either representation.
+Views and copies compare differently. Compare two copies to ignore the
+surrounding documents while keeping field order and number spelling.
+Calling `copyMembers` again on a copy shares its independent storage.
 
 `rows : Int -> Array Column -> Option Value` constructs a `Rows` value from
 checked `Columns`. Each `IntColumn`, `StringColumn`, `BoolColumn` or

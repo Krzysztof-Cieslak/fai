@@ -24,6 +24,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reserves the name `JsonDocument`; rename any local module with that name.
 - `JsonDocument.rows` builds JSON arrays of objects from typed columns.
   Encoding reads the selected prefix of each column directly.
+- `JsonDocument.copyMembers` keeps an object's fields independently so
+  callers can release the surrounding JSON document.
 
 ### Changed
 

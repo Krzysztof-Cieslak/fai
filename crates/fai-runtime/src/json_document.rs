@@ -75,6 +75,16 @@ fn field(value: Value, position: i64) -> Value {
     fai_data_peek(value, imm_int(position))
 }
 
+/// Copy a borrowed object view into independent decoded member storage.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_json_document_copy_members_borrowed(view: Value) -> Value {
+    let array = field(view, 0);
+    // SAFETY: the typed view retains both the token array and the decoded text.
+    let text = unsafe { crate::bytes_bytes(field(view, 1)) };
+    let root = Node(field(view, 2));
+    crate::make_bytes(&index::detached::copy(nodes(&array), text, root))
+}
+
 fn string(output: &mut Vec<u8>, text: Value) {
     output.push(b'"');
     // SAFETY: all callers pass a String field of a live value or member.
@@ -93,6 +103,30 @@ fn append_view(output: &mut Vec<u8>, view: Value, fields_only: bool) {
     } else {
         index::write(nodes(&array), text, root, output);
     }
+}
+
+fn append_members(out: &mut Vec<u8>, members: Value, started: &mut bool) {
+    let input = field(members, 0);
+    if fai_data_tag(members) == imm_int(0) {
+        if Node(field(input, 2)).len() == 0 {
+            return;
+        }
+        if *started {
+            out.push(b',');
+        }
+        append_view(out, input, true);
+    } else {
+        // SAFETY: Detached holds a live Bytes produced by copyMembers.
+        let bytes = unsafe { crate::bytes_bytes(input) };
+        if bytes.is_empty() {
+            return;
+        }
+        if *started {
+            out.push(b',');
+        }
+        index::detached::write(bytes, out);
+    }
+    *started = true;
 }
 
 struct Frame {
@@ -149,14 +183,7 @@ impl Rows {
                 self.index += 1;
                 let item = slots(&col.items)[self.row];
                 if col.tag == 0 {
-                    let view = field(item, 0);
-                    if Node(field(view, 2)).len() != 0 {
-                        if self.started {
-                            out.push(b',');
-                        }
-                        append_view(out, view, true);
-                        self.started = true;
-                    }
+                    append_members(out, item, &mut self.started);
                     continue;
                 }
                 if self.started {
@@ -249,14 +276,7 @@ fn encode(root: Value) -> Vec<u8> {
             };
             frame.position += 1;
             if frame.object && fai_data_tag(child) == imm_int(1) {
-                let view = field(field(child, 0), 0);
-                if Node(field(view, 2)).len() != 0 {
-                    if frame.started {
-                        output.push(b',');
-                    }
-                    frame.started = true;
-                    append_view(&mut output, view, true);
-                }
+                append_members(&mut output, field(child, 0), &mut frame.started);
                 continue;
             }
             if frame.started {

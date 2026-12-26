@@ -161,6 +161,85 @@ fn deep_parsing_and_emission_are_iterative() {
     assert_eq!(render(&doc), text.as_bytes());
 }
 
+fn independent(text: &[u8]) -> Vec<u8> {
+    let doc = parse(text, 100_000).unwrap();
+    detached::copy(&doc.nodes, &doc.text, *doc.nodes.last().unwrap())
+}
+
+fn detached_text(text: &[u8]) -> Vec<u8> {
+    let selected = independent(text);
+    let mut out = vec![b'{'];
+    detached::write(&selected, &mut out);
+    out.push(b'}');
+    out
+}
+
+#[test]
+fn no_tokens_for_an_empty_member_list() {
+    assert!(independent(b"{}").is_empty());
+    assert_eq!(detached_text(b"{ }"), b"{}");
+}
+
+#[test]
+fn detached_strings_keep_their_decoded_data() {
+    let decoded = independent(br#"{"\u00e9":"a\/b"}"#);
+    let other = independent("{\"é\":\"a/b\"}".as_bytes());
+    assert_eq!(decoded, other);
+    assert_eq!(&decoded[8..decoded.len() - 16], "éa/b".as_bytes());
+}
+
+#[test]
+fn detached_delimiters_cover_first_and_later_values_of_every_kind() {
+    let text = br#"{"a":[null,false,true,7,"x",[],{}],"b":[false,null],"c":[true],"d":[1],"e":[""],"f":[[[]]],"g":[{},{"":[]}]}"#;
+    assert_eq!(detached_text(text), text);
+}
+
+#[test]
+fn detached_fields_preserve_exact_duplicate_and_numeric_order() {
+    let text = br#"{"long number":-123456789012345678901234567890.000e-50000,"long number":-0,"a":[0,1.2345678901234567890123456789e308]}"#;
+    assert_eq!(detached_text(text), text);
+}
+
+#[test]
+fn detached_chunks_can_divide_a_scalar_and_start_and_end_with_escapes() {
+    let text = r#"{"0123456789abcde🎉":"0123456789abcde🎉","\"a\\":"\u0000\b\f\n\r\t\u001f","𐀀":["\n","é🙂0123456789abcde✨\"\\"]}"#;
+    assert_eq!(detached_text(text.as_bytes()), text.as_bytes());
+}
+
+#[test]
+fn detached_fields_grow_across_multiple_output_windows() {
+    let long = "a".repeat(16384);
+    let text = format!(r#"{{"{long}":"{long}","next{long}":["{long}","{long}"]}}"#);
+    assert_eq!(detached_text(text.as_bytes()), text.as_bytes());
+}
+
+#[test]
+fn a_deep_object_detaches_and_renders_on_a_bounded_stack() {
+    let text = format!(r#"{{"v":{}42{}}}"#, "[{\"a\":".repeat(25000), "}]".repeat(25000));
+    assert_eq!(detached_text(text.as_bytes()), text.as_bytes());
+}
+
+mod detached_proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn escaped_strings_match_the_document_writer(
+            names in prop::collection::vec((any::<String>(), any::<String>()), 0..12)
+        ) {
+            let pairs = names.iter().map(|(key, value)| {
+                let k = serde_json::to_string(key).unwrap();
+                let v = serde_json::to_string(value).unwrap();
+                format!(r#"{k}:[{v},{{{k}:{v}}},null,true,{v}]"#)
+            }).collect::<Vec<_>>();
+            let input = format!("{{{}}}", pairs.join(","));
+            let reference = render(&parse(input.as_bytes(), 8).unwrap());
+            prop_assert_eq!(detached_text(input.as_bytes()), reference);
+        }
+    }
+}
+
 #[test]
 fn excessive_nesting_stops_at_the_opening_delimiter() {
     let input = vec![b'['; 100_000];

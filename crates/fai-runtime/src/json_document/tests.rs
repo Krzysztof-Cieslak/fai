@@ -117,6 +117,32 @@ fn one_row(column: Value) -> Value {
 }
 
 #[test]
+fn copied_members_survive_the_last_document_owner() {
+    let _guard = crate::tests::lock();
+    let baseline = live();
+    let original = br#"{"a":[1,"two",true,null],"a":{"v":1e+10}}"#;
+    let input = make_bytes(original);
+    let parsed = fai_json_document_parse_borrowed(input, imm_int(5));
+    fai_drop(input);
+    let view = embedded(parsed);
+    fai_drop(parsed);
+    let copy = fai_json_document_copy_members_borrowed(field(view, 0));
+    let check = fai_json_document_encode_borrowed(view);
+    assert_eq!(bytes(check), original);
+    fai_drop(view);
+    fai_drop(check);
+    assert_eq!(live_count(), baseline.0 + 1);
+    let members = data(1, &[copy]);
+    let column = data(0, &[crate::fai_array_repeat(imm_int(1), members)]);
+    let shared = crate::fai_mark_shared(one_row(column));
+    let result = fai_json_document_encode_borrowed(shared);
+    fai_drop(shared);
+    assert_eq!(bytes(result), [b"[".as_slice(), original, b"]"].concat());
+    fai_drop(result);
+    assert_eq!(live(), baseline);
+}
+
+#[test]
 fn a_shared_column_retains_full_width_integers_after_encoding() {
     let _guard = crate::tests::lock();
     let baseline = live();

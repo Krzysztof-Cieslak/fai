@@ -3271,6 +3271,12 @@ server:
   value column suspends its cursor on the same explicit output stack.
   Each column must cover the requested prefix. An empty set of columns
   is valid only for a zero row count.
+  `copyMembers` walks a selected object's current index, retaining its decoded
+  fields in one independent buffer. Entries identify values, names, container
+  boundaries and short spans of scalar data. The encoder generates separators,
+  quotes, literals and escapes on each call. Views keep their original index;
+  copies compare structurally by their independent data, including field order,
+  duplicates and exact numeric spellings. Copying a copy reuses the buffer.
   Contract generation for the opaque types requires a generator for the
   whole value, since an arbitrary buffer does not establish its index ranges.
   The source package retains its pattern-matchable tree, typed codecs, located

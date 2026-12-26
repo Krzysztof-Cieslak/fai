@@ -12,6 +12,7 @@ public opaque type View =
 /// The fields of an object, in source order including duplicate names.
 public opaque type Members =
   | Fields View
+  | Detached Bytes
 
 /// A zero-based byte offset and a description of the parse failure.
 public type Error = { message : String, offset : Int }
@@ -167,6 +168,16 @@ example: Result.map (root >> element 1 >> Option.andThen asBool) (parse "[1,fals
 public members : View -> Option Members
 let members value = if kind value = ObjectKind then Some (Fields value) else None
 example: Result.map (root >> members >> Option.isSome) (parse "{}") = Ok true
+
+/// Copy an object's decoded fields so that keeping them no longer retains
+/// their document. This visits the selected subtree once. A second copy
+/// shares the independent data. To compare independent field sequences,
+/// copy both before comparing: a view and a copy have different storage.
+public copyMembers : Members -> Members
+let copyMembers fields =
+  match fields with
+  | Fields view -> Detached (Prim.jsonDocumentCopyMembers view)
+  | Detached _ -> fields
 
 /// Read a name and its value at a zero-based object position.
 public member : Int -> View -> Option (String * View)

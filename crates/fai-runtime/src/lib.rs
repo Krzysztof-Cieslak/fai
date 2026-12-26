@@ -6300,8 +6300,8 @@ pub mod regex_engine;
 mod text_pairs;
 pub use compression::{fai_compression_create, fai_compression_step};
 pub use json_document::{
-    fai_json_document_encode_borrowed, fai_json_document_parse_borrowed,
-    fai_json_document_unique_borrowed,
+    fai_json_document_copy_members_borrowed, fai_json_document_encode_borrowed,
+    fai_json_document_parse_borrowed, fai_json_document_unique_borrowed,
 };
 pub use path::{fai_path_components, fai_path_operation};
 pub use regex_engine::{
