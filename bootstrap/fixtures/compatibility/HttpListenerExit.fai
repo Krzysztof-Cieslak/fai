@@ -1,0 +1,45 @@
+module HttpListenerExit
+
+// Inject an error at accept, after a successful bind.
+unavailable : Net -> Net
+let unavailable net = { Net with
+  accept _ = Err "listener unavailable",
+  close = net.close,
+  connect = net.connect,
+  listen = net.listen,
+  localPort = net.localPort,
+  recv = net.recv,
+  send = net.send,
+  sendMany = net.sendMany,
+  udpBind = net.udpBind,
+  udpClose = net.udpClose,
+  udpLocalPort = net.udpLocalPort,
+  udpRecv = net.udpRecv,
+  udpSend = net.udpSend
+}
+
+let handle _ = Ok (Http.textResponse 200 "ok")
+
+cancelled : Runtime -> Listener -> Result Unit String / { Concurrency, Net, Tls }
+let cancelled runtime listener =
+  let c = runtime.concurrency
+  let scoped nursery =
+    let task = c.spawn nursery (fun _ -> Http.serveListener runtime listener handle)
+    let stopped = c.cancel task
+    c.await task
+  c.scope scoped
+
+public main : Runtime -> Unit / { Concurrency, Console, Net, Tls }
+let main runtime =
+  match runtime.net.listen 0 with
+  | Err reason -> runtime.console.writeLine reason
+  | Ok listener ->
+    let env = { runtime with net = unavailable runtime.net }
+    let plain = Http.serveListener env listener handle
+    let secure = Http.serveListenerTls env listener Bytes.empty Bytes.empty handle
+    let stopped = cancelled runtime listener
+    let expected = Err "listener unavailable"
+    if plain = expected && secure = expected && stopped = Ok () then
+      runtime.console.writeLine "error:error:cancelled"
+    else
+      runtime.console.writeLine "unexpected listener result"

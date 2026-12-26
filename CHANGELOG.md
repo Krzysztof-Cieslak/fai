@@ -80,6 +80,13 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   under the appropriate category. Release verification reads the original
   notes from the tagged commit.
 
+### Fixed
+
+- A reset or abort of a peer waiting to be accepted no longer stops the TCP
+  listener. HTTP and HTTPS servers now return other listener errors, such as
+  descriptor exhaustion, after shutting down their connection tasks. Check
+  the returned `Result` for these failures. Cancellation still returns `Ok ()`.
+
 ## [0.3.0] - 2026-12-25
 
 ### Highlights

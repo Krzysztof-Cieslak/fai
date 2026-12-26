@@ -76,7 +76,7 @@ let complete = List.append standard [
   item "datetime" "DateTimeFormat" "885c6774d32e12210db325ce074651cd1559324091193e93649d51257e2c2895",
   item "io" "Directory" "e6584dadb004a983284bc6fcbbfc33e90a2483e93d6a07d8c0de6958844c0ec6",
   item "io" "File" "fdd9a282f717c157fe14a0ed3319faf25eac4d23d99bdd0e1bba0f051693af37",
-  item "networking" "Http" "345bbd23ca01a0a5ef6926cd93b0d62417091c0016e4f196fc87de8f28a4c794",
+  item "networking" "Http" "c84b516a7d01c6145b71c5f3362f286e6ca339c5fd347324f9e32c759febee08",
   item "database" "SqliteHost" "21f5e5f8a9716739b01de16d9408ea9c00e145fc90e78e957a1aa3fcf90dbf18",
   item "io" "Temp" "e72c266c4081d3f62dc25153a998b45aa8483188c55dac40eec049e006b1f44d",
   item "io" "TerminalHost" "d55f2817f43a5e2223701037661b10708e599e770cd962d95144229dac9bb16b",

@@ -142,6 +142,7 @@ def transfers(client, work):
         ("RuntimeTransfer", ["λ", "runtime"], "calls:suspension:buffers:fields:keys:tables\n"),
         ("HttpsReads", [], "15360:15360\n"),
         ("JsonDocuments", [], "documents:ok\n"),
+        ("HttpListenerExit", [], "error:error:cancelled\n"),
     ):
         project = work / name
         project.mkdir()

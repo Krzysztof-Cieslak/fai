@@ -3116,6 +3116,12 @@ server:
     Pool reuse follows the response version (HTTP/1.0 needs explicit keep-alive).
     A server honors `Expect: 100-continue` before reading the body and responds
     with `417` to unsupported expectations without waiting for body bytes.
+    A reset or abort of a connection pending native accept belongs to that peer.
+    Retry with a fresh cancellation check and retain the listener. Other
+    listener errors, including descriptor exhaustion, terminate the HTTP
+    server after cancellation and join of its connection tasks. Return the
+    accept error to the caller. Only `Net`'s distinguished cancellation result
+    (`"operation cancelled"`) signals successful shutdown.
     Automatic pool retry is restricted to `getOn`'s known-empty GET body and a
     reused connection's EOF before any response byte. General requests cannot
     establish stream replayability and are never replayed. Write/producer errors,
