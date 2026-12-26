@@ -387,6 +387,7 @@ impl Activity {
 struct Scheduler {
     injector: Injector<Arc<Task>>,
     stealers: Vec<Stealer<Arc<Task>>>,
+    pages: Vec<OnceLock<crate::large_pages::Spares>>,
     /// Workers waiting on the condition variable. A sole worker in the
     /// network poll has its own waker and does not count here.
     idle: Mutex<usize>,
@@ -437,6 +438,7 @@ fn build_scheduler() -> Scheduler {
     Scheduler {
         injector: Injector::new(),
         stealers,
+        pages: (0..n).map(|_| OnceLock::new()).collect(),
         idle: Mutex::new(0),
         signal: Condvar::new(),
         shutdown: AtomicBool::new(false),
@@ -511,6 +513,16 @@ pub(crate) fn has_single_worker() -> bool {
     SCHEDULER.get().is_some_and(|scheduler| scheduler.stealers.len() == 1)
 }
 
+// A cache belongs to a worker. No reference to it survives a suspension.
+#[inline(never)]
+pub(crate) fn page_spares() -> Option<&'static crate::large_pages::Spares> {
+    let id = WORKER_INDEX.get()?;
+    if !in_task() {
+        return None;
+    }
+    Some(SCHEDULER.get()?.pages[id].get_or_init(Default::default))
+}
+
 /// Check the registration under the same gate as an external submission.
 #[cfg(test)]
 pub(crate) fn all_workers_waiting() -> bool {
@@ -575,6 +587,9 @@ fn worker_loop(id: usize, local: Deque<Arc<Task>>) {
                 }
             }
             None => {
+                if let Some(pages) = sched.pages[id].get() {
+                    pages.trim();
+                }
                 resumed = 0;
                 if crate::reactor::poll_on_idle() {
                     continue;
@@ -657,6 +672,9 @@ fn run_task(task: &Arc<Task>) -> bool {
             let mut active = sched.active.lock().expect("active lock");
             active.finish(completed);
             if active.live == 0 {
+                for cache in sched.pages.iter().filter_map(OnceLock::get) {
+                    cache.trim();
+                }
                 sched.quiescent.notify_all();
             }
         }

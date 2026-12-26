@@ -663,7 +663,13 @@ line so a cache hit avoids the refill path's call frame and register saves.
 Slab ownership outlives allocating threads when cells cross task boundaries; the
 last cell or unfinished cursor releases the mapping. Object layouts and Perceus ownership are
 unchanged by this allocator policy.
-Objects of at least 16 KiB use independent page mappings, released at final drop.
+Objects of at least 16 KiB use independent page mappings. A busy scheduler
+worker can recycle two dead mappings at each of 20, 24, 28 and 32 KiB
+including alignment. A request can use an exact fit or the next class up;
+the original reservation stays charged to the runtime until released.
+Workers unmap spares before waiting, and the last task trims every worker
+before reporting quiescence. Larger or excess mappings and final drops
+outside a scheduled task still return their pages immediately.
 Common array/string payloads are cache-line aligned. Smaller blocks retain the
 slab/system allocator paths, and fixed-state space guards cover repeated large
 buffer allocation as well as in-place reuse.
