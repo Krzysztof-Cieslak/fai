@@ -139,7 +139,12 @@ impl<I: 'static, Y: 'static, R: 'static> Coroutine<I, Y, R> {
                 std::ptr::from_mut(&mut *state).cast(),
             )
         };
-        assert!(!fiber.is_null(), "creating scheduler fiber: {}", std::io::Error::last_os_error());
+        if fiber.is_null() {
+            crate::fai_panic(&format!(
+                "creating scheduler fiber: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
         Self { state, fiber, started: false, finished: false }
     }
 
