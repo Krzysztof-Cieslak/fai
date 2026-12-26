@@ -43,6 +43,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   On Unix each worker can reuse one 4 KiB receive window across connections.
 - The network reactor batches worker notifications for ready sockets and
   timers. A fully idle scheduler can wait without a periodic wakeup.
+- Concurrent sleeps register on separate worker queues, reducing contention
+  while preserving deadline order and cancellation across worker migration.
 - Busy Linux workers can submit short TCP replies together with `io_uring`.
   The ordinary send path remains available where the kernel or process
   policy restricts `io_uring`.

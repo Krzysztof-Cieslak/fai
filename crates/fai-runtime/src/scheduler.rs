@@ -191,6 +191,11 @@ pub fn in_task() -> bool {
 pub struct Parked(Arc<Task>);
 
 impl Parked {
+    #[cfg(test)]
+    pub(crate) fn same_task(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn complete_send(self, result: i32) -> Self {
         self.0.send_result.store(result, Ordering::Release);
@@ -540,6 +545,17 @@ thread_local! {
 /// Whether networking can be driven by the sole scheduler worker while idle.
 pub(crate) fn has_single_worker() -> bool {
     SCHEDULER.get().is_some_and(|scheduler| scheduler.stealers.len() == 1)
+}
+
+pub(crate) fn timer_queue_count() -> usize {
+    SCHEDULER.get().map_or(1, |sched| sched.stealers.len().min(32))
+}
+
+// Select the queue once when arming a timer. A task can migrate before
+// cancellation and must still retract its original registration.
+#[inline(never)]
+pub(crate) fn timer_queue_index() -> usize {
+    WORKER_INDEX.get().unwrap_or(0)
 }
 
 // A cache belongs to a worker. No reference to it survives a suspension.

@@ -617,6 +617,10 @@ return immediately and oversized delays use representable clock intervals.
 Only a new earliest deadline interrupts the reactor. Expired sleeps finish
 without a timer queue lookup. Cancellation removes the registration by its
 deadline and sequence, leaving other tasks with the same deadline intact.
+Multi-worker schedulers spread registrations across up to 32 ordered queues.
+Only a change to a queue's earliest deadline updates the shared index. A sleep
+remembers its original queue across worker migration. The reactor merges due
+tasks by deadline and registration sequence before scheduling them.
 
 Task-context and yielder reads load their values through out-of-line accessors.
 Optimized runtime retry loops must not retain a worker's thread-local cell address
