@@ -3203,6 +3203,11 @@ server:
   a collision always requires exact comparison. Larger objects use a hash
   set. Included short name/value pairs can use a single output window. Their
   decoded text remains independent of any surrounding JSON punctuation.
+  Checked rows hold typed columns and a prefix length. The encoder reads
+  integers, strings, booleans or existing object members directly. A nested
+  value column suspends its cursor on the same explicit output stack.
+  Each column must cover the requested prefix. An empty set of columns
+  is valid only for a zero row count.
   Contract generation for the opaque types requires a generator for the
   whole value, since an arbitrary buffer does not establish its index ranges.
   The source package retains its pattern-matchable tree, typed codecs, located

@@ -933,7 +933,9 @@ spellings. `hasUniqueNames` checks every object. Views keep the document alive;
 document. `encode` writes UTF-8 from values and embedded views, including
 ordered groups of object members. A view's structural identity includes the
 underlying index. Parsing and encoding use explicit stacks. `JsonDocument` is
-a reserved standard module.
+a reserved standard module. `JsonDocument.rows` checks each column length
+and retains the source arrays. Encoding emits one object per selected row,
+in column order, without constructing the individual objects first.
 
 The optional `packages/json` library is written in Fai. `Json.parse`/`parseBytes`
 read strict UTF-8 JSON into an ordered, duplicate-preserving value tree;

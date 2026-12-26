@@ -20,6 +20,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Inspect values, check duplicate names, change array order, and encode
   documents or selected subtrees directly to UTF-8. The new standard module
   reserves the name `JsonDocument`; rename any local module with that name.
+- `JsonDocument.rows` builds JSON arrays of objects from typed columns.
+  Encoding reads the selected prefix of each column directly.
 
 ### Changed
 

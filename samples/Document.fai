@@ -30,3 +30,16 @@ let latestFirst text =
     let reverse count index = count - index - 1
     JsonDocument.permuteArrays reverse doc |> Result.map JsonDocument.toString |> Result.toOption
 example: latestFirst "{\"events\":[1,2,3]}" = Some "{\"events\":[3,2,1]}"
+
+// Select a prefix of the source columns and emit an object for each row.
+let readings n labels values =
+  let columns = [|
+    JsonDocument.StringColumn "site" labels,
+    JsonDocument.IntColumn "reading" values
+  |]
+  Option.map JsonDocument.encode (JsonDocument.rows n columns)
+example: readings 1 [|
+  "Paris",
+  "Oslo"
+|] [| 8, 6 |] = Some (Bytes.fromString "[{\"site\":\"Paris\",\"reading\":8}]")
+example: readings 2 [| "Paris" |] [| 8, 6 |] = None

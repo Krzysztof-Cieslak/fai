@@ -102,6 +102,93 @@ struct Frame {
     started: bool,
 }
 
+// Each entry borrows the typed arrays under the saved output root. Project
+// the column metadata once; defer reading the actual slots until their row.
+struct Column {
+    tag: i64,
+    key: Value,
+    items: Value,
+}
+
+struct Rows {
+    columns: Vec<Column>,
+    length: usize,
+    row: usize,
+    index: usize,
+    started: bool,
+}
+
+impl Rows {
+    fn new(checked: Value) -> Self {
+        let length = crate::unbox_int(field(checked, 0)) as usize;
+        let columns = slots(&field(checked, 1))
+            .iter()
+            .map(|&col| {
+                let tag = fai_data_tag(col) >> 1;
+                let key = if tag == 0 { crate::FAI_UNIT } else { field(col, 0) };
+                let items = field(col, i64::from(tag != 0));
+                debug_assert!(slots(&items).len() >= length);
+                Column { tag, key, items }
+            })
+            .collect();
+        Self { columns, length, row: 0, index: 0, started: false }
+    }
+
+    // Return a nested value for the outer encoder to traverse. The cursor
+    // already points past that field, even when it was last in its row.
+    fn next(&mut self, out: &mut Vec<u8>) -> Option<Value> {
+        while self.row < self.length {
+            if self.index == 0 {
+                if self.row > 0 {
+                    out.push(b',');
+                }
+                out.push(b'{');
+                self.started = false;
+            }
+            while let Some(col) = self.columns.get(self.index) {
+                self.index += 1;
+                let item = slots(&col.items)[self.row];
+                if col.tag == 0 {
+                    let view = field(item, 0);
+                    if Node(field(view, 2)).len() != 0 {
+                        if self.started {
+                            out.push(b',');
+                        }
+                        append_view(out, view, true);
+                        self.started = true;
+                    }
+                    continue;
+                }
+                if self.started {
+                    out.push(b',');
+                }
+                self.started = true;
+                string(out, col.key);
+                out.push(b':');
+                match col.tag {
+                    1 => out.extend_from_slice(crate::decimal_bytes(
+                        crate::unbox_int(item),
+                        &mut [0; 20],
+                    )),
+                    2 => string(out, item),
+                    3 => out.extend_from_slice(if item == imm_int(0) { b"false" } else { b"true" }),
+                    4 => return Some(item),
+                    _ => unreachable!("typed JsonDocument.Column"),
+                }
+            }
+            out.push(b'}');
+            self.row += 1;
+            self.index = 0;
+        }
+        None
+    }
+}
+
+enum Pending {
+    Group(Frame),
+    Table(Rows),
+}
+
 // The two stacks are independent. An embedded view is always a complete
 // subtree and returns before the next constructed field or element.
 fn encode(root: Value) -> Vec<u8> {
@@ -127,17 +214,34 @@ fn encode(root: Value) -> Vec<u8> {
             tag @ (4 | 5) => {
                 let object = tag == 5;
                 output.push(if object { b'{' } else { b'[' });
-                pending.push(Frame {
+                pending.push(Pending::Group(Frame {
                     object,
                     array: field(current, 0),
                     position: 0,
                     started: false,
-                });
+                }));
             }
-            _ => append_view(&mut output, field(current, 0), false),
+            6 => append_view(&mut output, field(current, 0), false),
+            7 => {
+                output.push(b'[');
+                pending.push(Pending::Table(Rows::new(field(current, 0))));
+            }
+            _ => unreachable!("typed JsonDocument.Value"),
         }
         loop {
-            let Some(frame) = pending.last_mut() else { return output };
+            let frame = match pending.last_mut() {
+                None => return output,
+                Some(Pending::Group(frame)) => frame,
+                Some(Pending::Table(rows)) => {
+                    if let Some(item) = rows.next(&mut output) {
+                        current = item;
+                        break;
+                    }
+                    output.push(b']');
+                    pending.pop();
+                    continue;
+                }
+            };
             let Some(&child) = slots(&frame.array).get(frame.position) else {
                 output.push(if frame.object { b'}' } else { b']' });
                 pending.pop();

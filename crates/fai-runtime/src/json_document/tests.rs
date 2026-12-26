@@ -110,3 +110,43 @@ fn constructed_arrays_and_final_releases_use_bounded_stack() {
     fai_drop(result);
     assert_eq!(live(), baseline);
 }
+
+fn one_row(column: Value) -> Value {
+    let columns = crate::fai_array_repeat(imm_int(1), column);
+    data(7, &[data(0, &[imm_int(1), columns])])
+}
+
+#[test]
+fn a_shared_column_retains_full_width_integers_after_encoding() {
+    let _guard = crate::tests::lock();
+    let baseline = live();
+    let cells = crate::fai_array_repeat(imm_int(2), make_int(i64::MAX));
+    let rows = one_row(data(1, &[make_str("a\n"), fai_dup(cells)]));
+    let shared = crate::fai_mark_shared(rows);
+    let result = fai_json_document_encode_borrowed(shared);
+    fai_drop(shared);
+    assert_eq!(bytes(result), br#"[{"a\n":9223372036854775807}]"#);
+    assert_eq!(crate::read_int(slots(&cells)[1]), i64::MAX);
+    fai_drop(cells);
+    fai_drop(result);
+    assert_eq!(live(), baseline);
+}
+
+#[test]
+fn nested_value_columns_resume_without_native_recursion() {
+    let _guard = crate::tests::lock();
+    let baseline = live();
+    let mut root = imm_int(0);
+    let name = make_str("key");
+    for _ in 0..10000 {
+        let items = crate::fai_array_repeat(imm_int(1), root);
+        root = one_row(data(4, &[fai_dup(name), items]));
+    }
+    fai_drop(name);
+    let result = fai_json_document_encode_borrowed(root);
+    fai_drop(root);
+    let expected = format!("{}null{}", "[{\"key\":".repeat(10000), "}]".repeat(10000));
+    assert_eq!(bytes(result), expected.as_bytes());
+    fai_drop(result);
+    assert_eq!(live(), baseline);
+}

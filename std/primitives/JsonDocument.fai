@@ -34,12 +34,49 @@ public type Value =
   | Array (Array Value)
   | Object (Array Field)
   | Embedded View
+  | Rows Columns
 
 /// A single field or the fields of an existing object. All entries are
 /// emitted in order, including duplicate names.
 public type Field =
   | Field String Value
   | Include Members
+
+/// Column values used to build a JSON array of objects. An object column
+/// contributes all the fields of the corresponding decoded object.
+public type Column =
+  | ObjectColumn (Array Members)
+  | IntColumn String (Array Int)
+  | StringColumn String (Array String)
+  | BoolColumn String (Array Bool)
+  | ValueColumn String (Array Value)
+
+/// A checked row count with the corresponding columns. Construct with `rows`.
+public opaque type Columns =
+  | CheckedColumns Int (Array Column)
+
+let columnLength column =
+  match column with
+  | ObjectColumn items -> Array.length items
+  | IntColumn _ items -> Array.length items
+  | StringColumn _ items -> Array.length items
+  | BoolColumn _ items -> Array.length items
+  | ValueColumn _ items -> Array.length items
+
+/// Build the first `count` rows in column order. Reject a negative count,
+/// a missing column for a nonempty result, or a column with too few values.
+/// Retain the original columns until encoding, including any unused suffix.
+public rows : Int -> Array Column -> Option Value
+let rows count columns =
+  if count < 0 || (count > 0 && Array.length columns = 0) || not (Array.all (fun column ->
+    columnLength column >= count) columns) then
+    None
+  else
+    Some (Rows (CheckedColumns count columns))
+example: rows 2 [| IntColumn "x" [| 1 |] |] = None
+example: Option.map encode (rows 1 [|
+  BoolColumn "ready" [| true |]
+|]) = Some (Bytes.fromString "[{\"ready\":true}]")
 
 /// Read one complete UTF-8 document with at most the given number of open
 /// containers. Zero allows scalars. The input limit is 536870911 bytes.
