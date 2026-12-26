@@ -1233,6 +1233,8 @@ objects if your protocol disallows repeated keys. `JsonDocument.toBytes` and
 A clean EOF between requests ends the loop. A partial head or body is an error.
 HTTP/1.0 closes after its response. Cancel the serving task to terminate idle
 connections as well; there is no implicit idle timeout.
+Check the server's `Result`: cancellation returns `Ok ()`, and a failed
+listener returns `Err reason` after its connection tasks have finished.
 Ordinary response headers are validated and classified once during each send;
 the result is reused only within that response. No cross-request cache or
 special preparation API is needed.
@@ -2277,6 +2279,9 @@ Deferred: IANA time zones / `ZonedDateTime` with DST rules (this is offset-only)
   `serve`/`serveListener` (HTTP) and
   `serveTls`/`serveListenerTls` (HTTPS, given a PEM cert+key) — a task per
    connection, serving ordered requests until either peer sends `Connection: close`.
+   A pending peer reset or abort is retried by native `Net.accept`. The HTTP
+   server, including the managed variants, treats `Err "operation cancelled"`
+   as graceful shutdown and returns other `accept` errors to its caller.
    Small complete pipelined responses use a bounded per-connection writer.
    Up to 16 replies of at most 4096 bytes each can be outstanding. The writer
    sends one accumulated buffer per batch, preserving the order of chunks.

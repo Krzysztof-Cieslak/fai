@@ -625,24 +625,32 @@ pub extern "C" fn fai_net_accept(listener: Value) -> Value {
 }
 
 fn accept_loop(sock: &Mutex<TcpListener>, src: &Arc<IoSource>) -> Result<NetObject, String> {
+    let (mut stream, _) =
+        accept_pending(|| try_io(&src.read, || sock.lock().expect("listener lock").accept()))?;
+    // A short reply can follow other unacknowledged bytes, for example a TLS
+    // session ticket. An unavailable socket hint must still allow the connection.
+    let _ = stream.set_nodelay(true);
+    let csrc = register(&mut stream).map_err(|e| e.to_string())?;
+    Ok(NetObject::Conn { sock: Mutex::new(stream), src: csrc })
+}
+
+// A peer can leave the accept queue before the native call finishes. Its
+// failure consumes just that entry. Probe the listener again before
+// waiting for another edge, checking for cancellation on every attempt.
+fn accept_pending<T>(mut attempt: impl FnMut() -> io::Result<T>) -> Result<T, String> {
     loop {
         if scheduler::is_cancelled() {
             return Err(scheduler::CANCELLED_MESSAGE.to_owned());
         }
-        let accepted = try_io(&src.read, || sock.lock().expect("listener lock").accept());
-        match accepted {
-            Ok((mut stream, _)) => {
-                // A short reply can follow other unacknowledged bytes, for
-                // example a TLS session ticket. Avoid waiting for the peer's
-                // delayed ACK. An unavailable socket hint must still allow
-                // the accepted connection to proceed.
-                let _ = stream.set_nodelay(true);
-                let csrc = register(&mut stream).map_err(|e| e.to_string())?;
-                return Ok(NetObject::Conn { sock: Mutex::new(stream), src: csrc });
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e.to_string()),
+        match attempt() {
+            Ok(connection) => return Ok(connection),
+            Err(e) => match e.kind() {
+                io::ErrorKind::WouldBlock
+                | io::ErrorKind::Interrupted
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::ConnectionReset => {}
+                _ => return Err(e.to_string()),
+            },
         }
     }
 }
@@ -2738,6 +2746,29 @@ mod tests {
         }));
         assert_eq!(result, imm(i64::from(b'a' + b'b')));
         deregister(&source, &mut *socket.lock().unwrap());
+    }
+
+    fn accept_after(kind: io::ErrorKind) {
+        let mut attempts = [Err(io::Error::from(kind)), Ok(17)].into_iter();
+        assert_eq!(accept_pending(|| attempts.next().unwrap()), Ok(17));
+        assert!(attempts.next().is_none());
+    }
+
+    #[test]
+    fn a_pending_peer_abort_does_not_end_accept() {
+        accept_after(io::ErrorKind::ConnectionAborted);
+    }
+
+    #[test]
+    fn a_pending_peer_reset_does_not_end_accept() {
+        accept_after(io::ErrorKind::ConnectionReset);
+    }
+
+    #[test]
+    fn a_listener_failure_returns_without_a_retry() {
+        let mut attempts = [Err(io::Error::other("out of descriptors")), Ok(17)].into_iter();
+        assert_eq!(accept_pending(|| attempts.next().unwrap()), Err("out of descriptors".into()));
+        assert_eq!(attempts.next().unwrap().unwrap(), 17);
     }
 
     #[test]

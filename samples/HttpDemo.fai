@@ -95,7 +95,9 @@ let serveThenFetch runtime listener port nursery =
     runtime.concurrency.spawn nursery (fun u -> Http.serveListener runtime listener handle)
   let report = fetch runtime port
   let stopped = runtime.concurrency.cancel server
-  runtime.console.writeLine report
+  match runtime.concurrency.await server with
+  | Ok _ -> runtime.console.writeLine report
+  | Err reason -> runtime.console.writeLine ("listener failed: " ++ reason)
 
 public main : Runtime -> Unit / { Concurrency, Console, Net, Tls }
 let main runtime =

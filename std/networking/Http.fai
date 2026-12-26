@@ -2366,7 +2366,8 @@ let serveListenerWith env listener tlsConfig handler =
 /// Serve plaintext HTTP on an already-bound listener: accept connections and
 /// dispatch each to `handler` on its own task. Runs until the serving task is
 /// cancelled (graceful shutdown: it stops accepting and the structured scope joins
-/// in-flight connections) or the listener errors. HTTP/1.1 requests share their
+/// in-flight connections) or the listener errors. Cancellation returns `Ok ()`;
+/// any other accept error is returned to the caller. HTTP/1.1 requests share their
 /// connection until either peer asks to close. A handler `Err` becomes a 500.
 /// Small pipelined responses are buffered: later handlers can run before earlier
 /// socket writes complete or fail. Pending output drains while a handler waits;
@@ -2519,7 +2520,11 @@ let handleManaged env connection tlsConfig handler =
 acceptManaged : { concurrency : Concurrency, net : Net, tls : Tls | 'r } -> Listener -> Option (Bytes * Bytes) -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Nursery -> Result Unit String / { Concurrency, Net, Tls | 'e }
 let acceptManaged env listener tlsConfig handler nursery =
   match env.net.accept listener with
-  | Err _ -> Ok ()
+  | Err "operation cancelled" ->
+    // Net reports cooperative cancellation with the scheduler's reserved
+    // message. Other errors must survive the accept task's own cleanup.
+    Ok ()
+  | Err reason -> Err reason
   | Ok connection ->
     let task =
       env.concurrency.spawn nursery (fun _ -> handleManaged env connection tlsConfig handler)
@@ -2552,7 +2557,8 @@ let serveManagedWith env listener tlsConfig handler =
 /// Serve ordinary or producer-backed responses over HTTP. Each producer runs
 /// inside its connection task and owns its scoped resources through the write.
 /// Persistent requests run sequentially; a completed producer's writer expires
-/// before the connection serves another request.
+/// before the connection serves another request. A listener error is returned
+/// after the connection tasks finish; cancellation returns `Ok ()`.
 public serveManagedListener : { concurrency : Concurrency, net : Net, tls : Tls | 'r } -> Listener -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Result Unit String / { Concurrency, Net, Tls | 'e }
 let serveManagedListener env listener handler = serveManagedWith env listener None handler
 
