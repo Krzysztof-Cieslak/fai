@@ -2167,9 +2167,11 @@ clients. The hint expires on a read or a task switch. A single worker checks
 readiness after at most sixteen consecutive handoffs; other tasks keep the
 usual 64-resume poll budget.
 On Linux a busy worker can batch the first short write after a TCP receive
-on that connection in the same task turn. It uses a private io_uring with
-at most 64 packets of 512 bytes, submitted after at most 64 task resumes
-or before the worker idles. Each caller waits for its own result. Denied or
+on that connection in the same task turn. A private io_uring packs up to 64
+packets into 32 KiB. Ordinary sends have a 512-byte limit. A reader returning
+its stack can queue a complete response of up to 2 KiB. The worker submits
+before exceeding either limit, after at most 64 task resumes or before it
+idles. Each caller waits for its own result. Denied or
 unavailable rings fall back to ordinary nonblocking sends. A timer wake
 starts a fresh turn, so a delayed reply keeps its direct write.
 Successful scheduled TCP, vectored TCP and UDP sends share one permanent

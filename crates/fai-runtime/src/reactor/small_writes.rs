@@ -13,7 +13,12 @@ use super::NetObject;
 use crate::scheduler::{self, Parked};
 
 pub(crate) const BATCH: usize = 64;
-const LIMIT: usize = 512;
+// A completed reader can release its stack while the packet is pending.
+// Ordinary sends keep their suspended frames, so keep their smaller limit.
+const SEND_LIMIT: usize = 512;
+const LIMIT: usize = 2 * 1024;
+const STORAGE: usize = BATCH * SEND_LIMIT;
+const _: () = assert!(LIMIT <= STORAGE);
 const MAX_CHUNKS: usize = 8;
 const RETRY: i32 = i32::MIN + 1;
 
@@ -26,7 +31,8 @@ struct Request {
 
 struct Queue {
     ring: IoUring,
-    data: Box<[[u8; LIMIT]]>,
+    data: Box<[u8]>,
+    used: usize,
     pending: Vec<Request>,
 }
 
@@ -40,34 +46,53 @@ impl Queue {
         }
         Ok(Self {
             ring,
-            data: vec![[0; LIMIT]; BATCH].into_boxed_slice(),
+            data: vec![0; STORAGE].into_boxed_slice(),
+            used: 0,
             pending: Vec::with_capacity(BATCH),
         })
     }
 
-    fn push(&mut self, socket: &Arc<NetObject>, bytes: &[io::IoSlice<'_>]) -> Option<()> {
-        let buffer = self.data.get_mut(self.pending.len())?;
-        let length = gather(buffer, bytes);
+    fn push(&mut self, socket: &Arc<NetObject>, bytes: &[io::IoSlice<'_>], length: usize) -> bool {
+        // The worker cannot start the next send until the previous sender
+        // has parked. Finish that group before reusing any of its bytes.
+        if !room(self.pending.len(), self.used, length) && !self.flush() {
+            return false;
+        }
+        let end = self.used + length;
+        gather(&mut self.data[self.used..end], bytes);
+        self.used = end;
         self.pending.push(Request {
             task: scheduler::current_parked(),
             socket: Arc::clone(socket),
             length,
             completion: RETRY,
         });
-        Some(())
+        true
+    }
+
+    fn flush(&mut self) -> bool {
+        let available = self.drain();
+        self.used = 0;
+        let ready =
+            self.pending.drain(..).map(|request| request.task.complete_send(request.completion));
+        scheduler::unpark_many(ready);
+        available
     }
 
     fn drain(&mut self) -> bool {
         {
             let mut sq = self.ring.submission();
+            let mut offset = 0;
             for (i, request) in self.pending.iter().enumerate() {
                 let NetObject::Conn { sock, .. } = &*request.socket else { return false };
                 let fd = sock.lock().expect("connection lock").as_raw_fd();
-                let entry =
-                    opcode::Send::new(types::Fd(fd), self.data[i].as_ptr(), request.length as u32)
-                        .flags(libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT)
-                        .build()
-                        .user_data(i as u64);
+                let end = offset + request.length;
+                let packet = &self.data[offset..end];
+                offset = end;
+                let entry = opcode::Send::new(types::Fd(fd), packet.as_ptr(), packet.len() as u32)
+                    .flags(libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT)
+                    .build()
+                    .user_data(i as u64);
                 // SAFETY: no SQ polling or other issuer can submit these
                 // entries. The worker holds the socket and the stable bytes
                 // until every submitted operation has a completion.
@@ -75,6 +100,7 @@ impl Queue {
                     return false;
                 }
             }
+            debug_assert_eq!(offset, self.used);
         }
         let ring = &mut self.ring;
         let requests = &mut self.pending;
@@ -118,29 +144,36 @@ fn finish(mut pending: usize, mut step: impl FnMut(bool) -> (usize, Option<usize
     submit
 }
 
+// Both limits apply independently. A short packet can use the last byte
+// in a group, and a large message never splits across groups.
+fn room(count: usize, used: usize, length: usize) -> bool {
+    count < BATCH && length <= STORAGE - used
+}
+
 // Check the whole write before opening a ring or copying a short header.
-fn fits(bytes: &[io::IoSlice<'_>]) -> bool {
+fn packet_size(bytes: &[io::IoSlice<'_>], limit: usize) -> Option<usize> {
+    debug_assert!(limit <= LIMIT);
     if bytes.len() > MAX_CHUNKS {
-        return false;
+        return None;
     }
     let mut length = 0;
     for chunk in bytes {
-        if chunk.len() > LIMIT - length {
-            return false;
+        if chunk.len() > limit - length {
+            return None;
         }
         length += chunk.len();
     }
-    length > 0
+    (length != 0).then_some(length)
 }
 
-fn gather(buffer: &mut [u8; LIMIT], bytes: &[io::IoSlice<'_>]) -> usize {
-    debug_assert!(fits(bytes));
+fn gather(buffer: &mut [u8], bytes: &[io::IoSlice<'_>]) {
+    debug_assert_eq!(packet_size(bytes, LIMIT), Some(buffer.len()));
     let mut length = 0;
     for chunk in bytes {
         buffer[length..length + chunk.len()].copy_from_slice(chunk);
         length += chunk.len();
     }
-    length
+    debug_assert_eq!(length, buffer.len());
 }
 
 // A poll of the private ring can finish reaping outstanding nonblocking
@@ -180,14 +213,17 @@ fn reply(token: usize) -> bool {
 }
 
 #[inline(never)]
-fn queue(socket: &Arc<NetObject>, bytes: &[io::IoSlice<'_>]) -> Option<()> {
+fn queue(socket: &Arc<NetObject>, bytes: &[io::IoSlice<'_>], length: usize) -> Option<()> {
     STATE.with_borrow_mut(|slot| {
         if matches!(slot, State::Cold) {
             *slot = Queue::new().map_or(State::Disabled, |worker| State::Open(Box::new(worker)));
         }
-        match slot {
-            State::Open(worker) => worker.push(socket, bytes),
-            _ => None,
+        let State::Open(worker) = slot else { return None };
+        if worker.push(socket, bytes, length) {
+            Some(())
+        } else {
+            *slot = State::Disabled;
+            None
         }
     })
 }
@@ -198,30 +234,35 @@ pub(crate) fn flush() -> bool {
         if worker.pending.is_empty() {
             return false;
         }
-        let available = worker.drain();
-        let ready =
-            worker.pending.drain(..).map(|request| request.task.complete_send(request.completion));
-        scheduler::unpark_many(ready);
-        if !available {
+        if !worker.flush() {
             *slot = State::Disabled;
         }
         true
     })
 }
 
-pub(super) fn start(socket: &Arc<NetObject>, bytes: &[io::IoSlice<'_>]) -> Option<()> {
+fn start(socket: &Arc<NetObject>, bytes: &[io::IoSlice<'_>], limit: usize) -> Option<usize> {
     let NetObject::Conn { src, .. } = &**socket else { return None };
-    if !reply(src.token) || !fits(bytes) || !scheduler::more_runnable() || !scheduler::in_task() {
+    if !reply(src.token) {
         return None;
     }
-    queue(socket, bytes)
+    let length = packet_size(bytes, limit)?;
+    if !scheduler::more_runnable() || !scheduler::in_task() {
+        return None;
+    }
+    queue(socket, bytes, length)?;
+    Some(length)
+}
+
+pub(super) fn start_reply(socket: &Arc<NetObject>, bytes: &[io::IoSlice<'_>]) -> Option<usize> {
+    start(socket, bytes, LIMIT)
 }
 
 pub(super) fn send(
     socket: &Arc<NetObject>,
     bytes: &[io::IoSlice<'_>],
 ) -> Option<io::Result<usize>> {
-    start(socket, bytes)?;
+    start(socket, bytes, SEND_LIMIT)?;
     outcome(scheduler::finish_send(), scheduler::is_cancelled())
 }
 

@@ -30,14 +30,29 @@ fn a_new_task_turn_cannot_inherit_a_reply_hint() {
 
 #[test]
 fn empty_buffers_need_no_slot() {
-    assert!(!fits(&[IoSlice::new(b"")]));
+    assert_eq!(packet_size(&[IoSlice::new(b"")], LIMIT), None);
 }
 
 #[test]
 fn a_ninth_chunk_stays_on_the_direct_path() {
     let chunks = [IoSlice::new(b"x"); MAX_CHUNKS + 1];
-    assert!(fits(&chunks[..MAX_CHUNKS]));
-    assert!(!fits(&chunks));
+    assert_eq!(packet_size(&chunks[..MAX_CHUNKS], LIMIT), Some(MAX_CHUNKS));
+    assert_eq!(packet_size(&chunks, LIMIT), None);
+}
+
+#[test]
+fn ordinary_writes_still_fit_the_original_slot() {
+    let body = [b'x'; 511];
+    let chunks = [IoSlice::new(b"a"), IoSlice::new(&body)];
+    assert_eq!(packet_size(&chunks, SEND_LIMIT), Some(512));
+}
+
+#[test]
+fn only_a_completed_reader_can_queue_a_larger_message() {
+    let body = [b'x'; 512];
+    let chunks = [IoSlice::new(b"a"), IoSlice::new(&body)];
+    assert_eq!(packet_size(&chunks, SEND_LIMIT), None);
+    assert_eq!(packet_size(&chunks, LIMIT), Some(513));
 }
 
 #[test]
@@ -45,8 +60,8 @@ fn a_split_message_can_fill_the_last_byte() {
     let mut slot = [1; LIMIT];
     let data = [0x81; LIMIT - 2];
     let bytes = [IoSlice::new(&data), IoSlice::new(&[]), IoSlice::new(b"\0x")];
-    assert!(fits(&bytes));
-    assert_eq!(gather(&mut slot, &bytes), LIMIT);
+    assert_eq!(packet_size(&bytes, LIMIT), Some(2048));
+    gather(&mut slot, &bytes);
     assert_eq!(&slot[..LIMIT - 2], &data);
     assert_eq!(&slot[LIMIT - 2..], b"\0x");
 }
@@ -55,13 +70,81 @@ fn a_split_message_can_fill_the_last_byte() {
 fn never_queue_a_prefix_of_an_oversized_message() {
     let data = [17; LIMIT];
     let bytes = [IoSlice::new(&data), IoSlice::new(b"!")];
-    assert!(!fits(&bytes));
+    assert_eq!(packet_size(&bytes, LIMIT), None);
 }
 
 #[test]
 fn a_short_header_with_a_large_body_needs_no_ring() {
     let body = [1; LIMIT * 8];
-    assert!(!fits(&[IoSlice::new(b"head"), IoSlice::new(&body)]));
+    assert_eq!(packet_size(&[IoSlice::new(b"head"), IoSlice::new(&body)], LIMIT), None);
+}
+
+#[test]
+fn a_group_can_run_out_of_packets_with_storage_remaining() {
+    assert!(room(BATCH - 1, BATCH - 1, 1));
+    assert!(!room(BATCH, BATCH, 1));
+}
+
+#[test]
+fn the_byte_limit_can_finish_a_group_before_the_last_slot() {
+    assert!(room(15, LIMIT * 15, LIMIT));
+    assert!(!room(16, LIMIT * 15 + 1, LIMIT));
+    assert!(!room(16, STORAGE, 1));
+}
+
+#[test]
+fn adjacent_packets_of_different_widths_do_not_overlap() {
+    let mut storage = vec![0; STORAGE];
+    let large = vec![0x94; LIMIT - 1];
+    let first = [IoSlice::new(b"abc")];
+    let next = [IoSlice::new(b"d"), IoSlice::new(&large)];
+    let final_part = [IoSlice::new(b"ef"), IoSlice::new(&[]), IoSlice::new(b"g")];
+    gather(&mut storage[..3], &first);
+    gather(&mut storage[3..3 + LIMIT], &next);
+    gather(&mut storage[3 + LIMIT..6 + LIMIT], &final_part);
+    assert_eq!(&storage[..4], b"abcd");
+    assert_eq!(&storage[4..3 + LIMIT], large.as_slice());
+    assert_eq!(&storage[3 + LIMIT..7 + LIMIT], b"efg\0");
+}
+
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn every_packet_fits_in_one_group_without_overwriting_earlier_messages(
+            lengths in prop::collection::vec(0usize..=LIMIT + 1, 1..=2 * BATCH),
+            split in 0usize..=LIMIT,
+        ) {
+            let mut storage = vec![0; STORAGE];
+            let mut expected = Vec::new();
+            let mut count = 0;
+            for (i, length) in lengths.into_iter().enumerate() {
+                let data = vec![i as u8; length];
+                let (head, tail) = data.split_at(split.min(length));
+                let chunks = [IoSlice::new(head), IoSlice::new(b""), IoSlice::new(tail)];
+                if length == 0 || length > LIMIT {
+                    prop_assert_eq!(packet_size(&chunks, LIMIT), None);
+                    continue;
+                }
+                prop_assert_eq!(packet_size(&chunks, LIMIT), Some(length));
+                prop_assert_eq!(packet_size(&chunks, SEND_LIMIT), (length <= 512).then_some(length));
+                if !room(count, expected.len(), length) {
+                    prop_assert!(count == BATCH || expected.len() + length > STORAGE);
+                    prop_assert_eq!(&storage[..expected.len()], expected.as_slice());
+                    count = 0;
+                    expected.clear();
+                }
+                prop_assert!(room(count, expected.len(), length));
+                let at = expected.len();
+                gather(&mut storage[at..at + length], &chunks);
+                expected.extend_from_slice(&data);
+                count += 1;
+            }
+            prop_assert_eq!(&storage[..expected.len()], expected.as_slice());
+        }
+    }
 }
 
 #[test]
@@ -233,7 +316,7 @@ fn pressure() {
         loop {
             let marker = scheduler::spawn(Box::new(|| crate::FAI_UNIT));
             received(src.token);
-            let result = reactor::send_loop(&socket, sock, src, &[77; LIMIT]);
+            let result = reactor::send_loop(&socket, sock, src, &[77; SEND_LIMIT]);
             scheduler::await_handle(&marker);
             if let Err(error) = result {
                 return crate::from_bool(error == scheduler::CANCELLED_MESSAGE);
@@ -284,7 +367,7 @@ fn exchange(disabled: bool) {
         let (mut socket, mut peer) = connected_pair();
         let source = reactor::register(&mut socket).unwrap();
         peer.write_all(b"ab").unwrap();
-        let payload = vec![i as u8; LIMIT - 2];
+        let payload = vec![i as u8; SEND_LIMIT - 2];
         let expected = [&payload[..], b"\0!", &payload[..], &payload[..]].concat();
         peers.push((peer, expected));
         sockets.push((socket, source, payload));
