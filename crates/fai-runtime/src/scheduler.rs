@@ -27,6 +27,7 @@ use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+use std::task::Poll;
 use std::time::Duration;
 
 #[cfg(all(target_os = "linux", not(miri)))]
@@ -54,13 +55,22 @@ enum Suspend {
     Runnable,
 }
 
-/// The coroutine type backing a task: resumed with `()`, yields a [`Suspend`]
-/// reason, and returns `()` once the body has completed (the body writes its Fai
-/// result into the task's handle before returning).
+/// An ordinary return finishes the task. A driver can instead return all
+/// its state to the scheduler after registering a wait, freeing its stack.
 #[cfg(windows)]
-type TaskCoro = Coroutine<(), Suspend, ()>;
+type TaskCoro = Coroutine<(), Suspend, Option<Driver>>;
 #[cfg(not(windows))]
-type TaskCoro = Coroutine<(), Suspend, (), TaskStack>;
+type TaskCoro = Coroutine<(), Suspend, Option<Driver>, TaskStack>;
+
+struct Driver {
+    step: Box<dyn FnMut() -> Poll<()> + Send>,
+    nursery: Arc<Nursery>,
+}
+
+enum Start {
+    Once { body: Box<dyn FnOnce() -> Value + Send>, done: Box<dyn FnOnce(Value) + Send> },
+    Driver(Driver),
+}
 
 /// A `Send` wrapper over the `!Send` coroutine.
 ///
@@ -75,7 +85,7 @@ unsafe impl Send for SendCoro {}
 // A queued task needs only its entry and completion callbacks. The first
 // worker to run it can use a stack returned since the task was queued.
 enum Execution {
-    Pending { body: Box<dyn FnOnce() -> Value + Send>, done: Box<dyn FnOnce(Value) + Send> },
+    Pending(Start),
     Started(SendCoro),
     Finished,
 }
@@ -257,20 +267,32 @@ pub fn park() {
     suspend_current(Suspend::Park);
 }
 
-/// Park until the issuing worker has collected this task's send result.
-/// An unrelated wake (including cancellation) cannot retire its packet.
+/// Record that the task has submitted a packet on this worker.
 #[cfg(target_os = "linux")]
-pub(crate) fn finish_send() -> i32 {
+pub(crate) fn begin_send() {
     let task = current_task_ptr();
-    // SAFETY: the same live task resumes here on each turn. The queued
+    // SAFETY: the currently running task is live. The queued
     // packet owns a Parked reference until it publishes the completion.
     let status = unsafe { &(*task).send_result };
     // The queue is local to this worker and cannot run until we suspend.
     status.store(i32::MIN, Ordering::Relaxed);
+}
+
+/// An unrelated wake, including cancellation, cannot retire a packet.
+#[cfg(target_os = "linux")]
+pub(crate) fn send_result() -> Option<i32> {
+    // SAFETY: the current invocation retains a live task throughout.
+    let result = unsafe { (*current_task_ptr()).send_result.load(Ordering::Acquire) };
+    (result != i32::MIN).then_some(result)
+}
+
+/// Park until the issuing worker has collected the send result.
+#[cfg(target_os = "linux")]
+pub(crate) fn finish_send() -> i32 {
+    begin_send();
     loop {
         park();
-        let value = status.load(Ordering::Acquire);
-        if value != i32::MIN {
+        if let Some(value) = send_result() {
             return value;
         }
     }
@@ -418,7 +440,7 @@ struct Activity {
 }
 
 impl Activity {
-    fn finish(&mut self, completed: SendCoro) {
+    fn recycle(&mut self, completed: SendCoro) {
         #[cfg(not(windows))]
         if self.live > 1 && self.spares.len() < SPARE_STACKS {
             self.spares.push(completed.0.into_stack());
@@ -430,6 +452,10 @@ impl Activity {
         }
         #[cfg(windows)]
         drop(completed);
+    }
+
+    fn finish(&mut self, completed: SendCoro) {
+        self.recycle(completed);
         self.live -= 1;
     }
 }
@@ -731,7 +757,7 @@ fn find_task(sched: &Scheduler, local: &Deque<Arc<Task>>) -> Option<Arc<Task>> {
 /// Returns true only when the worker should requeue the runnable task.
 fn run_task(task: &Arc<Task>) -> bool {
     let mut guard = task.coro.lock().expect("task coro lock");
-    if matches!(*guard, Execution::Pending { .. }) {
+    if matches!(*guard, Execution::Pending(_)) {
         start_task(&mut guard);
     }
     let Execution::Started(coro) = &mut *guard else {
@@ -752,13 +778,20 @@ fn run_task(task: &Arc<Task>) -> bool {
             // Parked: the object it waits on holds an `Arc` and will re-queue it.
             // Keep the coroutine so the next resume continues it.
         }
-        CoroutineResult::Return(()) => {
+        CoroutineResult::Return(next) => {
             // Only a returned coroutine has released all its stack frames.
-            // A stale wake must see Finished even if a new task takes the stack.
+            // An early wake cannot enter the next step until this lock is
+            // released. No pointer to the completed stack may travel with it.
             let Execution::Started(completed) = std::mem::replace(&mut *guard, Execution::Finished)
             else {
                 unreachable!("only a started coroutine can return")
             };
+            if let Some(driver) = next {
+                task.yielder.store(std::ptr::null_mut(), Ordering::Relaxed);
+                scheduler().active.lock().expect("active lock").recycle(completed);
+                *guard = Execution::Pending(Start::Driver(driver));
+                return false;
+            }
             drop(guard);
             let sched = scheduler();
             let mut active = sched.active.lock().expect("active lock");
@@ -777,8 +810,8 @@ fn run_task(task: &Arc<Task>) -> bool {
 // The task cannot be resumed again until this worker releases its lock.
 // Even a cancelled task enters its body to observe cancellation and clean up.
 fn start_task(slot: &mut Execution) {
-    let Execution::Pending { body, done } = std::mem::replace(slot, Execution::Finished) else {
-        unreachable!("a task can only start once")
+    let Execution::Pending(start) = std::mem::replace(slot, Execution::Finished) else {
+        unreachable!("only a pending task can start")
     };
     let entry = move |yielder: &Yielder<(), Suspend>, ()| {
         let y = std::ptr::from_ref(yielder);
@@ -791,8 +824,21 @@ fn start_task(slot: &mut Execution) {
         // `run_task` before the resume that entered this body); it outlives the
         // resume, which holds an `Arc` to it.
         unsafe { (*task).yielder.store(y.cast_mut(), Ordering::Relaxed) };
-        let result = body();
-        done(result);
+        match start {
+            Start::Once { body, done } => {
+                done(body());
+                None
+            }
+            Start::Driver(mut driver) => {
+                if (driver.step)().is_pending() {
+                    Some(driver)
+                } else {
+                    drop(driver.step);
+                    driver.nursery.child_finished();
+                    None
+                }
+            }
+        }
     };
     #[cfg(not(windows))]
     let coro = {
@@ -814,9 +860,13 @@ fn make_task(
     body: Box<dyn FnOnce() -> Value + Send>,
     on_done: Box<dyn FnOnce(Value) + Send>,
 ) -> Arc<Task> {
+    pending_task(Start::Once { body, done: on_done })
+}
+
+fn pending_task(start: Start) -> Arc<Task> {
     scheduler().active.lock().expect("active lock").live += 1;
     Arc::new(Task {
-        coro: Mutex::new(Execution::Pending { body, done: on_done }),
+        coro: Mutex::new(Execution::Pending(start)),
         yielder: AtomicPtr::new(std::ptr::null_mut()),
         cancelled: AtomicBool::new(false),
         cleanup_depth: AtomicUsize::new(0),
@@ -1177,6 +1227,18 @@ pub fn scope(body: Box<dyn FnOnce(Arc<Nursery>) -> Value>) -> Value {
 /// its handle.
 pub fn spawn_in(nursery: &Arc<Nursery>, body: Box<dyn FnOnce() -> Value + Send>) -> Arc<Handle> {
     spawn_tracked(body, Some(Arc::clone(nursery)))
+}
+
+/// Run successive callbacks as a single structured child. A pending step
+/// registers a waiter before returning. Ordinary yields inside a step
+/// retain its frames. A ready result completes the child.
+pub(crate) fn spawn_driver(nursery: Value, step: impl FnMut() -> Poll<()> + Send + 'static) {
+    let owner = Arc::clone(&nursery_of(nursery));
+    crate::fai_drop(nursery);
+    owner.state.lock().expect("nursery lock").live += 1;
+    let task = pending_task(Start::Driver(Driver { step: Box::new(step), nursery: owner }));
+    register_child(&task);
+    schedule(task);
 }
 
 // ---------------------------------------------------------------------------
@@ -1805,8 +1867,8 @@ mod tests {
         use corosensei::stack::Stack;
 
         fn returned(stack: TaskStack) -> SendCoro {
-            let mut coro = Coroutine::with_stack(stack, |_, ()| ());
-            assert!(matches!(coro.resume(()), CoroutineResult::Return(())));
+            let mut coro = Coroutine::with_stack(stack, |_, ()| None);
+            assert!(matches!(coro.resume(()), CoroutineResult::Return(None)));
             SendCoro(coro)
         }
 
@@ -1899,12 +1961,110 @@ mod tests {
             }),
             Box::new(|value| assert_eq!(value, imm(7))),
         );
-        assert!(matches!(*task.coro.lock().unwrap(), Execution::Pending { .. }));
+        assert!(matches!(*task.coro.lock().unwrap(), Execution::Pending(_)));
         assert!(task.yielder.load(Ordering::Relaxed).is_null());
         assert!(!run_task(&task));
         assert!(matches!(*task.coro.lock().unwrap(), Execution::Started(_)));
         assert!(!run_task(&task));
         assert!(matches!(*task.coro.lock().unwrap(), Execution::Finished));
+    }
+
+    fn driver_task(step: impl FnMut() -> Poll<()> + Send + 'static) -> (Arc<Task>, Arc<Nursery>) {
+        let owner = Arc::new(Nursery { state: Mutex::new(NurseryState { live: 1, joiner: None }) });
+        let job = Driver { step: Box::new(step), nursery: owner.clone() };
+        (pending_task(Start::Driver(job)), owner)
+    }
+
+    #[test]
+    fn a_driver_retains_its_stack_inside_a_callback_and_releases_it_between_inputs() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut first = true;
+        let (task, owner) = driver_task(move || {
+            tx.send(current_parked()).unwrap();
+            if std::mem::take(&mut first) {
+                let before = current_yielder_ptr();
+                park();
+                assert_eq!(before, current_yielder_ptr());
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        });
+        assert!(!run_task(&task));
+        let saved = rx.recv().unwrap();
+        assert!(matches!(*task.coro.lock().unwrap(), Execution::Started(_)));
+        assert!(!task.yielder.load(Ordering::Relaxed).is_null());
+        assert!(!run_task(&task));
+        assert!(matches!(*task.coro.lock().unwrap(), Execution::Pending(Start::Driver(_))));
+        assert!(task.yielder.load(Ordering::Relaxed).is_null());
+        assert_eq!(owner.state.lock().unwrap().live, 1);
+        let other = task.clone();
+        assert!(!std::thread::spawn(move || run_task(&other)).join().unwrap());
+        assert!(rx.recv().unwrap().same_task(&saved));
+        assert!(matches!(*task.coro.lock().unwrap(), Execution::Finished));
+        assert!(!run_task(&task));
+        assert_eq!(owner.state.lock().unwrap().live, 0);
+    }
+
+    #[test]
+    fn a_voluntary_handoff_preserves_the_current_driver_frame() {
+        let (task, owner) = driver_task(move || {
+            let frame = current_yielder_ptr();
+            suspend_current(Suspend::Runnable);
+            assert_eq!(current_yielder_ptr(), frame);
+            Poll::Ready(())
+        });
+        assert!(run_task(&task));
+        assert!(matches!(*task.coro.lock().unwrap(), Execution::Started(_)));
+        assert!(!task.yielder.load(Ordering::Relaxed).is_null());
+        assert_eq!(owner.state.lock().unwrap().live, 1);
+        assert!(!run_task(&task));
+        assert_eq!(owner.state.lock().unwrap().live, 0);
+    }
+
+    #[test]
+    fn a_cancelled_driver_reenters_its_step_for_cleanup() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (task, owner) = driver_task(move || {
+            let cancelled = is_cancelled();
+            tx.send(cancelled).unwrap();
+            if cancelled { Poll::Ready(()) } else { Poll::Pending }
+        });
+        assert!(!run_task(&task));
+        assert!(!rx.recv().unwrap());
+        cancel_task(&task);
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(!run_task(&task));
+        assert_eq!(owner.state.lock().unwrap().live, 0);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_early_wake_cannot_overlap_two_steps() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let stop = barrier.clone();
+        let (started, ready) = std::sync::mpsc::channel();
+        let mut first = true;
+        let (task, owner) = driver_task(move || {
+            if std::mem::take(&mut first) {
+                started.send(()).unwrap();
+                stop.wait();
+                tx.send(1).unwrap();
+                Poll::Pending
+            } else {
+                tx.send(2).unwrap();
+                Poll::Ready(())
+            }
+        });
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert!(!run_task(&task)));
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            scope.spawn(|| assert!(!run_task(&task)));
+            barrier.wait();
+        });
+        assert_eq!(rx.into_iter().collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(owner.state.lock().unwrap().live, 0);
     }
 
     #[test]

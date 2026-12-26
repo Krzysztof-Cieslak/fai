@@ -644,7 +644,7 @@ waiter registration therefore observe the resuming worker's task context.
 Spawning counts a task immediately and stores the body and completion callbacks.
 The first worker to resume a task creates its coroutine or Windows fiber under
 the task lock. Cancellation before that point still reaches the body. A parked
-task retains its own stack, and only a returned coroutine can surrender it.
+coroutine retains its own stack, and only a returned coroutine can surrender it.
 Unix workers share at most 32 spare stacks through the active-task lock.
 The final task releases the spare mappings before signalling quiescence.
 When Linux supports `MADV_GUARD_INSTALL`, each new stack protects its low
@@ -1876,6 +1876,13 @@ reads. The serving call returns `Ok ()` for the `Net` cancellation sentinel
 connection tasks. A peer reset or abort during native accept skips that peer
 and leaves the listener available. There is no implicit idle timeout;
 applications own the serving lifetime.
+On Unix, a managed plaintext listener with native `recv`, `sendMany`, `close`
+and `spawn` methods can return its coroutine while awaiting the next request.
+Linux can also release the stack while waiting for a queued complete reply.
+The same nursery child and cancellation state own the connection until
+completion. Voluntary handoffs, reads within a request and suspended callbacks
+keep their stacks. A pipelined session stays with the ordered writer. TLS and
+custom methods retain the original dispatch path.
 
 Header validation uses fixed ASCII token predicates and carries immutable byte
 lengths through scans. Outgoing response heads are validated before body framing.

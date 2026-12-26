@@ -28,6 +28,8 @@ module HttpDemo
 // It reads ciphertext in 15 KiB pieces; a TLS record can span multiple reads.
 // IPv6 URLs use brackets (http://[::1]:8080/); TCP/TLS receive the bare address.
 // HTTP/1.1 servers reuse connections and process pipelined requests in order.
+// A native Unix plaintext connection can wait between requests without a
+// stack. Its task still belongs to the serving scope and joins on shutdown.
 // Outgoing header names must be ASCII tokens. Values can contain Unicode;
 // both are checked directly on the supplied text before the body is sent.
 // Request field scanning preserves Unicode values and duplicate field order.
