@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Changed
+- `JsonNumber.Number` stores its validated spelling directly. Parsing a
+  complete number string keeps the original text and avoids a wrapper allocation.
 - Valid JSON documents use native UTF-8 validation for byte input and reuse
   the UTF-8 guarantee of text input. Invalid bytes retain exact locations.
 - Compact rendering writes array and object siblings in index order without

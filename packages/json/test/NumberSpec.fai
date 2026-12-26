@@ -166,8 +166,64 @@ let case030 testInput =
   let testActual = floatRoundTrip bits
   Expect.isTrue "property: floatRoundTrip bits" testActual
 
+let spellings _ =
+  match (JsonNumber.fromString "1.0", JsonNumber.fromString "1e0") with
+  | (Ok decimal, Ok exponent) ->
+    let integer = JsonNumber.fromInt 1
+    let keys = HashSet.fromList [decimal, exponent, integer]
+    let show = List.map JsonNumber.toString
+    Expect.all [
+      Expect.equal (Test.list Test.string).show [
+        "1",
+        "1.0",
+        "1e0"
+      ] (show (List.sort [exponent, decimal, integer])),
+      Expect.equal Int.toString 3 (HashSet.size keys),
+      Expect.isTrue "the JSON tag distinguishes a number from a string" (Json.Number integer <> Json.String "1"),
+      Expect.isTrue "parsed and constructed keys agree" (JsonNumber.fromString "1" = Ok integer && HashSet.member (JsonNumber.fromInt 1) keys)
+    ]
+  | _ -> Expect.fail "could not parse equivalent number spellings"
+
+let window _ =
+  let token = "-0.000000000000000000000000000000001E+009"
+  let text = String.substring 2 (String.length token) ("λ:" ++ token ++ "!")
+  match JsonNumber.fromString text with
+  | Err error -> Expect.fail error.message
+  | Ok number ->
+    let read = JsonNumber.toString
+    Expect.all [
+      Expect.equal Test.string.show token (read number),
+      Expect.equal Test.string.show ("[" ++ token ++ "]") (Json.toString (Json.Array [|
+        Json.Number number
+      |])),
+      Expect.isTrue "the byte parser preserves the same key" (Json.parseBytes (Bytes.fromString token) = Ok (Json.Number number))
+    ]
+
+let invalid text offset message =
+  match JsonNumber.fromString text with
+  | Ok _ -> Expect.fail ("accepted " ++ text)
+  | Err error -> Expect.all [
+    Expect.equal Int.toString offset error.offset,
+    Expect.equal Test.string.show message error.message
+  ]
+
+let original value =
+  let spelling = Int.toString value ++ ".00e+00"
+  let parsed = Result.map JsonNumber.toString (JsonNumber.fromString spelling)
+  Expect.isTrue "all digits and exponent markers survive validation" (parsed = Ok spelling)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "NumberSpec" [
+  Test.test "number keys are ordered and compared by spelling" spellings,
+  Test.test "a validated substring stays exact in a nested value" window,
+  Test.test "empty text reports its first missing digit" (fun _ -> invalid "" 0 "expected digit"),
+  Test.test "a second decimal point follows a complete token" (fun _ ->
+    invalid "-4.0." 4 "unexpected text after number"),
+  Test.test "a multibyte suffix starts at a byte offset" (fun _ ->
+    invalid "12e3λ" 4 "unexpected text after number"),
+  Test.test "an incomplete exponent reports the required digit" (fun _ ->
+    invalid "3e-" 3 "expected exponent digit"),
+  Test.property "validating an exact exponent spelling preserves it" Test.int original,
   Test.test "integer \"-9223372036854775808\" = Ok (-9223372036854775808)" case001,
   Test.test "integer \"9223372036854775807\" = Ok 9223372036854775807" case002,
   Test.test "integer \"9223372036854775808\" = Err \"number is outside Int range\"" case003,
