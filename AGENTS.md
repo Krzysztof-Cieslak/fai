@@ -2119,6 +2119,9 @@ other errors preserve the latch, and cancellation removes its own registration.
 The first socket waiter fits inline. Concurrent waiters on the same direction
 queue behind it and wake on the same edge. Each operation unregisters by its
 live task identity before the coroutine can start its next wait.
+On Linux an accepted TCP stream enters the reactor on its first blocked
+probe. Input can be watched alone until a write needs to park. The socket
+lock serializes these changes, and the token is published before registration.
 Each poll collects due timers and socket waiters, then enqueues them outside
 the wait locks. The scheduler notifies up to the number of workers asleep
 on its condition variable. Once the whole pool is idle, new submissions wake

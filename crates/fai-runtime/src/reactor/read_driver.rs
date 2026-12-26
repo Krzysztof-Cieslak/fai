@@ -97,9 +97,7 @@ fn finish_reply(socket: &NetObject, chunks: Value, size: usize, result: i32) -> 
         if let Some(n) = accepted.take() {
             return Ok(n);
         }
-        super::try_io(&src.write, || {
-            super::send_vectored(&mut sock.lock().expect("connection lock"), slices)
-        })
+        super::try_write(sock, src, |stream| super::send_vectored(stream, slices))
     });
     if result.is_ok() {
         scheduler::note_tcp_write(src.token);
@@ -107,14 +105,18 @@ fn finish_reply(socket: &NetObject, chunks: Value, size: usize, result: i32) -> 
     result.is_ok()
 }
 
-fn attempt(sock: &std::sync::Mutex<mio::net::TcpStream>) -> io::Result<Value> {
+fn attempt(
+    sock: &std::sync::Mutex<mio::net::TcpStream>,
+    src: &std::sync::Arc<super::IoSource>,
+) -> io::Result<Value> {
     #[cfg(unix)]
     {
-        super::receive_short(sock, 4096)
+        super::receive_short(sock, src, 4096)
     }
     #[cfg(not(unix))]
     {
         use std::io::Read;
+        let _ = src;
         let mut buffer = [0; 4096];
         let count = sock.lock().expect("connection lock").read(&mut buffer)?;
         Ok(crate::make_bytes(&buffer[..count]))
@@ -169,7 +171,7 @@ impl Reader {
             if scheduler::is_cancelled() {
                 return Poll::Ready(());
             }
-            let bytes = match attempt(sock) {
+            let bytes = match attempt(sock, src) {
                 Ok(bytes) => bytes,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     direction.ready = false;

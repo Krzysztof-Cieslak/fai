@@ -23,11 +23,13 @@
 //! registering the waiter; a new delivery cannot acquire the lock until then.
 //!
 //! The reactor starts lazily on the first socket registration or timer.
+//! An accepted Linux stream can finish without registering with epoll if
+//! all its nonblocking probes make progress.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -88,12 +90,58 @@ impl IoWaiters {
     }
 }
 
-/// The reactor-side state of one registered socket, shared between the worker
-/// performing I/O and the reactor thread that wakes it.
+/// Reactor state for a socket. A token also identifies the connection to
+/// the scheduler before a blocked operation needs readiness notifications.
 pub struct IoSource {
     token: usize,
+    watched: AtomicU8,
     read: Mutex<Readiness>,
     write: Mutex<Readiness>,
+}
+
+// Only the socket owner changes the subscription, under its socket mutex.
+// Final drop owns the socket exclusively. The poller uses just the token.
+const UNWATCHED: u8 = 0;
+const WATCH_READ: u8 = 1;
+const WATCH_BOTH: u8 = 2;
+
+impl IoSource {
+    fn new(watched: u8) -> Arc<Self> {
+        Arc::new(Self {
+            token: reactor().next_token.fetch_add(1, Ordering::Relaxed),
+            watched: AtomicU8::new(watched),
+            read: Mutex::new(Readiness::default()),
+            write: Mutex::new(Readiness::default()),
+        })
+    }
+
+    // The direction lock spans the failed probe, installation and waiter
+    // registration. epoll checks the current state on both ADD and MOD.
+    // Publish the token before ADD so even an immediate edge finds us.
+    fn watch(self: &Arc<Self>, socket: &mut TcpStream, required: u8) -> io::Result<()> {
+        let current = self.watched.load(Ordering::Relaxed);
+        if current >= required {
+            return Ok(());
+        }
+        let r = reactor();
+        let interest = if required == WATCH_READ {
+            Interest::READABLE
+        } else {
+            Interest::READABLE | Interest::WRITABLE
+        };
+        let token = Token(self.token);
+        if current == UNWATCHED {
+            r.sources.lock().expect("reactor sources").insert(self.token, Arc::clone(self));
+            if let Err(error) = r.registry.register(socket, token, interest) {
+                r.sources.lock().expect("reactor sources").remove(&self.token);
+                return Err(error);
+            }
+        } else {
+            r.registry.reregister(socket, token, interest)?;
+        }
+        self.watched.store(required, Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 /// Registration order breaks deadline ties. Keeping both parts of the key
@@ -459,20 +507,18 @@ fn take_ready(dir: &Mutex<Readiness>) -> impl Iterator<Item = Parked> + use<> {
 /// its [`IoSource`]. The reactor starts on the first call.
 pub fn register<S: Source>(source: &mut S) -> io::Result<Arc<IoSource>> {
     let r = reactor();
-    let token = r.next_token.fetch_add(1, Ordering::Relaxed);
-    r.registry.register(source, Token(token), Interest::READABLE | Interest::WRITABLE)?;
-    let io = Arc::new(IoSource {
-        token,
-        read: Mutex::new(Readiness::default()),
-        write: Mutex::new(Readiness::default()),
-    });
-    r.sources.lock().expect("reactor sources").insert(token, Arc::clone(&io));
+    let io = IoSource::new(WATCH_BOTH);
+    r.registry.register(source, Token(io.token), Interest::READABLE | Interest::WRITABLE)?;
+    r.sources.lock().expect("reactor sources").insert(io.token, Arc::clone(&io));
     Ok(io)
 }
 
 /// Deregisters a source (on socket close): drop the poll registration and forget
 /// its [`IoSource`]. Best-effort — a deregister error cannot be acted on.
 pub fn deregister<S: Source>(io: &Arc<IoSource>, source: &mut S) {
+    if cfg!(target_os = "linux") && io.watched.load(Ordering::Relaxed) == UNWATCHED {
+        return;
+    }
     let r = reactor();
     let _ = r.registry.deregister(source);
     r.sources.lock().expect("reactor sources").remove(&io.token);
@@ -757,7 +803,11 @@ fn accept_loop(sock: &Mutex<TcpListener>, src: &Arc<IoSource>) -> Result<NetObje
     // A short reply can follow other unacknowledged bytes, for example a TLS
     // session ticket. An unavailable socket hint must still allow the connection.
     let _ = stream.set_nodelay(true);
-    let csrc = register(&mut stream).map_err(|e| e.to_string())?;
+    let csrc = if cfg!(target_os = "linux") {
+        IoSource::new(UNWATCHED)
+    } else {
+        register(&mut stream).map_err(|e| e.to_string())?
+    };
     Ok(NetObject::Conn { sock: Mutex::new(stream), src: csrc })
 }
 
@@ -926,6 +976,34 @@ fn batched_send(object: &Arc<NetObject>, chunks: &[io::IoSlice<'_>]) -> Option<i
     }
 }
 
+// Probe under the direction's readiness lock. Both directions take the same
+// socket lock, so a write cannot race the reader's first registration.
+fn tcp_probe(
+    sock: &Mutex<TcpStream>,
+    src: &Arc<IoSource>,
+    required: u8,
+    attempt: impl FnOnce(&mut TcpStream) -> io::Result<usize>,
+) -> io::Result<usize> {
+    let mut stream = sock.lock().expect("connection lock");
+    let result = attempt(&mut stream);
+    if cfg!(target_os = "linux")
+        && result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+    {
+        // A failed registration cannot authorize a wait, even if the
+        // operating system reports WouldBlock for the control operation.
+        src.watch(&mut stream, required).map_err(io::Error::other)?;
+    }
+    result
+}
+
+fn try_write(
+    sock: &Mutex<TcpStream>,
+    src: &Arc<IoSource>,
+    attempt: impl FnOnce(&mut TcpStream) -> io::Result<usize>,
+) -> io::Result<usize> {
+    try_io(&src.write, || tcp_probe(sock, src, WATCH_BOTH, attempt))
+}
+
 fn send_loop(
     object: &Arc<NetObject>,
     sock: &Mutex<TcpStream>,
@@ -947,9 +1025,7 @@ fn send_loop(
             None
         };
         direct = batched.is_none();
-        let res = batched.unwrap_or_else(|| {
-            try_io(&src.write, || sock.lock().expect("connection lock").write(remaining))
-        });
+        let res = batched.unwrap_or_else(|| try_write(sock, src, |s| s.write(remaining)));
         match res {
             Ok(0) => return Err("send: connection closed".to_owned()),
             Ok(n) => written += n,
@@ -979,9 +1055,7 @@ pub extern "C" fn fai_net_send_many(conn: Value, chunks: Value) -> Value {
                         return result;
                     }
                     wrote = true;
-                    try_io(&src.write, || {
-                        send_vectored(&mut sock.lock().expect("connection lock"), batch)
-                    })
+                    try_write(sock, src, |s| send_vectored(s, batch))
                 });
                 if wrote && result.is_ok() {
                     scheduler::note_tcp_write(src.token);
@@ -1157,7 +1231,7 @@ fn recv_value(
     } else if capacity <= 4096 {
         #[cfg(unix)]
         {
-            receive_ready(src, || receive_short(sock, capacity))
+            receive_ready(src, || receive_short(sock, src, capacity))
         }
         #[cfg(not(unix))]
         {
@@ -1251,16 +1325,22 @@ impl Drop for ReceiveBuffer {
 }
 
 #[cfg(unix)]
-fn receive_once(sock: &Mutex<TcpStream>, buffer: &mut [MaybeUninit<u8>]) -> io::Result<usize> {
+fn receive_once(
+    sock: &Mutex<TcpStream>,
+    src: &Arc<IoSource>,
+    buffer: &mut [MaybeUninit<u8>],
+) -> io::Result<usize> {
     use std::os::fd::AsRawFd;
-    let socket = sock.lock().expect("connection lock");
-    socket.try_io(|| {
-        // SAFETY: recv only writes to the supplied storage, which stays
-        // live for this syscall. With flags zero on a TCP stream the
-        // returned byte count is the initialized prefix, including EOF.
-        let n =
-            unsafe { libc::recv(socket.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len(), 0) };
-        if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
+    tcp_probe(sock, src, WATCH_READ, |socket| {
+        socket.try_io(|| {
+            // SAFETY: recv only writes to the supplied storage, which stays
+            // live for this syscall. With flags zero on a TCP stream the
+            // returned byte count is the initialized prefix, including EOF.
+            let n = unsafe {
+                libc::recv(socket.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len(), 0)
+            };
+            if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
+        })
     })
 }
 
@@ -1269,13 +1349,17 @@ fn receive_once(sock: &Mutex<TcpStream>, buffer: &mut [MaybeUninit<u8>]) -> io::
 // resumed elsewhere must reacquire the current worker's window.
 #[cfg(unix)]
 #[inline(never)]
-fn receive_short(sock: &Mutex<TcpStream>, capacity: usize) -> io::Result<Value> {
+fn receive_short(
+    sock: &Mutex<TcpStream>,
+    src: &Arc<IoSource>,
+    capacity: usize,
+) -> io::Result<Value> {
     thread_local! {
         static WINDOW: std::cell::RefCell<Box<[MaybeUninit<u8>]>> =
             std::cell::RefCell::new(Box::<[u8]>::new_uninit_slice(4096));
     }
     WINDOW.with_borrow_mut(|window| {
-        let count = receive_once(sock, &mut window[..capacity])?;
+        let count = receive_once(sock, src, &mut window[..capacity])?;
         // SAFETY: recv initialized this prefix on success. Only an
         // independent Bytes value leaves the worker's scratch space.
         Ok(crate::make_bytes(unsafe { window[..count].assume_init_ref() }))
@@ -1290,7 +1374,7 @@ fn recv_into<'a>(
     buffer: &'a mut [MaybeUninit<u8>],
 ) -> Result<&'a [u8], String> {
     #[cfg(unix)]
-    let receive = || receive_once(sock, buffer);
+    let receive = || receive_once(sock, src, buffer);
     #[cfg(not(unix))]
     let receive = {
         use std::io::Read;
@@ -1531,6 +1615,9 @@ mod receive_tests;
 
 #[cfg(test)]
 mod listener_tests;
+
+#[cfg(all(target_os = "linux", test))]
+mod subscription_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2146,6 +2233,10 @@ mod tests {
     #[test]
     fn worker_driver_child() {
         let Ok(case) = std::env::var("FAI_WORKER_DRIVER_CASE") else { return };
+        #[cfg(target_os = "linux")]
+        if let Some(mode) = case.strip_prefix("subscription:") {
+            return subscription_tests::exercise(mode);
+        }
         #[cfg(unix)]
         if case == "short-read-window" {
             return simultaneous_reads();
@@ -2410,6 +2501,7 @@ mod tests {
     fn unregistered_source() -> Arc<IoSource> {
         Arc::new(IoSource {
             token: usize::MAX,
+            watched: AtomicU8::new(WATCH_BOTH),
             read: Mutex::new(Readiness::default()),
             write: Mutex::new(Readiness::default()),
         })
