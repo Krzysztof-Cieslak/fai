@@ -2,11 +2,11 @@ module NativeFunction
 
 type Context = {
   affine : NativeAffine.Limits,
-  binary : Set Int,
   callback : Option (NativeCallback.Target * Int),
   cells : NativeCells.Sites,
   choices : Dict Int ScalarSelect.Choice,
   compact : Set Int,
+  compactFields : Dict Int ValueShape.Field,
   cursorDrops : Set Int,
   decimals : NativeDecimal.Storage,
   definition : Owned.Definition,
@@ -141,17 +141,19 @@ let operation ctx state binding reuse =
       ([first (List.drop (Anf.owners (rep base)) (group base))], builder)
     | Anf.Niche | Anf.PointerOption -> one (NativeOps.optionTag (rep base) (reg base) builder)
     | _ -> one (NativeOps.discriminant layout (reg base) builder)
-  | Anf.Field base index width ->
+  | Anf.Field base index _ ->
     let borrowed = Set.member binding.id ctx.fn.loans
     if rep binding.id = Anf.Real then
       one (NativeFields.floating (reg base) index builder)
-    else if ctx.definition.native && NativeFields.direct ctx.binary ctx.compact ctx.fn.original base width binding.id then
-      one (NativeFields.project borrowed (reg base) index builder)
-    else if borrowed then
-      let (slot, a) = NativeOps.constant (2 * index + 1) builder
-      one (NativeOps.call "fai_data_peek" [reg base, slot] a)
     else
-      one (NativeOps.field (reg base) index builder)
+      match Dict.get binding.id ctx.compactFields with
+      | Some kind -> one (NativeFields.project kind borrowed (reg base) index builder)
+      | None ->
+        if borrowed then
+          let (slot, a) = NativeOps.constant (2 * index + 1) builder
+          one (NativeOps.call "fai_data_peek" [reg base, slot] a)
+        else
+          one (NativeOps.field (reg base) index builder)
   | Anf.FieldAt base index ->
     if ctx.definition.native && NativeFields.getter ctx.fn binding.id then
       one (NativeFields.dynamic (reg base) (reg index) builder)
@@ -272,12 +274,17 @@ let account ctx reg duplicate builder id =
       | (Some code, _) -> NativeCallback.account duplicate code (slot reg id) builder
       | (_, Some shape) -> NativeCount.account duplicate shape (slot reg id) builder
       | _ ->
-        if duplicate then
-          NativeOps.dup (slot reg id) builder
-        else
-          match Dict.get id ctx.locals with
-          | Some shape -> NativeCount.discard ctx.permanent shape (slot reg id) builder
-          | None -> NativeOps.drop (slot reg id) builder
+        match Dict.get id ctx.compactFields with
+        | Some ValueShape.Immediate -> builder
+        | Some ValueShape.Integer ->
+          NativeCount.account duplicate ValueShape.CheckTag (slot reg id) builder
+        | _ ->
+          if duplicate then
+            NativeOps.dup (slot reg id) builder
+          else
+            match Dict.get id ctx.locals with
+            | Some shape -> NativeCount.discard ctx.permanent shape (slot reg id) builder
+            | None -> NativeOps.drop (slot reg id) builder
     else
       let action = if duplicate then NativeOps.dup else NativeOps.drop
       List.foldr action builder (List.take count (lanes reg id))
@@ -336,6 +343,18 @@ let steps ctx state remaining =
       steps ctx { state with builder = next, registers = reg, tokens = tokens } group.rest
     | None ->
       match (first, rest) with
+      | (Owned.Eval { id, op = Anf.Field owner index _ | _ } None, _) ->
+        let conversion =
+          if Dict.get id ctx.compactFields = Some ValueShape.Integer then
+            NativeFields.integer fn.repr owner id rest
+          else
+            None
+        match conversion with
+        | Some (raw, tail) ->
+          let (word, a) =
+            NativeFields.project ValueShape.Integer true (slot state.registers owner) index state.builder
+          steps ctx (computed state raw (NativeData.readInteger false word a)) tail
+        | None -> steps ctx (step ctx state first) rest
       | (Owned.Eval { op = Anf.Part owner _ | _ } None, _) ->
         match NativeFields.components ctx.fn owner remaining with
         | Some selected ->
@@ -665,12 +684,12 @@ let emit definition fn =
   let invariant = Dict.fromList (List.zip arrays bits)
   let context = {
     affine = NativeAffine.limits affine (List.drop (List.length fixed) carried),
-    binary = if definition.native then List.foldl NativeFields.binary Set.empty all else Set.empty,
     callback = Option.map (fun info ->
       (info, Option.withDefault (-1) (List.head header.params))) target,
     cells = cells,
     choices = selection.choices,
     compact = List.foldl NativeFields.tagged Set.empty all,
+    compactFields = if definition.native then fn.original.compactFields else Dict.empty,
     cursorDrops = if definition.native then NativeCount.cursors fn else Set.empty,
     decimals = decimals,
     definition = definition,

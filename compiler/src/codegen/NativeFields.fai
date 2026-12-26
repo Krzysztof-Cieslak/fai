@@ -94,31 +94,39 @@ let tagged known binding =
   | Anf.Tag base TagLayout.Compact | Anf.Tag base TagLayout.Mixed -> Set.insert base known
   | _ -> known
 
-// A two-alternative family with a single boxed case uses tag 0 or 1.
-// Up to eight fields, even a full scalar bitmap fits a compact header.
-// A separate projection fact proves the requested slot is uniform.
-internal binary : Set Int -> Anf.Binding -> Set Int
-let binary known binding =
-  match binding.op with
-  | Anf.Tag base (TagLayout.Bit _) -> Set.insert base known
-  | _ -> known
-
-// Closed records and tuples have tag zero. For a small product even a
-// neighbouring raw Float fits the compact bitmap. The selected field still
-// needs separate evidence that it always stores a uniform word.
-let product fn owner width =
-  match Dict.get owner fn.counts with
-  | Some (ValueShape.Fixed fields) -> List.length fields = width
-  | _ -> false
-
-internal direct : Set Int -> Set Int -> Anf.Function -> Int -> Int -> Int -> Bool
-let direct binary compact fn owner width id =
-  width > 0 && width <= 8 && Dict.member id fn.projections && (Set.member owner binary || Set.member owner compact || product fn owner width)
-
-internal project : Bool -> Int -> Int -> Flow.Builder -> NativeOps.Emission
-let project borrowed owner index builder =
+internal project : ValueShape.Field -> Bool -> Int -> Int -> Flow.Builder -> NativeOps.Emission
+let project kind borrowed owner index builder =
   let (word, next) = Flow.emit Machine.I64 (Machine.Load Machine.I64 owner (8 + 8 * index)) builder
-  if borrowed then (word, next) else NativeOps.call "fai_dup" [word] next
+  if borrowed || kind = ValueShape.Immediate then
+    (word, next)
+  else if kind = ValueShape.Integer then
+    (word, NativeCount.account true ValueShape.CheckTag word next)
+  else
+    NativeOps.call "fai_dup" [word] next
+
+// A lone conversion can read the Int while the parent still owns it.
+// Only sibling projections and the parent's own release may precede
+// the conversion. Keep these operations in their original order.
+internal integer : Dict Int Anf.Rep -> Int -> Int -> List Owned.Step -> Option (Int * List Owned.Step)
+let integer repr owner field steps = conversion repr owner field steps 8 []
+
+let conversion repr owner field pending budget skipped =
+  match pending with
+  | Owned.Eval { id, op = Anf.Unbox source | _ } None :: Owned.Drop released :: rest ->
+    if field = source && released = field && Dict.get id repr = Some Anf.Raw then
+      Some (id, List.foldl (fun tail step -> step :: tail) rest skipped)
+    else
+      None
+  | step :: rest ->
+    let sibling =
+      match step with
+      | Owned.Drop base | Owned.Eval { op = Anf.Field base _ _ | _ } None -> base = owner
+      | _ -> false
+    if sibling && budget > 0 then
+      conversion repr owner field rest (budget - 1) (step :: skipped)
+    else
+      None
+  | [] -> None
 
 // A stand-alone row getter returns a uniform word. Its incoming evidence
 // selects the slot, but only the owner's current layout distinguishes a

@@ -73,6 +73,7 @@ internal type Function = {
   arguments : List Int,
   blocks : List Block,
   captures : List Int,
+  compactFields : Dict Int ValueShape.Field,
   counts : Dict Int ValueShape.Count,
   id : Int,
   projections : Dict Int Bool,
@@ -100,6 +101,7 @@ internal type Builder = {
   bindings : List Binding,
   budget : Int,
   closed : List Block,
+  compactFields : Dict Int ValueShape.Field,
   current : Label,
   errors : List String,
   generated : Dict Global.Name Function,
@@ -342,6 +344,7 @@ let begin args =
     bindings = [],
     budget = 256,
     closed = [],
+    compactFields = Dict.empty,
     current = { id = 0, params = params },
     errors = [],
     generated = Dict.empty,
@@ -444,12 +447,33 @@ let project site base index width builder =
   | Some (Split _ _) -> error "a split payload needs a constructor tag" builder
   | _ -> add site Word (Field base index width) builder
 
-// Only a uniform slot can be inspected without acquiring or reboxing its
-// contents. An uninstantiated tuple field can hide a raw Float, whereas a
-// constructor stores generic payloads in uniform slots. Record separately
-// whether releasing the field can run a resource finalizer.
-internal typedField : Bool -> Option Poly.Ty -> Int -> Int -> Int -> Int -> Builder -> Int * Builder
-let typedField nominal ty site base index width builder =
+// At this point the projection still knows its exact constructor, even
+// when the owner is a local or no tag test will be emitted. All bitmaps
+// fit through eight slots. A generic tuple or record field can be a raw
+// Float; a declared constructor parameter always occupies a uniform word.
+internal compactField : Option Int -> Int -> Option Poly.Ty -> Option ValueShape.Field
+let compactField constructor width ty =
+  let tag = Option.withDefault 0 constructor
+  if width < 1 || width > 8 || tag < 0 || tag > 2047 then
+    None
+  else
+    match ty with
+    | Some (Poly.Apply "Float" []) -> None
+    | Some (Poly.Apply "Int" []) -> Some ValueShape.Integer
+    | Some (Poly.Apply name []) ->
+      if name = "Bool" || name = "Char" || name = "Unit" then
+        Some ValueShape.Immediate
+      else
+        Some ValueShape.Uniform
+    | Some (Poly.Apply _ _) -> Some ValueShape.Uniform
+    | Some (Poly.Parameter _) -> if Option.isSome constructor then Some ValueShape.Uniform else None
+    | _ -> None
+
+// Representation and ownership are separate facts. A known offset does
+// not let an escaping field borrow its parent, or delay a finalizer.
+internal typedField : Option Int -> Option Poly.Ty -> Int -> Int -> Int -> Int -> Builder -> Int * Builder
+let typedField constructor ty site base index width builder =
+  let nominal = Option.isSome constructor
   let (id, result) =
     if nominal && ty = Some (Poly.atom "Float") && Dict.get base builder.repr = Some Word then
       add site Real (Field base index width) builder
@@ -464,13 +488,18 @@ let typedField nominal ty site base index width builder =
         Some (resourceFree item)
     | Some (Poly.Parameter _) -> if nominal then Some false else None
     | _ -> None
-  match known with
-  | Some plain ->
-    if id >= 0 && Dict.get base builder.repr = Some Word then
-      (id, { result with projections = Dict.insert id plain result.projections })
-    else
-      (id, result)
-  | None -> (id, result)
+  if id < 0 || Dict.get base builder.repr <> Some Word || Dict.get id result.repr <> Some Word then
+    (id, result)
+  else
+    let direct =
+      match compactField constructor width ty with
+      | None -> result.compactFields
+      | Some slot -> Dict.insert id slot result.compactFields
+    let loans =
+      match known with
+      | None -> result.projections
+      | Some plain -> Dict.insert id plain result.projections
+    (id, { result with compactFields = direct, projections = loans })
 
 let slot repr pair =
   match pair with
@@ -540,6 +569,7 @@ let function id shape captures arguments builder =
         arguments = arguments,
         blocks = live,
         captures = captures,
+        compactFields = builder.compactFields,
         counts = Dict.empty,
         id = id,
         projections = builder.projections,

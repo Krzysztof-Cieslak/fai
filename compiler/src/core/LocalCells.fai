@@ -145,6 +145,7 @@ let optimize fn =
         let remaining acc b = List.foldl retain acc b.bindings
         { fn with
           blocks = blocks,
+          compactFields = List.foldl remaining fn.compactFields blocks,
           projections = List.foldl remaining fn.projections blocks,
           repr = Dict.foldl replace fn.repr known
         }

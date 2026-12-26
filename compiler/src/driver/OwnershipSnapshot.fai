@@ -253,6 +253,7 @@ let function fn = object [
   ("parameters", ids fn.original.arguments),
   ("captures", ids fn.original.captures),
   ("counts", table number count fn.original.counts),
+  ("compactFields", table number field fn.original.compactFields),
   ("projections", table number bool fn.original.projections),
   ("peeks", table number number fn.peeks),
   ("loans", ids (Set.toList fn.loans)),

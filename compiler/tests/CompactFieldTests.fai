@@ -1,0 +1,119 @@
+module CompactFieldTests
+
+let offset n operation =
+  match operation with
+  | Machine.Load Machine.I64 _ index -> index = n
+  | _ -> false
+
+let loads fn = ScalarCodeTests.operations fn
+
+let times name fn = List.length (List.filter (fun s -> s = name) (ScalarCodeTests.calls fn))
+
+let direct fn = times "fai_data_field" fn = 0 && times "fai_data_peek" fn = 0
+
+let limit tag width expected =
+  let item = Some (Poly.atom "Bytes")
+  Expect.isTrue "the exact tag and width determine the header" (Anf.compactField (Some tag) width item = expected)
+
+let nested _ =
+  let text = "f : { a : { i : Float, text : String }, b : Char } -> String\nlet f x = x.a.text"
+  let check fn = direct fn && List.any (offset 8) (loads fn) && List.any (offset 16) (loads fn)
+  ScalarCodeTests.inspect text check
+
+let acquired _ =
+  let text = "type Box = | Box String Float\nlet f (Box s _) = s"
+  ScalarCodeTests.inspect text (fun fn ->
+    direct fn && times "fai_dup" fn = 1 && List.any (offset 8) (loads fn))
+
+let readInteger _ =
+  let text =
+    "type T = | NoneHere | Payload Float Int\nlet f t = match t with | NoneHere -> 0 | Payload _ i -> i"
+  let check fn =
+    let ops = loads fn
+    direct fn && times "fai_dup" fn = 0 && times "fai_marshal_int" fn = 0 && List.any (offset 16) ops && List.any (offset 24) ops && List.member Machine.Shr (ScalarCodeTests.binary fn)
+  ScalarCodeTests.inspect text check
+
+let immediate _ =
+  let text = "type Pair = | Pair Float Char\nlet f (Pair _ c) = c"
+  ScalarCodeTests.inspect text (fun fn ->
+    direct fn && times "fai_dup" fn = 0 && List.any (offset 16) (loads fn))
+
+let option _ =
+  let text = "type Box = | Box (Option Int) Float\nlet f (Box x _) = x"
+  ScalarCodeTests.inspect text (fun fn ->
+    direct fn && times "fai_dup" fn = 1 && times "fai_std_to_niche_b" fn = 1)
+
+let generic _ =
+  ScalarCodeTests.inspect "let f (_, x) = x" (fun fn ->
+    times "fai_data_field" fn = 1 && not (List.any (offset 16) (loads fn)))
+
+let mixedWidths _ =
+  let text =
+    "type Pair = | Left String | Right Int Int Int Int Int Int Int Float String\nlet f x = match x with | Left s -> s | Right _ _ _ _ _ _ _ _ s -> s"
+  ScalarCodeTests.inspect text (fun fn ->
+    times "fai_data_field" fn = 1 && times "fai_dup" fn = 1 && List.any (offset 8) (loads fn))
+
+let unbox id src = Owned.Eval { id = id, op = Anf.Unbox src, origin = 0 } None
+
+let sibling = Owned.Eval { id = 8, op = Anf.Field 1 1 2, origin = 0 } None
+
+let conversion tail expected =
+  Expect.isTrue "only an immediately released Int can stay with the parent" (NativeFields.integer (Dict.singleton 5 Anf.Raw) 1 3 tail = expected)
+
+let longGroup _ =
+  let siblings = List.map (fun _ -> sibling) (List.range 0 9)
+  conversion (List.append siblings [unbox 5 3, Owned.Drop 3]) None
+
+let update _ =
+  let initial = "type Pair = | Make Float String\nlet f (Make _ text) = text"
+  let other = "type Pair = | Make String Float\nlet f (Make text _) = text"
+  let run code db =
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      "M"
+    ] (FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ code)) db)
+  let db = FunctionalBackend.empty 4096
+  let first = run initial db
+  let second = run other first.db
+  let again = run initial second.db
+  Expect.isTrue "a field moves while the signature stays the same" (Dict.member "M.f" first.output.objects && first.output.objects <> second.output.objects && second.output = (run other db).output && again.output = first.output)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "native compact projections" [
+  Test.test "nested record retains its own layout" nested,
+  Test.test "a singleton constructor retains its result" acquired,
+  Test.test "one integer conversion reads both encodings under its owner" readInteger,
+  Test.test "a character beside a raw Float never acquires an owner" immediate,
+  Test.test "a boxed optional field still crosses its niche boundary" option,
+  Test.test "a polymorphic tuple field can hold raw bits" generic,
+  Test.test "one wide alternative leaves a small alternative compact" mixedWidths,
+  Test.test "highest compact tag and last scalar bit" (fun _ ->
+    limit 2047 8 (Some ValueShape.Uniform)),
+  Test.test "an extended tag needs a layout read" (fun _ -> limit 2048 1 None),
+  Test.test "a negative tag is unknown" (fun _ -> limit (-1) 1 None),
+  Test.test "a ninth slot can have an extended bitmap" (fun _ -> limit 0 9 None),
+  Test.test "an immediate has no fields" (fun _ -> limit 0 0 None),
+  Test.test "a consumed integer parent is released after the read" (fun _ ->
+    conversion [Owned.Drop 1, unbox 5 3, Owned.Drop 3] (Some (5, [Owned.Drop 1]))),
+  Test.test "a live parent retains its integer" (fun _ ->
+    conversion [unbox 5 3, Owned.Drop 3] (Some (5, []))),
+  Test.test "a sibling and parent release retain their order" (fun _ ->
+    conversion [
+      sibling,
+      Owned.Drop 1,
+      unbox 5 3,
+      Owned.Drop 3
+    ] (Some (5, [sibling, Owned.Drop 1]))),
+  Test.test "a long projection group stays intact" longGroup,
+  Test.test "an unrelated release cannot be moved" (fun _ ->
+    conversion [Owned.Drop 4, unbox 5 3, Owned.Drop 3] None),
+  Test.test "a reset must still observe every child" (fun _ ->
+    conversion [Owned.Reset 1, unbox 5 3, Owned.Drop 3] None),
+  Test.test "a field shared with another consumer still acquires its own owner" (fun _ ->
+    conversion [unbox 5 3, Owned.Dup 3, Owned.Drop 3] None),
+  Test.test "another field is left intact" (fun _ -> conversion [unbox 5 4, Owned.Drop 3] None),
+  Test.test "an unrelated release is preserved" (fun _ ->
+    conversion [unbox 5 3, Owned.Drop 4] None),
+  Test.test "an unknown conversion stays intact" (fun _ ->
+    conversion [unbox 6 3, Owned.Drop 3] None),
+  Test.test "layout edits and restoration match clean emission" update
+]

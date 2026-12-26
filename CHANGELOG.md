@@ -62,7 +62,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reuses its tables across level changes. Encoded bytes and sizes can
   differ from earlier releases.
 - Native code can load more fields of small records, tuples and unions
-  directly when both their layout and ownership are known.
+  directly, including nested values. It can read an integer before releasing
+  its parent and skip reference counting for immediate fields.
 - Pure String and Bytes builders can borrow a matched, resource-free union
   while keeping independent ownership of the output buffer.
 - String builders can append a local value and its two literal delimiters

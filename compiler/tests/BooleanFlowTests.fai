@@ -67,6 +67,7 @@ let synthetic steps =
       { bindings = [], exit = join.exit, label = join.label }
     ],
     captures = [],
+    compactFields = Dict.empty,
     counts = Dict.empty,
     id = -1,
     projections = Dict.empty,

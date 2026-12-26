@@ -49,6 +49,7 @@ let function index captures args blocks =
     arguments = args,
     blocks = [],
     captures = captures,
+    compactFields = Dict.empty,
     counts = Dict.empty,
     id = index,
     projections = Dict.empty,

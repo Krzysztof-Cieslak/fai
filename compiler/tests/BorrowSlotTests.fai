@@ -23,6 +23,7 @@ let fixture plain steps exit =
     arguments = [0],
     blocks = [body],
     captures = [],
+    compactFields = Dict.empty,
     counts = Dict.empty,
     id = -1,
     projections = Dict.singleton 3 plain,
