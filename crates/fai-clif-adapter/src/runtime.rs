@@ -121,6 +121,7 @@ pub(crate) fn functions() -> Addresses {
         fai_compression_step,
         fai_json_document_parse_borrowed,
         fai_json_document_unique_borrowed,
+        fai_json_document_copy_members_borrowed,
         fai_json_document_encode_borrowed,
         fai_regex_compile,
         fai_regex_escape,

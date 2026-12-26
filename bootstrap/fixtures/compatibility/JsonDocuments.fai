@@ -28,7 +28,7 @@ let check doc =
       let bytes = JsonDocument.encode obj
       let text = "{\"value\":\"é\\t\",\"active\":true,\"n\":-9223372036854775808}"
       let columns = [|
-        JsonDocument.ObjectColumn [| fields |],
+        JsonDocument.ObjectColumn [| JsonDocument.copyMembers fields |],
         JsonDocument.ValueColumn "n" [| JsonDocument.Embedded last |]
       |]
       let table = Option.map JsonDocument.encode (JsonDocument.rows 1 columns)
@@ -46,6 +46,24 @@ let run c doc scope =
   let _ = c.close inbox
   local && remote = Some true
 
+let select bytes =
+  match JsonDocument.parseBytes bytes with
+  | Err _ -> None
+  | Ok doc ->
+    let row = JsonDocument.element 1 (JsonDocument.root doc)
+    Option.map JsonDocument.copyMembers (Option.andThen JsonDocument.members row)
+
+let render fields = JsonDocument.encode (JsonDocument.Object [| JsonDocument.Include fields |])
+
+copy : Concurrency -> Bool / { Concurrency }
+let copy c =
+  match select (make 7) with
+  | None -> false
+  | Some fields ->
+    let work _ = render fields
+    let (a, b) = Async.parallel2 c work work
+    a = b && a = Bytes.fromString "{\"value\":\"é\\t\",\"active\":true}"
+
 public main : Runtime -> Unit / { Concurrency, Console }
 let main runtime =
   let bytes = make (-9223372036854775808)
@@ -54,5 +72,6 @@ let main runtime =
   | Err e -> runtime.console.writeLine e.message
   | Ok doc ->
     let shared = c.scope (run c doc)
-    let valid = shared && JsonDocument.toBytes doc = bytes && JsonDocument.hasUniqueNames doc
+    let valid =
+      shared && copy c && JsonDocument.toBytes doc = bytes && JsonDocument.hasUniqueNames doc
     runtime.console.writeLine (if valid then "documents:ok" else "mismatch")

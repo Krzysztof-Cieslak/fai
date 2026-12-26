@@ -165,6 +165,8 @@ let lookup name =
     let parsed = result (Poly.Apply "*" [array int, bytes]) (Poly.Apply "*" [int, text])
     call "json_document_parse_borrowed" [bytes, int] parsed [true, false]
   | "jsonDocumentUnique" -> read "json_document_unique" [array int, bytes] Poly.bool
+  | "jsonDocumentCopyMembers" ->
+    read "json_document_copy_members" [Poly.atom "JsonDocument.View"] bytes
   | "jsonDocumentEncode" -> read "json_document_encode" [Poly.atom "JsonDocument.Value"] bytes
   | "regexCompile" -> owned "regex_compile" [text, array int] (regexResult regex)
   | "regexFindText" -> owned "regex_find_text" [regex, text, array int] (regexResult spans)

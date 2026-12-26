@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 
+pub(super) mod detached;
 #[cfg(test)]
 mod tests;
 
@@ -451,30 +452,33 @@ pub(super) fn unique(nodes: &[Node], text: &[u8]) -> bool {
     true
 }
 
-pub(super) fn escape(output: &mut Vec<u8>, bytes: &[u8]) {
+fn escaped_byte(byte: u8) -> ([u8; 6], usize) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
+    let short = match byte {
+        b'"' | b'\\' => byte,
+        8 => b'b',
+        12 => b'f',
+        b'\n' => b'n',
+        b'\r' => b'r',
+        b'\t' => b't',
+        _ => {
+            let high = HEX[byte as usize / 16];
+            let low = HEX[byte as usize % 16];
+            return ([b'\\', b'u', b'0', b'0', high, low], 6);
+        }
+    };
+    ([b'\\', short, 0, 0, 0, 0], 2)
+}
+
+pub(super) fn escape(output: &mut Vec<u8>, bytes: &[u8]) {
     let mut from = 0;
     while from < bytes.len() {
         let n = scan(&bytes[from..]);
         output.extend_from_slice(&bytes[from..from + n]);
         from += n;
         let Some(&b) = bytes.get(from) else { break };
-        output.push(b'\\');
-        match b {
-            b'"' | b'\\' => output.push(b),
-            8 => output.push(b'b'),
-            12 => output.push(b'f'),
-            b'\n' => output.push(b'n'),
-            b'\r' => output.push(b'r'),
-            b'\t' => output.push(b't'),
-            _ => output.extend_from_slice(&[
-                b'u',
-                b'0',
-                b'0',
-                HEX[b as usize / 16],
-                HEX[b as usize % 16],
-            ]),
-        }
+        let (escaped, size) = escaped_byte(b);
+        output.extend_from_slice(&escaped[..size]);
         from += 1;
     }
 }

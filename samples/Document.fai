@@ -43,3 +43,14 @@ example: readings 1 [|
   "Oslo"
 |] [| 8, 6 |] = Some (Bytes.fromString "[{\"site\":\"Paris\",\"reading\":8}]")
 example: readings 2 [| "Paris" |] [| 8, 6 |] = None
+
+// Keep just the first object's decoded fields after the source document dies.
+let firstRow text =
+  match JsonDocument.parse text with
+  | Err _ -> None
+  | Ok doc ->
+    let row = JsonDocument.element 0 (JsonDocument.root doc)
+    Option.map JsonDocument.copyMembers (Option.andThen JsonDocument.members row)
+
+let asObject fields = JsonDocument.encode (JsonDocument.Object [| JsonDocument.Include fields |])
+example: Option.map asObject (firstRow "[{\"name\":\"Ada\"},42]") = Some (Bytes.fromString "{\"name\":\"Ada\"}")

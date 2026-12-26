@@ -956,6 +956,9 @@ underlying index. Parsing and encoding use explicit stacks. `JsonDocument` is
 a reserved standard module. `JsonDocument.rows` checks each column length
 and retains the source arrays. Encoding emits one object per selected row,
 in column order, without constructing the individual objects first.
+`JsonDocument.copyMembers` detaches a selected object's decoded names and
+values from the surrounding document. `Include` and `ObjectColumn` accept
+both views and copies. The representation participates in structural equality.
 
 The optional `packages/json` library is written in Fai. `Json.parse`/`parseBytes`
 read strict UTF-8 JSON into an ordered, duplicate-preserving value tree;

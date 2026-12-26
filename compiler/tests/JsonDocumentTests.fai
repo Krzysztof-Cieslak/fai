@@ -184,6 +184,67 @@ let objectParts _ =
     | _ -> Expect.fail "expected objects"
   withRoot "[{}, {\"é\":[null,{}]}]" check
 
+let copiedRow _ =
+  let check root =
+    let get n = Option.andThen JsonDocument.members (JsonDocument.element n root)
+    match (get 0, get 1) with
+    | (Some empty, Some values) ->
+      let skip = JsonDocument.copyMembers empty
+      let copy = JsonDocument.copyMembers values
+      let columns = [|
+        JsonDocument.ObjectColumn [| skip, copy |],
+        JsonDocument.ObjectColumn [| values, empty |],
+        JsonDocument.IntColumn "n" [| 9, 8 |]
+      |]
+      let rows = JsonDocument.rows 2 columns
+      let expected = "[{\"n\":1.20e+3,\"n\":false,\"n\":9},{\"n\":1.20e+3,\"n\":false,\"n\":8}]"
+      Expect.isTrue "copy and view contribute the same fields" (Option.andThen encode rows = Some expected)
+    | _ -> Expect.fail "expected two objects"
+  withRoot "[{}, {\"n\":1.20e+3,\"n\":false}]" check
+
+let independent _ =
+  let select text =
+    JsonDocument.parse text |> Result.toOption |> Option.map JsonDocument.root |> Option.andThen (JsonDocument.element 0) |> Option.andThen JsonDocument.members
+  let a = select "[{\"x\":\"\\u0061\"},17]"
+  let b = select "[{\"x\":\"a\"},false]"
+  match (a, b) with
+  | (Some left, Some right) ->
+    let saved = JsonDocument.copyMembers left
+    let other = JsonDocument.copyMembers right
+    let table = HashDict.insert saved 3 HashDict.empty
+    Expect.all [
+      Expect.isTrue "views keep the original document" (left <> right && left <> saved),
+      Expect.isTrue "the copied value owns only its decoded fields" (saved = other && HashDict.get other table = Some 3),
+      Expect.isTrue "copying a copy is stable" (JsonDocument.copyMembers saved = saved)
+    ]
+  | _ -> Expect.fail "expected two views"
+
+let copiedAfterPermutation _ =
+  let check doc =
+    let select value =
+      JsonDocument.members (JsonDocument.root value) |> Option.map JsonDocument.copyMembers
+    let before = select doc
+    let after = Result.toOption (JsonDocument.permuteArrays reverse doc) |> Option.andThen select
+    match (before, after) with
+    | (Some a, Some b) ->
+      let joined = JsonDocument.Object [| JsonDocument.Include b, JsonDocument.Include a |]
+      Expect.isTrue "copy follows the current array order" (encode joined = Some "{\"v\":[[3,2],1],\"v\":[1,[2,3]]}")
+    | _ -> Expect.fail "missing source fields"
+  withDocument "{\"v\":[1,[2,3]]}" check
+
+let copiedStrings values =
+  let fields = Array.map (fun s -> JsonDocument.Field s (JsonDocument.String s)) values
+  let input = JsonDocument.encode (JsonDocument.Object fields)
+  match JsonDocument.parseBytes input with
+  | Err e -> Expect.fail e.message
+  | Ok doc ->
+    match JsonDocument.members (JsonDocument.root doc) with
+    | None -> Expect.fail "missing object"
+    | Some original ->
+      let fields = JsonDocument.copyMembers original
+      let output = JsonDocument.encode (JsonDocument.Object [| JsonDocument.Include fields |])
+      Expect.isTrue "every key and value is re-escaped once" (input = output)
+
 let constructed _ =
   let value = JsonDocument.Array [|
     JsonDocument.Integer (-9223372036854775808),
@@ -245,6 +306,10 @@ let tests = Test.describe "owned JSON documents" [
   Test.test "long permutation" (fun _ -> wide 10000),
   Test.test "deep document" deep,
   Test.test "empty and repeated included fields" objectParts,
+  Test.test "copied fields mix with views and typed columns" copiedRow,
+  Test.test "copies exclude the rest of the document" independent,
+  Test.test "copies preserve array order before and after a permutation" copiedAfterPermutation,
+  Test.property "copied fields preserve arbitrary decoded strings" (Test.array Test.string) copiedStrings,
   Test.test "construct and encode mixed values" constructed,
   Test.test "an empty table is an empty array" noRows,
   Test.test "a positive row count needs columns" missingColumn,
