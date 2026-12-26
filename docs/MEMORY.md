@@ -489,8 +489,9 @@ decision numbers. The compiler in this repository is maintained in Fai.
   and update only under exclusive ownership. Canonical independent-history 64 KiB
   encoder blocks keep comparable state bounded without replaying prior input;
   caller chunking does not alter encoded output. Synchronous encoding can
-  borrow one zlib-rs compressor per thread, resetting its history and level
-  before reuse. A full flush ends each nonfinal block on a byte boundary.
+  borrow one Sirocco compressor per thread, resetting its history before
+  every block. A level change rebuilds the encoder with the same tables and
+  output window. A full flush ends each nonfinal block on a byte boundary.
   A bounded output window stays with the compressor; only the initialized
   prefix enters the snapshot's pending buffer. Scratch
   storage is independent of snapshot equality and accounting. Keep compressor
