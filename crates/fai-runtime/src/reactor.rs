@@ -1,16 +1,16 @@
 //! The network I/O reactor: readiness-driven non-blocking sockets over [`mio`].
 //!
-//! A dedicated reactor thread runs `mio::Poll` for multi-worker execution; a
-//! single scheduler worker drives the same poll while idle, avoiding a thread
-//! handoff per readiness event. Both paths translate OS readiness events
+//! On Linux, idle workers can wait concurrently on the same selector. Busy
+//! workers share a nonblocking poll. Single-worker schedulers use `mio::Poll`
+//! directly. Other configurations use a dedicated reactor thread. These
+//! paths translate OS readiness events
 //! (epoll/kqueue/IOCP) into task wakeups. Worker threads register their own
 //! sockets (the `Registry` is `Send + Sync`) and perform the actual read/write
 //! syscalls themselves; the reactor only says "this socket is now readable /
 //! writable → wake whoever waits on it". This **readiness** model (rather than a
 //! completion/callback loop) is the natural fit for the M:N work-stealing
-//! scheduler: the worker that owns a task does its I/O, and only readiness
-//! wakeups cross to the reactor thread, so no socket data or operation is
-//! marshalled between threads.
+//! scheduler: the worker that owns a task does its I/O. The poll driver
+//! exchanges only readiness notifications with the task.
 //!
 //! A socket operation runs as a retry loop: attempt the syscall; on `WouldBlock`,
 //! `try_io` parks the task until the reactor signals
@@ -298,14 +298,22 @@ struct WorkerPoll {
 
 static REACTOR: OnceLock<Reactor> = OnceLock::new();
 
-/// Returns the global reactor, selecting its driver on first use. Registration
-/// outside a single-worker scheduler retains the dedicated-thread driver.
+/// Select a poll driver on first use. Linux scheduler tasks can share one
+/// poller across the pool. A reactor created before the pool starts retains
+/// a dedicated thread.
 fn reactor() -> &'static Reactor {
-    REACTOR.get_or_init(|| {
+    REACTOR.get().unwrap_or_else(install_reactor)
+}
+
+#[cold]
+fn install_reactor() -> &'static Reactor {
+    let installed = REACTOR.get_or_init(|| {
         let poll = Poll::new().expect("create the network reactor poll");
         let registry = poll.registry().try_clone().expect("clone the reactor registry");
         let waker = Waker::new(poll.registry(), WAKER_TOKEN).expect("create the reactor waker");
-        let worker_poll = if scheduler::has_single_worker() {
+        let worker_poll = if scheduler::has_single_worker()
+            || (cfg!(target_os = "linux") && scheduler::in_task())
+        {
             Some(Mutex::new(WorkerPoll {
                 poll,
                 events: Events::with_capacity(256),
@@ -326,10 +334,16 @@ fn reactor() -> &'static Reactor {
             timers: TimerQueues::new(scheduler::timer_queue_count()),
             worker_poll,
         }
-    })
+    });
+    // Wake the pool after publishing the selector. Waiting workers
+    // recheck the same publication before entering the condition wait.
+    if shared_waits() {
+        scheduler::poll_installed();
+    }
+    installed
 }
 
-/// Interrupt a sole worker's poll when another thread queues runnable work.
+/// Interrupt the worker poll when another thread queues runnable work.
 pub(crate) fn wake_worker_poll() {
     if let Some(reactor) = REACTOR.get()
         && reactor.worker_poll.is_some()
@@ -338,9 +352,30 @@ pub(crate) fn wake_worker_poll() {
     }
 }
 
-/// A single worker can poll directly instead of exchanging OS-thread wakeups
-/// with a dedicated reactor. It calls this only after exhausting runnable work.
+pub(crate) fn shared_waits() -> bool {
+    cfg!(target_os = "linux")
+        && !scheduler::has_single_worker()
+        && REACTOR.get().is_some_and(|reactor| reactor.worker_poll.is_some())
+}
+
+// Only one worker may have observed the alarm for a nearer deadline. If
+// it starts a task instead of waiting again, pass the alarm to a peer.
+// A wake with no work just re-enters the wait with the current timeout.
+pub(crate) fn handoff_timeout() {
+    if shared_waits() && reactor().timers.first().is_some() && scheduler::worker_is_polling() {
+        wake_worker_poll();
+    }
+}
+
+/// A worker without runnable tasks can wait directly for the next event.
 pub(crate) fn poll_on_idle() -> bool {
+    #[cfg(target_os = "linux")]
+    if shared_waits() {
+        if !scheduler::work_pending_before_poll() {
+            shared_wait::wait(reactor());
+        }
+        return true;
+    }
     poll_worker(true)
 }
 
@@ -352,18 +387,32 @@ pub(crate) fn poll_ready() {
 fn poll_worker(block: bool) -> bool {
     let Some(reactor) = REACTOR.get() else { return false };
     let Some(driver) = &reactor.worker_poll else { return false };
+    let mut driver = match driver.try_lock() {
+        Ok(driver) => driver,
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+        Err(std::sync::TryLockError::Poisoned(_)) => panic!("worker reactor poll"),
+    };
     // The driver can first appear after the worker's empty queue search.
     // Never skip a nonblocking fairness poll while the queue is busy.
     if block && scheduler::work_pending_before_poll() {
         return true;
     }
-    let mut driver = driver.lock().expect("worker reactor poll");
     let WorkerPoll { poll, events, ready } = &mut *driver;
     let timeout = if block { next_timeout() } else { Some(Duration::ZERO) };
     let _ = poll.poll(events, timeout);
+    let interrupted = events.iter().any(|event| event.token() == WAKER_TOKEN);
+    if block || interrupted {
+        scheduler::poll_returned(block);
+    }
     dispatch_events(events, ready);
+    if !block && interrupted {
+        handoff_timeout();
+    }
     true
 }
+
+#[cfg(target_os = "linux")]
+mod shared_wait;
 
 /// The duration until the earliest pending timer's deadline (zero if one is already
 /// due), or `None` if there are no timers — the poll timeout for the next iteration.
@@ -464,22 +513,33 @@ fn reactor_loop(mut poll: Poll) -> ! {
 fn dispatch_events(events: &Events, ready: &mut Vec<Parked>) {
     reactor().timers.expire(Instant::now(), ready);
     for event in events.iter() {
-        let token = event.token().0;
-        if token == WAKER_TOKEN.0 {
-            // A wake to recompute the poll timeout (a new/sooner timer); no source.
-            continue;
-        }
-        let source = reactor().sources.lock().expect("reactor sources").get(&token).cloned();
-        let Some(source) = source else { continue };
-        if event.is_readable() || event.is_read_closed() || event.is_error() {
-            ready.extend(take_ready(&source.read));
-        }
-        if event.is_writable() || event.is_write_closed() || event.is_error() {
-            ready.extend(take_ready(&source.write));
-        }
+        deliver(
+            event.token().0,
+            event.is_readable() || event.is_read_closed() || event.is_error(),
+            event.is_writable() || event.is_write_closed() || event.is_error(),
+            ready,
+        );
     }
+    publish(ready, false);
+}
+
+fn deliver(token: usize, read: bool, write: bool, ready: &mut Vec<Parked>) {
+    if token == WAKER_TOKEN.0 {
+        return;
+    }
+    let source = reactor().sources.lock().expect("reactor sources").get(&token).cloned();
+    let Some(source) = source else { return };
+    if read {
+        ready.extend(take_ready(&source.read));
+    }
+    if write {
+        ready.extend(take_ready(&source.write));
+    }
+}
+
+fn publish(ready: &mut Vec<Parked>, available: bool) {
     // No readiness or timer locks are held across scheduler notification.
-    scheduler::unpark_many(ready.drain(..));
+    scheduler::publish_ready(ready.drain(..), available);
     // A large timer wave or sockets with many waiters must not pin storage
     // proportional to the historical peak on the reactor thread.
     if ready.capacity() > 512 {
@@ -2023,6 +2083,141 @@ mod tests {
         run_worker_driver_case("network");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_pool_drives_readiness() {
+        run_driver("network", 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reactor_started_before_the_pool_keeps_its_own_poller() {
+        run_driver("outside-pool", 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_pool_drives_timer_deadlines() {
+        run_driver("timer", 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_runnable_pool_worker_services_deadlines_while_its_peer_is_busy() {
+        run_driver("polling-timer", 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_pool_cancels_sleep_while_polling() {
+        run_driver("cancel", 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn external_batch_can_wake_every_worker_including_the_poller() {
+        run_driver("polling-batch", 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn separate_readiness_edges_can_resume_every_idle_worker() {
+        run_driver("shared-sockets", 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_forwarded_deadline_interrupts_an_unbounded_wait() {
+        run_driver("shared-deadline", 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn successive_batches_can_use_all_the_polling_workers() {
+        run_driver("shared-batches", 8);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn installing_the_selector_releases_preexisting_condition_waiters() {
+        run_driver("shared-start", 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn all_polling() {
+        assert!(shared_waits());
+        while !scheduler::all_workers_polling() {
+            std::thread::yield_now();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn shared_sockets() {
+        // Each handler holds its worker until all the other sockets
+        // have made progress. No other work is submitted between writes.
+        let gate = Arc::new(std::sync::Barrier::new(5));
+        let (sent, received) = std::sync::mpsc::channel();
+        let mut peers = Vec::new();
+        let mut tasks = Vec::new();
+        for byte in 1..=4 {
+            let (mut socket, peer) = connected_pair();
+            let source = register(&mut socket).unwrap();
+            let observer = Arc::clone(&source);
+            let barrier = Arc::clone(&gate);
+            let worker = sent.clone();
+            tasks.push(scheduler::spawn(Box::new(move || {
+                let mut buffer = [0];
+                assert_eq!(receive_ready(&source, || socket.read(&mut buffer)).unwrap(), 1);
+                deregister(&source, &mut socket);
+                worker.send(buffer[0]).unwrap();
+                barrier.wait();
+                imm(1)
+            })));
+            wait_for_registrations(&observer.read, 1);
+            peers.push((peer, byte));
+        }
+        all_polling();
+        for (mut peer, byte) in peers {
+            peer.write_all(&[byte]).unwrap();
+            assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), byte);
+        }
+        gate.wait();
+        block_on(Box::new(move || {
+            for t in tasks {
+                assert_eq!(scheduler::await_handle(&t), imm(1));
+            }
+            imm(0)
+        }));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn shared_deadline() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (sent, done) = std::sync::mpsc::channel();
+        let child = scheduler::spawn(Box::new(move || {
+            tx.send(scheduler::current_parked()).unwrap();
+            scheduler::park();
+            sent.send(Instant::now()).unwrap();
+            imm(1)
+        }));
+        let parked = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        all_polling();
+        let deadline = Instant::now() + Duration::from_millis(2);
+        let (_registration, first) = reactor().timers.register(deadline, parked);
+        assert!(first);
+        // Simulate a busy worker that saw the wake and must pass it on.
+        handoff_timeout();
+        assert!(done.recv_timeout(Duration::from_secs(5)).unwrap() >= deadline);
+        let joined = block_on(Box::new(move || scheduler::await_handle(&child)));
+        assert_eq!(joined, imm(1));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_worker_can_wake_its_only_peer_from_a_blocking_poll() {
+        run_driver("polling-spawn", 2);
+    }
+
     #[test]
     fn sole_worker_drives_timer_deadlines() {
         run_worker_driver_case("timer");
@@ -2233,6 +2428,18 @@ mod tests {
     #[test]
     fn worker_driver_child() {
         let Ok(case) = std::env::var("FAI_WORKER_DRIVER_CASE") else { return };
+        if case == "outside-pool" {
+            assert!(reactor().worker_poll.is_none());
+            let result = block_on(Box::new(|| {
+                assert!(reactor().worker_poll.is_none());
+                let deadline = Instant::now() + Duration::from_millis(1);
+                sleep_until(deadline);
+                assert!(Instant::now() >= deadline);
+                imm(42)
+            }));
+            assert_eq!(result, imm(42));
+            return;
+        }
         #[cfg(target_os = "linux")]
         if let Some(mode) = case.strip_prefix("subscription:") {
             return subscription_tests::exercise(mode);
@@ -2290,11 +2497,56 @@ mod tests {
             }));
             return;
         }
+        #[cfg(target_os = "linux")]
+        if case == "shared-start" {
+            // Start the scheduler without I/O. Every worker must have
+            // finished its timed steals and reached an unbounded wait.
+            block_on(Box::new(|| imm(1)));
+            while !scheduler::all_in_unbounded_wait() {
+                std::thread::yield_now();
+            }
+            assert!(REACTOR.get().is_none());
+            block_on(Box::new(|| {
+                assert!(reactor().worker_poll.is_some());
+                imm(0)
+            }));
+            // No external submission can wake a stranded condition waiter.
+            all_polling();
+            return;
+        }
         block_on(Box::new(|| {
             assert!(reactor().worker_poll.is_some());
             imm(0)
         }));
         match case.as_str() {
+            #[cfg(target_os = "linux")]
+            "shared-sockets" => shared_sockets(),
+            #[cfg(target_os = "linux")]
+            "shared-deadline" => shared_deadline(),
+            #[cfg(target_os = "linux")]
+            "shared-batches" => {
+                for _ in 0..64 {
+                    all_polling();
+                    idle_pool(8);
+                }
+            }
+            "polling-batch" => idle_pool(4),
+            "polling-spawn" => {
+                block_on(Box::new(|| {
+                    while !scheduler::worker_is_polling() {
+                        std::thread::yield_now();
+                    }
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let child = scheduler::spawn(Box::new(move || {
+                        tx.send(()).unwrap();
+                        imm(19)
+                    }));
+                    // Hold this worker. Only the other worker can run the child.
+                    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert_eq!(scheduler::await_handle(&child), imm(19));
+                    imm(0)
+                }));
+            }
             "busy-receiver" | "busy-gather" => {
                 let gathered = case == "busy-gather";
                 let result = block_on(Box::new(move || {
@@ -2389,8 +2641,23 @@ mod tests {
                 }));
                 assert_eq!(of_imm(result), 42);
             }
-            "busy-timer" => {
-                let result = block_on(Box::new(|| {
+            "busy-timer" | "polling-timer" => {
+                // Hold the other worker so only the worker with a continuous
+                // stream of runnable work can drive the poll.
+                let release = if case == "polling-timer" {
+                    let (entered, ready) = std::sync::mpsc::channel();
+                    let (done, stay) = std::sync::mpsc::channel();
+                    let _other = scheduler::spawn(Box::new(move || {
+                        entered.send(()).unwrap();
+                        stay.recv_timeout(Duration::from_secs(10)).unwrap();
+                        imm(0)
+                    }));
+                    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Some(done)
+                } else {
+                    None
+                };
+                let result = block_on(Box::new(move || {
                     let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let observed = Arc::clone(&fired);
                     let busy = scheduler::spawn(Box::new(move || {
@@ -2407,7 +2674,11 @@ mod tests {
                         reactor().timers.register(Instant::now(), scheduler::current_parked());
                     scheduler::park();
                     fired.store(true, Ordering::Release);
-                    scheduler::await_handle(&busy)
+                    let status = scheduler::await_handle(&busy);
+                    if let Some(done) = release {
+                        done.send(()).unwrap();
+                    }
+                    status
                 }));
                 assert_eq!(of_imm(result), 1, "timer waited until the runnable queue emptied");
             }

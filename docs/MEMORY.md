@@ -2537,14 +2537,13 @@ server:
   bytes can never masquerade as a `String`).
 
 - **D142 A readiness-based network reactor and the `Net` (TCP/UDP) capability.** The
-  host network surface is built on a **readiness** I/O model (a single reactor
-  thread running `mio`'s Poll — epoll/kqueue/IOCP) rather than a completion/callback
-  loop, because it fits the M:N work-stealing scheduler: worker threads register
+  host network surface uses **readiness** I/O through a `mio` registry
+  (epoll/kqueue/IOCP). It fits the M:N work-stealing scheduler: workers register
   their own sockets (the registry is `Send + Sync`) and perform the read/write
   syscalls themselves, and the reactor only reports "this socket is readable/
-  writable" and wakes the waiting tasks. So the worker that owns a task does its I/O
-  and only readiness wakeups cross to the reactor thread — no socket data or
-  operation is marshalled between threads (the decisive reason **`mio` was chosen
+  writable" and wakes the waiting tasks. The worker that owns a task does its
+  I/O. Only readiness notifications pass between the poller and the task
+  (the decisive reason **`mio` was chosen
   over `libuv`**: libuv's single-loop, handle-affine, callback model would funnel
   every operation through the loop thread and marshal buffers across threads, a poor
   fit for work-stealing, and would add a C/cmake/libclang toolchain dependency for
@@ -2906,16 +2905,24 @@ server:
     Up to four chunks need only four vector slots when sending. Longer
     lists use the full gathering limit, preserving grouping and order.
   - A single-worker scheduler drives network readiness and timers at its idle
-    point. External scheduling interrupts the poll with its waker. A reactor
-    initialized outside that mode keeps its dedicated thread; socket readiness
-    locks and task ownership rules are unchanged.
-    A blocking worker poll rechecks the injector after observing the installed
-    reactor. The check and the submitter's notification use the same idle
-    mutex. If submission enters first, the worker sees its queued work. If
-    the worker enters first, the later submitter sees the waker. No scheduler
-    lock is held during I/O. This covers publication before the first reactor
-    initialization, when the external thread can only signal the condition
-    variable.
+    point. On Linux, a reactor first used by a scheduled task also lets multiple
+    workers wait concurrently on the registry's epoll descriptor. Each idle
+    waiter has its own event array; busy checks share a nonblocking `mio::Poll`.
+    Other configurations retain the dedicated thread. Registration, readiness
+    locks and task ownership are common to every driver.
+    Before blocking, a worker checks both the injector and all stealable
+    queues under the same idle mutex that orders submissions. When a batch
+    leaves the injector, its new owner announces the remaining tasks after
+    they become stealable. This covers an idle worker that checked both
+    queues while the batch was in transit. Installing the shared selector
+    also wakes workers already asleep on the condition variable.
+    The scheduler reserves at most one wake per waiting poller. A blocking
+    poll that returns consumes one reservation if present. Otherwise that
+    worker can serve one new task itself. Kernel wakeups can coalesce, so a
+    returning worker forwards outstanding reservations. A busy poll forwards
+    the wake without consuming a reservation. A worker starting a task after
+    a poll also signals remaining waiters to recheck any pending deadline.
+    No scheduler lock is held across the OS wait.
     A bounded batch of task resumes also triggers a nonblocking poll, preventing
     a continuously runnable queue from starving sockets or expired timers.
     A successful nonempty TCP write records the socket registration token
