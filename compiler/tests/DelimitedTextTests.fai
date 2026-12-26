@@ -1,0 +1,101 @@
+module DelimitedTextTests
+
+let name = Global.name "M" "f"
+
+let primitive = "fai_string_append_between"
+
+let inspect options source expected =
+  let check fn =
+    let calls = ScalarCodeTests.calls fn
+    List.length (List.filter (fun s -> s = primitive) calls) = expected
+  ScalarCodeTests.configured options source check
+
+let emits = inspect FunctionalOptimize.enabled
+
+let short = "let f out text = out ++ \"[\" ++ text ++ \"]\""
+
+let script delimiter =
+  "let scan buf i =\n  if i = Bytes.length buf then i else\n    let b = Bytes.unsafeGet i buf\n    if b = 9 then i else scan buf (i + 1)\nlet f out text =\n  let bytes = Bytes.fromString text\n  let n = scan bytes 0\n  if n = Bytes.length bytes then out ++ \"" ++ delimiter ++ "\" ++ text ++ \"]\" else if n = 0 then out else out ++ \"!\"\n"
+
+let library = Library.key "Bytes"
+
+let input =
+  "module Bytes\npublic fromString : String -> Bytes\nlet fromString s = Prim.bytesFromString s\npublic length : Bytes -> Int\nlet length b = Prim.bytesLength b\npublic unsafeGet : Int -> Bytes -> Int\nlet unsafeGet i b = Prim.bytesGet b i"
+
+let base = FunctionalBackend.put library (Bytes.fromString input) (FunctionalBackend.empty 2048)
+
+let load source db =
+  let text = Bytes.fromString ("module M\n" ++ source)
+  FunctionalWorkspace.run ScalarWorkspace.Objects [library, "M"] (FunctionalBackend.put "M" text db)
+
+let guarded _ =
+  let run = load (script "[") base
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf name) run.db
+  match (reply.result, Dict.get "M.f" run.output.objects) with
+  | (Ok (FunctionalBackend.Function def), Some { functions = entry :: _ | _ }) ->
+    let calls = ScalarCodeTests.calls entry
+    let conversion steps =
+      match steps with
+      | Owned.Dup 1 :: Owned.Eval { op = Anf.Direct target [1] | _ } _ :: _ ->
+        target = Global.name "Bytes" "fromString"
+      | Owned.Dup 1 :: Owned.Eval { op = Anf.Intrinsic (FunctionInfo.Builtin spec) [1] | _ } _ :: _ ->
+        spec.symbol = "fai_bytes_from_string"
+      | _ -> false
+    let copies =
+      List.concatMap (fun b -> List.filter (fun op -> op = Owned.Dup 1) b.steps) def.entry.blocks
+    Expect.all [
+      Expect.equal (fun xs ->
+        String.join ", " (List.map (fun x ->
+          if x then "loan" else "owned") xs)) [false, true] def.entry.signature.borrowed,
+      Expect.equal Int.toString 1 (List.length copies),
+      Expect.isTrue "the failure path owns its conversion input" (List.any (fun b ->
+        conversion b.steps) def.entry.blocks),
+      Expect.isTrue "both branches verify" (OwnershipVerify.check def = Ok ()),
+      Expect.isTrue (String.join ", " calls) (List.member "fai_string_bytes_all_table" calls && List.member primitive calls)
+    ]
+  | _ -> Expect.fail "could not compile a guarded append"
+
+let same _ =
+  let source = "let f s = s ++ \"(\" ++ s ++ \")\""
+  let db = DataTests.source source
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf name) db
+  match reply.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let copies =
+      List.concatMap (fun b -> List.filter (fun op -> op = Owned.Dup 0) b.steps) def.entry.blocks
+    Expect.isTrue "the borrowed text remains live when it aliases the output" (OwnershipVerify.check def = Ok () && def.entry.signature.borrowed = [
+      false
+    ] && List.length copies = 1)
+  | _ -> Expect.fail source
+
+let edit _ =
+  let first = load (script "[") base
+  let changed = load (script "") first.db
+  let restored = load (script "[") changed.db
+  let used run =
+    match Dict.get "M.f" run.output.objects with
+    | Some { functions = entry :: _ | _ } -> List.member primitive (ScalarCodeTests.calls entry)
+    | _ -> false
+  Expect.isTrue "a delimiter edit invalidates the code and borrow plan" (used first && not (used changed) && changed.output = (load (script "") base).output && restored.output = first.output)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "delimited text appends" [
+  Test.test "a single append with two short delimiters" (fun _ -> emits short 1),
+  Test.test "multi-byte markers retain their own lengths" (fun _ ->
+    emits "let f out t = out ++ \"«\" ++ t ++ \"🌿»\"" 1),
+  Test.test "two independent appends keep the growing output" (fun _ ->
+    emits "let f out a b = out ++ \"[\" ++ a ++ \"]\" ++ \"{\" ++ b ++ \"}\"" 2),
+  Test.test "an empty start keeps ordinary appends" (fun _ ->
+    emits "let f out t = out ++ \"\" ++ t ++ \"]\"" 0),
+  Test.test "an empty end keeps ordinary appends" (fun _ ->
+    emits "let f out t = out ++ \"[\" ++ t ++ \"\"" 0),
+  Test.test "a deferred callback stays in evaluation order" (fun _ ->
+    emits "let f out g = out ++ \"[\" ++ g () ++ \"]\"" 0),
+  Test.test "a computed delimiter keeps its evaluation point" (fun _ ->
+    emits "let f out t suffix = out ++ \"[\" ++ t ++ suffix" 0),
+  Test.test "an unfused build retains ordinary concatenation" (fun _ ->
+    inspect { FunctionalOptimize.enabled with native = false } short 0),
+  Test.test "the caller can retain a successfully checked String" guarded,
+  Test.test "the output may be the same value as the input" same,
+  Test.test "incremental and clean results agree" edit
+]

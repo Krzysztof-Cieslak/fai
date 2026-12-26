@@ -43,6 +43,17 @@ let fragments n =
   let output = renderMany items n (Int.toString 0)
   if items = [| Word content, Empty, Wrapped content |] then String.length output else -1
 
+let surround n source output =
+  if n = 0 then output else surround (n - 1) source (output ++ "«" ++ source ++ "»")
+
+let delimited n =
+  let source = Int.toString (n % 10)
+  let output = surround n source (Int.toString 0)
+  if String.take 2 output = "0«" && String.substring 2 1 output = source && String.substring 3 1 output = "»" && String.length source = 1 then
+    String.length output
+  else
+    -1
+
 let text n fragment = String.joinArray "" (Array.repeat n fragment)
 
 let prefix n = String.length (String.take n (text 96 "x"))
@@ -70,6 +81,7 @@ let select name =
   | "decimalText" -> Some decimal
   | "foldedText" -> Some folded
   | "fragments" -> Some fragments
+  | "delimited" -> Some delimited
   | "prefixText" -> Some prefix
   | "unicodeText" -> Some unicode
   | "suffixText" -> Some suffix

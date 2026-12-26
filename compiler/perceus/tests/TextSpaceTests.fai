@@ -39,6 +39,16 @@ let fragments ctx =
   RuntimeStats.measure ctx "fragments" 256 1025 (fun a ->
     RuntimeStats.measure ctx "fragments" 8192 32769 (check a))
 
+let delimited ctx =
+  let check a b = Expect.all [
+    count "the source stays distinct from the growing output" 0 b.stringCopies,
+    Expect.isTrue "the output only allocates on growth" (b.allocations <= a.allocations + 6),
+    Expect.isTrue "only a bounded number of owners are live" (b.peakLiveObjects <= a.peakLiveObjects + 1),
+    count "mapped output returns to the allocator" 0 b.retainedMappedBytes
+  ]
+  RuntimeStats.measure ctx "delimited" 512 1537 (fun a ->
+    RuntimeStats.measure ctx "delimited" 8192 24577 (check a))
+
 let piece name size expected views ctx =
   RuntimeStats.measure ctx name size expected (fun stats ->
     count "number of borrowing slices" views stats.stringViews)
@@ -52,6 +62,7 @@ let tests = Test.describe "text buffer ownership" [
     length n + n) 1000 4000),
   Test.test "a fold through the concatenation operator retains uniqueness" folded,
   Test.test "rendering shared fragments preserves the growing output" fragments,
+  Test.test "literal delimiters share a growing UTF-8 buffer" delimited,
   Test.test "a 31-byte prefix copies even above a quarter of the source" (piece "prefixText" 31 31 0),
   Test.test "a 32-byte prefix can retain its source" (piece "prefixText" 32 32 1),
   Test.test "31 multibyte scalars cover less than a quarter of the owner" (piece "unicodeText" 31 31 0),

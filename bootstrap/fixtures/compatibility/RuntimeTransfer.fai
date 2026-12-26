@@ -10,13 +10,36 @@ let pair action x y = action x y
 
 let decorate prefix middle suffix = prefix ++ middle ++ suffix
 
+let stop bytes i =
+  if i = Bytes.length bytes then
+    i
+  else if Bytes.unsafeGet i bytes = 9 then i else stop bytes (i + 1)
+
+let surround prefix text =
+  let bytes = Bytes.fromString text
+  let end = stop bytes 0
+  if end = Bytes.length bytes then
+    prefix ++ "«" ++ text ++ "»"
+  else
+    Option.withDefault "" (Bytes.toString (Bytes.slice 0 end bytes))
+
+let surrounded input =
+  let long = String.joinArray "" (Array.repeat 16 (input ++ "é一"))
+  let part = String.substring 1 (String.length long - 2) long
+  let both = surround long long
+  let overlap = surround long part
+  let alias = surround input input
+  let fallback = surround input (input ++ "\t" ++ part)
+  let joined first middle = String.join "" [first, "«", middle, "»"]
+  both = joined long long && overlap = joined long part && alias = joined input input && fallback = input && surround input "" = joined input ""
+
 let calls value =
   let left = forward decorate value
   let first = forward left ":a"
   let second = forward left ":b"
   let saved = pair decorate value ":c"
   let reused = forward first "!" = value ++ ":a!" && forward first "." = value ++ ":a."
-  reused && forward second "?" = value ++ ":b?" && forward saved "+" = value ++ ":c+"
+  reused && forward second "?" = value ++ ":b?" && forward saved "+" = value ++ ":c+" && surrounded value
 
 suspended : Concurrency -> Nursery -> String -> Bool / { Concurrency }
 let suspended c scope name =

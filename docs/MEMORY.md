@@ -2929,6 +2929,14 @@ server:
     the header and required contents fit there. This includes decimal appends.
     Subsequent growth resumes the normal doubling sequence. Actual large
     allocations retain their final-drop unmapping.
+    When appending a local String between two literal delimiters, native code
+    can reserve space for all three pieces in one step. The prefix transfers
+    to the append. Each source remains borrowed for the entire call, so an
+    alias or a retained view excludes in-place writes to its backing buffer.
+    In a pure two-String builder, a bounded scan can borrow a checked source
+    through both validation and this append. A byte conversion still acquires
+    an owner on its own path. A function call or a computed delimiter between
+    the appends keeps the original sequence.
   - Text HTTP responses construct their Content-Type field directly rather than
     creating an empty collection and replacing that field. Their body, status,
     reason and public header behavior are unchanged.

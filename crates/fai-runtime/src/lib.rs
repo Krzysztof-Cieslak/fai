@@ -3644,6 +3644,73 @@ pub extern "C" fn fai_string_concat(a: Value, b: Value) -> Value {
     concat_strings(a, &[], b)
 }
 
+/// Append a delimited String in a single growth step. The prefix is owned;
+/// all three appended pieces are borrowed for the duration of this call.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_string_append_between(
+    prefix: Value,
+    opening: Value,
+    text: Value,
+    closing: Value,
+) -> Value {
+    // SAFETY: all operands are live Strings. An independent owner retains
+    // each borrowed input, including a view's underlying buffer. Thus a
+    // uniquely owned inline prefix is disjoint from the three source ranges.
+    unsafe {
+        let p = as_obj(prefix);
+        let length = read_u64(p, STRING_LEN_OFFSET) as usize;
+        let left = string_bytes(opening);
+        let middle = string_bytes(text);
+        let right = string_bytes(closing);
+        let need = length
+            .checked_add(left.len())
+            .and_then(|n| n.checked_add(middle.len()))
+            .and_then(|n| n.checked_add(right.len()))
+            .unwrap_or_else(|| fai_allocation_size_panic());
+        let ascii = string_is_ascii(prefix)
+            && string_is_ascii(opening)
+            && string_is_ascii(text)
+            && string_is_ascii(closing);
+        let unique = !is_string_slice(prefix) && rc_load(p) == 1;
+        let target = if unique && need <= string_cap(prefix) {
+            p
+        } else {
+            let capacity = if unique {
+                grow_byte_capacity(string_cap(prefix), need)
+            } else {
+                if length != 0 {
+                    note_string_copy();
+                }
+                need
+            };
+            let fresh = alloc_string_with_ascii(need, capacity, ascii);
+            std::ptr::copy_nonoverlapping(
+                string_bytes(prefix).as_ptr(),
+                fresh.add(STRING_BYTES_OFFSET),
+                length,
+            );
+            fresh
+        };
+        let out = target.add(STRING_BYTES_OFFSET + length);
+        let tail = out.add(left.len() + middle.len());
+        if left.len() == 1 && right.len() == 1 {
+            out.write(left[0]);
+            tail.write(right[0]);
+        } else {
+            std::ptr::copy_nonoverlapping(left.as_ptr(), out, left.len());
+            std::ptr::copy_nonoverlapping(right.as_ptr(), tail, right.len());
+        }
+        std::ptr::copy_nonoverlapping(middle.as_ptr(), out.add(left.len()), middle.len());
+        if target == p {
+            write_u64(p, STRING_LEN_OFFSET, need as u64);
+            set_string_ascii(p, ascii);
+        } else {
+            fai_drop(prefix);
+        }
+        from_obj(target)
+    }
+}
+
 /// Append an Int and suffix to a String, consuming all three uniform operands.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_string_append_int(prefix: Value, n: Value, suffix: Value) -> Value {
