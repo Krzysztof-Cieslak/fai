@@ -336,6 +336,13 @@ let steps ctx state remaining =
       steps ctx { state with builder = next, registers = reg, tokens = tokens } group.rest
     | None ->
       match (first, rest) with
+      | (Owned.Eval { op = Anf.Part owner _ | _ } None, _) ->
+        match NativeFields.components ctx.fn owner remaining with
+        | Some selected ->
+          let values = lanes state.registers owner
+          let (reg, next) = NativeFields.transferParts selected values state.registers state.builder
+          steps ctx { state with builder = next, registers = reg } selected.rest
+        | None -> steps ctx (step ctx state first) rest
       | (Owned.Eval { id, op = Anf.Unbox from | _ } None, Owned.Drop released :: tail) ->
         if from = released && Dict.get id fn.repr = Some Anf.Raw then
           let (value, next) = NativeData.readInteger true (slot state.registers from) state.builder

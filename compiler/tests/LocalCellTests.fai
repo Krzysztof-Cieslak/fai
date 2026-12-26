@@ -62,6 +62,10 @@ let control _ =
   | _ -> Expect.fail source
 
 let order _ =
+  // The middle owner moves to the result. Two unused siblings make the
+  // release order observable even when no projection needs a duplicate.
+  let triple =
+    "let f x y z observe =\n  let values = (x, y, z)\n  let ignored = observe ()\n  match values with | (_, middle, _) -> middle"
   let lifetime def =
     let calls op =
       match op with
@@ -70,15 +74,16 @@ let order _ =
     match NativeBatch.emit def with
     | Ok { functions = entry :: _ | _ } ->
       let all = List.concatMap calls (ScalarCodeTests.operations entry)
-      match List.reverse all with
-      | ("fai_drop", [left]) :: ("fai_drop", [right]) :: ("fai_dup", [projected]) :: rest ->
-        left <> right && projected = right && List.any (fun pair ->
+      match (List.reverse all, List.reverse entry.blocks) with
+      | (("fai_drop", [0]) :: ("fai_drop", [2]) :: rest, { exit = Machine.Return [1] | _ } :: _) ->
+        List.all (fun (name, _) ->
+          name <> "fai_dup") all && List.any (fun pair ->
           match pair with
           | ("fai_apply_one", _) | ("fai_apply_n", _) -> true
           | _ -> false) rest
       | _ -> false
     | _ -> false
-  expect source lifetime
+  expect triple lifetime
 
 let twoReads =
   "\n  let first = match pair with | (first, _) -> first\n  let ignored = observe first\n  match pair with | (_, last) -> last"

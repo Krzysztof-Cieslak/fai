@@ -40,6 +40,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a known two-argument function on each iteration.
 - Functions that forward a callback's effects can return eligible pairs
   and `Result` payloads in registers when all value types are concrete.
+- Native callers can keep the final projections of a product returned in
+  registers without incrementing and decrementing the same references.
 - HTTPS handshake and application reads now reuse 15 KiB TCP buffers, avoiding
   a separate memory mapping for each ciphertext read.
 - Accepted TCP connections request `TCP_NODELAY` so a short reply can follow

@@ -298,6 +298,9 @@ and Result cells. Records keep canonical label order. Prelude `Option` is
 recognized by declaration identity and its payload must also be resource-free.
 Unused words are initialized to Unit and released through ordinary ownership.
 Each typed interpretation of a uniform payload has separate layout evidence.
+Consecutive projections of distinct words ending at a register group's
+release can transfer the projected owners. Unselected words are released
+at that point in reverse slot order, including when several words alias.
 Calls that return several values in registers keep temporary argument owners
 through the call, including values forced by reading top-level initializers.
 Concrete nonparameterized unions can travel as owned uniform words in direct
