@@ -392,6 +392,10 @@ are preserved; this ownership protocol adds no mutable source-level operation.
 An owned map over fixed-shape Float records can use one guarded unique/raw-layout
 path for a bounded callback body. Sharing or calls invalidate uniqueness evidence;
 boxed fields and shared records retain the generic path and value semantics.
+Small pure functions that match a resource-free union and build a String or
+Bytes accumulator can borrow the input from the caller. Only the input root
+receives this loan. Storing it in an Option acquires an owner on that path,
+and projected fields still follow ordinary ownership rules.
 Synthesized sequence loops inline exactly saturated, small, non-recursive
 same-file callbacks under the ordinary helper-inlining budget, so a named helper
 can retain the same element reuse as a literal lambda.

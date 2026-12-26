@@ -63,6 +63,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   differ from earlier releases.
 - Native code can load more fields of small records, tuples and unions
   directly when both their layout and ownership are known.
+- Pure String and Bytes builders can borrow a matched, resource-free union
+  while keeping independent ownership of the output buffer.
 - `Array.map (f k) xs` can pass an already evaluated scalar directly to
   a known two-argument function on each iteration.
 - Functions that forward a callback's effects can return eligible pairs

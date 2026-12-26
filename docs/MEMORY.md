@@ -219,8 +219,15 @@ decision numbers. The compiler in this repository is maintained in Fai.
   immutable pair list or text and integer offsets. Its native range builder
   validates those offsets and can return the tag and owned table or error
   through the same native Result convention as checked UTF-8 slices.
-  Local constructor reduction and borrowing use the same traversal, with
-  opaque data and Prelude option support confined to return conventions.
+  Local constructor reduction and recursive cursor borrowing keep their
+  separate visibility restrictions. A pure buffer builder with one concrete
+  union input, one String or Bytes accumulator and scalar parameters may
+  borrow the matched input for the call. The intact-value proof checks
+  hidden application fields and nested options. It confers no loan on any
+  descendant: ordinary projection and transfer decisions still apply.
+  Constructing a wrapper-free `Some` from the borrowed root acquires a
+  reference only on that branch. A back-edge, a whole-root call argument or
+  an uncertain resource lifetime retains the ordinary calling convention.
   Resource-bearing
   results stay boxed: splitting a tag from its payload could otherwise release a
   resource before a later tag-only use. Generic and direct-Float payloads retain
