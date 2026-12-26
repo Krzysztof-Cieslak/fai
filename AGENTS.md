@@ -390,6 +390,10 @@ boxed fields and shared records retain the generic path and value semantics.
 Synthesized sequence loops inline exactly saturated, small, non-recursive
 same-file callbacks under the ordinary helper-inlining budget, so a named helper
 can retain the same element reuse as a literal lambda.
+A direct `Array.map (f k) xs` with an evaluated scalar local `k` can carry
+that value in a loop slot and call a known binary function directly. The
+source stays materialized. Row offsets use the same evidence as an ordinary
+saturated call. Computed arguments keep their original evaluation point.
 Saturated intrinsic-wrapper calls exposed by fusion are folded before ownership
 insertion, both in generated loops and unrolled continuations. The same wrapper
 recognizer preserves operand order and keeps partial/first-class calls uniform.

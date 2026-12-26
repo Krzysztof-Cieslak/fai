@@ -1,0 +1,59 @@
+module MapArguments
+
+let shift delta x = x + delta
+
+let repeat delta n items =
+  if n = 0 then Array.sum items else repeat delta (n - 1) (Array.map (shift delta) items)
+
+let advance delta row = row.value + delta
+
+let values delta rows = Array.map (advance delta) rows
+
+scale : Float -> Float -> Float
+let scale factor x = factor * x
+
+let floats factor items = Array.map (scale factor) items
+
+let repeatedly factor n items =
+  if n = 0 then
+    Float.toBits (Array.unsafeGet 0 items)
+  else
+    repeatedly factor (n - 1) (floats factor items)
+
+let keep enabled text = if enabled then text else ""
+
+let labels enabled items = Array.map (keep enabled) items
+
+let read k n =
+  let _ = stdConsole.writeLine (Int.toString n)
+  n + k
+
+let before k =
+  let _ = stdConsole.writeLine "source"
+  [| k, k + 1 |]
+
+let run k = Array.sum (Array.map (read k) (before 3))
+
+let prefix x =
+  let _ = stdConsole.writeLine "prefix"
+  x
+
+let computed k source = Array.map (shift (prefix k)) source
+
+public main : Runtime -> Unit / { Concurrency, Console }
+let main rt =
+  let show n = rt.console.writeLine (Int.toString n)
+  let xs = [| 1, 2, 3 |]
+  let _ = show (repeat 1 10000 xs)
+  let _ = show (Array.sum xs)
+  let _ = show (repeat 9223372036854775807 1 [| 1 |])
+  let _ = show (Array.sum (values 2 [| { a = "first", value = 40 } |]))
+  let _ = show (Array.sum (values (-1) [| { value = 43, z = 999 } |]))
+  let _ = show (Float.toBits (Array.unsafeGet 1 (floats 0.5 [| 2.0, -0.0 |])))
+  let _ = show (repeatedly (-1.0) 10001 [| 0.0, 1.5 |])
+  let _ = rt.console.writeLine (String.joinArray "" (labels true [| "λ", "🦀" |]))
+  let _ = show (run 5)
+  let _ = show (Array.length (computed 1 Array.empty))
+  let c = rt.concurrency
+  let (a, b) = Async.parallel2 c (fun _ -> repeat 2 1 xs) (fun _ -> repeat 3 1 xs)
+  show (a + b)

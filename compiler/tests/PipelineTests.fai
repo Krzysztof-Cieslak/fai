@@ -58,6 +58,51 @@ let callback _ =
     List.any (fun name -> name = "fai_apply_one" || name = "fai_apply_n") (imports result)
   Expect.isTrue "one loop, two callback conventions" (loops specialized = loops uniform && not (indirect specialized) && indirect uniform)
 
+let uniform result =
+  List.any (fun name -> name = "fai_apply_one" || name = "fai_apply_n") (imports result)
+
+let scalarPrefix text expected =
+  let result = compile text (initial enabled)
+  let (_, reply) = Query.get (FunctionalBackend.Lower (Global.name "M" "f")) result.db
+  match reply.result with
+  | Ok (FunctionalBackend.Body def) ->
+    match Dict.values def.generated with
+    | [loop] ->
+      Expect.isTrue text (List.isEmpty result.output.diagnostics && not (uniform result) && List.head (List.reverse loop.shape.inputs) = Some expected && List.length loop.shape.inputs = 5)
+    | _ -> Expect.fail "expected a single generated loop"
+  | _ -> Expect.fail (report result)
+
+let indirect text options =
+  let result = compile text (initial options)
+  Expect.isTrue text (List.isEmpty result.output.diagnostics && uniform result)
+
+let shifted = "let step k x = k + x\nlet f k xs = Array.map (step k) xs"
+
+let computed = "let step k x = k + x\nlet f k xs = Array.map (step (k + 1)) xs"
+
+let rows _ =
+  let source =
+    "let step n row = n + row.value\nlet f n xs = Array.map (step n) xs\nlet use k = f k [| { a = 2, value = 40 } |]"
+  let result = compile source (initial enabled)
+  let (_, reply) = Query.get (FunctionalBackend.Lower (Global.name "M" "f")) result.db
+  match reply.result with
+  | Ok (FunctionalBackend.Body def) ->
+    match Dict.values def.generated with
+    | [loop] ->
+      Expect.isTrue "the loop forwards a row offset before the saved argument" (List.isEmpty result.output.diagnostics && not (uniform result) && List.drop 4 loop.shape.inputs = [
+        Anf.Raw,
+        Anf.Raw
+      ])
+    | _ -> Expect.fail "expected a generated row map"
+  | _ -> Expect.fail (report result)
+
+let partialEdit _ =
+  let before = compile shifted (initial enabled)
+  let changed = compile computed before.db
+  let clean = compile computed (initial enabled)
+  let restored = compile shifted changed.db
+  Expect.isTrue "a computed prefix must be evaluated once" (not (uniform before) && uniform changed && changed.output = clean.output && restored.output = before.output)
+
 let helper body =
   "let shift n = " ++ body ++ "\nlet f n = Array.sum (Array.map shift (Array.range 0 n))"
 
@@ -132,6 +177,27 @@ let rangeEdit _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "generated collection loops" [
+  Test.test "a partially applied map keeps its integer in a raw loop slot" (fun _ ->
+    scalarPrefix shifted Anf.Raw),
+  Test.test "a partially applied map can change the element type" (fun _ ->
+    scalarPrefix "let step k x = if k then (x, x) else (x, x)\nf : Bool -> Array String -> Array (String * String)\nlet f k xs = Array.map (step k) xs" Anf.Word),
+  Test.test "a floating-point prefix keeps its Float representation" (fun _ ->
+    scalarPrefix "step : Float -> Float -> Float\nlet step k x = k * x\nf : Float -> Array Float -> Array Float\nlet f k xs = Array.map (step k) xs" Anf.Real),
+  Test.test "the partially applied callback can use the enclosing row offsets" rows,
+  Test.test "a closed row supplies its static offset at a partial call" (fun _ ->
+    scalarPrefix "let step k row = k + row.value\nf : Int -> Array { a : String, value : Int } -> Array Int\nlet f k xs = Array.map (step k) xs" Anf.Raw),
+  Test.test "a three-argument function remains partially applied after one element" (fun _ ->
+    count "let step k x y = k + x + y\nlet f k xs = Array.map (step k) xs" 0),
+  Test.test "a computed prefix stays outside the generated loop" (fun _ ->
+    indirect computed enabled),
+  Test.test "a captured String retains its original closure lifetime" (fun _ ->
+    indirect "let step k x = k ++ x\nlet f k xs = Array.map (step k) xs" enabled),
+  Test.test "a fully applied function producing a callback must still run" (fun _ ->
+    indirect "let step k = fun x -> k + x\nlet f k xs = Array.map (step k) xs" enabled),
+  Test.test "disabling callback lowering preserves partial application" (fun _ -> indirect shifted { enabled with
+    callbacks = false
+  }),
+  Test.test "editing a saved argument to a computation matches a clean build" partialEdit,
   Test.test "a counted builder uses only its private reservation" reserved,
   Test.test "generic map output retains the layout check" sharedBuilder,
   Test.test "a range builder and a consuming loop match fresh revisions" rangeEdit,

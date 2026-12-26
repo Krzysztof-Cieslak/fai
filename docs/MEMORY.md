@@ -150,6 +150,14 @@ decision numbers. The compiler in this repository is maintained in Fai.
   ordinary construction. Serial fixed-shape decrements may omit the immortal
   guard and retain their original allocation policy.
 
+- An immediately partially applied `Array.map` callback can carry an
+  already evaluated scalar local directly into the generated loop. The
+  function must have exactly two parameters, with no initializer effect.
+  Forward at most eight field offsets using ordinary call evidence.
+  The source is evaluated once and remains materialized. Computed arguments,
+  captures with resource lifetimes and returned functions keep the existing
+  application boundary. A same-type map retains its slot transfer protocol.
+
 - On x86-64 System V and AArch64 a monomorphic direct call may return two
   independently owned uniform tuple fields. Eligible fields are strings, bytes,
   lists, arrays, Prelude options and nested structural aggregates whose contents

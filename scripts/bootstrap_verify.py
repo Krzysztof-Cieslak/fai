@@ -35,6 +35,8 @@ def scalar_answers():
 
 CASES = {
     "TextValidation": ("1\n0\n-1\n-6\n-1\n-200\n20000\n100\n", "no-fusion"),
+    "MapArguments": ("30006\n6\n-9223372036854775808\n42\n42\n-9223372036854775808\n-9223372036854775808\n"
+                     "λ🦀\nsource\n3\n4\n17\nprefix\n0\n27\n", "no-callbacks"),
     "PermanentCalls": ("840000\n42\n43\n44\n", "no-static"),
     "TreeRotations": ("393984\n393984\n393984\n", "no-tokens"),
     "CursorOwners": ("-1\n-1\n9223372036854775807\n99999\n80000\n60000\n1\n2893\n2894\n"
@@ -172,6 +174,17 @@ def controls(name, enabled, disabled):
         off = disabled["native"]["TextValidation.inspect"]["imports"]
         check("fai_string_bytes_all_table" in on and "fai_string_bytes_all_table" not in off
               and savings >= 20_000, "valid text must avoid allocating the UTF-8 buffer")
+    elif name == "MapArguments":
+        apply = {"fai_apply_one", "fai_apply_n"}
+        for member in ("repeat", "floats", "labels"):
+            # The integer loop also has an Array.sum worker. Identify the
+            # mapped callback by the indirect invocation in the control.
+            workers = [key for key, fn in disabled["native"].items()
+                       if key.startswith(f"MapArguments.{member}$loop$") and apply.intersection(fn["imports"])]
+            check(len(workers) == 1 and workers[0] in enabled["native"]
+                  and apply.isdisjoint(enabled["native"][workers[0]]["imports"]),
+                  f"{member}: a partially applied scalar must use the direct callback")
+        check(savings >= 40_000, "the Float map must avoid boxing its arguments and results")
     elif name == "PermanentCalls":
         partials = disabled["counters"]["partialAllocations"] - enabled["counters"]["partialAllocations"]
         check(partials >= 20_000 and savings >= 60_000, "permanent closures or their saved arguments allocated")
