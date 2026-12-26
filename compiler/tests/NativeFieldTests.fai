@@ -141,7 +141,7 @@ let tree _ =
   let source =
     "type Tree = | Leaf Int | Add Tree Tree | Mul Tree Tree\nlet f tree = match tree with | Leaf n -> n | Add a b -> f a + f b | Mul a b -> f a * f b"
   ScalarCodeTests.inspect source (fun fn ->
-    count "fai_take_fields" fn = 2 && count "fai_data_field" fn = 1)
+    count "fai_take_fields" fn = 2 && count "fai_data_field" fn = 0 && count "fai_dup" fn = 0)
 
 let partial _ =
   let source =

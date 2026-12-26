@@ -783,6 +783,11 @@ A uniform field in a compact constructor or closed product of up to eight
 slots loads directly, including next to a raw Float. Escaping loads acquire a
 reference; borrowed reads keep the original owner. General projections still
 decode the layout and rebox raw bits where required.
+Each typed projection retains evidence of the tag and width of its source,
+including for nested values. An immediate field needs no count operation.
+A single-use Int conversion can read the tagged word or full-width box
+under its parent before the parent's release. Other projections retain
+ordinary ownership, and a generic product field can still hold a raw Float.
 When a type has a single boxed constructor, that branch's tag is known without
 reading a header. A single immediate alternative as well makes the complete tag
 a calculation on the value's immediate bit, independent of constructor order.

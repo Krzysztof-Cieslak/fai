@@ -72,9 +72,19 @@ let mixed _ =
   match load enabled source with
   | Some (fn, entry, _) ->
     let count name = List.length (List.filter (fun op -> op = name) (calls entry))
-    Expect.isTrue source (fn.signature.borrowed = [
-      true
-    ] && count "fai_data_field" = 3 && count "fai_dup" = 2 && count "fai_take_fields" = 0)
+    Expect.all [
+      Expect.isTrue source (fn.signature.borrowed = [
+        true
+      ] && count "fai_data_field" = 0 && count "fai_take_fields" = 0),
+      Expect.equal Int.toString 2 (count "fai_dup")
+    ]
+  | _ -> Expect.fail source
+
+let borrowedBox _ =
+  let source = "type Box 'a = | Box 'a\nlet f value = match value with | Box x -> x"
+  match load enabled source with
+  | Some (fn, entry, _) ->
+    Expect.isTrue source (fn.signature.borrowed = [true] && calls entry = ["fai_dup"])
   | _ -> Expect.fail source
 
 let append _ =
@@ -110,9 +120,7 @@ let tests = Test.describe "native construction and field ownership" [
     tokens "f : Float -> String -> Int -> Char -> Float * String * Int * Char\nlet f x s n c = (x,s,n,c)" 4 "fai_reuse_scalar" "fai_make_data_scalar"),
   Test.test "only the first-class wrapper constructs the returned pair" pair,
   Test.test "record replacement consumes the record and its fourth field" replace,
-  Test.test "a borrowed generic constructor returns an acquired field" (fun _ -> projected "type Box 'a = | Box 'a\nlet f value = match value with | Box x -> x" [
-    true
-  ] ["fai_data_field"]),
+  Test.test "a borrowed generic constructor returns an acquired field" borrowedBox,
   Test.test "a borrowed union acquires the correct fields on both widths" mixed,
   Test.test "decimal append transfers both integer boxes with the text" append,
   Test.test "a callback takes both fields through one shared-safe transfer" (fun _ -> projected "f : (String -> String -> String) -> (String * String) -> String\nlet f g p = match p with | (a,b) -> g a b" [

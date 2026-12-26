@@ -156,18 +156,42 @@ let genericFirst (x, _) = x
 
 let second (_, text) = String.trim text
 
+type Record =
+  | Fields Float Int String (Option Int) Bool
+  | Wide Float Float Float Float Float Float Float Float Float Int
+
+let inspectField record =
+  match record with
+  | Fields f n label maybe present -> (Float.toBits f, n, label, maybe, present)
+  | Wide _ _ _ _ _ _ _ _ _ n -> (0, n, "", None, false)
+
+let fieldResults text =
+  let low = 0x8000000000000000
+  let high = 0x7fffffffffffffff
+  let entry = Fields (-0.0) high text (Some low) true
+  let other = Wide 0.0 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 low
+  let projected x = x.inner.text
+  let nested = { inner = { amount = -0.0, text = text }, outer = 0 }
+  let chosen = List.map inspectField [entry, other]
+  chosen = [(low, high, text, Some low, true), (0, low, "", None, false)] && projected nested = text
+
 projections : Concurrency -> Nursery -> String -> Bool / { Concurrency }
 let projections c scope text =
   let pair = (-0.0, " " ++ text ++ " ")
   let item = Amount (-0.0) text
   let view = { first = text, second = text ++ "!" }
   let inspect row = if row.first = "" then row.first else row.second
-  let read _ = (caption item, second pair, inspect view, Float.toBits (genericFirst pair))
+  let read _ =
+    (caption item, second pair, inspect view, Float.toBits (genericFirst pair), fieldResults text)
   let task = c.spawn scope read
   let here = read ()
   let there = c.await task
   let labels = List.map caption [Caption text, Other "x" "y" text, Empty]
-  here = (text, text, text ++ "!", 0x8000000000000000) && there = here && labels = [text, text, ""]
+  here = (text, text, text ++ "!", 0x8000000000000000, true) && there = here && labels = [
+    text,
+    text,
+    ""
+  ]
 
 let lookup key table n =
   if n <= 0 then

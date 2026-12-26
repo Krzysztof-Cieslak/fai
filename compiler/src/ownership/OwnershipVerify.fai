@@ -173,8 +173,13 @@ let validCall ctx binding =
     | Some Anf.Niche | Some Anf.PointerOption | Some Anf.Outcome | Some (Anf.Split _ _) ->
       result = Some Anf.Raw && layout = TagLayout.General
     | _ -> false
-  | Anf.Field base _ _ ->
-    word base && (word binding.id || (result = Some Anf.Real && not (Dict.member binding.id ctx.fn.original.projections)))
+  | Anf.Field base index width ->
+    let direct =
+      match Dict.get binding.id ctx.fn.original.compactFields with
+      | None -> true
+      | Some ValueShape.Dynamic -> false
+      | Some _ -> word binding.id && width <= 8 && index >= 0 && index < width
+    direct && word base && (word binding.id || (result = Some Anf.Real && not (Dict.member binding.id ctx.fn.original.projections)))
   | Anf.FieldAt base index ->
     reps table [base, index, binding.id] = [Some Anf.Word, Some Anf.Raw, Some Anf.Word]
   | Anf.UpdateAt base index value ->

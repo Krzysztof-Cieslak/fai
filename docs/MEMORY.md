@@ -2315,6 +2315,12 @@ server:
   the corresponding tag bound for a union. Separate per-projection evidence
   permits a constant offset only for a uniform field. Borrowed reads load the
   word; owned reads acquire it through the normal reference-count operation.
+  The typed projection records this fact while its exact alternative is
+  known. A wider sibling or an omitted tag test therefore does not prevent
+  a direct load. Immediate fields need no count changes. For an Int read
+  followed by one unbox and release, emission can perform the conversion
+  while the parent is live. Only sibling projections and the parent's own
+  release may intervene. The full-width box remains owned by the parent.
   Complete field transfers retain priority over individual loads.
   A bounded multi-array tail loop reuses entry layout predicates when every
   back-edge preserves its origin through aliases, set/put or unique-copy
