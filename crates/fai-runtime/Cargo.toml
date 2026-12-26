@@ -51,6 +51,9 @@ windows-sys = { workspace = true, features = ["Win32_System_Memory", "Win32_Syst
 [target.'cfg(not(windows))'.dependencies]
 corosensei.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring.workspace = true
+
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, optional = true }
 

@@ -2110,6 +2110,12 @@ the tail of the shared queue, so successive handoffs cannot bypass waiting
 clients. The hint expires on a read or a task switch. A single worker checks
 readiness after at most sixteen consecutive handoffs; other tasks keep the
 usual 64-resume poll budget.
+On Linux a busy worker can batch the first short write after a TCP receive
+on that connection in the same task turn. It uses a private io_uring with
+at most 64 packets of 512 bytes, submitted after at most 64 task resumes
+or before the worker idles. Each caller waits for its own result. Denied or
+unavailable rings fall back to ordinary nonblocking sends. A timer wake
+starts a fresh turn, so a delayed reply keeps its direct write.
 Successful scheduled TCP, vectored TCP and UDP sends share one permanent
 `Ok ()` value. Inline execution keeps the ordinary owned result layout.
 Concurrent operations cannot consume the notification in that interval. Network

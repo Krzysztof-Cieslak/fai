@@ -88,6 +88,10 @@ struct Task {
     /// A task owns at most one sleep registration. The reactor clears this
     /// before scheduling it, so ordinary completion needs no queue lookup.
     timer_waiting: AtomicBool,
+    // A task may have only one outstanding nonblocking send. Completion
+    // travels with the task even if a different worker resumes it.
+    #[cfg(target_os = "linux")]
+    send_result: std::sync::atomic::AtomicI32,
     /// The tasks this one spawned (weakly held, pruned on use), forming the
     /// cancellation tree: cancelling a task cancels its whole descendant subtree, so
     /// a timeout or a server shutdown tears down everything the cancelled work
@@ -187,6 +191,12 @@ pub fn in_task() -> bool {
 pub struct Parked(Arc<Task>);
 
 impl Parked {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn complete_send(self, result: i32) -> Self {
+        self.0.send_result.store(result, Ordering::Release);
+        self
+    }
+
     /// The queue keeps its own reference until expiry or cancellation.
     pub(crate) fn arm_timer(&self) -> Self {
         debug_assert!(!self.timer_waiting());
@@ -224,6 +234,25 @@ pub fn current_parked() -> Parked {
 /// task, after registering its [`Parked`] handle with the object it waits on.
 pub fn park() {
     suspend_current(Suspend::Park);
+}
+
+/// Park until the issuing worker has collected this task's send result.
+/// An unrelated wake (including cancellation) cannot retire its packet.
+#[cfg(target_os = "linux")]
+pub(crate) fn finish_send() -> i32 {
+    let task = current_task_ptr();
+    // SAFETY: the same live task resumes here on each turn. The queued
+    // packet owns a Parked reference until it publishes the completion.
+    let status = unsafe { &(*task).send_result };
+    // The queue is local to this worker and cannot run until we suspend.
+    status.store(i32::MIN, Ordering::Relaxed);
+    loop {
+        park();
+        let value = status.load(Ordering::Acquire);
+        if value != i32::MIN {
+            return value;
+        }
+    }
 }
 
 /// Re-queues a parked task (from any thread). Idempotent against a racing
@@ -544,11 +573,17 @@ pub(crate) fn before_tcp_read(token: usize) {
     if TCP_WRITE.take() != Some(token) || !in_task() || is_cancelled() {
         return;
     }
-    let Some(id) = WORKER_INDEX.get() else { return };
-    let sched = scheduler();
-    if !sched.stealers[id].is_empty() || !sched.injector.is_empty() {
+    if more_runnable() {
         suspend_current(Suspend::Runnable);
     }
+}
+
+/// Whether another task could use this worker before the next socket probe.
+#[inline(never)]
+pub(crate) fn more_runnable() -> bool {
+    let Some(id) = WORKER_INDEX.get() else { return false };
+    let sched = scheduler();
+    !sched.stealers[id].is_empty() || !sched.injector.is_empty()
 }
 
 // A chain of voluntary handoffs can keep the queue busy without a single
@@ -563,6 +598,8 @@ fn worker_loop(id: usize, local: Deque<Arc<Task>>) {
     let sched = scheduler();
     let single_worker = sched.stealers.len() == 1;
     let mut resumed = 0;
+    #[cfg(target_os = "linux")]
+    let mut turns = 0;
     loop {
         if sched.shutdown.load(Ordering::Acquire) {
             return;
@@ -570,12 +607,24 @@ fn worker_loop(id: usize, local: Deque<Arc<Task>>) {
         match find_task(sched, &local) {
             Some(task) => {
                 TCP_WRITE.set(None);
+                #[cfg(target_os = "linux")]
+                crate::reactor::small_writes::reset();
                 let handoff = run_task(&task);
                 if handoff {
                     // Join the tail of the shared queue. A worker is still
                     // active and the number of runnable tasks has not grown.
                     sched.injector.push(task);
                 }
+                #[cfg(target_os = "linux")]
+                let handoff = {
+                    turns += 1;
+                    if turns == crate::reactor::small_writes::BATCH {
+                        turns = 0;
+                        crate::reactor::small_writes::flush() || handoff
+                    } else {
+                        handoff
+                    }
+                };
                 if single_worker {
                     resumed += 1;
                     if poll_due(resumed, handoff) {
@@ -587,6 +636,11 @@ fn worker_loop(id: usize, local: Deque<Arc<Task>>) {
                 }
             }
             None => {
+                #[cfg(target_os = "linux")]
+                if crate::reactor::small_writes::flush() {
+                    turns = 0;
+                    continue;
+                }
                 if let Some(pages) = sched.pages[id].get() {
                     pages.trim();
                 }
@@ -719,6 +773,8 @@ fn make_task(
         cleanup_depth: AtomicUsize::new(0),
         channel_waiting: AtomicBool::new(false),
         timer_waiting: AtomicBool::new(false),
+        #[cfg(target_os = "linux")]
+        send_result: std::sync::atomic::AtomicI32::new(i32::MIN),
         children: Mutex::new(Children::default()),
     })
 }
@@ -1508,6 +1564,8 @@ pub(crate) fn idle_waiter() -> Parked {
         cleanup_depth: AtomicUsize::new(0),
         channel_waiting: AtomicBool::new(false),
         timer_waiting: AtomicBool::new(false),
+        #[cfg(target_os = "linux")]
+        send_result: std::sync::atomic::AtomicI32::new(i32::MIN),
         children: Mutex::new(Children::default()),
     }))
 }

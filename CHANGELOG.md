@@ -41,6 +41,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   On Unix each worker can reuse one 4 KiB receive window across connections.
 - The network reactor batches worker notifications for ready sockets and
   timers. A fully idle scheduler can wait without a periodic wakeup.
+- Busy Linux workers can submit short TCP replies together with `io_uring`.
+  The ordinary send path remains available where the kernel or process
+  policy restricts `io_uring`.
 - Busy multi-worker servers can run other ready tasks between a TCP write
   and the next read on the same connection, reducing failed read attempts.
 - Gzip, zlib and raw DEFLATE encoding reuse one compressor per encoding

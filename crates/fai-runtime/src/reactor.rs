@@ -36,6 +36,9 @@ use mio::{Events, Interest, Poll, Registry, Token, Waker};
 
 use crate::scheduler::{self, Parked};
 
+#[cfg(target_os = "linux")]
+pub(crate) mod small_writes;
+
 /// The reserved poll token for the reactor's own [`Waker`], used to break an
 /// in-progress `poll` when a newly registered timer's deadline is sooner than the
 /// current poll timeout (so it is not missed). Socket tokens start at 1.
@@ -772,7 +775,7 @@ pub extern "C" fn fai_net_send(conn: Value, bytes: Value) -> Value {
                 // SAFETY: `bytes` is a boxed `Bytes`; the slice is valid until the
                 // owned `bytes` reference is dropped below.
                 let data = unsafe { crate::bytes_bytes(bytes) };
-                send_loop(sock, src, data)
+                send_loop(&obj, sock, src, data)
             }
             NetObject::Listener { .. } | NetObject::Udp { .. } => {
                 Err("send: handle is not a connection".to_owned())
@@ -787,14 +790,42 @@ pub extern "C" fn fai_net_send(conn: Value, bytes: Value) -> Value {
     }
 }
 
-fn send_loop(sock: &Mutex<TcpStream>, src: &Arc<IoSource>, data: &[u8]) -> Result<(), String> {
+fn batched_send(object: &Arc<NetObject>, chunks: &[io::IoSlice<'_>]) -> Option<io::Result<usize>> {
+    #[cfg(target_os = "linux")]
+    {
+        small_writes::send(object, chunks)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (object, chunks);
+        None
+    }
+}
+
+fn send_loop(
+    object: &Arc<NetObject>,
+    sock: &Mutex<TcpStream>,
+    src: &Arc<IoSource>,
+    data: &[u8],
+) -> Result<(), String> {
     let mut written = 0;
+    let mut direct = false;
     while written < data.len() {
         if scheduler::is_cancelled() {
             return Err(scheduler::CANCELLED_MESSAGE.to_owned());
         }
-        let res =
-            try_io(&src.write, || sock.lock().expect("connection lock").write(&data[written..]));
+        let remaining = &data[written..];
+        // A Windows IoSlice cannot describe a buffer larger than u32::MAX.
+        // Direct sends there retain the original slice throughout.
+        let batched = if cfg!(target_os = "linux") {
+            batched_send(object, &[io::IoSlice::new(remaining)])
+        } else {
+            None
+        };
+        direct = batched.is_none();
+        let res = batched.unwrap_or_else(|| {
+            try_io(&src.write, || sock.lock().expect("connection lock").write(remaining))
+        });
         match res {
             Ok(0) => return Err("send: connection closed".to_owned()),
             Ok(n) => written += n,
@@ -803,7 +834,7 @@ fn send_loop(sock: &Mutex<TcpStream>, src: &Arc<IoSource>, data: &[u8]) -> Resul
             Err(e) => return Err(e.to_string()),
         }
     }
-    if written > 0 {
+    if direct {
         scheduler::note_tcp_write(src.token);
     }
     Ok(())
@@ -819,6 +850,10 @@ pub extern "C" fn fai_net_send_many(conn: Value, chunks: Value) -> Value {
             NetObject::Conn { sock, src } => {
                 let mut wrote = false;
                 let result = send_many_chunks(chunks, |batch| {
+                    if let Some(result) = batched_send(&object, batch) {
+                        wrote = false;
+                        return result;
+                    }
                     wrote = true;
                     try_io(&src.write, || {
                         send_vectored(&mut sock.lock().expect("connection lock"), batch)
@@ -962,7 +997,14 @@ pub extern "C" fn fai_net_recv(conn: Value, max: Value) -> Value {
     let result = {
         let obj = net_of(conn);
         match &**obj {
-            NetObject::Conn { sock, src } => recv_value(sock, src, cap),
+            NetObject::Conn { sock, src } => {
+                let result = recv_value(sock, src, cap);
+                #[cfg(target_os = "linux")]
+                if result.is_ok() && cap != 0 {
+                    small_writes::received(src.token);
+                }
+                result
+            }
             NetObject::Listener { .. } | NetObject::Udp { .. } => {
                 Err("recv: handle is not a connection".to_owned())
             }
@@ -1697,7 +1739,7 @@ mod tests {
     }
 
     #[track_caller]
-    fn run_driver(case: &str, workers: usize) {
+    pub(super) fn run_driver(case: &str, workers: usize) {
         use wait_timeout::ChildExt;
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "reactor::tests::worker_driver_child", "--nocapture"])
@@ -1933,6 +1975,10 @@ mod tests {
         #[cfg(unix)]
         if case == "short-read-window" {
             return simultaneous_reads();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(mode) = case.strip_prefix("batch-send:") {
+            return small_writes::tests::exercise(mode);
         }
         if case.starts_with("pool-") {
             return pool_handoffs(&case);
@@ -2180,7 +2226,7 @@ mod tests {
         dir.lock().unwrap().waiters.len()
     }
 
-    fn wait_for_registrations(dir: &Mutex<Readiness>, count: usize) {
+    pub(super) fn wait_for_registrations(dir: &Mutex<Readiness>, count: usize) {
         while pending_waiters(dir) < count {
             std::thread::yield_now();
         }
@@ -2525,7 +2571,7 @@ mod tests {
         }));
     }
 
-    fn connected_pair() -> (TcpStream, std::net::TcpStream) {
+    pub(super) fn connected_pair() -> (TcpStream, std::net::TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, _) = listener.accept().unwrap();
