@@ -1126,6 +1126,13 @@ scheduler exactly as a concurrent one does.
   reports it); `accept listener` → `Connection`; `connect host port` →
   `Connection`; `send conn bytes`; `recv conn max` (an empty `Bytes` means the peer
   closed); `close conn`.
+  To run several Linux servers on one port, pass
+  `{ runtime with net = Wire.reusePortNet }` to each server. Each must bind
+  the same port under the same effective user, including the first server.
+  Linux distributes new TCP connections across their independent accept
+  queues. The application starts the processes and manages their state.
+  The default listener remains exclusive. On other platforms the opt-in
+  `listen` returns `Err`. Port zero still chooses an ephemeral port.
   `sendMany conn chunks` writes ordered byte chunks using bounded vectored writes.
   Custom `Net` instances implement it too; a contiguous fallback can call the
   existing sender with `Bytes.concatMany chunks`. Partial writes and cancellation
@@ -2361,7 +2368,9 @@ scheduled operations use the blocking pool and observe task cancellation.
 `Crypto.blake3 : Bytes -> Bytes` (unkeyed, 32-byte output), `Crypto.sha256`,
 `hmacSha256`, `pbkdf2Sha256`, `equal` and `scramPassword` are pure
 protocol primitives. `Crypto.systemEntropy : Crypto.Entropy` provides effectful
-OS random bytes. `Wire.peer net connection` reports the actual TCP peer;
+OS random bytes. `Wire.reusePortNet : Net` is a native capability whose
+`listen` requests Linux TCP port sharing. All other operations use `stdNet`,
+including UDP. `Wire.peer net connection` reports the actual TCP peer;
 `Wire.serverEndPoint tls session` returns TLS channel binding. `Wire.cleanup
 concurrency thunk` masks sticky cancellation during bounded resource cleanup.
 

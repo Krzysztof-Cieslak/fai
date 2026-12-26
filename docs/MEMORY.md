@@ -2535,6 +2535,14 @@ server:
   backlog before registration. This accommodates bursts while a server
   dispatches previously accepted connections. The process never changes
   the network namespace's `somaxconn` setting.
+  `Wire.reusePortNet` provides an explicit native `Net` for Linux TCP port
+  sharing. Each listener sets `SO_REUSEPORT` before bind, including the
+  first. The kernel distributes new connections among the independent
+  accept queues for that address and effective user. Process lifetimes,
+  worker counts and application state remain under deployment control.
+  Ordinary `stdNet` listeners stay exclusive. Unsupported hosts return an
+  error from the opt-in listen operation after validating the port.
+  The interface, custom capabilities and UDP binding rules are unchanged.
   New accepted streams request `TCP_NODELAY` before registration. A small
   response can then follow a TLS session ticket without waiting for a
   delayed acknowledgement. Separate small sends may use more packets;

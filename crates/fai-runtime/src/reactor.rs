@@ -552,33 +552,52 @@ fn take_port(port: Value) -> Result<u16, &'static str> {
     u16::try_from(value).map_err(|_| "port must be in 0..65535")
 }
 
-fn bind_listener(addr: SocketAddr) -> io::Result<TcpListener> {
-    let listener = TcpListener::bind(addr)?;
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
+fn bind_listener(addr: SocketAddr, reuse_port: bool) -> io::Result<TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
 
-        // Linux allows listen to change an existing backlog. Ask the kernel
-        // to clamp it to this network namespace's somaxconn before publishing
-        // the socket. Mio's portable default queues only 128 pending accepts.
-        // SAFETY: the live listener owns a bound TCP socket throughout the call.
-        if unsafe { libc::listen(listener.as_raw_fd(), libc::c_int::MAX) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_nonblocking(true)?;
+    socket.set_reuse_address(true)?;
+    // Linux requires every participant, including the first listener, to
+    // request port sharing before bind. Ordinary listeners stay exclusive.
+    if reuse_port {
+        socket.set_reuse_port(true)?;
     }
-    Ok(listener)
+    socket.bind(&addr.into())?;
+    // The kernel clamps the backlog to this network namespace's somaxconn.
+    socket.listen(i32::MAX)?;
+    Ok(TcpListener::from_std(socket.into()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bind_listener(addr: SocketAddr, reuse_port: bool) -> io::Result<TcpListener> {
+    if reuse_port {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "TCP port sharing requires Linux"));
+    }
+    TcpListener::bind(addr)
 }
 
 /// `Net.listen`: bind and listen on `0.0.0.0:port` (port `0` picks a free one).
 /// Returns `Result Listener String`. The port is a checked uniform `Int`.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_net_listen(port: Value) -> Value {
+    listen(port, false)
+}
+
+/// `Wire.reusePortNet.listen`: require a shared Linux TCP port, or fail.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_net_listen_reuse_port(port: Value) -> Value {
+    listen(port, true)
+}
+
+fn listen(port: Value, reuse_port: bool) -> Value {
     let p = match take_port(port) {
         Ok(port) => port,
         Err(error) => return err_result(error),
     };
     let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, p));
-    match bind_listener(addr) {
+    match bind_listener(addr, reuse_port) {
         Ok(mut sock) => match register(&mut sock) {
             Ok(src) => {
                 ok_result(net_handle_value(NetObject::Listener { sock: Mutex::new(sock), src }))
@@ -1404,6 +1423,9 @@ mod send_signal_tests;
 
 #[cfg(test)]
 mod receive_tests;
+
+#[cfg(test)]
+mod listener_tests;
 
 #[cfg(test)]
 mod tests {

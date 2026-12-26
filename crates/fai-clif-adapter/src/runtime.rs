@@ -266,6 +266,7 @@ pub(crate) fn functions() -> Addresses {
         fai_recv,
         fai_close,
         fai_net_listen,
+        fai_net_listen_reuse_port,
         fai_net_local_port,
         fai_net_accept,
         fai_net_connect,

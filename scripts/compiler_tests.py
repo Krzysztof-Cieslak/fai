@@ -143,6 +143,7 @@ def transfers(client, work):
         ("HttpsReads", [], "15360:15360\n"),
         ("JsonDocuments", [], "documents:ok\n"),
         ("HttpListenerExit", [], "error:error:cancelled\n"),
+        ("SharedListeners", [], "shared\n" if sys.platform == "linux" else "TCP port sharing requires Linux\n"),
     ):
         project = work / name
         project.mkdir()

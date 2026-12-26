@@ -2,9 +2,32 @@ module Wire
 
 foreign "fai_net_peer" peerRaw : Connection -> Result (String * Int) String / { Net }
 
+foreign "fai_net_listen_reuse_port" listenShared : Int -> Result Listener String / { Net }
+
 foreign "fai_tls_server_endpoint" bindingRaw : TlsSession -> Result Bytes String / { Tls }
 
 foreign "fai_cleanup" cleanupRaw : (Unit -> 'a / 'e) -> 'a / { Concurrency | 'e }
+
+/// A native Net whose TCP listeners request Linux SO_REUSEPORT. Every listener
+/// sharing a port must opt in. On other platforms listen returns Err.
+public reusePortNet : Net
+let reusePortNet =
+  let net = stdNet
+  { Net with
+    accept = net.accept,
+    close = net.close,
+    connect = net.connect,
+    listen port = listenShared port,
+    localPort = net.localPort,
+    recv = net.recv,
+    send = net.send,
+    sendMany = net.sendMany,
+    udpBind = net.udpBind,
+    udpClose = net.udpClose,
+    udpLocalPort = net.udpLocalPort,
+    udpRecv = net.udpRecv,
+    udpSend = net.udpSend
+  }
 
 /// The actual connected numeric peer, suitable for a protocol's cancellation
 /// side channel. Keep the original hostname separately for TLS verification.

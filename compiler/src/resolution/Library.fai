@@ -41,7 +41,7 @@ let standard = List.append modules [
   item "io" "FileSystem" "d31e5e111a2f7eb84b84a3086a2c1ffe3299b3c0f6b8a999fce6faa8f5654f80",
   item "io" "ProcessHost" "7e2730c26711f64209ed13bc3cc47e72e95b5a926c3028daaa716866a951cdc2",
   item "primitives" "Crypto" "6f71469bb0a380fbf7f061b7c68475a3aabbba658e708a95316651d8efdac3cb",
-  item "networking" "Wire" "078e1dd297ebe564db779384a00a6c96b0e7a63f6ad6b3921bdaa8fb2b69f685",
+  item "networking" "Wire" "59b6a97ed92771475e3f618faf10a96846a7db1c8dcf15cd2f4f4d7258160de0",
   item "core" "Prelude" "475bddf466e8743ed84e52701e6c6bf248010e9795981cbbe531702bedca52bf",
   item "datetime" "Instant" "7e5c6b579c288f1c1c6c442e8c688f83d83a685648d0bddd9d2edcd2e72e5e9c",
   item "datetime" "Duration" "3f2f6f81e58688e00ce23cdcf3a3e7a112bd34c40bf8cc8c5b25267e7bc41116",

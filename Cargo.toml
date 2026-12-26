@@ -32,6 +32,8 @@ crossbeam-deque = "0.8"
 mio = { version = "1", features = ["os-poll", "os-ext", "net"] }
 # Optional at run time: batch short nonblocking TCP sends on Linux.
 io-uring = "0.7.17"
+# Configure Linux TCP listener options before binding the socket.
+socket2 = { version = "0.6.5", features = ["all"] }
 # TLS for the `Tls` capability (HTTPS). A sans-I/O engine driven by Fai over the
 # existing `Net` transport; the `ring` crypto provider keeps it a Rust dependency
 # (no aws-lc-rs/cmake). `webpki-roots` is the bundled trust store; `rustls-pemfile`
