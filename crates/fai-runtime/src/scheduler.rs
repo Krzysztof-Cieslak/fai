@@ -844,14 +844,19 @@ pub(crate) fn has_single_worker() -> bool {
     SCHEDULER.get().is_some_and(|scheduler| scheduler.stealers.len() == 1)
 }
 
-pub(crate) fn timer_queue_count() -> usize {
-    SCHEDULER.get().map_or(1, |sched| sched.stealers.len().min(32))
+/// Size of the installed pool, or one when running inline.
+pub(crate) fn pool_size() -> usize {
+    SCHEDULER.get().map_or(1, |sched| sched.stealers.len())
 }
 
-// Select the queue once when arming a timer. A task can migrate before
-// cancellation and must still retract its original registration.
+pub(crate) fn timer_queue_count() -> usize {
+    pool_size().min(32)
+}
+
+// Read the current worker outside the caller's frame. A task can migrate
+// while suspended, so the thread-local address cannot survive a wait.
 #[inline(never)]
-pub(crate) fn timer_queue_index() -> usize {
+pub(crate) fn worker_index() -> usize {
     WORKER_INDEX.get().unwrap_or(0)
 }
 

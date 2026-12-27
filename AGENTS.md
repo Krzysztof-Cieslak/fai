@@ -1897,6 +1897,12 @@ The same nursery child and cancellation state own the connection until
 completion. Voluntary handoffs, reads within a request and suspended callbacks
 keep their stacks. A pipelined session stays with the ordered writer. TLS and
 custom methods retain the original dispatch path.
+The native plaintext path can use a bounded array of handlers for the
+serving scope. Only small immutable captures are copied. Channels and
+other native resources keep the same owners and identity. There are at
+most 64 entries, including the original handler.
+Each connection selects a handler on its first worker. It keeps that
+handler when a subsequent read runs on another worker.
 
 Header validation uses fixed ASCII token predicates and carries immutable byte
 lengths through scans. Outgoing response heads are validated before body framing.

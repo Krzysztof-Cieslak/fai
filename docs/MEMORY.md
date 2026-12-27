@@ -2425,6 +2425,20 @@ server:
   methods. A partial request, a suspended handler or an active pipeline
   keeps its frames. TLS uses the ordinary task throughout the session.
   Windows retains its native fiber lifecycle.
+  The managed Unix plaintext listener can distribute reference-count
+  updates on the small immutable values captured by a shared callback.
+  The serving scope owns an ordinary array with at most one entry per
+  worker, capped at 64. Slot zero retains the original handler. Each
+  additional entry has a 512-word copy budget, including headers and
+  repeated paths through aliases. Traversal stops after eight levels.
+  It can copy closures, saved arguments, uniform data or arrays of at
+  most 16 slots, and inline strings of at most 32 bytes. Native handles,
+  raw Float layouts, opaque storage and larger values retain their owners.
+  A reader selects a handler from its current worker index at connection
+  startup. The callback holds the selected value across all later waits
+  and migrations.
+  Ordinary task publication and final release govern every copy. A
+  captured value returned by the handler can outlive the serving scope.
   The **worker count** is the host's available parallelism — which on Linux already
   honors the process's cgroup CPU quota and scheduler affinity, so a containerized
   or pinned run scales to its CPU budget with no extra probing — overridable by

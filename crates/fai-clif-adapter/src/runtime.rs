@@ -276,6 +276,8 @@ pub(crate) fn functions() -> Addresses {
         fai_net_send_many,
         fai_net_recv,
         fai_net_driver_available,
+        fai_net_handler_array,
+        fai_net_handler_slot,
         fai_net_start_reader,
         fai_net_close,
         fai_udp_bind,
