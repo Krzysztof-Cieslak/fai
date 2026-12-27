@@ -196,8 +196,8 @@ thread_local! {
 }
 
 // The first send following a read in the same turn can take the place
-// of the usual handoff before the next receive. A wake from a timer or
-// another operation starts a new turn and keeps its direct write.
+// of the usual handoff before the next receive. Never carry this hint
+// across a task switch, even when the same worker resumes the task.
 #[inline(never)]
 pub(super) fn received(token: usize) {
     RECEIVED.set(Some(token));
@@ -241,28 +241,47 @@ pub(crate) fn flush() -> bool {
     })
 }
 
-fn start(socket: &Arc<NetObject>, bytes: &[io::IoSlice<'_>], limit: usize) -> Option<usize> {
-    let NetObject::Conn { src, .. } = &**socket else { return None };
-    if !reply(src.token) {
-        return None;
-    }
-    let length = packet_size(bytes, limit)?;
+fn submit(socket: &Arc<NetObject>, bytes: &[io::IoSlice<'_>], length: usize) -> Option<()> {
     if !scheduler::more_runnable() || !scheduler::in_task() {
         return None;
     }
-    queue(socket, bytes, length)?;
-    Some(length)
+    queue(socket, bytes, length)
 }
 
-pub(super) fn start_reply(socket: &Arc<NetObject>, bytes: &[io::IoSlice<'_>]) -> Option<usize> {
-    start(socket, bytes, LIMIT)
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Reply {
+    ReturnStack(usize),
+    KeepStack(usize),
+}
+
+// A reader supplies a complete response explicitly, even if its handler
+// suspended. Keep a resumed stack across a short send: dropping a wave of
+// such stacks would force the next wave of handlers to allocate them again.
+fn plan_reply(token: usize, bytes: &[io::IoSlice<'_>]) -> Option<Reply> {
+    if reply(token) {
+        packet_size(bytes, LIMIT).map(Reply::ReturnStack)
+    } else {
+        packet_size(bytes, SEND_LIMIT).map(Reply::KeepStack)
+    }
+}
+
+pub(super) fn start_reply(socket: &Arc<NetObject>, bytes: &[io::IoSlice<'_>]) -> Option<Reply> {
+    let NetObject::Conn { src, .. } = &**socket else { return None };
+    let plan = plan_reply(src.token, bytes)?;
+    let (Reply::ReturnStack(size) | Reply::KeepStack(size)) = plan;
+    submit(socket, bytes, size)?;
+    Some(plan)
 }
 
 pub(super) fn send(
     socket: &Arc<NetObject>,
     bytes: &[io::IoSlice<'_>],
 ) -> Option<io::Result<usize>> {
-    start(socket, bytes, SEND_LIMIT)?;
+    let NetObject::Conn { src, .. } = &**socket else { return None };
+    if !reply(src.token) {
+        return None;
+    }
+    submit(socket, bytes, packet_size(bytes, SEND_LIMIT)?)?;
     outcome(scheduler::finish_send(), scheduler::is_cancelled())
 }
 

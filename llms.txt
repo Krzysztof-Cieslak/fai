@@ -2323,8 +2323,9 @@ Deferred: IANA time zones / `ZonedDateTime` with DST rules (this is offset-only)
    down, including idle connections; no implicit idle timeout is imposed.
    Native Unix plaintext readers can return their stack to the scheduler at
    an empty request boundary. A suspended handler, partial request or active
-   pipeline keeps its stack. On Linux a queued complete reply can also
-   release the stack. Custom `recv`, `sendMany`, `close` or `spawn` methods keep
+   pipeline keeps its stack. On Linux, queuing an immediate response can also
+   release the stack. A small reply after a handler resumes can join the same
+   write batch while keeping its stack. Custom `recv`, `sendMany`, `close` or `spawn` methods keep
    normal capability dispatch, as do TLS listeners.
    Server request streams contain independent byte chunks. All chunks are read
    before dispatch; surplus bytes stay with the next request. A client `resp.body` is a

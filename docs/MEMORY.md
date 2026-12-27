@@ -2943,8 +2943,13 @@ server:
     and up to 64 pending sends per participating worker. Pack complete
     messages of up to eight chunks consecutively, flushing the previous
     batch before a new packet would exceed either bound. Ordinary sends
-    retain their 512-byte limit. A reader can return its stack while its
-    complete response of up to four chunks and 2 KiB waits for completion.
+    retain their 512-byte limit. A reader can return its stack while an
+    immediate response of up to four chunks and 2 KiB waits for completion.
+    A reader also identifies complete responses after a handler suspends.
+    Without the original receive hint, the worker can batch up to 512 bytes
+    while retaining the stack. This lets the next handler on that connection
+    reuse it even when a large group of timers fires together. Ordinary sends
+    still require a receive in the current turn.
     Flush at the next 64-resume boundary or before the worker waits.
     `MSG_NOSIGNAL` and `MSG_DONTWAIT` apply to each operation.
     The issuing worker holds each socket and slot until completion. Cancellation
