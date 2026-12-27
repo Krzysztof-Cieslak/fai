@@ -2,7 +2,11 @@
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-27
+
 ### Changed
+
+- Support Fai 0.3.x alongside 0.1.x and 0.2.x.
 - `JsonNumber.Number` stores its validated spelling directly. Parsing a
   complete number string keeps the original text and avoids a wrapper allocation.
 - Valid JSON documents use native UTF-8 validation for byte input and reuse
@@ -18,6 +22,7 @@
   and field path.
 
 ### Fixed
+
 - Reporting a nested duplicate key works with the Fai 0.1 compiler for
   both small and large parent objects.
 

@@ -2,13 +2,22 @@
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-27
+
 ### Added
+
 - `Web.gzipWith` selects a compression level and limits for a handler or
   router. `Web.gzip` keeps the default options.
 - `Web.bindJsonUsing` accepts a document reader that consumes UTF-8 bytes.
   `Web.jsonUsing` and `Web.respondJsonUsing` accept a document writer.
   The codecs own JSON validation; Web handles the media type, request
   stream, status and middleware headers.
+
+### Changed
+
+- Support Fai 0.3.x alongside 0.2.x. Projects upgrading the compiler can
+  run `fai update` to select compatible releases of `compression`, `json`
+  and `sse`.
 
 ## [0.2.1] - 2026-12-22
 
