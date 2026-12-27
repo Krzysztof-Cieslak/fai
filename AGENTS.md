@@ -1903,6 +1903,11 @@ other native resources keep the same owners and identity. There are at
 most 64 entries, including the original handler.
 Each connection selects a handler on its first worker. It keeps that
 handler when a subsequent read runs on another worker.
+A native reader keeps its connection and the unbound receive and send
+methods for request framing. Expectation replies use the supplied send.
+Complete keep-alive replies return their chunks to the driver. Other
+responses and pipelined sessions bind their output transport on demand.
+TLS, custom transports and lazy chunked bodies keep the same framing code.
 
 Header validation uses fixed ASCII token predicates and carries immutable byte
 lengths through scans. Outgoing response heads are validated before body framing.

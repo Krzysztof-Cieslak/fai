@@ -2,9 +2,9 @@ module HttpProducer
 
 // A scoped producer owns the lifetime of a streaming response. Headers are sent
 // first, each write emits a chunk, and returning finishes the response.
-produce : Concurrency -> Channel String -> String -> Http.BodyProducer { }
-let produce c seen path write =
-  let sent = c.send seen path
+produce : Concurrency -> Channel (String * String) -> String * String -> Http.BodyProducer { }
+let produce c seen request write =
+  let sent = c.send seen request
   match write (Bytes.fromString "first\n") with
   | Err message -> Err message
   | Ok _ -> write (Bytes.fromString "second\n")
@@ -14,22 +14,27 @@ let session runtime listener nursery =
   // The handler and its producer share this channel with the serving task.
   let seen = runtime.concurrency.channel 2
   let handler request =
-    let body = produce runtime.concurrency seen (Url.path request.url)
-    Ok (Http.produced 200 Headers.empty body)
+    match Http.bodyText request.body with
+    | Err reason -> Err reason
+    | Ok message ->
+      let body = produce runtime.concurrency seen (Url.path request.url, message)
+      Ok (Http.produced 200 Headers.empty body)
   let server =
     runtime.concurrency.spawn nursery (fun _ -> Http.serveManagedListener runtime listener handler)
   let origin = "http://127.0.0.1:" ++ Int.toString (runtime.net.localPort listener)
-  let read path =
-    match Http.get runtime (origin ++ path) with
+  let read reply =
+    match reply with
     | Err message -> Err message
     | Ok response -> Http.bodyText response.body
-  let first = read "/first"
-  let second = read "/second"
+  let first = read (Http.get runtime (origin ++ "/first"))
+  let fields = Headers.fromList [("Expect", "100-continue"), ("Transfer-Encoding", "chunked")]
+  let chunks = Stream.fromList [Bytes.fromString "one", Bytes.fromString "two"]
+  let second = read (Http.post runtime (origin ++ "/second") fields chunks)
   let cancelled = runtime.concurrency.cancel server
   let joined = runtime.concurrency.await server
   let closed = runtime.concurrency.close seen
   match (joined, runtime.concurrency.recv seen, runtime.concurrency.recv seen) with
-  | (Ok (), Some "/first", Some "/second") ->
+  | (Ok (), Some ("/first", ""), Some ("/second", "onetwo")) ->
     if first = second then
       runtime.console.writeLine (Result.withDefault "request failed" first)
     else

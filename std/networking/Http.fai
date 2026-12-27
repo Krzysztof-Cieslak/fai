@@ -55,6 +55,25 @@ let plainChunkSender net connection = { ChunkSender with
   send chunks = net.sendMany connection chunks
 }
 
+// Native readers retain the connection and the two unbound operations
+// needed for an incomplete request or an expectation. A client or a
+// custom transport keeps its existing methods and effects.
+type ReadSource 'e =
+  | TransportInput (Transport 'e)
+  | SocketInput Connection (Connection -> Int -> Result Bytes String / 'e) (Connection -> Bytes -> Result Unit String / 'e)
+
+receiveFrom : ReadSource 'e -> Int -> Result Bytes String / 'e
+let receiveFrom input count =
+  match input with
+  | TransportInput transport -> transport.recv count
+  | SocketInput conn receive _ -> receive conn count
+
+sendTo : ReadSource 'e -> Bytes -> Result Unit String / 'e
+let sendTo input bytes =
+  match input with
+  | TransportInput transport -> transport.send bytes
+  | SocketInput conn _ send -> send conn bytes
+
 // --- Body helpers ----------------------------------------------------------
 /// The empty body (no bytes).
 public emptyBody : Stream Bytes 'e
@@ -485,7 +504,7 @@ let headerErrorMessage failure =
 // cannot request replay.
 readHeaderProgress : Transport 'e -> Bytes -> Result (Bytes * Bytes) (Bool * String) / 'e
 let readHeaderProgress t acc =
-  match readHeaderFrom t acc 0 0 with
+  match readHeaderFrom (TransportInput t) acc 0 0 with
   | Err error -> Err error
   | Ok (head, buf, start) -> Ok (head, unread buf start)
 
@@ -496,7 +515,7 @@ let unread buf start = if start = 0 then buf else Bytes.slice start (Bytes.lengt
 
 // A previously searched prefix can only begin a new terminator in its final
 // three bytes. Keep a byte offset, since appending may move the buffer.
-readHeaderFrom : Transport 'e -> Bytes -> Int -> Int -> Result (Bytes * Bytes * Int) (Bool * String) / 'e
+readHeaderFrom : ReadSource 'e -> Bytes -> Int -> Int -> Result (Bytes * Bytes * Int) (Bool * String) / 'e
 let readHeaderFrom t acc start searchStart =
   let length = Bytes.length acc
   match findBoundary acc searchStart length with
@@ -512,7 +531,7 @@ let readHeaderFrom t acc start searchStart =
     if previous > 65536 then
       Err (false, "header block too large")
     else
-      match t.recv 4096 with
+      match receiveFrom t 4096 with
       | Err e -> Err (false, e)
       | Ok chunk ->
         if Bytes.length chunk = 0 then
@@ -755,7 +774,7 @@ let findCrlfChecked b i n =
 
 // Return the buffer and the range before CRLF. Offsets refer to the returned
 // buffer because a fragmented line may have moved to the front on refill.
-readLineFrom : Transport 'e -> Bytes -> Int -> Int -> Result (Bytes * Int * Int) String / 'e
+readLineFrom : ReadSource 'e -> Bytes -> Int -> Int -> Result (Bytes * Int * Int) String / 'e
 let readLineFrom t buf start searchStart =
   let length = Bytes.length buf
   match findCrlf buf searchStart length with
@@ -765,7 +784,7 @@ let readLineFrom t buf start searchStart =
     if previous > 8193 then
       Err "framing line too large"
     else
-      match t.recv (8194 - previous) with
+      match receiveFrom t (8194 - previous) with
       | Err e -> Err e
       | Ok got ->
         if Bytes.length got = 0 then
@@ -874,7 +893,7 @@ type ChunkRead =
   | ChunkEnd Bytes Int
   | ChunkPart Bytes Bytes Int ChunkPhase
 
-readTrailers : Transport 'e -> Bytes -> Int -> Int -> Result ChunkRead String / 'e
+readTrailers : ReadSource 'e -> Bytes -> Int -> Int -> Result ChunkRead String / 'e
 let readTrailers t buf start used =
   match readLineFrom t buf start start with
   | Err e -> Err e
@@ -901,13 +920,13 @@ let readTrailers t buf start used =
             readTrailers t input (end + 2) total
 
 chunkedWith : (Bytes -> Stream Bytes 'e / 'e) -> Transport 'e -> Bytes -> Stream Bytes 'e
-let chunkedWith finish t buf = chunkedPhase finish t buf 0 ChunkSize
+let chunkedWith finish t buf = chunkedPhase finish (TransportInput t) buf 0 ChunkSize
 
-chunkedPhase : (Bytes -> Stream Bytes 'e / 'e) -> Transport 'e -> Bytes -> Int -> ChunkPhase -> Stream Bytes 'e
+chunkedPhase : (Bytes -> Stream Bytes 'e / 'e) -> ReadSource 'e -> Bytes -> Int -> ChunkPhase -> Stream Bytes 'e
 let chunkedPhase finish t buf start phase =
   Stream.defer (fun u -> chunkedStep finish t buf start phase)
 
-chunkedStep : (Bytes -> Stream Bytes 'e / 'e) -> Transport 'e -> Bytes -> Int -> ChunkPhase -> Stream Bytes 'e / 'e
+chunkedStep : (Bytes -> Stream Bytes 'e / 'e) -> ReadSource 'e -> Bytes -> Int -> ChunkPhase -> Stream Bytes 'e / 'e
 let chunkedStep finish t buf start phase =
   match readChunk t buf start phase with
   | Err e -> Stream.failed e
@@ -917,7 +936,7 @@ let chunkedStep finish t buf start phase =
 
 // Both lazy response bodies and fully read requests retain the bytes following
 // the trailer terminator. A connection owner decides whether to reuse them.
-readChunk : Transport 'e -> Bytes -> Int -> ChunkPhase -> Result ChunkRead String / 'e
+readChunk : ReadSource 'e -> Bytes -> Int -> ChunkPhase -> Result ChunkRead String / 'e
 let readChunk t buf start phase =
   match phase with
   | ChunkSize ->
@@ -934,7 +953,7 @@ let readChunk t buf start phase =
   | ChunkData remaining ->
     let available = Bytes.length buf - start
     if available = 0 then
-      match t.recv (minInt remaining 16384) with
+      match receiveFrom t (minInt remaining 16384) with
       | Err e -> Err e
       | Ok got ->
         if Bytes.isEmpty got then Err "connection closed mid-chunk" else readChunk t got 0 phase
@@ -948,7 +967,7 @@ let readChunk t buf start phase =
         Ok (ChunkPart data buf (start + count) next)
   | ChunkTerminator ->
     if Bytes.length buf - start < 2 then
-      match t.recv 16384 with
+      match receiveFrom t 16384 with
       | Err e -> Err e
       | Ok got ->
         if Bytes.isEmpty got then
@@ -1928,7 +1947,7 @@ let scanRequestFields bytes length lineStart fields metadata =
         else
           scanRequestFields bytes length (end + 2) nextFields nextMetadata
 
-honorExpectations : Transport 'e -> String -> List String -> BodyFraming -> Result Unit String / 'e
+honorExpectations : ReadSource 'e -> String -> List String -> BodyFraming -> Result Unit String / 'e
 let honorExpectations t version values framing =
   if List.isEmpty values then
     Ok ()
@@ -1940,22 +1959,22 @@ let honorExpectations t version values framing =
       match framing with
       | NoBody -> Ok ()
       | SizedBody 0 -> Ok ()
-      | _ -> t.send (Bytes.fromString "HTTP/1.1 100 Continue\r\n\r\n")
+      | _ -> sendTo t (Bytes.fromString "HTTP/1.1 100 Continue\r\n\r\n")
     else
-      match t.send (Bytes.fromString "HTTP/1.1 417 Expectation Failed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n") with
+      match sendTo t (Bytes.fromString "HTTP/1.1 417 Expectation Failed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n") with
       | Err e -> Err e
       | Ok sent -> Err "unsupported HTTP expectation"
 
 // Fully read the request into independent chunks, retaining any next-request
 // bytes. The public body never holds the reusable connection or reads from it.
-readRequestSized : Transport 'e -> Bytes -> Int -> List Bytes -> Result (List Bytes * Bytes) String / 'e
+readRequestSized : ReadSource 'e -> Bytes -> Int -> List Bytes -> Result (List Bytes * Bytes) String / 'e
 let readRequestSized t buf remaining chunks =
   if remaining = 0 then
     Ok (List.reverse chunks, buf)
   else if Bytes.isEmpty buf then
     // Keep transient receive buffers below the page-mapped allocation class.
     // The final collected body still uses its ordinary checked allocation.
-    match t.recv (minInt remaining receiveCapacity) with
+    match receiveFrom t (minInt remaining receiveCapacity) with
     | Err e -> Err e
     | Ok got ->
       if Bytes.isEmpty got then
@@ -1966,7 +1985,7 @@ let readRequestSized t buf remaining chunks =
     let count = minInt remaining (Bytes.length buf)
     readRequestSized t (Bytes.slice count (Bytes.length buf) buf) (remaining - count) (Bytes.slice 0 count buf :: chunks)
 
-readRequestChunked : Transport 'e -> Bytes -> Int -> ChunkPhase -> List Bytes -> Result (List Bytes * Bytes * Int) String / 'e
+readRequestChunked : ReadSource 'e -> Bytes -> Int -> ChunkPhase -> List Bytes -> Result (List Bytes * Bytes * Int) String / 'e
 let readRequestChunked t buf start phase chunks =
   match readChunk t buf start phase with
   | Err e -> Err e
@@ -1975,7 +1994,7 @@ let readRequestChunked t buf start phase chunks =
 
 // Advance within the same input when a complete fixed-size body is buffered.
 // Check the remaining length before adding a possibly full-width Content-Length.
-readRequestBody : Transport 'e -> Bytes -> Int -> BodyFraming -> Result (List Bytes * Bytes * Int) String / 'e
+readRequestBody : ReadSource 'e -> Bytes -> Int -> BodyFraming -> Result (List Bytes * Bytes * Int) String / 'e
 let readRequestBody t buf start framing =
   match framing with
   | NoBody -> Ok ([], buf, start)
@@ -2019,8 +2038,11 @@ let receivedRequest method url headers chunks = {
 }
 
 parseRequestAfter : Transport 'e -> Bytes -> Int -> Result RequestParts RequestReadError / 'e
-let parseRequestAfter t buffered start =
-  match readHeaderFrom t buffered start start with
+let parseRequestAfter t buffered start = parseRequestWith (TransportInput t) buffered start
+
+parseRequestWith : ReadSource 'e -> Bytes -> Int -> Result RequestParts RequestReadError / 'e
+let parseRequestWith input buffered start =
+  match readHeaderFrom input buffered start start with
   | Err (true, _) -> Err EndOfRequests
   | Err (false, e) -> Err (ReadFailed e)
   | Ok (headBytes, leftover, bodyStart) ->
@@ -2044,10 +2066,10 @@ let parseRequestAfter t buffered start =
         match framingFrom transfers lengths NoBody with
         | Err e -> Err (ReadFailed e)
         | Ok framing ->
-          match honorExpectations t version expectations framing with
+          match honorExpectations input version expectations framing with
           | Err e -> Err (ReadFailed e)
           | Ok _ ->
-            match readRequestBody t leftover bodyStart framing with
+            match readRequestBody input leftover bodyStart framing with
             | Err e -> Err (ReadFailed e)
             | Ok (chunks, rest, next) ->
               let close =
@@ -2523,7 +2545,7 @@ let handleManaged env connection tlsConfig handler =
     transport.close ()
 
 // A native reader can wait for the first bytes of a new request without
-// retaining a stack. All reads inside a request still use the transport.
+// retaining a stack. Reads inside a request still use the Net capability.
 // A custom implementation of any operation it replaces keeps normal dispatch.
 type Receive = Connection -> Int -> Result Bytes String / { Net }
 
@@ -2557,28 +2579,44 @@ let nextInput sent =
   | Ok false -> NextInput
   | _ -> EndInput
 
-// A complete response can transfer its chunks to the reader. It will
-// finish writing them before starting another request. Streaming and
-// suppressed responses keep the ordinary transport and close policy.
-answerReader : ChunkSender -> Concurrency -> Transport { Net, Tls } -> Method -> Bool -> ServerResponse 'e -> ReadAction / { Concurrency, Net, Tls | 'e }
-let answerReader sender c transport method close response =
+// A connection that returns complete replies through the native reader
+// does not need a transport or sender bound to it. Build them only for
+// the other write paths or when a pipeline takes over the connection.
+type WriteTarget =
+  | BoundOutput ChunkSender (Transport { Net, Tls })
+  | SocketOutput Net Connection
+
+readerTransport : WriteTarget -> ChunkSender * Transport { Net, Tls }
+let readerTransport output =
+  match output with
+  | BoundOutput sender transport -> (sender, transport)
+  | SocketOutput net connection ->
+    (plainChunkSender net connection, plainTransport { net = net } connection)
+
+answerReader : WriteTarget -> Concurrency -> Method -> Bool -> ServerResponse 'e -> ReadAction / { Concurrency, Net, Tls | 'e }
+let answerReader output c method close response =
   match response with
-  | Produced _ _ -> nextInput (sendPlannedWith sender close c method transport response)
+  | Produced _ _ ->
+    let (sender, transport) = readerTransport output
+    nextInput (sendPlannedWith sender close c method transport response)
   | Ready message ->
     let ready = prepareResponse close method message
     match ready with
     | CompleteResponse false _ chunks -> WriteThenRead chunks
-    | _ -> nextInput (sendPrepared sender transport false ready)
+    | PreparationFailed _ -> EndInput
+    | _ ->
+      let (sender, transport) = readerTransport output
+      nextInput (sendPrepared sender transport false ready)
 
 reader : Net -> Concurrency -> Array (ManagedHandler 'ein 'e) -> ReaderFactory { Concurrency, Net, Tls | 'e }
 let reader net c handlers connection =
-  let transport = plainTransport { net = net } connection
-  let sender = plainChunkSender net connection
+  let input = SocketInput connection net.recv net.send
+  let output = SocketOutput net connection
   let handler =
     // Select once on the worker starting this connection. The handler
     // remains valid if later requests move to a different worker.
     Array.unsafeGet (handlerSlot (Array.length handlers)) handlers
-  fun bytes -> serveAvailable sender c transport bytes handler
+  fun bytes -> serveAvailable output c input bytes handler
 
 acceptManaged : { concurrency : Concurrency, net : Net, tls : Tls | 'r } -> Listener -> Option (Bytes * Bytes) -> ManagedHandler 'ein 'e -> Nursery -> Option (ReaderFactory { Concurrency, Net, Tls | 'e }) -> Result Unit String / { Concurrency, Net, Tls | 'e }
 let acceptManaged env listener tlsConfig handler nursery driven =
@@ -2842,18 +2880,24 @@ let serveBatchScope sender c transport initial handler nursery =
 // A custom or TLS transport completes all writes through its own methods.
 serveBatchDetect : ChunkSender -> Concurrency -> Transport { Net, Tls } -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Unit / { Concurrency, Net, Tls | 'e }
 let serveBatchDetect sender c transport handler =
-  match serveAvailable sender c transport Bytes.empty handler with
+  let input = TransportInput transport
+  let output = BoundOutput sender transport
+  serveTransport sender c input output handler
+
+serveTransport : ChunkSender -> Concurrency -> ReadSource { Net, Tls } -> WriteTarget -> ManagedHandler 'ein 'e -> Unit / { Concurrency, Net, Tls | 'e }
+let serveTransport sender c input output handler =
+  match serveAvailable output c input Bytes.empty handler with
   | EndInput -> ()
-  | NextInput -> serveBatchDetect sender c transport handler
+  | NextInput -> serveTransport sender c input output handler
   | WriteThenRead chunks ->
     match sender.send chunks with
-    | Ok _ -> serveBatchDetect sender c transport handler
+    | Ok _ -> serveTransport sender c input output handler
     | Err _ -> ()
 
 // Surplus bytes transfer the whole remaining session to the ordered writer.
-serveAvailable : ChunkSender -> Concurrency -> Transport { Net, Tls } -> Bytes -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> ReadAction / { Concurrency, Net, Tls | 'e }
-let serveAvailable sender c transport buffered handler =
-  match parseRequestAfter transport buffered 0 with
+serveAvailable : WriteTarget -> Concurrency -> ReadSource { Net, Tls } -> Bytes -> ManagedHandler 'ein 'e -> ReadAction / { Concurrency, Net, Tls | 'e }
+let serveAvailable output c input buffered handler =
+  match parseRequestWith input buffered 0 with
   | Err _ -> EndInput
   | Ok { chunks, close, headers, method, next, rest, url } ->
     let request = receivedRequest method url headers chunks
@@ -2862,6 +2906,7 @@ let serveAvailable sender c transport buffered handler =
       // Otherwise its body and headers stay captured for the connection's life.
       let initial = c.channel 1
       let seeded = c.send initial (request, close, rest, next)
+      let (sender, transport) = readerTransport output
       let completed = c.scope (serveBatchScope sender c transport initial handler)
       EndInput
     else
@@ -2869,4 +2914,4 @@ let serveAvailable sender c transport buffered handler =
         match handler request with
         | Ok message -> message
         | Err error -> Ready (errorResponse 500 error)
-      answerReader sender c transport method close response
+      answerReader output c method close response

@@ -19,6 +19,15 @@ let replaceBody net conn parts =
   | Some (head, rest) -> net.send conn (Bytes.fromString (head ++ "\r\n\r\nPUT/item/" ++ rest))
   | None -> Err "unexpected gathered response"
 
+// Keep the native receive and gather methods. An expectation still uses
+// the supplied single-buffer send, even on the first request.
+observeContinue : Net -> Connection -> Bytes -> Result Unit String / { Net }
+let observeContinue net conn bytes =
+  if bytes = Bytes.fromString "HTTP/1.1 100 Continue\r\n\r\n" then
+    net.send conn (Bytes.fromString "HTTP/1.1 100 Observed\r\n\r\n")
+  else
+    net.send conn bytes
+
 methods : Net -> (Connection -> List Bytes -> Result Unit String / { Net }) -> (Connection -> Int -> Result Bytes String / { Net }) -> (Connection -> Unit / { Net }) -> Net
 let methods net sendMany receive close = { Net with
   accept = net.accept,
@@ -27,7 +36,7 @@ let methods net sendMany receive close = { Net with
   listen = net.listen,
   localPort = net.localPort,
   recv = receive,
-  send = net.send,
+  send = observeContinue net,
   sendMany = sendMany,
   udpBind = net.udpBind,
   udpClose = net.udpClose,
@@ -90,17 +99,43 @@ let pooled runtime env listener prefix scope =
     ok && joined = Ok ()
   Http.withClient runtime check
 
-untilClosed : Net -> Connection -> Bytes -> Bool / { Net }
-let untilClosed net conn prefix =
+readAll : Net -> Connection -> Bytes -> Option String / { Net }
+let readAll net conn prefix =
   match net.recv conn 4096 with
-  | Err _ -> false
+  | Err _ -> None
   | Ok chunk ->
     if Bytes.isEmpty chunk then
-      match String.splitOnce "\r\n\r\n" (Option.withDefault "" (Bytes.toString prefix)) with
-      | Some (_, body) -> body = "GET/close"
-      | None -> false
+      Bytes.toString prefix
     else
-      untilClosed net conn (Bytes.concat prefix chunk)
+      readAll net conn (Bytes.concat prefix chunk)
+
+requestBody : Runtime -> Listener -> Nursery -> Bool / { Concurrency, Net, Tls }
+let requestBody runtime listener scope =
+  let net = runtime.net
+  let env = { runtime with net = methods net net.sendMany net.recv net.close }
+  let c = runtime.concurrency
+  let echo req = Ok (Http.response 200 req.body)
+  let server = c.spawn scope (fun _ -> Http.serveListener env listener echo)
+  let response =
+    match net.connect "127.0.0.1" (net.localPort listener) with
+    | Err _ -> false
+    | Ok client ->
+      let head = "POST / HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\n"
+      let framing = "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+      let chunks = "2\r\nab\r\n3\r\ncde\r\n0\r\nX-Trailer: value\r\n\r\n"
+      let sent = net.send client (Bytes.fromString (head ++ framing ++ chunks))
+      if sent <> Ok () then
+        false
+      else
+        match readAll net client Bytes.empty |> Option.andThen (String.splitOnce "\r\n\r\n") with
+        | Some ("HTTP/1.1 100 Observed", reply) ->
+          match String.splitOnce "\r\n\r\n" reply with
+          | Some (_, body) -> body = "abcde"
+          | None -> false
+        | _ -> false
+  let stopped = c.cancel server
+  let joined = c.await server
+  response && joined = Ok ()
 
 finish : Runtime -> Listener -> Connection -> Nursery -> Bool / { Clock, Concurrency, Net, Tls }
 let finish runtime listener report scope =
@@ -117,7 +152,9 @@ let finish runtime listener report scope =
     | Ok client ->
       let message =
         Bytes.fromString "GET /close HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-      net.send client message = Ok () && untilClosed net client Bytes.empty
+      let sent = net.send client message
+      let parts = readAll net client Bytes.empty |> Option.andThen (String.splitOnce "\r\n\r\n")
+      sent = Ok () && Option.map (fun (_, body) -> body) parts = Some "GET/close"
   let stopped = c.cancel server
   let joined = c.await server
   response && joined = Ok ()
@@ -152,7 +189,8 @@ let test runtime listener =
   let spawns = Async.collect c events
   let usingCustom = { runtime with net = methods net (replaceBody net) net.recv net.close }
   let fourth = c.scope (pooled runtime usingCustom listener "PUT")
-  first && second && third && fourth && List.length spawns = 2 && closed runtime listener
+  let echoed = c.scope (requestBody runtime listener)
+  first && second && third && fourth && List.length spawns = 2 && echoed && closed runtime listener
 
 public main : Runtime -> Unit / { Clock, Concurrency, Console, Net, Tls }
 let main runtime =

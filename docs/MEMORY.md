@@ -2439,6 +2439,15 @@ server:
   and migrations.
   Ordinary task publication and final release govern every copy. A
   captured value returned by the handler can outlive the serving scope.
+  Request framing accepts either an existing transport or a connection
+  and its unbound receive and send methods. The latter representation
+  avoids retaining several closures on every idle native reader. An
+  expectation can still invoke a custom single-buffer send while ordinary
+  buffered output uses the native gather method. A complete persistent
+  reply returns to the driver directly. A pipeline, streaming producer or
+  other direct output path binds the sender and transport when needed.
+  The existing transport path binds them once per session. Both forms
+  share all parsing, body limits, chunk termination and trailer handling.
   The **worker count** is the host's available parallelism — which on Linux already
   honors the process's cgroup CPU quota and scheduler affinity, so a containerized
   or pinned run scales to its CPU budget with no extra probing — overridable by

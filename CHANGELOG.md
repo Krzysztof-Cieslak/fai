@@ -29,6 +29,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Unix, the native plaintext HTTP reader can distribute reference-count
   updates across bounded copies of small immutable handler data. Captured
   channels, files and other native resources keep their identity.
+- Native Unix plaintext HTTP readers retain less memory per connection.
+  They bind a complete output transport only when a response or pipeline
+  needs one. Interim responses still use the supplied `Net.send` method.
 
 ### Fixed
 

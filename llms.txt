@@ -1289,8 +1289,9 @@ This supports structured source/timer tasks through an entire response. The
 optional `sse` package uses it for automatic heartbeat comments; `Web.sseWith`
 forwards producer effects and joins its tasks when sending ends.
 A channel captured by a handler or producer is shared across connections.
-The [producer sample](samples/HttpProducer.fai) reads both requests’ paths
-from the channel after the server joins.
+The [producer sample](samples/HttpProducer.fai) sends a GET and a chunked
+POST with `Expect: 100-continue`. It reads the request paths and decoded
+bodies from the channel after the server joins.
 
 ---
 
@@ -2335,6 +2336,9 @@ Deferred: IANA time zones / `ZonedDateTime` with DST rules (this is offset-only)
    Native plaintext listeners can hold bounded copies of small immutable
    handler data to reduce contention. Every request still runs the handler;
    channels, sockets and file handles retain their identity.
+   A native reader can keep the socket and unbound methods until it needs
+   a full output transport. Interim responses still use `net.send`, even
+   when `net.sendMany` can deliver the completed response directly.
    Server request streams contain independent byte chunks. All chunks are read
    before dispatch; surplus bytes stay with the next request. A client `resp.body` is a
    **lazy `Stream Bytes`** decoded on demand (chunked / Content-Length / read-to-EOF),
