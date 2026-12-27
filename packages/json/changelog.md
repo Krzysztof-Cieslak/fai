@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+### Added
+
+- `JsonDecode.fromDocument` runs a typed decoder on an existing index.
+  `JsonDecode.readDocument` returns a document with located syntax and
+  duplicate-name errors. `Json.fromView`, `Json.fromDocument` and
+  `JsonNumber.fromView` expose selected values without a text round trip.
+- `Json.toBytes` and `JsonEncode.toBytes` emit compact UTF-8 JSON.
+
+### Changed
+
+- Parsing and typed decoding share Fai's `JsonDocument` parser and its
+  536,870,911-byte input limit. Typed decoders read the index directly;
+  custom functions and `JsonDecode.value` receive the selected subtree.
+  Duplicate checks still cover every field before decoding.
+- Tree and document readers share the same typed combinators. Small
+  `JsonEncode.object` builders check previously written names directly;
+  larger builders use a single set insertion per field. Both preserve
+  the first error in field order.
+- Tree output delegates string escaping to `JsonDocument` and writes
+  exact number spellings directly. Plain integer tokens skip decimal
+  normalization when converting to `Int`; overflow still fails.
+- This checkout requires Fai `^0.3.1`. Projects on older compilers can
+  keep using json 0.1.2.
+
 ## [0.1.2] - 2026-12-27
 
 ### Changed

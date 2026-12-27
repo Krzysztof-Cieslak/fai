@@ -1,0 +1,266 @@
+module DocumentSpec
+
+let withDocument text check =
+  match JsonDocument.parse text with
+  | Err error -> Expect.fail error.message
+  | Ok input -> check input
+
+let render document =
+  let tree = Json.fromDocument document
+  let bytes = JsonDocument.toBytes document
+  Expect.all [
+    Expect.isTrue "same compact UTF-8" (Json.toBytes tree = bytes),
+    Expect.isTrue "same number text and field order" (Json.parseBytes bytes = Ok tree),
+    Expect.isTrue "typed identity encoder" (JsonEncode.toBytes JsonEncode.value tree = Ok bytes),
+    Expect.isTrue "pretty output reads back" (Json.parse (Json.toPrettyString tree) = Ok tree)
+  ]
+
+let nested _ =
+  withDocument "{\"a\":[-0,1.0,1e0,1.23E+004,18446744073709551616],\"a\":{},\"β\":\"\\u0000\\n\\\"\"}" render
+
+let adjacentRows _ =
+  let input =
+    "[{\"é\":1,\"a\":[1],\"b\":true},{\"\\u00e9\":1.0,\"a\":[2],\"b\":true,\"b\":0},{\"x\":1e0,\"a\":null},false,{}, {\"x\":-0}]"
+  let expected =
+    "[{\"é\":1,\"a\":[1],\"b\":true},{\"é\":1.0,\"a\":[2],\"b\":true,\"b\":0},{\"x\":1e0,\"a\":null},false,{},{\"x\":-0}]"
+  withDocument input (fun doc ->
+    Expect.equal Test.string.show expected (Json.toString (Json.fromDocument doc)))
+
+let sameColumn (name, text) =
+  let row value = Json.Object [|
+    (name, Json.String text),
+    ("nested", Json.Object [| (name, value) |])
+  |]
+  let first = row Json.Null
+  let second = row (Json.Boolean true)
+  let input = Json.Array [| first, first, second, Json.Object Array.empty, first |]
+  let actual = Json.parseBytes (Json.toBytes input)
+  Expect.isTrue "retained fields follow each individual row" (actual = Ok input)
+
+let textAgreement text =
+  let source =
+    JsonDocument.encode (JsonDocument.Object [|
+      JsonDocument.Field text (JsonDocument.String text),
+      JsonDocument.Field "" (JsonDocument.Array [| JsonDocument.Boolean true, JsonDocument.Null |])
+    |])
+  match JsonDocument.parseBytes source with
+  | Err error -> Expect.fail error.message
+  | Ok input -> render input
+
+let subtree _ =
+  let check input =
+    let selected =
+      JsonDocument.field "b" (JsonDocument.root input) |> Option.andThen (JsonDocument.element 0)
+    match selected with
+    | None -> Expect.fail "missing child"
+    | Some child ->
+      Expect.equal Test.string.show "{\"id\":-0.00e+19,\"id\":\"é\"}" (Json.toString (Json.fromView child))
+  withDocument "{\"a\":null,\"b\":[{\"id\":-0.00e+19,\"id\":\"é\"}]}" check
+
+let numberView _ =
+  let check input =
+    let number i =
+      JsonDocument.element i (JsonDocument.root input) |> Option.andThen JsonNumber.fromView |> Option.map JsonNumber.toString
+    Expect.all [
+      Expect.equal (Test.option Test.string).show (Some "-0.00e+09") (number 0),
+      Expect.isTrue "a numeric string remains a string" (number 1 = None),
+      Expect.isTrue "null remains null" (number 2 = None)
+    ]
+  withDocument "[-0.00e+09,\"42\",null]" check
+
+let permuted _ =
+  let check original =
+    match JsonDocument.permuteArrays (fun n i -> n - i - 1) original with
+    | Err _ -> Expect.fail "valid reversal"
+    | Ok changed ->
+      let decode = JsonDecode.fromDocument (JsonDecode.list (JsonDecode.list JsonDecode.int))
+      Expect.all [
+        Expect.isTrue "changed index" (decode changed = Ok [[4, 3], [2, 1]]),
+        Expect.isTrue "original index" (decode original = Ok [[1, 2], [3, 4]]),
+        render changed
+      ]
+  withDocument "[[1,2],[3,4]]" check
+
+let customSubtree _ =
+  let show = JsonDecode.fromFunction (fun value -> Ok (Json.toString value))
+  let decoder = JsonDecode.field "payload" (JsonDecode.index 1 show)
+  let source = "{\"payload\":[0,{\"text\":\"hi\",\"n\":4.00}],\"unused\":[false]}"
+  let expected = Ok "{\"text\":\"hi\",\"n\":4.00}"
+  withDocument source (fun doc -> Expect.all [
+    Expect.isTrue "custom function gets only the selected value" (JsonDecode.fromDocument decoder doc = expected),
+    Expect.isTrue "same function on a constructed tree" (JsonDecode.decode decoder (Json.fromDocument doc) = expected)
+  ])
+
+let priorDuplicate _ =
+  let source = "{\"unused\":[{\"é\":0,\"\\u00e9\":1}],\"unused\":2}"
+  let decoder = JsonDecode.fail "decoder ran"
+  let path = [JsonDecode.Field "unused", JsonDecode.Index 0, JsonDecode.Field "é"]
+  let error = JsonDecode.Failure path "duplicate object member"
+  withDocument source (fun doc -> Expect.all [
+    Expect.isTrue "document" (JsonDecode.fromDocument decoder doc = Err error),
+    Expect.isTrue "document reader" (JsonDecode.readDocument (Bytes.fromString source) = Err (JsonDecode.Data error)),
+    Expect.isTrue "tree" (JsonDecode.decode decoder (Json.fromDocument doc) = Err error),
+    Expect.isTrue "bytes" (JsonDecode.fromBytes decoder (Bytes.fromString source) = Err (JsonDecode.Data error)),
+    Expect.isTrue "text" (JsonDecode.fromString decoder source = Err (JsonDecode.Data error))
+  ])
+
+let readDocument _ =
+  let input = Bytes.fromString " { \"a\" : [1.00e+2,true] } "
+  let actual = Result.map JsonDocument.toString (JsonDecode.readDocument input)
+  Expect.isTrue "read once for native document output" (actual = Ok "{\"a\":[1.00e+2,true]}")
+
+let changedDuplicate _ =
+  let check doc =
+    match JsonDocument.permuteArrays (fun n i -> n - i - 1) doc with
+    | Err _ -> Expect.fail "valid reversal"
+    | Ok reversed ->
+      let decoder = JsonDecode.succeed ()
+      let duplicate key =
+        Err (JsonDecode.Failure [
+          JsonDecode.Index 0,
+          JsonDecode.Field key
+        ] "duplicate object member")
+      Expect.all [
+        Expect.isTrue "original" (JsonDecode.fromDocument decoder doc = duplicate "a"),
+        Expect.isTrue "reversed" (JsonDecode.fromDocument decoder reversed = duplicate "b")
+      ]
+  withDocument "[{\"a\":1,\"a\":2},{\"b\":1,\"b\":2}]" check
+
+let deepDuplicate _ =
+  let layers token = String.joinArray "" (Array.repeat 2000 token)
+  let source = layers "[true,{\"x\":" ++ "{\"a\":0,\"a\":1}" ++ layers "}]"
+  match JsonDocument.parseBytesWithDepth 4001 (Bytes.fromString source) with
+  | Err e -> Expect.fail e.message
+  | Ok doc ->
+    match JsonDecode.fromDocument (JsonDecode.succeed ()) doc with
+    | Ok _ -> Expect.fail "accepted duplicate"
+    | Err e ->
+      let path = "$" ++ layers "[1][\"x\"]" ++ "[\"a\"]: duplicate object member"
+      Expect.equal Test.string.show path (JsonDecode.errorToString e)
+
+let dependentObject _ =
+  let choice expectArray =
+    if expectArray then
+      JsonDecode.field "body" (JsonDecode.list JsonDecode.int)
+    else
+      JsonDecode.map (fun value -> [value]) (JsonDecode.field "body" JsonDecode.int)
+  let decoder = JsonDecode.andThen choice (JsonDecode.field "many" JsonDecode.bool)
+  withDocument "{\"many\":true,\"body\":[1.00e2,-0]}" (fun doc ->
+    Expect.isTrue "dependent decoder still sees its parent" (JsonDecode.fromDocument decoder doc = Ok [
+      100,
+      0
+    ]))
+
+let arrayAlternatives _ =
+  let either = JsonDecode.oneOf [JsonDecode.int, JsonDecode.map String.length JsonDecode.string]
+  let decoder = JsonDecode.field "list" (JsonDecode.array either)
+  let path = [JsonDecode.Field "list", JsonDecode.Index 2]
+  let expected =
+    Err (JsonDecode.Alternatives [
+      JsonDecode.Failure path "expected integer, got boolean",
+      JsonDecode.Failure path "expected string, got boolean"
+    ])
+  withDocument "{\"list\":[1,\"hello\",false]}" (fun doc -> Expect.all [
+    Expect.isTrue "indexed error" (JsonDecode.fromDocument decoder doc = expected),
+    Expect.isTrue "tree error" (JsonDecode.decode decoder (Json.fromDocument doc) = expected)
+  ])
+
+let pairs _ =
+  let decoder = JsonDecode.keyValuePairs (JsonDecode.nullable JsonDecode.int)
+  let expected = Ok [("β", None), ("a", Some 99)]
+  withDocument "{\"β\":null,\"a\":99}" (fun doc -> Expect.all [
+    Expect.isTrue "indexed pairs" (JsonDecode.fromDocument decoder doc = expected),
+    Expect.isTrue "tree pairs" (JsonDecode.decode decoder (Json.fromDocument doc) = expected)
+  ])
+
+let typedFailure _ =
+  let data = [| 0.0, Float.fromBits 0x7ff0000000000000 |]
+  let actual = JsonEncode.toBytes (JsonEncode.array JsonEncode.float) data
+  Expect.isTrue "nonfinite number keeps the index" (actual = Err {
+    message = "non-finite Float is not a JSON number",
+    path = [JsonEncode.Index 1]
+  })
+
+let integerEdges _ =
+  let decoder = JsonDecode.list JsonDecode.int
+  let text = "[999999999999999999,1000000000000000000,-99999999999999999,1e3,1.00,-0]"
+  let expected = Ok [999999999999999999, 1000000000000000000, -99999999999999999, 1000, 1, 0]
+  Expect.isTrue "short integers and exact decimals agree" (JsonDecode.fromString decoder text = expected)
+
+let decoderAgreement (key, position) =
+  let values = Json.Array [|
+    Json.Null,
+    Json.Number (JsonNumber.fromInt position),
+    Json.Boolean true
+  |]
+  let tree = Json.Object [| (key, values) |]
+  let decoder =
+    JsonDecode.optionalField key (JsonDecode.index position (JsonDecode.nullable JsonDecode.int))
+  let expected =
+    if position = 0 then
+      Ok (Some None)
+    else if position = 1 then
+      Ok (Some (Some 1))
+    else
+      let message =
+        if position = 2 then "expected integer, got boolean" else "array index is out of bounds"
+      Err (JsonDecode.Failure [JsonDecode.Field key, JsonDecode.Index position] message)
+  let bytes = Json.toBytes tree
+  Expect.all [
+    Expect.isTrue "tree input" (JsonDecode.decode decoder tree = expected),
+    Expect.isTrue "indexed input" (JsonDecode.fromBytes decoder bytes = Result.mapError JsonDecode.Data expected)
+  ]
+
+let readSelected text =
+  let data = Json.Object [| ("visible", Json.String text), ("other", Json.Null) |]
+  let decoder = JsonDecode.field "visible" JsonDecode.value
+  let actual = JsonDecode.fromBytes decoder (Json.toBytes data)
+  Expect.isTrue "selected value preserves every Unicode scalar" (actual = Ok (Json.String text))
+
+let invalidUtf8 _ =
+  let source = Bytes.concat (Bytes.fromString "?\n\"λ😀") (Bytes.fromList [237, 160, 128])
+  let expected = { column = 4, line = 2, message = "invalid UTF-8", offset = 9 }
+  Expect.isTrue "syntax errors keep byte offsets and scalar columns" (JsonDecode.fromBytes JsonDecode.value source = Err (JsonDecode.Syntax expected))
+
+let unselected _ =
+  let unused = String.joinArray "," (Array.repeat 10000 "{\"n\":1e999999,\"s\":\"unused\"}")
+  let source = "{\"unused\":[" ++ unused ++ "],\"selected\":-9223372036854775808}"
+  let actual =
+    JsonDecode.fromBytes (JsonDecode.field "selected" JsonDecode.int) (Bytes.fromString source)
+  Expect.isTrue "skip conversion of unrequested numbers and strings" (actual = Ok (-9223372036854775808))
+
+let deep _ =
+  let layers token = String.joinArray "" (Array.repeat 5000 token)
+  let text = layers "[{\"value\":" ++ "-0" ++ layers "}]"
+  match JsonDocument.parseBytesWithDepth 10000 (Bytes.fromString text) with
+  | Err e -> Expect.fail e.message
+  | Ok doc ->
+    match JsonDecode.fromDocument JsonDecode.value doc with
+    | Err e -> Expect.fail (JsonDecode.errorToString e)
+    | Ok tree -> Expect.equal Test.string.show text (Json.toString tree)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "Document codecs" [
+  Test.test "materialization preserves repeated fields and exact number tokens" nested,
+  Test.test "adjacent objects retain changed names, sizes, values and exact number text" adjacentRows,
+  Test.property "repeated columns preserve every nested value" (Test.tuple2 Test.string Test.string) sameColumn,
+  Test.property "tree and document writers agree on Unicode names and values" Test.string textAgreement,
+  Test.test "a view materializes only its selected subtree" subtree,
+  Test.test "only number views yield checked numbers" numberView,
+  Test.test "decoding follows the selected permutation without changing aliases" permuted,
+  Test.test "custom decoders receive the same selected value on both inputs" customSubtree,
+  Test.test "the first nested duplicate wins before schema checks" priorDuplicate,
+  Test.test "checked document input can go directly to the document writer" readDocument,
+  Test.test "duplicate paths follow permuted order" changedDuplicate,
+  Test.test "deep duplicate paths retain both kinds of parent" deepDuplicate,
+  Test.test "dependent field decoding sees the original input" dependentObject,
+  Test.test "alternatives keep the enclosing array and field path" arrayAlternatives,
+  Test.test "object iteration retains names, nulls and order" pairs,
+  Test.test "the byte encoder preserves a located error" typedFailure,
+  Test.test "integer decoding handles both sides of the bounded fast path" integerEdges,
+  Test.property "tree and index lookups agree on nulls, values and located failures" (Test.tuple2 Test.string Test.int) decoderAgreement,
+  Test.property "a selected raw value reads its subtree" Test.string readSelected,
+  Test.test "malformed UTF-8 wins over earlier syntax errors" invalidUtf8,
+  Test.test "a narrow decoder reads past a large unused field" unselected,
+  Test.test "materialization and output keep a bounded native stack" deep
+]

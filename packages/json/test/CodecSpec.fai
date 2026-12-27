@@ -287,7 +287,11 @@ let case040 _ =
 let treeRoundTrip tree =
   match JsonEncode.toString encodeTree tree with
   | Err _ -> false
-  | Ok text -> JsonDecode.fromString treeDecoder text = Ok tree
+  | Ok text ->
+    match Json.parse text with
+    | Err _ -> false
+    | Ok value ->
+      JsonDecode.fromString treeDecoder text = Ok tree && JsonDecode.decode treeDecoder value = Ok tree
 
 let case041 testInput =
   let tree = testInput
@@ -404,10 +408,39 @@ let checkNames names =
     match firstRepeat [] names with
     | None -> Ok ()
     | Some name -> Err (JsonDecode.Failure [JsonDecode.Field name] "duplicate object member")
-  let actual = JsonDecode.decode (JsonDecode.succeed ()) (Json.Object members)
-  Expect.isTrue "report the first repeated name, or accept every distinct name" (actual = expected)
+  let decoder = JsonDecode.succeed ()
+  let tree = Json.Object members
+  match JsonDocument.parseBytes (Json.toBytes tree) with
+  | Err error -> Expect.fail error.message
+  | Ok doc -> Expect.all [
+    Expect.isTrue "first repeated name in the tree" (JsonDecode.decode decoder tree = expected),
+    Expect.isTrue "first repeated name in the document" (JsonDecode.fromDocument decoder doc = expected)
+  ]
 
 let generatedNames numbers = checkNames (List.map (fun n -> Int.toString (n % 11)) numbers)
+
+let encodedNames numbers =
+  let names = List.map (fun n -> Int.toString (n % 11)) numbers
+  let fields = List.map (fun key -> (key, JsonEncode.null ())) names
+  let expected =
+    match firstRepeat [] names with
+    | None -> Ok (Json.Object (Array.fromList (List.map (fun key -> (key, Json.Null)) names)))
+    | Some name -> Err { message = "duplicate object member", path = [JsonEncode.Field name] }
+  Expect.isTrue "preserve order or locate the first repeated name" (JsonEncode.object fields = expected)
+
+let errorOrder count =
+  let fields = List.map (fun i -> (Int.toString i, JsonEncode.int i)) (List.range 0 count)
+  let failed = JsonEncode.float (Float.fromBits 0x7ff0000000000000)
+  let assemble suffix = JsonEncode.object (List.append fields suffix)
+  Expect.all [
+    Expect.isTrue "an earlier value error wins" (assemble [
+      ("bad", failed),
+      ("0", failed)
+    ] = Err { message = "non-finite Float is not a JSON number", path = [JsonEncode.Field "bad"] }),
+    Expect.isTrue "a duplicate precedes its own value error" (assemble [
+      ("0", failed)
+    ] = Err { message = "duplicate object member", path = [JsonEncode.Field "0"] })
+  ]
 
 let nestedBeforeRepeatedName _ =
   let input =
@@ -509,6 +542,10 @@ let tests = Test.describe "CodecSpec" [
   ]),
   Test.test "visit the prior subtree before checking later names" nestedBeforeRepeatedName,
   Test.property "object decoding agrees with the first repeated name" (Test.list Test.int) generatedNames,
+  Test.property "object encoding agrees with the first repeated name" (Test.list Test.int) encodedNames,
+  Test.test "small objects check errors in field order" (fun _ -> errorOrder 6),
+  Test.test "the ninth field still compares with the first name" (fun _ -> errorOrder 8),
+  Test.test "large objects check errors in field order" (fun _ -> errorOrder 64),
   Test.test "duplicate keys remain visible after set growth" duplicateAfterGrowth,
   Test.test "repeated keys in distinct containers remain valid" nestedKeysAreLocal,
   Test.test "deep validation uses an explicit traversal stack" deepValidation,

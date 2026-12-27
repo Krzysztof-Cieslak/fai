@@ -81,21 +81,39 @@ let listFrom encoder input i output =
 public list : Encoder 'a -> Encoder (List 'a)
 let list encoder input = listFrom encoder input 0 Array.empty
 
+let duplicate name = Err { message = "duplicate object member", path = [Field name] }
+
 let objectFrom fields seen output =
   match fields with
   | [] -> Ok (Json.Object output)
   | (name, result) :: rest ->
-    if HashSet.member name seen then
-      Err { message = "duplicate object member", path = [Field name] }
+    let next = HashSet.insert name seen
+    if HashSet.size next = Array.length output then
+      duplicate name
     else
       match result with
       | Err error -> Err (prefix (Field name) error)
-      | Ok value -> objectFrom rest (HashSet.insert name seen) (Array.push (name, value) output)
+      | Ok value -> objectFrom rest next (Array.push (name, value) output)
+
+// For a small record the output already contains every earlier name.
+let smallObject fields output =
+  match fields with
+  | [] -> Ok (Json.Object output)
+  | (name, result) :: rest ->
+    if Array.length output = 8 then
+      let seen = Array.foldl (fun set (key, _) -> HashSet.insert key set) HashSet.empty output
+      objectFrom fields seen output
+    else if Json.earlierName output name (Array.length output) then
+      duplicate name
+    else
+      match result with
+      | Err error -> Err (prefix (Field name) error)
+      | Ok value -> smallObject rest (Array.push (name, value) output)
 
 /// Combine encoded object fields in order, rejecting duplicate field names.
 /// Each field result may come from a different typed encoder.
 public object : List (String * Result Json.Value Error) -> Result Json.Value Error
-let object fields = objectFrom fields HashSet.empty Array.empty
+let object fields = smallObject fields Array.empty
 
 /// Encode a string-keyed dictionary with fields sorted by key for stable output.
 public dict : Encoder 'a -> Encoder (HashDict String 'a)
@@ -111,6 +129,11 @@ let compareKeys left right =
 let encodeField encoder pair =
   let (name, value) = pair
   (name, encoder value)
+
+/// Encode an application value directly to compact UTF-8 JSON.
+public toBytes : Encoder 'a -> 'a -> Result Bytes Error
+let toBytes encoder input = Result.map Json.toBytes (encoder input)
+example: toBytes int 17 = Ok (Bytes.fromString "17")
 
 /// Encode an application value and render compact JSON.
 public toString : Encoder 'a -> 'a -> Result String Error

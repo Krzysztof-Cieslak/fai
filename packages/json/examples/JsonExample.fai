@@ -1,8 +1,16 @@
 module JsonExample
 
-// Exact numbers and duplicate members survive a parse/render round trip.
+// Parse once. A typed decoder reads the index, and the tree preserves every
+// field, including the large number that the decoder did not select.
 public main : Runtime -> Unit / { Console }
 let main runtime =
-  match Json.parse "{\"message\":\"Hello, JSON!\",\"large\":123456789012345678901234567890}" with
-  | Err error -> runtime.console.writeLine (Json.errorToString error)
-  | Ok value -> runtime.console.writeLine (Json.toPrettyString value)
+  let source = "{\"message\":\"Hello, JSON!\",\"large\":123456789012345678901234567890}"
+  match JsonDocument.parse source with
+  | Err error -> runtime.console.writeLine error.message
+  | Ok doc ->
+    let message = JsonDecode.field "message" JsonDecode.string
+    match JsonDecode.fromDocument message doc with
+    | Err error -> runtime.console.writeLine (JsonDecode.errorToString error)
+    | Ok text ->
+      let written = runtime.console.writeLine text
+      runtime.console.writeLine (Json.toPrettyString (Json.fromDocument doc))

@@ -30,7 +30,7 @@ selection includes `postgres`; pure contracts still run through `fai test`.
 
 ## Daily package development
 
-Use an installed Fai release. Package CI pins **0.3.0-alpha** in
+Use an installed Fai release. Package CI pins **0.3.1** in
 [`packages/ci/compiler.json`](../packages/ci/compiler.json). Its version can
 advance independently of the bootstrap compiler. To use those exact bytes,
 choose a new installation directory, use Python 3.12 and run:

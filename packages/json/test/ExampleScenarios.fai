@@ -18,11 +18,12 @@ let encoder user = JsonEncode.object [
 exactNumbers : Test.Context -> Test.Check
 let exactNumbers _ =
   let source = "{\"message\":\"Hello, JSON!\",\"large\":123456789012345678901234567890}"
-  match Json.parse source with
-  | Err error -> Test.error (Json.errorToString error)
-  | Ok value ->
-    let message = JsonDecode.decode (JsonDecode.field "message" JsonDecode.string) value
-    let number = JsonDecode.decode (JsonDecode.field "large" JsonDecode.value) value
+  match JsonDocument.parse source with
+  | Err error -> Test.error error.message
+  | Ok doc ->
+    let message = JsonDecode.fromDocument (JsonDecode.field "message" JsonDecode.string) doc
+    let number = JsonDecode.fromDocument (JsonDecode.field "large" JsonDecode.value) doc
+    let value = Json.fromDocument doc
     Expect.all [
       Expect.ok JsonDecode.errorToString (Expect.equal identity "Hello, JSON!") message,
       Expect.ok JsonDecode.errorToString (fun value ->

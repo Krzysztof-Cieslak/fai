@@ -212,6 +212,15 @@ let original value =
   let parsed = Result.map JsonNumber.toString (JsonNumber.fromString spelling)
   Expect.isTrue "all digits and exponent markers survive validation" (parsed = Ok spelling)
 
+let intRoundTrip n =
+  let value = mix n
+  Expect.isTrue "full-width integer round trip" (JsonNumber.toInt (JsonNumber.fromInt value) = Ok value)
+
+let wrappedInteger token =
+  let actual = JsonDecode.fromString JsonDecode.int token
+  let expected = Err (JsonDecode.Data (JsonDecode.Failure [] "number is outside Int range"))
+  Expect.isTrue "a wrapped digit sequence must fail the checked decoder" (actual = expected)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "NumberSpec" [
   Test.test "number keys are ordered and compared by spelling" spellings,
@@ -224,6 +233,13 @@ let tests = Test.describe "NumberSpec" [
   Test.test "an incomplete exponent reports the required digit" (fun _ ->
     invalid "3e-" 3 "expected exponent digit"),
   Test.property "validating an exact exponent spelling preserves it" Test.int original,
+  Test.property "integer tokens recover the full signed word" Test.int intRoundTrip,
+  Test.test "a positive integer that wraps to zero fails" (fun _ ->
+    wrappedInteger "18446744073709551616"),
+  Test.test "a negative integer that wraps to one fails" (fun _ ->
+    wrappedInteger "-18446744073709551615"),
+  Test.test "a long integer is checked without decimal expansion" (fun _ ->
+    wrappedInteger (String.joinArray "" (Array.repeat 100000 "9"))),
   Test.test "integer \"-9223372036854775808\" = Ok (-9223372036854775808)" case001,
   Test.test "integer \"9223372036854775807\" = Ok 9223372036854775807" case002,
   Test.test "integer \"9223372036854775808\" = Err \"number is outside Int range\"" case003,

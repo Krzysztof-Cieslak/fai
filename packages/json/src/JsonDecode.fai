@@ -16,12 +16,14 @@ public type ReadError =
   | Data Error
 
 /// A pure, reusable conversion from a JSON value to an application value.
+/// Each combinator builds readers for trees and views. The entry point
+/// selects one reader, so collection loops pass elements through directly.
 public opaque type Decoder 'a =
-  | MkDecoder (Json.Value -> Result 'a Error)
+  | MkDecoder (Json.Value -> Result 'a Error) (JsonDocument.View -> Result 'a Error)
 
-let apply decoder value =
-  match decoder with
-  | MkDecoder run -> run value
+let onTree (MkDecoder run _) = run
+
+let onView (MkDecoder _ run) = run
 
 let failure message = Err (Failure [] message)
 
@@ -30,113 +32,141 @@ let prefix segment error =
   | Failure path message -> Failure (segment :: path) message
   | Alternatives errors -> Alternatives (List.map (prefix segment) errors)
 
-let kind value =
+let treeKind value =
   match value with
-  | Json.Null -> "null"
-  | Json.Boolean _ -> "boolean"
-  | Json.Number _ -> "number"
-  | Json.String _ -> "string"
-  | Json.Array _ -> "array"
-  | Json.Object _ -> "object"
+  | Json.Null -> JsonDocument.NullKind
+  | Json.Boolean _ -> JsonDocument.BooleanKind
+  | Json.Number _ -> JsonDocument.NumberKind
+  | Json.String _ -> JsonDocument.StringKind
+  | Json.Array _ -> JsonDocument.ArrayKind
+  | Json.Object _ -> JsonDocument.ObjectKind
 
-let expected name value = failure ("expected " ++ name ++ ", got " ++ kind value)
+let describe kind =
+  match kind with
+  | JsonDocument.NullKind -> "null"
+  | JsonDocument.BooleanKind -> "boolean"
+  | JsonDocument.NumberKind -> "number"
+  | JsonDocument.StringKind -> "string"
+  | JsonDocument.ArrayKind -> "array"
+  | JsonDocument.ObjectKind -> "object"
+
+let expected name kind = failure ("expected " ++ name ++ ", got " ++ describe kind)
 
 /// Build a custom decoder. Public entry points still validate duplicate keys.
 public fromFunction : (Json.Value -> Result 'a Error) -> Decoder 'a
-let fromFunction run = MkDecoder run
+let fromFunction run = MkDecoder run (fun view -> run (Json.fromView view))
 
 /// Accept the JSON value itself.
 public value : Decoder Json.Value
-let value = MkDecoder (fun input -> Ok input)
+let value = fromFunction (fun input -> Ok input)
+
+let scalar name view result =
+  match result with
+  | Some result -> Ok result
+  | None -> expected name (JsonDocument.kind view)
+
+let treeString input =
+  match input with
+  | Json.String text -> Ok text
+  | _ -> expected "string" (treeKind input)
 
 /// Accept a string.
 public string : Decoder String
-let string =
-  MkDecoder (fun input ->
-    match input with
-    | Json.String text -> Ok text
-    | other -> expected "string" other)
+let string = MkDecoder treeString (fun view -> scalar "string" view (JsonDocument.asString view))
+
+let treeBool input =
+  match input with
+  | Json.Boolean b -> Ok b
+  | _ -> expected "boolean" (treeKind input)
 
 /// Accept a boolean.
 public bool : Decoder Bool
-let bool =
-  MkDecoder (fun input ->
-    match input with
-    | Json.Boolean b -> Ok b
-    | other -> expected "boolean" other)
+let bool = MkDecoder treeBool (fun view -> scalar "boolean" view (JsonDocument.asBool view))
+
+let treeNumber input =
+  match input with
+  | Json.Number n -> Ok n
+  | _ -> expected "number" (treeKind input)
 
 /// Accept an exact JSON number without narrowing its precision.
 public number : Decoder JsonNumber.Number
-let number =
-  MkDecoder (fun input ->
+let number = MkDecoder treeNumber (fun view -> scalar "number" view (JsonNumber.fromView view))
+
+let numeric name convert =
+  let read n = Result.mapError (fun message -> Failure [] message) (convert n)
+  let tree input =
     match input with
-    | Json.Number n -> Ok n
-    | other -> expected "number" other)
+    | Json.Number n -> read n
+    | _ -> expected name (treeKind input)
+  let indexed view =
+    match JsonNumber.fromView view with
+    | Some n -> read n
+    | None -> expected name (JsonDocument.kind view)
+  MkDecoder tree indexed
 
 /// Accept an exactly integral number in the signed 64-bit range.
 public int : Decoder Int
-let int =
-  MkDecoder (fun input ->
-    match input with
-    | Json.Number n -> Result.mapError (fun message -> Failure [] message) (JsonNumber.toInt n)
-    | other -> expected "integer" other)
+let int = numeric "integer" JsonNumber.toInt
 
 /// Round a JSON number to finite binary64, ties to even.
 public float : Decoder Float
-let float =
-  MkDecoder (fun input ->
-    match input with
-    | Json.Number n -> Result.mapError (fun message -> Failure [] message) (JsonNumber.toFloat n)
-    | other -> expected "number" other)
+let float = numeric "number" JsonNumber.toFloat
 
 /// Accept only null and return the supplied value.
 public null : 'a -> Decoder 'a
 let null result =
-  MkDecoder (fun input ->
-    match input with
-    | Json.Null -> Ok result
-    | other -> expected "null" other)
+  let read kind = if kind = JsonDocument.NullKind then Ok result else expected "null" kind
+  MkDecoder (fun input -> read (treeKind input)) (fun view -> read (JsonDocument.kind view))
+
+let readNullable kind run input =
+  if kind = JsonDocument.NullKind then Ok None else Result.map (fun x -> Some x) (run input)
 
 /// Null becomes None; every other value must satisfy the supplied decoder.
 public nullable : Decoder 'a -> Decoder (Option 'a)
-let nullable decoder =
+let nullable (MkDecoder tree indexed) =
   MkDecoder (fun input ->
-    match input with
-    | Json.Null -> Ok None
-    | other -> Result.map (fun x -> Some x) (apply decoder other))
+    readNullable (treeKind input) tree input) (fun view ->
+    readNullable (JsonDocument.kind view) indexed view)
 
 /// A decoder that succeeds without inspecting the input.
 public succeed : 'a -> Decoder 'a
-let succeed result = MkDecoder (fun _ -> Ok result)
+let succeed result = MkDecoder (fun _ -> Ok result) (fun _ -> Ok result)
 
 /// A decoder that fails with a message at the current path.
 public fail : String -> Decoder 'a
-let fail message = MkDecoder (fun _ -> failure message)
+let fail message = MkDecoder (fun _ -> failure message) (fun _ -> failure message)
+
+let mapResult transform run input = Result.map transform (run input)
 
 /// Transform a decoded value.
 public map : ('a -> 'b) -> Decoder 'a -> Decoder 'b
-let map transform decoder = MkDecoder (fun input -> Result.map transform (apply decoder input))
+let map transform (MkDecoder tree indexed) =
+  MkDecoder (mapResult transform tree) (mapResult transform indexed)
+
+let combineResults combine left right input =
+  match left input with
+  | Err e -> Err e
+  | Ok a -> Result.map (combine a) (right input)
 
 /// Combine two decoders over the same input, in left-to-right error order.
 public map2 : ('a -> 'b -> 'c) -> Decoder 'a -> Decoder 'b -> Decoder 'c
-let map2 combine left right =
-  MkDecoder (fun input ->
-    match apply left input with
-    | Err e -> Err e
-    | Ok a -> Result.map (combine a) (apply right input))
+let map2 combine (MkDecoder leftTree leftView) (MkDecoder rightTree rightView) =
+  MkDecoder (combineResults combine leftTree rightTree) (combineResults combine leftView rightView)
 
 /// Apply another decoded argument, suitable for a pipeline of record fields.
 public andMap : Decoder 'a -> Decoder ('a -> 'b) -> Decoder 'b
 let andMap argument function = map2 (fun f x -> f x) function argument
 
+let dependent select choose run input =
+  match run input with
+  | Err e -> Err e
+  | Ok result -> select (choose result) input
+
 /// Select a decoder from a decoded value; the selected decoder sees the original
 /// input. This supports tagged unions and validation dependent on another field.
 public andThen : ('a -> Decoder 'b) -> Decoder 'a -> Decoder 'b
-let andThen choose decoder =
-  MkDecoder (fun input ->
-    match apply decoder input with
-    | Err e -> Err e
-    | Ok result -> apply (choose result) input)
+let andThen choose (MkDecoder tree indexed) =
+  MkDecoder (dependent onTree choose tree) (dependent onView choose indexed)
 
 let findField name members i =
   if i = Array.length members then
@@ -145,43 +175,60 @@ let findField name members i =
     let (key, value) = Array.unsafeGet i members
     if key = name then Some value else findField name members (i + 1)
 
-let requiredMember name decoder input =
-  match input with
-  | Json.Object members ->
-    match findField name members 0 with
-    | None -> Err (Failure [Field name] "missing required field")
-    | Some value -> Result.mapError (prefix (Field name)) (apply decoder value)
-  | other -> expected "object" other
+let readMember name missing run child =
+  match child with
+  | None -> missing name
+  | Some value ->
+    match run value with
+    | Ok result -> Ok result
+    | Err error -> Err (prefix (Field name) error)
+
+let memberDecoder name missing (MkDecoder tree indexed) =
+  let readTree input =
+    match input with
+    | Json.Object fields -> readMember name missing tree (findField name fields 0)
+    | _ -> expected "object" (treeKind input)
+  let readView view =
+    let kind = JsonDocument.kind view
+    if kind = JsonDocument.ObjectKind then
+      readMember name missing indexed (JsonDocument.field name view)
+    else
+      expected "object" kind
+  MkDecoder readTree readView
 
 /// Decode a required object field. Unknown fields are accepted.
 public field : String -> Decoder 'a -> Decoder 'a
-let field name decoder = MkDecoder (requiredMember name decoder)
-
-let optionalMember name decoder input =
-  match input with
-  | Json.Object members ->
-    match findField name members 0 with
-    | None -> Ok None
-    | Some value ->
-      Result.map (fun x -> Some x) (Result.mapError (prefix (Field name)) (apply decoder value))
-  | other -> expected "object" other
+let field name decoder =
+  memberDecoder name (fun key -> Err (Failure [Field key] "missing required field")) decoder
 
 /// An absent field becomes None. A present field must satisfy the decoder,
 /// including when it is null. Use nullable explicitly to accept a present null.
 public optionalField : String -> Decoder 'a -> Decoder (Option 'a)
-let optionalField name decoder = MkDecoder (optionalMember name decoder)
+let optionalField name decoder =
+  memberDecoder name (fun _ -> Ok None) (map (fun x -> Some x) decoder)
 
-let arrayIndex position decoder input =
-  match input with
-  | Json.Array values ->
-    match Array.get position values with
-    | None -> Err (Failure [Index position] "array index is out of bounds")
-    | Some value -> Result.mapError (prefix (Index position)) (apply decoder value)
-  | other -> expected "array" other
+let arrayIndex position run child =
+  match child with
+  | None -> Err (Failure [Index position] "array index is out of bounds")
+  | Some value ->
+    match run value with
+    | Ok result -> Ok result
+    | Err error -> Err (prefix (Index position) error)
 
 /// Decode an array element at a nonnegative index.
 public index : Int -> Decoder 'a -> Decoder 'a
-let index position decoder = MkDecoder (arrayIndex position decoder)
+let index position (MkDecoder tree indexed) =
+  let readTree input =
+    match input with
+    | Json.Array values -> arrayIndex position tree (Array.get position values)
+    | _ -> expected "array" (treeKind input)
+  let readView view =
+    let kind = JsonDocument.kind view
+    if kind = JsonDocument.ArrayKind then
+      arrayIndex position indexed (JsonDocument.element position view)
+    else
+      expected "array" kind
+  MkDecoder readTree readView
 
 /// Follow a sequence of object field names.
 public at : List String -> Decoder 'a -> Decoder 'a
@@ -190,84 +237,107 @@ let at names decoder =
   | [] -> decoder
   | name :: rest -> field name (at rest decoder)
 
-let arrayFrom decoder values i output =
+let arrayFrom run values i output =
   if i = Array.length values then
     Ok output
   else
-    match apply decoder (Array.unsafeGet i values) with
+    match run (Array.unsafeGet i values) with
     | Err e -> Err (prefix (Index i) e)
-    | Ok value -> arrayFrom decoder values (i + 1) (Array.push value output)
+    | Ok value -> arrayFrom run values (i + 1) (Array.push value output)
+
+let arrayView run view i output =
+  match JsonDocument.element i view with
+  | None -> Ok output
+  | Some child ->
+    match run child with
+    | Err e -> Err (prefix (Index i) e)
+    | Ok value -> arrayView run view (i + 1) (Array.push value output)
 
 /// Decode every array element in order.
 public array : Decoder 'a -> Decoder (Array 'a)
-let array decoder =
-  MkDecoder (fun input ->
+let array (MkDecoder tree indexed) =
+  let readTree input =
     match input with
-    | Json.Array values -> arrayFrom decoder values 0 (Array.withCapacity (Array.length values))
-    | other -> expected "array" other)
+    | Json.Array values -> arrayFrom tree values 0 (Array.withCapacity (Array.length values))
+    | _ -> expected "array" (treeKind input)
+  let readView view =
+    let kind = JsonDocument.kind view
+    if kind = JsonDocument.ArrayKind then
+      arrayView indexed view 0 (Array.withCapacity (Option.withDefault 0 (JsonDocument.length view)))
+    else
+      expected "array" kind
+  MkDecoder readTree readView
 
 /// Decode a JSON array as a linked list.
 public list : Decoder 'a -> Decoder (List 'a)
 let list decoder = map Array.toList (array decoder)
 
-let membersFrom decoder members i output =
-  if i = Array.length members then
+let membersFrom run fields i output =
+  if i = Array.length fields then
     Ok (List.reverse output)
   else
-    let (name, value) = Array.unsafeGet i members
-    match apply decoder value with
+    let (name, value) = Array.unsafeGet i fields
+    match run value with
     | Err e -> Err (prefix (Field name) e)
-    | Ok decoded -> membersFrom decoder members (i + 1) ((name, decoded) :: output)
+    | Ok decoded -> membersFrom run fields (i + 1) ((name, decoded) :: output)
+
+let membersView run view i output =
+  match JsonDocument.member i view with
+  | None -> Ok (List.reverse output)
+  | Some (name, value) ->
+    match run value with
+    | Err e -> Err (prefix (Field name) e)
+    | Ok decoded -> membersView run view (i + 1) ((name, decoded) :: output)
 
 /// Decode object values, preserving member order.
 public keyValuePairs : Decoder 'a -> Decoder (List (String * 'a))
-let keyValuePairs decoder =
-  MkDecoder (fun input ->
+let keyValuePairs (MkDecoder tree indexed) =
+  let readTree input =
     match input with
-    | Json.Object members -> membersFrom decoder members 0 []
-    | other -> expected "object" other)
+    | Json.Object fields -> membersFrom tree fields 0 []
+    | _ -> expected "object" (treeKind input)
+  let readView view =
+    let kind = JsonDocument.kind view
+    if kind = JsonDocument.ObjectKind then membersView indexed view 0 [] else expected "object" kind
+  MkDecoder readTree readView
 
 /// Decode an object as a string-keyed hash dictionary.
 public dict : Decoder 'a -> Decoder (HashDict String 'a)
 let dict decoder = map HashDict.fromList (keyValuePairs decoder)
 
-let alternatives decoders input errors =
+let alternatives select decoders input errors =
   match decoders with
   | [] ->
     match errors with
     | [] -> failure "no decoders supplied"
     | _ -> Err (Alternatives (List.reverse errors))
   | decoder :: rest ->
-    match apply decoder input with
+    match select decoder input with
     | Ok result -> Ok result
-    | Err error -> alternatives rest input (error :: errors)
+    | Err error -> alternatives select rest input (error :: errors)
 
 /// Try decoders in order, reporting all failures if none succeeds.
 public oneOf : List (Decoder 'a) -> Decoder 'a
-let oneOf decoders = MkDecoder (fun input -> alternatives decoders input [])
+let oneOf decoders =
+  MkDecoder (fun input -> alternatives onTree decoders input []) (fun view -> alternatives onView decoders view [])
 
 /// Defer constructing a recursive decoder until it is applied.
 public lazy : (Unit -> Decoder 'a) -> Decoder 'a
-let lazy build = MkDecoder (fun input -> apply (build ()) input)
+let lazy build =
+  MkDecoder (fun input -> onTree (build ()) input) (fun view -> onView (build ()) view)
 
 type Check =
   | CheckArray (Array Json.Value) Int
   | CheckSmallObject (Array (String * Json.Value)) Int
   | CheckObject (Array (String * Json.Value)) Int (HashSet String)
+  | CheckArrayView JsonDocument.View Int
+  | CheckObjectView JsonDocument.View Int (HashSet String) String
 
 type Step =
   | Done
   | Nested Json.Value Check
+  | NestedView JsonDocument.View Check
   | Duplicate String
-
-// At most seven earlier names are inspected. Check only the current member
-// so errors in a preceding subtree still win over a later duplicate.
-let earlierName members name i =
-  if i = 0 then
-    false
-  else
-    let (key, _) = Array.unsafeGet (i - 1) members
-    key = name || earlierName members name (i - 1)
 
 // Only a child container suspends the sibling scan. Each saved cursor
 // points just past that child, so a failure can reconstruct its whole path.
@@ -275,30 +345,36 @@ let parentField members i path =
   let (name, _) = Array.unsafeGet (i - 1) members
   Field name :: path
 
-// Separate object arms keep the bindings valid on Fai 0.1, which can
-// miscompile variables shared by alternatives in a single pattern.
 let duplicate parents path =
   match parents with
   | [] -> Err (Failure path "duplicate object member")
-  | CheckArray _ i :: more -> duplicate more (Index (i - 1) :: path)
-  | CheckSmallObject members i :: more -> duplicate more (parentField members i path)
-  | CheckObject members i _ :: more -> duplicate more (parentField members i path)
+  | CheckArray _ i :: more | CheckArrayView _ i :: more -> duplicate more (Index (i - 1) :: path)
+  | CheckSmallObject members i :: more | CheckObject members i _ :: more ->
+    duplicate more (parentField members i path)
+  | CheckObjectView _ _ _ name :: more -> duplicate more (Field name :: path)
+
+// Only a child container can have names to inspect.
+let nextContainer values i =
+  if i = Array.length values then
+    i
+  else
+    match Array.unsafeGet i values with
+    | Json.Array _ | Json.Object _ -> i
+    | _ -> nextContainer values (i + 1)
 
 let checkArray values i =
-  if i = Array.length values then
+  let next = nextContainer values i
+  if next = Array.length values then
     Done
   else
-    let value = Array.unsafeGet i values
-    match value with
-    | Json.Array _ | Json.Object _ -> Nested value (CheckArray values (i + 1))
-    | _ -> checkArray values (i + 1)
+    Nested (Array.unsafeGet next values) (CheckArray values (next + 1))
 
 let checkSmall members i =
   if i = Array.length members then
     Done
   else
     let (name, value) = Array.unsafeGet i members
-    if earlierName members name i then
+    if Json.earlierName members name i then
       Duplicate name
     else
       match value with
@@ -327,37 +403,94 @@ let checkValue value =
     if Array.length members <= 8 then checkSmall members 0 else checkObject members 0 HashSet.empty
   | _ -> Done
 
+// Only a document known to contain a duplicate needs a path walk. Follow
+// the current view order, which can differ from the original token order.
+let checkArrayView view i =
+  match JsonDocument.element i view with
+  | None -> Done
+  | Some child ->
+    match JsonDocument.kind child with
+    | JsonDocument.ArrayKind | JsonDocument.ObjectKind ->
+      NestedView child (CheckArrayView view (i + 1))
+    | _ -> checkArrayView view (i + 1)
+
+let checkObjectView view i seen =
+  match JsonDocument.member i view with
+  | None -> Done
+  | Some (name, child) ->
+    let seen = HashSet.insert name seen
+    if HashSet.size seen = i then
+      Duplicate name
+    else
+      match JsonDocument.kind child with
+      | JsonDocument.ArrayKind | JsonDocument.ObjectKind ->
+        NestedView child (CheckObjectView view (i + 1) seen name)
+      | _ -> checkObjectView view (i + 1) seen
+
+let checkView view =
+  match JsonDocument.kind view with
+  | JsonDocument.ArrayKind -> checkArrayView view 0
+  | JsonDocument.ObjectKind -> checkObjectView view 0 HashSet.empty
+  | _ -> Done
+
 // Validate the whole tree once at the public boundary, including unknown fields.
 let unique step parents =
   match step with
   | Duplicate name -> duplicate parents [Field name]
   | Nested value parent -> unique (checkValue value) (parent :: parents)
+  | NestedView view parent -> unique (checkView view) (parent :: parents)
   | Done ->
     match parents with
     | [] -> Ok ()
     | CheckArray values i :: rest -> unique (checkArray values i) rest
     | CheckSmallObject members i :: rest -> unique (checkSmall members i) rest
     | CheckObject members i seen :: rest -> unique (checkObject members i seen) rest
+    | CheckArrayView view i :: rest -> unique (checkArrayView view i) rest
+    | CheckObjectView view i seen _ :: rest -> unique (checkObjectView view i seen) rest
 
 /// Decode a value, rejecting duplicate object members anywhere in the tree.
 public decode : Decoder 'a -> Json.Value -> Result 'a Error
 let decode decoder input =
   match unique (checkValue input) [] with
   | Err e -> Err e
-  | Ok _ -> apply decoder input
+  | Ok _ -> onTree decoder input
 
-let parsed decoder result =
-  match result with
+// The index can reject duplicates in storage order. Locate the first one
+// in document order only on failure, walking views even on this path.
+let checkedDocument input =
+  if JsonDocument.hasUniqueNames input then
+    Ok input
+  else
+    match unique (checkView (JsonDocument.root input)) [] with
+    | Err e -> Err e
+    | Ok _ -> failure "duplicate object member"
+
+/// Decode an existing document. Check all names, including unused fields,
+/// before calling the decoder. Only a duplicate needs a detailed path walk.
+public fromDocument : Decoder 'a -> JsonDocument.Document -> Result 'a Error
+let fromDocument decoder input =
+  match checkedDocument input with
+  | Err e -> Err e
+  | Ok document -> onView decoder (JsonDocument.root document)
+
+/// Read a complete UTF-8 document with the same duplicate checks and
+/// located errors as typed decoding. Keep the index for document operations.
+public readDocument : Bytes -> Result JsonDocument.Document ReadError
+let readDocument source =
+  match Json.document Json.defaultOptions source with
   | Err error -> Err (Syntax error)
-  | Ok input -> Result.mapError (fun error -> Data error) (decode decoder input)
+  | Ok input -> Result.mapError Data (checkedDocument input)
 
 /// Parse a complete JSON document and decode it.
 public fromString : Decoder 'a -> String -> Result 'a ReadError
-let fromString decoder source = parsed decoder (Json.parse source)
+let fromString decoder source = fromBytes decoder (Bytes.fromString source)
 
 /// Parse a complete UTF-8 JSON document and decode it.
 public fromBytes : Decoder 'a -> Bytes -> Result 'a ReadError
-let fromBytes decoder source = parsed decoder (Json.parseBytes source)
+let fromBytes decoder source =
+  match readDocument source with
+  | Err error -> Err error
+  | Ok input -> Result.mapError Data (onView decoder (JsonDocument.root input))
 
 let pathText path output =
   match path with

@@ -104,9 +104,29 @@ Passing a property test is evidence, not a proof for every possible input.
 
 ### Use a published package
 
-The published `json` 0.1.1 supports Fai 0.1.x and 0.2.x. Install 0.2.0
-alongside 0.3.0 and pin just this project to it. You need Git, and you can
-start from any directory outside a pinned project:
+The published `json` 0.1.2 supports Fai 0.1.x, 0.2.x and 0.3.x. With Git
+installed, start from any directory outside a pinned project:
+
+```sh
+fai init hello-json
+cd hello-json
+fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/json --as json --version '^0.1.2'
+```
+
+`--subdir packages/json` selects the JSON package inside the remote repository.
+
+To work with the [development JSON package](packages/json/) and its
+`JsonDocument` helpers, use Fai 0.3.1 and start beside a checkout named `fai`:
+
+```sh
+fai init hello-json
+cd hello-json
+fai add --path ../fai/packages/json
+```
+
+To try the [older example](samples/published-json/) with its original
+compiler line, you can install 0.2.0 alongside your default and pin just
+that project. To create a new project with the same dependency range:
 
 ```sh
 fai toolchain install 0.2.0
@@ -114,17 +134,6 @@ fai +0.2.0 init hello-json
 cd hello-json
 fai toolchain pin 0.2.0
 fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/json --as json --version '^0.1.1'
-```
-
-`--subdir packages/json` selects the JSON package inside the remote repository.
-
-To use the same example with **Fai 0.3.0**, start beside a checkout of
-this repository named `fai` and use its local JSON package instead:
-
-```sh
-fai init hello-json
-cd hello-json
-fai add --path ../fai/packages/json
 ```
 
 Replace `src/Main.fai` with:
@@ -141,9 +150,9 @@ public main : Runtime -> Unit / { Console }
 let main runtime = runtime.console.writeLine (Json.toString greeting)
 ```
 
-Run `fai run` to print `{"message":"Hello, Fai!"}`. The
-[complete published-package example](samples/published-json/) includes
-a lockfile for `json` 0.1.1.
+Run `fai run` to print `{"message":"Hello, Fai!"}`. The older example's
+committed lockfile keeps `json` 0.1.1; a new project resolves a compatible
+release within its declared range.
 
 Explore the [language examples](samples/) for unions, records, interfaces,
 concurrency, and more.

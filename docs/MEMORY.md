@@ -3299,6 +3299,20 @@ server:
   string escapes. The library is pure and uses public Fai primitives.
   Its Fai contracts travel with the package and run directly with `fai test`.
   The package tests include differential checks through a Fai-built executable.
+  The development package requires Fai `^0.3.1` and uses `JsonDocument` for
+  all complete-document parsing. It adds scalar line/column locations on
+  failure. `Json.fromView` and `Json.fromDocument` build ordinary value trees
+  with explicit parent frames. Adjacent objects in an array may share a
+  name at the same position, or a whole field if both scalar values also
+  compare equal. No sibling containers are compared recursively. Decoders
+  select a tree reader or a view reader once at the public entry;
+  `value` and `fromFunction` materialize only the selected indexed subtree.
+  On a duplicate, a second walk in visible document order reconstructs the
+  first failing path, including after array permutations. Tree rendering
+  appends exact number tokens directly and delegates string escapes to
+  `JsonDocument.encode`. This avoids reparsing arbitrary decimal spellings
+  or allocating a second output tree. The bootstrap compiler retains its
+  own vendored sources and compiler pin.
   Typed codecs are explicit, composable Fai values. `JsonDecode` validates unique
   object names once at its entry boundary, including unused subtrees, and reports
   structured field/index paths. Missing fields and null are separate combinators;
