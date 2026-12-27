@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Run the application directly from the server handler. This avoids
+  temporary references to the application and default response on handled
+  requests when compiled with support for borrowing callbacks.
+
 ## [0.2.2] - 2026-12-27
 
 ### Added

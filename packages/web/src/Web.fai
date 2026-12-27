@@ -497,26 +497,25 @@ let outcomeResponse outcome =
 // Run an application handler over a parsed request, producing the response the
 // server sends: a `Skip` (nothing handled it) becomes a 404, and a `Fail` becomes
 // an `Err` (which the server maps to a 500).
-// The request handler captures one immutable initial response.
+// Keep the application and initial response in the request handler's
+// environment. The call can borrow the application, while the fresh
+// context owns its reference to the initial response.
 toHandler : HttpHandler 'e -> Http.Request 'e -> Result (Http.ServerResponse 'e) String / 'e
 let toHandler app =
   let initial = Http.textResponse 404 "Not Found"
-  fun req -> handleWithInitial app initial req
-
-handleWithInitial : HttpHandler 'e -> Http.Response 'e -> Http.Request 'e -> Result (Http.ServerResponse 'e) String / 'e
-let handleWithInitial app initial req =
-  let ctx = { params = [], request = req, response = initial }
-  match app ctx with
-  | Continue done -> Ok (Http.Ready done.response)
-  | Halt done -> Ok (Http.Ready done.response)
-  | Produce done producer ->
-    Ok (Http.Produced {
-      headers = done.response.headers,
-      reason = done.response.reason,
-      status = done.response.status
-    } producer)
-  | Skip -> Ok (Http.Ready initial)
-  | Fail message -> Err message
+  fun req ->
+    let ctx = { params = [], request = req, response = initial }
+    match app ctx with
+    | Continue done -> Ok (Http.Ready done.response)
+    | Halt done -> Ok (Http.Ready done.response)
+    | Produce done producer ->
+      Ok (Http.Produced {
+        headers = done.response.headers,
+        reason = done.response.reason,
+        status = done.response.status
+      } producer)
+    | Skip -> Ok (Http.Ready initial)
+    | Fail message -> Err message
 
 /// Serve an application on an already-bound listener. Runs until the serving task
 /// is cancelled (graceful shutdown) or the listener errors.

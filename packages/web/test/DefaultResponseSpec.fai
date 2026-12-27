@@ -41,7 +41,74 @@ let checkDefaults context =
   | Err error -> Expect.equal identity "listener opened" error
   | Ok listener -> runtime.concurrency.scope (exercise runtime listener)
 
+// The server keeps one partially applied handler. Its producer must still
+// own the selected request data after the application call has returned.
+tracked : Concurrency -> Channel String -> Web.HttpHandler { Concurrency }
+let tracked c seen ctx =
+  let path = Web.path ctx
+  let _ = c.send seen path
+  match path with
+  | "/skip" -> Web.Skip
+  | "/fail" -> Web.Fail "failure"
+  | "/ok" -> Web.text path ctx
+  | "/continue" -> Web.continue ctx
+  | _ ->
+    let produce write =
+      let _ = c.send seen "write"
+      write (Bytes.fromString ("body:" ++ path))
+    Web.Produce { ctx with response = Http.textResponse 200 "unused" } produce
+
+roundTrip : Runtime -> String -> Http.Client -> String -> Result (Int * String) String / { Concurrency, Net, Tls }
+let roundTrip rt origin client path =
+  match Http.getOn rt client (origin ++ path) with
+  | Err message -> Err message
+  | Ok response -> Result.map (fun body -> (response.status, body)) (Http.bodyText response.body)
+
+pooled : Runtime -> Listener -> Nursery -> Test.Check / { Concurrency, Net, Tls }
+let pooled rt listener scope =
+  let c = rt.concurrency
+  let seen = c.channel 16
+  let app = tracked c seen
+  let server = c.spawn scope (fun _ -> Web.serveListener rt listener app)
+  let origin = "http://127.0.0.1:" ++ Int.toString (rt.net.localPort listener)
+  let paths = ["/one", "/skip", "/fail", "/ok", "/two", "/continue"]
+  let replies = Http.withClient rt (fun client -> List.map (roundTrip rt origin client) paths)
+  let _ = c.cancel server
+  let stopped = c.await server
+  let _ = c.close seen
+  let calls = Async.collect c seen
+  let expected = [
+    Ok (200, "body:/one"),
+    Ok (404, "Not Found"),
+    Ok (500, "failure"),
+    Ok (200, "/ok"),
+    Ok (200, "body:/two"),
+    Ok (404, "Not Found")
+  ]
+  Expect.all [
+    Expect.equal (Test.list (Test.result (Test.tuple2 Test.int Test.string) Test.string)).show expected replies,
+    Expect.equal (Test.list Test.string).show [
+      "/one",
+      "write",
+      "/skip",
+      "/fail",
+      "/ok",
+      "/two",
+      "write",
+      "/continue"
+    ] calls,
+    Expect.ok identity (fun _ -> Test.pass) stopped
+  ]
+
+shared : Test.Context -> Test.Check / { Concurrency, Net, Tls }
+let shared ctx =
+  let rt = ctx.runtime
+  match rt.net.listen 0 with
+  | Err error -> Test.error error
+  | Ok listener -> rt.concurrency.scope (pooled rt listener)
+
 tests : Test.Suite Test.Context { Concurrency, Net, Tls }
 let tests = Test.describe "default response ownership" [
-  Test.test "modified, continued and skipped requests keep independent response values" checkDefaults
+  Test.test "modified, continued and skipped requests keep independent response values" checkDefaults,
+  Test.test "a retained application and its producers see only their own requests" shared
 ]
