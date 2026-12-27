@@ -2176,8 +2176,9 @@ packets into 32 KiB. Ordinary sends have a 512-byte limit. A reader returning
 its stack can queue a complete response of up to 2 KiB. The worker submits
 before exceeding either limit, after at most 64 task resumes or before it
 idles. Each caller waits for its own result. Denied or
-unavailable rings fall back to ordinary nonblocking sends. A timer wake
-starts a fresh turn, so a delayed reply keeps its direct write.
+unavailable rings fall back to ordinary nonblocking sends. A task switch
+clears the receive hint. The managed reader can still batch an explicit
+complete response of up to 512 bytes, keeping its stack through that send.
 Successful scheduled TCP, vectored TCP and UDP sends share one permanent
 `Ok ()` value. Inline execution keeps the ordinary owned result layout.
 Concurrent operations cannot consume the notification in that interval. Network

@@ -29,6 +29,44 @@ fn a_new_task_turn_cannot_inherit_a_reply_hint() {
 }
 
 #[test]
+fn an_immediate_reader_can_return_its_stack_for_a_full_packet() {
+    received(17);
+    let packet = [b'x'; LIMIT];
+    assert_eq!(plan_reply(17, &[IoSlice::new(&packet)]), Some(Reply::ReturnStack(LIMIT)));
+    assert!(!reply(17));
+}
+
+#[test]
+fn a_resumed_reader_keeps_its_stack_at_the_ordinary_send_limit() {
+    received(17);
+    reset();
+    let body = [b'x'; SEND_LIMIT - 1];
+    let chunks = [IoSlice::new(b"a"), IoSlice::new(b""), IoSlice::new(&body)];
+    assert_eq!(plan_reply(17, &chunks), Some(Reply::KeepStack(SEND_LIMIT)));
+    assert!(!reply(17));
+}
+
+#[test]
+fn an_oversized_resumed_reply_goes_directly_to_the_socket() {
+    reset();
+    let packet = [b'x'; SEND_LIMIT + 1];
+    assert_eq!(plan_reply(17, &[IoSlice::new(&packet)]), None);
+}
+
+#[test]
+fn a_different_socket_cannot_authorize_returning_the_stack() {
+    received(18);
+    assert_eq!(plan_reply(17, &[IoSlice::new(b"abc")]), Some(Reply::KeepStack(3)));
+    assert!(!reply(18));
+}
+
+#[test]
+fn an_empty_resumed_response_never_parks_for_a_write() {
+    reset();
+    assert_eq!(plan_reply(17, &[IoSlice::new(b"")]), None);
+}
+
+#[test]
 fn empty_buffers_need_no_slot() {
     assert_eq!(packet_size(&[IoSlice::new(b"")], LIMIT), None);
 }

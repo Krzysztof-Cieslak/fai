@@ -15,6 +15,12 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Busy Linux workers can batch small HTTP responses after a handler resumes
+  from a wait. The connection keeps its stack through the send and waits for
+  its own write result before reading the next request.
+
 ## [0.3.1] - 2026-12-27
 
 ### Highlights

@@ -2,6 +2,8 @@
 //! A handler can suspend normally. Once it has returned, a task can wait
 //! for the next read or a buffered reply with only its saved values.
 
+#[cfg(target_os = "linux")]
+use super::small_writes::Reply;
 use super::{NetObject, fai_net_close, net_of};
 use crate::{
     FAI_UNIT, Value, fai_apply_one, fai_drop, fai_dup, fai_mark_shared, from_bool, scheduler,
@@ -63,7 +65,7 @@ impl Drop for Reader {
 // A short list fits in one bounded nonblocking send. All bytes are
 // copied into the worker's packet before the stack can be returned.
 #[cfg(target_os = "linux")]
-fn start_reply(socket: &std::sync::Arc<NetObject>, mut chunks: Value) -> Option<usize> {
+fn start_reply(socket: &std::sync::Arc<NetObject>, mut chunks: Value) -> Option<Reply> {
     let mut segments = [io::IoSlice::new(&[]); 4];
     let mut count = 0;
     while crate::is_boxed(chunks) {
@@ -74,9 +76,14 @@ fn start_reply(socket: &std::sync::Arc<NetObject>, mut chunks: Value) -> Option<
         chunks = tail;
         count += 1;
     }
-    let size = super::small_writes::start_reply(socket, &segments[..count])?;
-    scheduler::begin_send();
-    Some(size)
+    super::small_writes::start_reply(socket, &segments[..count])
+}
+
+#[cfg(target_os = "linux")]
+fn complete_reply(socket: &NetObject, chunks: Value, size: usize, result: i32) -> bool {
+    let ok = finish_reply(socket, chunks, size, result);
+    fai_drop(chunks);
+    ok
 }
 
 // Only a positive short write needs a starting offset. The submitted
@@ -146,9 +153,7 @@ impl Reader {
             // packet. Only its own completion can advance the cursor.
             let Some(status) = scheduler::send_result() else { return Poll::Pending };
             self.pending = None;
-            let ok = finish_reply(socket.as_ref(), chunks, size, status);
-            fai_drop(chunks);
-            if !ok {
+            if !complete_reply(&socket, chunks, size, status) {
                 return Poll::Ready(());
             }
         }
@@ -199,10 +204,22 @@ impl Reader {
             let chunks = take_chunks(action);
             #[cfg(target_os = "linux")]
             if !scheduler::is_cancelled()
-                && let Some(size) = start_reply(&socket, chunks)
+                && let Some(reply) = start_reply(&socket, chunks)
             {
-                self.pending = Some((chunks, size));
-                return Poll::Pending;
+                match reply {
+                    Reply::ReturnStack(size) => {
+                        scheduler::begin_send();
+                        self.pending = Some((chunks, size));
+                        return Poll::Pending;
+                    }
+                    Reply::KeepStack(size) => {
+                        let status = scheduler::finish_send();
+                        if !complete_reply(&socket, chunks, size, status) {
+                            return Poll::Ready(());
+                        }
+                        continue;
+                    }
+                }
             }
             let outcome = super::fai_net_send_many(fai_dup(self.conn), chunks);
             let ok = crate::data_tag_of(outcome) == 0;

@@ -71,6 +71,10 @@ pub(in crate::reactor) fn exercise(mode: &str) {
     if mode == "pending" {
         return pending();
     }
+    #[cfg(target_os = "linux")]
+    if mode == "resumed" {
+        return resumed();
+    }
     let base = (crate::live_count(), crate::live_bytes());
     let (mut stream, mut peer) = connected_pair();
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -172,6 +176,45 @@ fn a_busy_reader_batch_can_fill_the_byte_buffer_several_times() {
 #[test]
 fn a_reader_can_resume_on_another_worker_after_a_byte_limit_flush() {
     run_driver("read-driver:packed", 4);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_suspended_handler_finishes_the_reply_and_reads_eof_on_its_stack() {
+    run_driver("read-driver:resumed", 1);
+}
+
+#[cfg(target_os = "linux")]
+fn resumed() {
+    unsafe extern "C" fn after_wait(env: *const Value, args: *const Value) -> Value {
+        // A sole worker must switch tasks before this await can finish.
+        let child = scheduler::spawn(Box::new(|| FAI_UNIT));
+        assert_eq!(scheduler::await_handle(&child), FAI_UNIT);
+        // SAFETY: pass the unchanged environment and owned input to echo.
+        unsafe { echo(env, args) }
+    }
+    let base = (crate::live_count(), crate::live_bytes());
+    let (mut stream, mut peer) = connected_pair();
+    peer.write_all(&[129]).unwrap();
+    peer.shutdown(std::net::Shutdown::Write).unwrap();
+    scheduler::block_on(Box::new(move || {
+        let src = register(&mut stream).unwrap();
+        let conn = net_handle_value(NetObject::Conn { sock: Mutex::new(stream), src });
+        let mut reader = Reader {
+            conn,
+            callback: closure(after_wait, &[fai_dup(conn)]),
+            fresh: false,
+            waiting: false,
+            pending: None,
+        };
+        assert!(reader.step().is_ready());
+        assert!(reader.pending.is_none());
+        FAI_UNIT
+    }));
+    let mut wire = Vec::new();
+    peer.read_to_end(&mut wire).unwrap();
+    assert_eq!(wire, vec![129; 512]);
+    assert_eq!((crate::live_count(), crate::live_bytes()), base);
 }
 
 #[cfg(target_os = "linux")]
