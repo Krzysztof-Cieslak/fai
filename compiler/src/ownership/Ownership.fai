@@ -41,8 +41,8 @@ let actions ctx later uses =
   let initial = { after = [], before = [], live = later }
   Dict.foldl (charges ctx later) initial (List.foldl usage Dict.empty uses)
 
-binding : Owned.Context -> Anf.Binding -> Life -> Life
-let binding ctx instruction future =
+binding : Bool -> Owned.Context -> Anf.Binding -> Life -> Life
+let binding callbacks ctx instruction future =
   let id = instruction.id
   let released =
     if Owned.owned ctx id && not (Set.member id future.live) then
@@ -51,10 +51,18 @@ let binding ctx instruction future =
       future.steps
   let after = Set.remove id future.live
   let selected =
-    // The slice can take the reference that would otherwise die after it.
-    // Captures and borrowed parameters keep their loan on every path.
     match instruction.op with
+    | Anf.Apply callee args ->
+      // Only remove a temporary callee owner. A final application can
+      // release a saved prefix before entering the callback, or release
+      // its environment before applying a returned function.
+      if callbacks && (Set.member callee ctx.loans || Set.member callee after) then
+        { instruction with op = Anf.ApplyBorrowed callee args }
+      else
+        instruction
     | Anf.Native (DataOp.Slice | DataOp.TextSlice as code) ([_, _, source] as args) ->
+      // The slice can take the reference that would otherwise die after it.
+      // Captures and borrowed parameters keep their loan on every path.
       if Owned.owned ctx source && not (Set.member source after) then
         let owned = if code = DataOp.Slice then DataOp.SliceOwned else DataOp.TextSliceOwned
         { instruction with op = Anf.Native owned args }
@@ -93,15 +101,16 @@ type Backwards = {
   inherited : Liveness
 }
 
-block : Bool -> Dict Int Int -> Owned.Context -> Anf.Block -> Backwards -> Backwards
-let block reuse parents ctx source acc =
+block : FunctionalOptimize.Options -> Dict Int Int -> Owned.Context -> Anf.Block -> Backwards -> Backwards
+let block options parents ctx source acc =
   let (ending, yes, no) = exit ctx acc.inherited source.exit
-  let start = List.foldr (binding ctx) ending source.bindings
+  let start = List.foldr (binding (options.borrow && options.callbacks) ctx) ending source.bindings
   let params = Set.fromList source.label.params
   let inherited = Set.difference start.live params
   let unused = List.map Owned.Drop (discard ctx params start.live)
   let all = List.append unused start.steps
-  let sizes = if reuse then Reset.candidates parents ctx.loans ending.live all else Dict.empty
+  let sizes =
+    if options.reuse then Reset.candidates parents ctx.loans ending.live all else Dict.empty
   let steps = Reset.insert ctx.calls sizes all
   let owned = {
     exit = source.exit,
@@ -140,7 +149,7 @@ let function options calls analysis profiles scan signature fn =
   let ctx = { calls = calls, cursors = cursors, fn = fn, loans = loans, signature = signature }
   let empty = { blocks = [], candidates = Dict.empty, inherited = Dict.empty }
   let parents = if options.reuse then Reset.parents fn else Dict.empty
-  let result = List.foldr (block options.reuse parents ctx) empty fn.blocks
+  let result = List.foldr (block options parents ctx) empty fn.blocks
   let blocks =
     if options.reuse then
       let routed = Reset.route calls result.candidates signature.reuse fn result.blocks
@@ -159,7 +168,7 @@ let function options calls analysis profiles scan signature fn =
     | Some { root, tree = true | _ } -> if Set.member root cursors then Some root else None
     | _ -> None
   }
-  let result = if options.borrow then BorrowSlots.optimize calls owned else owned
+  let result = if options.borrow then BorrowSlots.optimize options.callbacks calls owned else owned
   BooleanFlow.optimize result
 
 lifted : FunctionalOptimize.Options -> CallFacts.Table -> ClosureUse.Analysis -> Escape.Profiles -> Int -> Anf.Function -> Owned.Function

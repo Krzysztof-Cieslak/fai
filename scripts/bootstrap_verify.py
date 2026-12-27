@@ -168,6 +168,9 @@ def native(tools, folder, file, expected, mode="default"):
             "native": services.shapes(row, ownership=True), **usage}
 
 
+APPLICATIONS = {"fai_apply_one", "fai_apply_n", "fai_apply_one_borrowed", "fai_apply_n_borrowed"}
+
+
 def controls(name, enabled, disabled):
     check(enabled["signatures"] == disabled["signatures"] and enabled["locals"] == disabled["locals"],
           f"{name}: control changed inference")
@@ -178,14 +181,13 @@ def controls(name, enabled, disabled):
         check("fai_string_bytes_all_table" in on and "fai_string_bytes_all_table" not in off
               and savings >= 20_000, "valid text must avoid allocating the UTF-8 buffer")
     elif name == "MapArguments":
-        apply = {"fai_apply_one", "fai_apply_n"}
         for member in ("repeat", "floats", "labels"):
             # The integer loop also has an Array.sum worker. Identify the
             # mapped callback by the indirect invocation in the control.
             workers = [key for key, fn in disabled["native"].items()
-                       if key.startswith(f"MapArguments.{member}$loop$") and apply.intersection(fn["imports"])]
+                       if key.startswith(f"MapArguments.{member}$loop$") and APPLICATIONS.intersection(fn["imports"])]
             check(len(workers) == 1 and workers[0] in enabled["native"]
-                  and apply.isdisjoint(enabled["native"][workers[0]]["imports"]),
+                  and APPLICATIONS.isdisjoint(enabled["native"][workers[0]]["imports"]),
                   f"{member}: a partially applied scalar must use the direct callback")
         check(savings >= 40_000, "the Float map must avoid boxing its arguments and results")
     elif name == "PermanentCalls":
@@ -193,9 +195,8 @@ def controls(name, enabled, disabled):
         check(partials >= 20_000 and savings >= 60_000, "permanent closures or their saved arguments allocated")
         for member in ("fixed", "eight", "nested"):
             key = "PermanentCalls." + member
-            apply = {"fai_apply_one", "fai_apply_n"}
-            check(apply.isdisjoint(enabled["native"][key]["imports"])
-                  and not apply.isdisjoint(disabled["native"][key]["imports"]),
+            check(APPLICATIONS.isdisjoint(enabled["native"][key]["imports"])
+                  and not APPLICATIONS.isdisjoint(disabled["native"][key]["imports"]),
                   f"{key}: a known partial application lost its static control")
     elif name == "TreeRotations":
         for key, width in (("Dict.balance", 5), ("Set.balance", 4)):
@@ -344,11 +345,15 @@ def controls(name, enabled, disabled):
               and enabled["objects"][caller] != disabled["objects"][caller],
               "a bounded expansion must retain a recursive call")
     elif name == "CallbackEntries":
-        for key in ("walk", "fold"):
+        for key, apply in (("walk", "fai_apply_one"), ("fold", "fai_apply_n")):
             fn = f"CallbackEntries.{key}"
             on, off = enabled["native"][fn], disabled["native"][fn]
             check(on["blocks"] > off["blocks"] and enabled["objects"][fn] != disabled["objects"][fn],
                   f"{key}: missing invariant callback guard")
+            check(APPLICATIONS.intersection(on["imports"]) == {apply + "_borrowed"}
+                  and APPLICATIONS.intersection(off["imports"]) == {apply}
+                  and on["dupCalls"] == 0 and off["dupCalls"] == 1,
+                  f"{key}: the retained callback must avoid one duplicate on the fallback path")
             check(on["entry"]["name"] not in on["imports"], f"{key}: callback prevented loop lowering")
     elif name == "LiteralText":
         symbol = "fai_string_append_int_raw"
@@ -402,7 +407,7 @@ def controls(name, enabled, disabled):
     elif name == "Searches":
         checks = enabled["native"]["Searches.repeat"]
         check(savings >= 30_000 and {"fai_make_data", "fai_make_compact2", "fai_reuse_compact2",
-                                     "fai_apply_n", "fai_apply_one"}.isdisjoint(checks["imports"])
+                                     *APPLICATIONS}.isdisjoint(checks["imports"])
               and not any(n.startswith("Searches.repeat$loop$") for n in enabled["native"]),
               "the strict literal fold was not unrolled")
     elif name == "CallbackStorage":

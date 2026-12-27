@@ -565,6 +565,11 @@ Scheduled dynamic calls with one argument pass its owned word to the runtime
 in a register. The closure still sees the ordinary argument array. Partial
 applications retain the argument and captured environments stay live through
 return, including when the callback suspends.
+An application can borrow its callee when a capture, a later use or a live
+array or data field keeps it alive through the call. Every argument remains
+owned. A new partial acquires its target; a final consuming application can
+release saved arguments before the body and the closure before an over-applied
+suffix. The TCP reader borrows its callback from the active reader task.
 A single-use `<= 0` test of that canonical subtraction can compare immediate
 operands directly, avoiding a temporary comparator result and redundant count
 checks. Full-width integers preserve wrapping subtraction; other callbacks keep

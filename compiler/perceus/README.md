@@ -32,6 +32,9 @@ has already been released. With a retained input the same payload must
 remain live. [OrderTests](tests/OrderTests.fai) records the order of
 effects through a FIFO channel, including construction of a callback
 before its source and execution of strict producers before a fold.
+Callback tests observe an owner across a channel wait, through an escaping
+partial, and inside the suffix of an over-application. That suffix must see
+the original file during a retained call and its removal on the last call.
 
 The [cost tests](tests/PerceusTests.fai) start a fresh [workload](measure/Main.fai)
 for each input. Allocation accounting starts after argument decoding and
@@ -50,6 +53,9 @@ checks growth, decimal appends, split views and multibyte slice boundaries.
 same loop. It checks a closed-form answer and accounts for the initial state
 separately. For instance, mapping 16 four-Float records 4,097 times allocates
 the original array plus 16 records, including the odd final iteration.
+Repeated calls through a captured closure or a nested field keep their
+initial storage for a million iterations. Each retained use of an array
+prefix requires a copy; its last application must update in place.
 [BufferSpaceTests](tests/BufferSpaceTests.fai) exercises defensive copies,
 boxed builder elements, byte growth, slice lifetimes and mixed size classes.
 Its rolling window of four `Headers` values uses the public constructor.

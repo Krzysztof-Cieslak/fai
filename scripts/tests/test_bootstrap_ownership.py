@@ -70,6 +70,20 @@ class OwnerPredicateTests(unittest.TestCase):
         self.last = ["eval", 4, 11, ["native", ["sliceOwned"]], [0, 1, 2], None]
         self.registers = {0: "int", 1: "int", 2: "word", 3: "word", 4: "word"}
 
+    def test_borrowed_application_transfers_every_argument(self):
+        inputs = [2, 3, 4]
+        ownership.group(["applyBorrowed"], inputs, "word", self.registers)
+        self.assertEqual(ownership.access(["applyBorrowed"], inputs, {}), [True, False, False])
+        self.assertEqual(ownership.access(["apply"], inputs, {}), [False, False, False])
+
+    def test_borrowed_application_cannot_receive_a_raw_argument(self):
+        with self.assertRaisesRegex(ValueError, "uniform callee"):
+            ownership.group(["applyBorrowed"], [2, 1], "word", self.registers)
+
+    def test_borrowed_application_cannot_produce_a_raw_result(self):
+        with self.assertRaisesRegex(ValueError, "uniform callee"):
+            ownership.group(["applyBorrowed"], [2, 3], "int", self.registers)
+
     def test_slice_ownership_changes_only_the_buffer_loan(self):
         for_op = ownership.access(self.first[3], self.first[4], {})
         self.assertEqual(for_op, [False, False, True])
@@ -449,6 +463,18 @@ class BackendTests(unittest.TestCase):
         self.block["steps"][3][3:5] = [["call", ["M", "f"]], [3, 0]]
         with self.assertRaisesRegex(ValueError, "outlives its owner"):
             ownership.project(self.entry, {("M", "f"): {"borrowed": [True, False]}})
+
+    def test_an_argument_cannot_consume_the_borrowed_callbacks_root(self):
+        self.lend()
+        self.block["steps"][3][3:5] = [["applyBorrowed"], [3, 0]]
+        with self.assertRaisesRegex(ValueError, "outlives its owner"):
+            ownership.project(self.entry, {})
+
+    def test_the_callee_cannot_transfer_a_borrowed_argument(self):
+        self.lend()
+        self.block["steps"][3][3:5] = [["applyBorrowed"], [3, 2]]
+        with self.assertRaisesRegex(ValueError, "transferred a borrowed slot"):
+            ownership.project(self.entry, {})
 
     def test_a_duplicate_cannot_mask_a_slot_transfer(self):
         self.lend()

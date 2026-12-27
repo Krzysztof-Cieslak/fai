@@ -29,6 +29,26 @@ let records name expected width = fixed name expected 17 (array 16 + 16 * cell w
 
 let scalar name expected = fixed name expected 0 0
 
+let callback name objects bytes =
+  let check _ stats = Expect.all [
+    count "one captured function" 1 stats.closureAllocations,
+    count "only the initial graph is allocated" objects stats.allocations,
+    count "all initial objects are live together" objects stats.peakLiveObjects,
+    count "fixed capture storage" bytes stats.peakLiveBytes,
+    count "no implicit partial application" 0 stats.partialAllocations
+  ]
+  RuntimeStats.bounded name 8 1000000 (fun n -> 2 * n) check
+
+let savedArray =
+  let check n stats = Expect.all [
+    count "one saved prefix" 1 stats.partialAllocations,
+    count "each retained call must copy and the last must reuse" n stats.arrayCopies,
+    count "one prefix, one array and its updates" (n + 2) stats.allocations,
+    count "one prefix and two arrays at peak" 3 stats.peakLiveObjects,
+    count "the prior update dies on each iteration" (48 + 2 * array 1) stats.peakLiveBytes
+  ]
+  RuntimeStats.bounded "savedArray" 8 4097 (fun n -> triangle n + n + 1) check
+
 let registerLoop name answer =
   let check _ stats = Expect.all [
     count "no heap allocation" 0 stats.allocations,
@@ -95,6 +115,9 @@ let tests = Test.describe "space at fixed state size" [
   Test.test "searches through both children reuse one borrowed tree" (fixed "searches" searches 32 (32 * cell 4)),
   Test.test "changing recursive inputs release their previous storage" changing,
   Test.test "the invariant unary callback needs no heap environment" (scalar "callback" identity),
+  Test.test "a million calls reuse one captured environment" (callback "captured" 1 56),
+  Test.test "a million calls borrow a callback through a stored field" (callback "stored" 3 (array 1 + cell 1 + 56)),
+  Test.test "a partial application's last call can uniquely update its saved array" savedArray,
   Test.test "a carried pair of Floats needs no aggregate cell" (registerLoop "spread" (fun n ->
     3 * n)),
   Test.test "repeated subtraction keeps its callback and arguments off the heap" (scalar "binary" identity),

@@ -1713,6 +1713,16 @@ server:
     address to a saturated closure and keeps the environment alive through
     return. A wider closure stores a one-word prefix. Previously supplied
     prefixes and nullary targets use the ordinary application machinery.
+  - **Borrowing a live callee.** Ownership insertion can replace a temporary
+    function owner with a loan from a capture, a later use or a retained
+    uniform slot. Both the verifier and the independent snapshot checker
+    require the owner to survive every argument transfer. The uniform entry
+    still consumes every argument. A borrowed partial lends its target and
+    duplicates each saved argument; a new partial acquires its target before
+    escaping. Final calls keep the consuming entry, so a saved array can
+    become unique before use and an over-applied closure releases before the
+    suffix runs. The native TCP reader lends its stored callback while its
+    child task owns the reader, including through suspension.
   - **Two widenings of the direct path.** (1) A `let g = f` binding a non-row-poly
     top-level function is **copy-propagated** in lowering (every `g` becomes
     `Global f`, the binding dropped), so `g x` is a direct call and `g`-as-a-value is

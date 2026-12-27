@@ -28,7 +28,7 @@ let place stack profiles cells table binding =
     match Dict.get binding.id cells with
     | Some value -> local value
     | None -> Dict.insert binding.id Heap table
-  | Anf.Apply _ _ ->
+  | Anf.Apply _ _ | Anf.ApplyBorrowed _ _ ->
     match Dict.get binding.id cells with
     | Some value -> local value
     | None -> table

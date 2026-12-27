@@ -59,7 +59,8 @@ type Demand = { reset : Set Int, targets : Dict Int Int }
 
 let barrier op =
   match op with
-  | Anf.Direct _ _ | Anf.Apply _ _ | Anf.External _ _ | Anf.Intrinsic _ _ | Anf.Native _ _ -> true
+  | Anf.Direct _ _ | Anf.Apply _ _ | Anf.ApplyBorrowed _ _ | Anf.External _ _ | Anf.Intrinsic _ _ | Anf.Native _ _ ->
+    true
   | _ -> false
 
 // A recursive descent can precede its first reconstruction. Once a cell

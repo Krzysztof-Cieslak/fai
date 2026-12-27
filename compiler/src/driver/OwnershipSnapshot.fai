@@ -184,6 +184,7 @@ let opcode op =
   | Anf.Closure index _ -> tag "closure" [number index]
   | Anf.Direct name _ -> tag "call" [global name]
   | Anf.Apply _ _ -> tag "apply" []
+  | Anf.ApplyBorrowed _ _ -> tag "applyBorrowed" []
   | Anf.Intrinsic builtin _ -> tag "intrinsic" [CoreSnapshot.intrinsic builtin]
   | Anf.Native code _ -> tag "native" [native code]
   | Anf.External spec _ -> tag "foreign" [

@@ -220,6 +220,11 @@ let tests = Test.describe "publication across calls" [
     op 1 (Anf.Apply 100 [0]),
     Owned.Dup 0
   ] [Provenance.Call]),
+  Test.test "an unknown borrowed callback can still publish its argument" (fun _ -> caller [] [
+    fresh 0,
+    op 1 (Anf.ApplyBorrowed 100 [0]),
+    Owned.Dup 0
+  ] [Provenance.Call]),
   Test.test "a known closure returns the captured origin" (fun _ -> closure false),
   Test.test "a scalar projection cannot establish child ownership" (fun _ -> caller [] [
     fresh 0,

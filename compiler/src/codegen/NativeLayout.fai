@@ -165,7 +165,8 @@ let link block =
 let width repr maximum binding =
   let n =
     match binding.op with
-    | Anf.Make _ args | Anf.Closure _ args | Anf.Apply _ args -> List.length args
+    | Anf.Make _ args | Anf.Closure _ args | Anf.Apply _ args | Anf.ApplyBorrowed _ args ->
+      List.length args
     | Anf.Box id | Anf.Encode id -> widthOf (Dict.getOr Anf.Word id repr)
     | Anf.Native (DataOp.StoreProduct n _) _ -> n
     | _ -> 0
@@ -177,7 +178,7 @@ let stack placements binding =
   else
     match binding.op with
     | Anf.Closure _ args -> [(binding.id, 48 + 8 * List.length args)]
-    | Anf.Apply _ args -> [(binding.id, 40 + 8 * List.length args)]
+    | Anf.Apply _ args | Anf.ApplyBorrowed _ args -> [(binding.id, 40 + 8 * List.length args)]
     | _ -> []
 
 let first pair =

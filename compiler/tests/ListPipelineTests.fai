@@ -43,7 +43,7 @@ let parameter _ =
     match Dict.get "M.f" result.output.objects with
     | None -> []
     | Some batch -> List.map (fun sig -> sig.name) batch.imports
-  Expect.isTrue "a scalar input uses one direct map loop; a possible trap retains the ordinary call" (List.isEmpty (loop plain) && List.length (loop direct) = 1 && List.isEmpty (loop changed) && direct.output = fresh.output && List.length (symbols direct) = 1 && not (List.member "fai_apply_one" (symbols direct)))
+  Expect.isTrue "a scalar input uses one direct map loop; a possible trap retains the ordinary call" (List.isEmpty (loop plain) && List.length (loop direct) = 1 && List.isEmpty (loop changed) && direct.output = fresh.output && List.length (symbols direct) = 1 && not (List.any ScalarCodeTests.runtimeApply (symbols direct)))
 
 let filterCalls text expected =
   let base = run text enabled initial

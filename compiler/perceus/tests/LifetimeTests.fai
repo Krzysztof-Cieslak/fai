@@ -49,6 +49,103 @@ let captured rt path temp =
     gone
   ]
 
+partialReader : FileSystem -> Io.Temporary -> (Unit -> Unit -> Result Path FileSystem.Error / { FileSystem })
+let partialReader fs temp = fun _ _ -> fs.temporaryPath temp
+
+savedReader : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let savedReader rt path temp =
+  let read = partialReader rt.fs temp
+  let prefix = read ()
+  let direct = read () ()
+  let kept = exists rt.fs path true
+  let saved = prefix ()
+  let gone = exists rt.fs path false
+  Expect.all [
+    Expect.isTrue "both readers saw the original file" (direct = Ok path && saved = direct),
+    kept,
+    gone
+  ]
+
+let inspectPath fs observed expected =
+  match observed with
+  | Ok path -> exists fs path expected
+  | Err why -> Test.error (FileSystem.errorToString why)
+
+// Only the outer closure captures the file. Its last call releases that
+// owner before applying the remaining argument to the returned function.
+observer : FileSystem -> Io.Temporary -> (Unit -> (Bool -> Test.Check / { FileSystem }) / { FileSystem })
+let observer fs temp = fun _ -> inspectPath fs (fs.temporaryPath temp)
+
+overApplied : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let overApplied rt path temp =
+  let read = observer rt.fs temp
+  let first = read () true
+  let final = read () false
+  Expect.all [first, final, exists rt.fs path false]
+
+waitForReader : Runtime -> Path -> Channel Unit -> Channel Unit -> Unit -> Test.Check / { Concurrency, FileSystem }
+let waitForReader rt path ready resume _ =
+  let c = rt.concurrency
+  let _ = c.recv ready
+  let kept = exists rt.fs path true
+  let _ = c.send resume ()
+  kept
+
+pausedReader : Runtime -> Channel Unit -> Channel Unit -> Io.Temporary -> (Bool -> Result Path FileSystem.Error / { Concurrency, FileSystem })
+let pausedReader rt ready resume temp =
+  let read wait =
+    let _ =
+      if wait then
+        let _ = rt.concurrency.send ready ()
+        rt.concurrency.recv resume
+      else
+        None
+    Wire.cleanup rt.concurrency (fun _ -> rt.fs.temporaryPath temp)
+  read
+
+whileSuspended : Runtime -> Path -> Io.Temporary -> Nursery -> Test.Check / { Concurrency, FileSystem }
+let whileSuspended rt path temp nursery =
+  let c = rt.concurrency
+  let ready = c.channel 1
+  let resume = c.channel 1
+  let worker = c.spawn nursery (waitForReader rt path ready resume)
+  let read = pausedReader rt ready resume temp
+  let first = read true
+  let kept = c.await worker
+  let last = read false
+  let gone = exists rt.fs path false
+  Expect.all [
+    kept,
+    Expect.isTrue "the resumed reader and final call saw the same file" (first = Ok path && last = first),
+    gone
+  ]
+
+suspended : Runtime -> Path -> Io.Temporary -> Test.Check / { Concurrency, FileSystem }
+let suspended rt path temp = rt.concurrency.scope (whileSuspended rt path temp)
+
+cancelReader : Runtime -> Path -> Io.Temporary -> Nursery -> Test.Check / { Concurrency, FileSystem }
+let cancelReader rt path temp nursery =
+  let c = rt.concurrency
+  let ready = c.channel 1
+  let read =
+    // No sender can resume this callback. Cancellation ends the wait and
+    // the callback reads its captured file during bounded cleanup.
+    pausedReader rt ready (c.channel 1) temp
+  let task = c.spawn nursery (fun _ -> read true)
+  let signal = c.recv ready
+  let kept = exists rt.fs path true
+  let _ = c.cancel task
+  let value = c.await task
+  let gone = exists rt.fs path false
+  Expect.all [
+    kept,
+    Expect.isTrue "cleanup completed before the shared capture was released" (signal = Some () && value = Ok path),
+    gone
+  ]
+
+cancelled : Runtime -> Path -> Io.Temporary -> Test.Check / { Concurrency, FileSystem }
+let cancelled rt path temp = rt.concurrency.scope (cancelReader rt path temp)
+
 let wrap temp = (temp, temp)
 
 aliased : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
@@ -272,6 +369,10 @@ tests : Test.Suite Test.Context { Concurrency, FileSystem, Net, Tls }
 let tests = Test.describe "last use of native resources" [
   Test.test "a final argument is released before the next effect" (withOwner lastUse),
   Test.test "a returned closure holds its resource across calls" (withOwner captured),
+  Test.test "a partial outlives the closure loan that created it" (withOwner savedReader),
+  Test.test "a final over-application releases before the suffix" (withOwner overApplied),
+  Test.test "a suspended callback keeps its file until its final call" (withOwner suspended),
+  Test.test "cancellation keeps the callback alive through cleanup only" (withOwner cancelled),
   Test.test "a saved partial application releases its prefix on the final call" (withOwner saved),
   Test.test "a tag-only observation holds the complete resource-bearing Result" (withOwner tagOnly),
   Test.test "a duplicated field survives the first consumption only" (withOwner aliased),

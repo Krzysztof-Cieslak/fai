@@ -8,11 +8,10 @@
 //! balance assertions are meaningful only in a debug build — the default for
 //! `cargo test` (a `--release` test run reports zero and would fail them).
 //!
-//! The runtime uses a uniform **consume** convention: every primitive and
-//! [`fai_apply_n`] consumes (releases) its operands. A function's parameters are
-//! owned (consumed by its body); its captured environment is borrowed (a use
-//! must [`fai_dup`] it, and the closure releases it on death). The test code
-//! functions below follow that discipline, mirroring generated code.
+//! The application entries always transfer arguments to the function. The
+//! caller keeps the callee alive when using a borrowing entry. The function
+//! borrows its captured environment and must acquire any values it retains.
+//! The test functions follow that discipline, mirroring generated code.
 
 use std::sync::{Mutex, MutexGuard};
 
@@ -414,6 +413,134 @@ fn decimal_append_two_empty_ends_still_emit_the_number() {
 }
 
 // --- Closures & application ---------------------------------------------
+
+// Observe inside the callback so even a balanced extra dup/drop is visible.
+unsafe extern "C" fn code_count(env: *const Value, args: *const Value) -> Value {
+    // SAFETY: the test calls this unary entry through an actual closure.
+    // Its environment follows the header in the same live allocation.
+    unsafe {
+        fai_drop(*args);
+        let root = env.cast::<u8>().sub(CLOSURE_ENV_OFFSET).cast_mut();
+        imm_int(rc_load(root) as i64)
+    }
+}
+
+#[test]
+fn borrowing_does_not_increment_a_shared_closure_even_during_the_call() {
+    let _guard = lock();
+    let base = (live_count(), live_bytes());
+    let f = fai_mark_shared(closure(code_count, 1));
+    // SAFETY: this scope holds the only owner until all calls have returned.
+    let observed = unsafe { fai_apply_one_borrowed(f, make_str("argument")) };
+    assert!(int_eq(observed, (MT_FLAG | 1) as i64));
+    // SAFETY: the final application takes the remaining owner.
+    let last = unsafe { fai_apply_one(f, FAI_UNIT) };
+    assert!(int_eq(last, (MT_FLAG | 1) as i64));
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
+#[test]
+fn a_borrowed_partial_keeps_its_target_and_transfers_a_copy_of_each_prefix() {
+    let _guard = lock();
+    let base = (live_count(), live_bytes());
+    let saved = apply(closure(code_const, 2), &[make_str("prefix")]);
+    fai_mark_shared(saved);
+    // SAFETY: the shared partial owns a String and expects one argument.
+    let first = unsafe { fai_apply_one_borrowed(saved, make_str("first")) };
+    let last = apply(saved, &[make_str("last")]);
+    assert_eq!(first, last);
+    fai_drop(first);
+    assert_eq!(read_string(last), b"prefix");
+    fai_drop(last);
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
+#[test]
+fn a_borrowed_partial_lends_its_target_without_an_extra_owner() {
+    let _guard = lock();
+    let base = (live_count(), live_bytes());
+    let saved = apply(closure(code_count, 1), &[]);
+    // SAFETY: this partial owns its unary target for the duration of both calls.
+    let result = unsafe { fai_apply_one_borrowed(saved, make_int(BIG)) };
+    assert!(int_eq(result, 1));
+    assert!(int_eq(apply(saved, &[FAI_UNIT]), 1));
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
+#[test]
+fn borrowing_a_nullary_factory_consumes_its_overapplied_result() {
+    unsafe extern "C" fn factory(_env: *const Value, _args: *const Value) -> Value {
+        apply(closure(code_add, 2), &[make_int(BIG)])
+    }
+    let _guard = lock();
+    let base = (live_count(), live_bytes());
+    let f = closure(factory, 0);
+    // SAFETY: the factory returns an owned partial accepting the supplied Int.
+    let result = unsafe { fai_apply_one_borrowed(f, imm_int(2)) };
+    fai_drop(f);
+    assert!(int_eq(result, BIG + 2));
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
+#[test]
+fn borrowed_overapplication_transfers_the_suffix_to_the_owned_result() {
+    let _guard = lock();
+    let base = (live_count(), live_bytes());
+    let f = closure(code_make_adder, 1);
+    let args = [make_int(BIG), make_int(i64::MIN)];
+    // SAFETY: one owned Int goes to the factory, one to the adder it returns.
+    let result = unsafe { fai_apply_n_borrowed(f, 2, args.as_ptr()) };
+    fai_drop(f);
+    assert!(int_eq(result, BIG + i64::MIN));
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
+#[test]
+fn a_partial_returned_from_a_loan_owns_the_original_environment() {
+    let _guard = lock();
+    let base = (live_count(), live_bytes());
+    let adder = apply(closure(code_make_adder, 1), &[make_int(BIG)]);
+    // SAFETY: the empty prefix needs no argument storage. The new partial
+    // must keep its own function owner after the original loan expires.
+    let partial = unsafe { fai_apply_n_borrowed(adder, 0, std::ptr::null()) };
+    fai_drop(adder);
+    assert!(int_eq(apply(partial, &[imm_int(5)]), BIG + 5));
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
+#[test]
+fn concurrent_borrowers_can_return_owned_captures() {
+    unsafe extern "C" fn capture(env: *const Value, args: *const Value) -> Value {
+        // SAFETY: one captured String and one owned argument.
+        unsafe {
+            fai_drop(*args);
+            fai_dup(*env)
+        }
+    }
+    let _guard = lock();
+    let base = (live_count(), live_bytes());
+    let text = make_str("shared λ");
+    // SAFETY: the unary closure takes the one owned capture.
+    let f = fai_mark_shared(unsafe { fai_make_closure(capture as *const u8, 1, 1, &text) });
+    let results = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(move || {
+                    // SAFETY: the parent holds the shared closure until every join.
+                    unsafe { fai_apply_one_borrowed(f, make_str("argument")) }
+                })
+            })
+            .collect();
+        workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
+    });
+    fai_drop(f);
+    assert_eq!(results, [text; 8]);
+    for value in results {
+        assert_eq!(read_string(value), "shared λ".as_bytes());
+        fai_drop(value);
+    }
+    assert_eq!((live_count(), live_bytes()), base);
+}
 
 #[test]
 fn unary_application_transfers_its_boxed_argument_to_the_result() {

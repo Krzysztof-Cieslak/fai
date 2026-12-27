@@ -32,7 +32,8 @@
 //!
 //! First-class functions are closures `{ header, code, arity, env_count, env… }`.
 //! [`fai_apply_n`] compares argument count with arity to handle saturated,
-//! partial and over-applied calls.
+//! partial and over-applied calls. [`fai_apply_n_borrowed`] takes the same
+//! owned arguments while the caller keeps the function alive.
 
 use std::alloc::Layout;
 use std::cell::Cell;
@@ -5062,14 +5063,16 @@ unsafe fn make_pap(func: Value, args: *const i64, nargs: u64) -> Value {
 /// few slots; a wider application still uses one contiguous argument array.
 ///
 /// # Safety
-/// `callee` owns a heap or stack partial application. `args` supplies `argc`
-/// owned values and may be null only when `argc` is zero.
+/// `callee` is a heap or stack partial application. Its owner transfers
+/// unless `BORROWED`, in which case it must survive the entire call.
+/// `args` supplies `argc` owned values and may be null only for zero arguments.
 #[inline(never)]
-unsafe fn apply_pap(callee: Value, argc: usize, args: *const Value) -> Value {
+unsafe fn apply_pap<const BORROWED: bool>(callee: Value, argc: usize, args: *const Value) -> Value {
     let p = as_obj(callee);
-    // SAFETY: both kinds of partial application have the same layout. Retain
-    // the target and saved arguments before dropping our reference to the
-    // shell, which may still be reachable through another alias.
+    // SAFETY: both kinds of partial application have the same layout. The
+    // saved arguments always need independent owners. A borrowed shell keeps
+    // its target alive; a consumed shell must release before the call so the
+    // last prefix can become unique again.
     unsafe {
         let stored = read_u64(p, PAP_NARGS_OFFSET) as usize;
         let total = stored + argc;
@@ -5081,7 +5084,7 @@ unsafe fn apply_pap(callee: Value, argc: usize, args: *const Value) -> Value {
             wide = Vec::<Value>::with_capacity(total);
             &mut wide.spare_capacity_mut()[..total]
         };
-        let func = fai_dup(read_i64(p, PAP_FUNC_OFFSET));
+        let func = read_i64(p, PAP_FUNC_OFFSET);
         let (prefix, suffix) = combined.split_at_mut(stored);
         for (i, slot) in prefix.iter_mut().enumerate() {
             slot.write(fai_dup(read_i64(p, PAP_ARGS_OFFSET + i * 8)));
@@ -5089,14 +5092,17 @@ unsafe fn apply_pap(callee: Value, argc: usize, args: *const Value) -> Value {
         for (i, slot) in suffix.iter_mut().enumerate() {
             slot.write(*args.add(i));
         }
-        fai_drop(callee);
+        if !BORROWED {
+            fai_dup(func);
+            fai_drop(callee);
+        }
         debug_assert!(is_boxed(func));
         debug_assert!(matches!(object_kind(as_obj(func)), KIND_CLOSURE | KIND_STACK_CLOSURE));
         // Both slices were filled, and ownership transfers to the call. The
         // storage stays live through suspension and any over-application.
         // Heap partials retain the original closure; stack partials store a
         // static function closure. Neither can contain a nested partial target.
-        apply_closure(func, total as u64, combined.assume_init_ref().as_ptr())
+        apply_closure(func, total as u64, combined.assume_init_ref().as_ptr(), BORROWED)
     }
 }
 
@@ -5108,38 +5114,19 @@ unsafe fn apply_pap(callee: Value, argc: usize, args: *const Value) -> Value {
 /// match the first parameter of the closure or remaining partial application.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fai_apply_one(callee: Value, argument: Value) -> Value {
-    if !is_boxed(callee) {
-        fai_panic("application of a non-function value");
-    }
-    let p = as_obj(callee);
-    // SAFETY: the owned callee is live. Check the header before loading the
-    // descriptor, and the closure kind before reading the arity and entry.
-    unsafe {
-        let header = header_word(p);
-        if header & COMPACT_DATA == 0 {
-            let kind = desc_kind(obj_descriptor(p));
-            if matches!(kind, KIND_PAP | KIND_STACK_PAP) {
-                return apply_pap(callee, 1, &argument);
-            }
-            if matches!(kind, KIND_CLOSURE | KIND_STACK_CLOSURE) {
-                let arity = read_u64(p, CLOSURE_ARITY_OFFSET);
-                if arity > 1 {
-                    return make_pap(callee, &argument, 1);
-                }
-                if arity == 0 {
-                    return fai_apply_n(callee, 1, &argument);
-                }
-                let code = read_ptr(p, CLOSURE_CODE_OFFSET);
-                let entry: CodeFn = std::mem::transmute::<*const u8, CodeFn>(code);
-                let result = entry(p.add(CLOSURE_ENV_OFFSET).cast(), &argument);
-                if header != IMMORTAL_RC {
-                    fai_drop(callee);
-                }
-                return result;
-            }
-        }
-        fai_panic("application of a non-function value (bad descriptor)")
-    }
+    // SAFETY: the function and the one slot transfer to this call.
+    unsafe { apply_args::<false>(callee, 1, &argument) }
+}
+
+/// Apply one owned argument while borrowing the function.
+///
+/// # Safety
+/// The caller must keep the function alive through return, including any
+/// suspension. The argument must match its next parameter and transfers in.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fai_apply_one_borrowed(callee: Value, argument: Value) -> Value {
+    // SAFETY: the caller owns the function throughout; the slot is owned.
+    unsafe { apply_args::<true>(callee, 1, &argument) }
 }
 
 /// Applies `callee` to `argc` arguments, handling exact, partial, and
@@ -5150,59 +5137,81 @@ pub unsafe extern "C" fn fai_apply_one(callee: Value, argument: Value) -> Value 
 /// `argc` owned values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fai_apply_n(callee: Value, argc: u64, args: *const i64) -> Value {
+    // SAFETY: the caller transfers the function and the entire prefix.
+    unsafe { apply_args::<false>(callee, argc, args) }
+}
+
+/// Apply owned arguments while borrowing the function. An escaping partial
+/// application acquires its own reference to the target.
+///
+/// # Safety
+/// The caller keeps the closure or partial application alive through return,
+/// including any suspension. `args` supplies `argc` owned values as in
+/// [`fai_apply_n`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fai_apply_n_borrowed(callee: Value, argc: u64, args: *const i64) -> Value {
+    // SAFETY: the caller retains the function and transfers the prefix.
+    unsafe { apply_args::<true>(callee, argc, args) }
+}
+
+// Specialize the register and vector entries with the same dispatch and
+// ownership rules. Only the callee may be borrowed.
+#[inline(always)]
+unsafe fn apply_args<const BORROWED: bool>(callee: Value, argc: u64, args: *const Value) -> Value {
     if !is_boxed(callee) {
         fai_panic("application of a non-function value");
     }
     let p = as_obj(callee);
-    // SAFETY: `callee` is boxed.
-    let kind = unsafe { object_kind(p) };
-
-    if kind == KIND_PAP || kind == KIND_STACK_PAP {
-        // SAFETY: the descriptor identifies a partial application and this
-        // call owns the callee and the incoming arguments.
-        return unsafe { apply_pap(callee, argc as usize, args) };
+    // SAFETY: the callee is live. Check the header before reading its
+    // descriptor, then dispatch only to the matching layout.
+    unsafe {
+        let header = header_word(p);
+        if header & COMPACT_DATA == 0 {
+            match desc_kind(obj_descriptor(p)) {
+                KIND_CLOSURE | KIND_STACK_CLOSURE => {
+                    return apply_closure(callee, argc, args, BORROWED || header == IMMORTAL_RC);
+                }
+                KIND_PAP | KIND_STACK_PAP => {
+                    return apply_pap::<BORROWED>(callee, argc as usize, args);
+                }
+                _ => {}
+            }
+        }
     }
-
-    if kind != KIND_CLOSURE && kind != KIND_STACK_CLOSURE {
-        fai_panic("application of a non-function value (bad descriptor)");
-    }
-    // SAFETY: the descriptor check establishes a closure and the incoming
-    // arguments are owned by this call.
-    unsafe { apply_closure(callee, argc, args) }
+    fai_panic("application of a non-function value (bad descriptor)")
 }
 
 /// Apply a known closure to an owned argument prefix. Over-application still
 /// dispatches the returned value, which can itself be a partial application.
 ///
 /// # Safety
-/// `callee` is an owned closure and `args` supplies `argc` owned values.
+/// `callee` is a closure, retained through return if `borrowed` and
+/// transferred otherwise. `args` supplies `argc` owned values.
 #[inline(always)]
-unsafe fn apply_closure(callee: Value, argc: u64, args: *const Value) -> Value {
+unsafe fn apply_closure(callee: Value, argc: u64, args: *const Value, borrowed: bool) -> Value {
     let p = as_obj(callee);
-    // SAFETY: `p` is a closure (heap or stack — identical layout).
-    let (arity, code) =
-        unsafe { (read_u64(p, CLOSURE_ARITY_OFFSET), read_ptr(p, CLOSURE_CODE_OFFSET)) };
-    let env = {
-        // SAFETY: the env slots follow the closure header.
-        unsafe { p.add(CLOSURE_ENV_OFFSET).cast::<i64>() }
-    };
-    // SAFETY: `code` is a valid `CodeFn` for this closure.
-    let f: CodeFn = unsafe { std::mem::transmute::<*const u8, CodeFn>(code) };
-
-    if argc == arity {
-        // SAFETY: `f` reads exactly `arity` args from `args` and borrows `env`.
-        let r = unsafe { f(env, args) };
-        fai_drop(callee);
-        r
-    } else if argc < arity {
+    // SAFETY: both closure kinds have the same arity slot.
+    let arity = unsafe { read_u64(p, CLOSURE_ARITY_OFFSET) };
+    if argc < arity {
+        let target = if borrowed { fai_dup(callee) } else { callee };
         // SAFETY: `args` holds `argc` owned values; ownership moves into the PAP.
-        unsafe { make_pap(callee, args, argc) }
-    } else {
-        // SAFETY: `f` consumes the first `arity` args; the rest are applied next.
-        let r = unsafe { f(env, args) };
+        return unsafe { make_pap(target, args, argc) };
+    }
+    // SAFETY: the uniform entry consumes exactly the first `arity` slots.
+    // Its environment remains live through the call, even if it parks.
+    let result = unsafe {
+        let code = read_ptr(p, CLOSURE_CODE_OFFSET);
+        let entry: CodeFn = std::mem::transmute::<*const u8, CodeFn>(code);
+        entry(p.add(CLOSURE_ENV_OFFSET).cast(), args)
+    };
+    if !borrowed {
         fai_drop(callee);
+    }
+    if argc == arity {
+        result
+    } else {
         // SAFETY: `args.add(arity)` points to the remaining `argc - arity` args.
-        unsafe { fai_apply_n(r, argc - arity, args.add(arity as usize)) }
+        unsafe { fai_apply_n(result, argc - arity, args.add(arity as usize)) }
     }
 }
 

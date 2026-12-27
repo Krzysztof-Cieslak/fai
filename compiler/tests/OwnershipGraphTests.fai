@@ -56,13 +56,53 @@ let generic _ =
 let capture _ =
   let twice body =
     match steps body with
-    | [Owned.Dup 0, Owned.Eval { id, op = Anf.Apply 0 [1] | _ } _, Owned.Dup 0, Owned.Eval { op = Anf.Apply 0 [arg] | _ } _] ->
+    | [Owned.Eval { id, op = Anf.ApplyBorrowed 0 [1] | _ } None, Owned.Eval { op = Anf.ApplyBorrowed 0 [arg] | _ } None] ->
       id = arg && body.original.captures = [0]
     | _ -> false
   check "let f g = fun x -> g (g x)" (fun def ->
     match (steps def.entry, Dict.values def.lambdas) with
     | ([Owned.Eval { op = Anf.Closure _ [0] | _ } None], [body]) ->
       twice body && Dict.values def.entry.closures = [ClosureUse.Heap]
+    | _ -> false)
+
+let repeated _ =
+  check "let f g x = g (g x)" (fun def ->
+    match steps def.entry with
+    | [Owned.Eval { id, op = Anf.ApplyBorrowed 0 [1] | _ } None, Owned.Eval { op = Anf.Apply 0 [arg] | _ } None] ->
+      id = arg && def.entry.signature.borrowed = [false, false]
+    | _ -> false)
+
+let argument _ =
+  check "let f g x = (g x, g x)" (fun def ->
+    match steps def.entry with
+    | [Owned.Dup 1, Owned.Eval { op = Anf.ApplyBorrowed 0 [1] | _ } None, Owned.Eval { op = Anf.Apply 0 [1] | _ } None, Owned.Eval { op = Anf.Make _ _ | _ } None] ->
+      true
+    | _ -> false)
+
+let branch _ =
+  let source = "let f g x b = if b then g (g x) else g x"
+  let calls item =
+    match item with
+    | Owned.Eval { op = Anf.ApplyBorrowed 0 _ | _ } _ -> [true]
+    | Owned.Eval { op = Anf.Apply 0 _ | _ } _ -> [false]
+    | _ -> []
+  let pathsMatch def =
+    let paths = List.map (fun block -> List.concatMap calls block.steps) def.entry.blocks
+    List.member [
+      true,
+      false
+    ] paths && List.member [false] paths && not (List.member (Owned.Dup 0) (actions def.entry))
+  check source pathsMatch
+
+let underApplied _ =
+  let source = "let f x a b =\n  let g y z = (x,y,z)\n  (g a, g b)"
+  let calls step =
+    match step with
+    | Owned.Eval { op = Anf.ApplyBorrowed callee [_] | _ } _ -> [callee]
+    | _ -> []
+  check source (fun def ->
+    match List.concatMap calls (steps def.entry) with
+    | [callee] -> Dict.get callee def.entry.closures = Some ClosureUse.Heap
     | _ -> false)
 
 let alias _ =
@@ -198,6 +238,10 @@ let tests = Test.describe "ownership and representation boundaries" [
   Test.test "a scalar entering generic code retains its conversion" bridge,
   Test.test "conflicting layouts cannot silently coalesce" conflict,
   Test.test "each application borrows the captured callback from its environment" capture,
+  Test.test "only the final call consumes an owned callback" repeated,
+  Test.test "reusing both operands still acquires the argument" argument,
+  Test.test "each branch consumes the callback at its own last call" branch,
+  Test.test "a borrowed partial application still escapes its declaring frame" underApplied,
   Test.test "both calls borrow one list without any count changes" lend,
   Test.test "a transferred argument cannot invalidate an earlier loan" expired,
   Test.test "a forced value must exist before its first loan" absent,

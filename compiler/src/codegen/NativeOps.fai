@@ -194,25 +194,28 @@ let wrap rep values builder =
   | (_, [value]) -> box rep value builder
   | _ -> (-1, builder)
 
-internal apply : Int -> List Int -> Flow.Builder -> Emission
-let apply callee args builder =
+internal apply : Bool -> Int -> List Int -> Flow.Builder -> Emission
+let apply borrowed callee args builder =
   match args with
-  | [arg] -> call "fai_apply_one" [callee, arg] builder
+  | [arg] ->
+    let symbol = if borrowed then "fai_apply_one_borrowed" else "fai_apply_one"
+    call symbol [callee, arg] builder
   | _ ->
+    let symbol = if borrowed then "fai_apply_n_borrowed" else "fai_apply_n"
     let (ptr, a) = spill args builder
     let (count, b) = constant (List.length args) a
-    call "fai_apply_n" [callee, count, ptr] b
+    call symbol [callee, count, ptr] b
 
 // The uniform lifted entry borrows its environment for the entire call
 // and takes ownership of each argument. Release the matching closure
 // owner only after return, including when the callback suspends.
 internal lifted : Int -> Bool -> Int -> List Int -> Flow.Builder -> Emission
-let lifted index closed callee args builder =
+let lifted index retained callee args builder =
   let (ptr, a) = spill args builder
   let (env, b) = Flow.emit Machine.I64 (Machine.Imm Machine.Add callee 48) a
   let sig = NativeLayout.uniform (NativeLayout.lifted index)
   let (result, c) = ScalarMachine.call sig [env, ptr] b
-  (result, if closed then c else drop callee c)
+  (result, if retained then c else drop callee c)
 
 // A partial has one static closure target and an owned prefix of uniform
 // arguments. Its final drop scans the prefix and leaves the frame intact.

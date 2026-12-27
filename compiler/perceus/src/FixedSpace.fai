@@ -172,6 +172,25 @@ let apply f n value = if n <= 0 then value else apply f (n - 1) (f value)
 
 let callback n = apply (fun x -> x + 1) n 0
 
+let captured n = apply (Cells.callback 2) n 0
+
+let readCallback n table value =
+  if n <= 0 then
+    value
+  else
+    let Entry advance = Array.unsafeGet 0 table
+    readCallback (n - 1) table (advance value)
+
+let stored n = readCallback n (Array.singleton (Entry (Cells.callback 2))) 0
+
+let edits n change total =
+  if n <= 0 then
+    total + Array.unsafeGet 0 (change 0)
+  else
+    edits (n - 1) change (total + Array.unsafeGet 0 (change n))
+
+let savedArray n = edits n (Cells.editor (Array.singleton 1)) 0
+
 let subtract f n value = if n <= 0 then value else subtract f (n - 1) (f value 1)
 
 let binary n = subtract (fun x y -> x - y) n (2 * n)
@@ -261,6 +280,9 @@ let select name =
   | "searches" -> Some searches
   | "changing" -> Some changing
   | "callback" -> Some callback
+  | "captured" -> Some captured
+  | "stored" -> Some stored
+  | "savedArray" -> Some savedArray
   | "binary" -> Some binary
   | "updates" -> Some updates
   | "pairs" -> Some pairs

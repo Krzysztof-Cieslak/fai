@@ -154,7 +154,14 @@ let callbacks _ =
   history "no-callbacks" { enabled with
     callbacks = false
   } source (fun on off ->
-    imports "indirect" on && not (imports "indirect" off) && imports "fai_apply_one" on && imports "fai_apply_one" off)
+    imports "indirect" on && not (imports "indirect" off) && imports "fai_apply_one_borrowed" on && imports "fai_apply_one" off)
+
+let retained _ =
+  let source = "let f g x = g (g (x + $))"
+  history "no-borrow" { enabled with
+    borrow = false
+  } source (fun on off ->
+    imports "fai_apply_one_borrowed" on && not (imports "fai_apply_one_borrowed" off) && imports "fai_apply_one" on && imports "fai_apply_one" off && on.owned.signature = off.owned.signature)
 
 let pipeline = "let f n = Array.sum (Array.map (fun x -> x + $) (Array.range 0 n))"
 
@@ -279,6 +286,7 @@ let tests = Test.describe "incremental optimization controls" [
   Test.test "an inspect-only list argument can remain with its caller" borrow,
   Test.test "only the second read may use an established array bound" bounds,
   Test.test "a callback loop retains its ordinary fallback beside the guarded entry" callbacks,
+  Test.test "a callee loan changes the calls but preserves the entry signature" retained,
   Test.test "turning off collection lowering retains the three library calls" collections,
   Test.test "repeated Int fields share their uniform representation" constructors,
   Test.test "a known method avoids indirect application" dictionaries,

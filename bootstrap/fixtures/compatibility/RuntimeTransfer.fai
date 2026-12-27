@@ -56,6 +56,23 @@ let suspended c scope name =
   let answer = c.await task
   signal = Some () && answer = name ++ "λ!"
 
+// The child borrows its captured callback on either invocation. The
+// callback's captures must remain available after each channel wait.
+repeated : Concurrency -> Nursery -> String -> Bool / { Concurrency }
+let repeated c scope name =
+  let ready = c.channel 1
+  let resume = c.channel 1
+  let action middle suffix =
+    let _ = c.send ready middle
+    name ++ Option.withDefault "" (c.recv resume) ++ suffix
+  let task = c.spawn scope (fun _ -> (action "λ" "!", action "雪" "?"))
+  let first = c.recv ready
+  let _ = c.send resume "α"
+  let next = c.recv ready
+  let _ = c.send resume "β"
+  let answers = c.await task
+  first = Some "λ" && next = Some "雪" && answers = (name ++ "α!", name ++ "β?")
+
 let append bytes = Bytes.concat bytes (Bytes.fromList [23])
 
 // Buffer the message before starting the receiver. A retained parent and
@@ -259,7 +276,7 @@ let main rt =
   let checks =
     c.scope (fun scope -> [
       report "calls" (calls text),
-      report "suspension" (suspended c scope text),
+      report "suspension" (suspended c scope text && repeated c scope text),
       report "buffers" (buffers c scope),
       report "fields" (fields c scope text && projections c scope text),
       report "keys" (keys c scope text),

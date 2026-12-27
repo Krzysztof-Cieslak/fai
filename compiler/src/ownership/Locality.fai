@@ -154,7 +154,8 @@ let evaluate ctx state binding =
   | Anf.GlobalValue name -> (heap, Provenance.One (named (name, -1) Provenance.GlobalValue))
   | Anf.Make _ _ -> data heap fields
   | Anf.Closure index _ -> closure ctx heap binding.id index fields
-  | Anf.Apply callee args -> apply ctx heap (get callee) (List.map get args)
+  | Anf.Apply callee args | Anf.ApplyBorrowed callee args ->
+    apply ctx heap (get callee) (List.map get args)
   | Anf.Direct name _ -> apply ctx heap (named (name, -1) Provenance.GlobalValue) fields
   | Anf.External signature _ -> external heap signature.symbol fields
   | Anf.Intrinsic op _ -> primitive heap op fields

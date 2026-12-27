@@ -21,7 +21,7 @@ let observe calls fn writable table step =
       table
     else
       match binding.op with
-      | Anf.Apply target args ->
+      | Anf.Apply target args | Anf.ApplyBorrowed target args ->
         match (Dict.get target table, Dict.get binding.id fn.closures) with
         | (Some (ConstantData.Function name), Some ClosureUse.Heap) ->
           match Dict.get name calls with

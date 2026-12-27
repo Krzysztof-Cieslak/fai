@@ -6,7 +6,8 @@
 use super::small_writes::Reply;
 use super::{NetObject, fai_net_close, net_of};
 use crate::{
-    FAI_UNIT, Value, fai_apply_one, fai_drop, fai_dup, fai_mark_shared, from_bool, scheduler,
+    FAI_UNIT, Value, fai_apply_one, fai_apply_one_borrowed, fai_drop, fai_dup, fai_mark_shared,
+    from_bool, scheduler,
 };
 use std::io;
 use std::task::Poll;
@@ -192,9 +193,9 @@ impl Reader {
             }
             #[cfg(target_os = "linux")]
             super::small_writes::received(src.token);
-            // SAFETY: a fresh, owned Bytes goes to the retained callback.
-            // No socket or readiness lock is held during its execution.
-            let action = unsafe { fai_apply_one(fai_dup(self.callback), bytes) };
+            // SAFETY: the reader owns its callback until this step returns,
+            // including while suspended. Only the fresh Bytes transfers.
+            let action = unsafe { fai_apply_one_borrowed(self.callback, bytes) };
             if action == crate::imm_int(0) {
                 return Poll::Ready(());
             }

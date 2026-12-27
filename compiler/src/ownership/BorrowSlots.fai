@@ -6,7 +6,7 @@ module BorrowSlots
 // releases are removed, never an owner's release.
 type Loan = { owner : Int, plain : Bool, slot : Int }
 
-type Context = { calls : CallFacts.Table, fn : Owned.Function }
+type Context = { callbacks : Bool, calls : CallFacts.Table, fn : Owned.Function }
 
 let transfer loan pair =
   match pair with
@@ -50,7 +50,16 @@ let inspect ctx loan block steps =
         inspect ctx loan block rest
     | Owned.Reset id -> id <> loan.slot && id <> loan.owner && inspect ctx loan block rest
     | Owned.Dup id -> id <> loan.slot && inspect ctx loan block rest
-    | Owned.Eval binding _ -> safe ctx.calls loan binding.op && inspect ctx loan block rest
+    | Owned.Eval binding _ ->
+      match binding.op with
+      | Anf.Apply callee args ->
+        // The consuming use ends this slot's lifetime. Its original owner
+        // must survive every argument transfer, including on a partial call.
+        if callee = loan.slot then
+          ctx.callbacks && safe ctx.calls loan (Anf.ApplyBorrowed callee args)
+        else
+          safe ctx.calls loan binding.op && inspect ctx loan block rest
+      | _ -> safe ctx.calls loan binding.op && inspect ctx loan block rest
 
 let inherited ctx loan block =
   if Set.member loan.slot block.inherited then
@@ -125,23 +134,28 @@ let rewrite peeks state block =
   let resets = List.foldl reset Set.empty block.steps
   let (steps, dead) = discard peeks resets [] removed block.steps
   let owned id = not (Dict.member id peeks)
-  let keep step =
+  let keep step rest =
     match step with
-    | Owned.Drop id -> owned id
-    | _ -> true
+    | Owned.Drop id -> if owned id then step :: rest else rest
+    | Owned.Eval ({ op = Anf.Apply callee args | _ } as binding) None ->
+      if owned callee then
+        step :: rest
+      else
+        Owned.Eval { binding with op = Anf.ApplyBorrowed callee args } None :: rest
+    | _ -> step :: rest
   let next = { block with
     no = List.filter owned block.no,
-    steps = List.filter keep steps,
+    steps = List.foldr keep [] steps,
     yes = List.filter owned block.yes
   }
   (next :: reversed, dead)
 
-internal optimize : CallFacts.Table -> Owned.Function -> Owned.Function
-let optimize calls fn =
+internal optimize : Bool -> CallFacts.Table -> Owned.Function -> Owned.Function
+let optimize callbacks calls fn =
   if not (Set.isEmpty fn.cursors) || List.foldl cost 0 fn.blocks > 1024 then
     fn
   else
-    let ctx = { calls = calls, fn = fn }
+    let ctx = { callbacks = callbacks, calls = calls, fn = fn }
     let visit state block = scan ctx block state block.steps
     let result = List.foldl visit { budget = 64, peeks = Dict.empty } fn.blocks
     if Dict.isEmpty result.peeks && Dict.isEmpty fn.original.projections then

@@ -29,6 +29,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Unix, the native plaintext HTTP reader can distribute reference-count
   updates across bounded copies of small immutable handler data. Captured
   channels, files and other native resources keep their identity.
+- Repeated calls can borrow a callback that is already kept alive, including
+  in the native HTTP reader. This avoids temporary reference-count updates
+  while preserving argument ownership and the release of captured resources.
 
 ### Fixed
 
