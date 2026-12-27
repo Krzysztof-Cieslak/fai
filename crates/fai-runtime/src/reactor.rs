@@ -2098,6 +2098,12 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn handoffs_serve_an_occupied_peers_queue_before_any_reader_starts() {
+        run_driver("shared-occupied", 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn worker_pool_drives_readiness() {
         run_driver("network", 4);
     }
@@ -2652,6 +2658,12 @@ mod tests {
         match case.as_str() {
             "continuous-replies" | "continuous-input" => {
                 continuous_input(case == "continuous-replies");
+            }
+            #[cfg(target_os = "linux")]
+            "shared-occupied" => {
+                assert!(shared_waits());
+                assert_eq!(scheduler::cached_driver_stacks().unwrap_or_default(), 0);
+                read_driver::tests::occupied();
             }
             #[cfg(target_os = "linux")]
             "shared-sockets" => shared_sockets(),

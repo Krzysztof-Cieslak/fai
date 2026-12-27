@@ -2970,6 +2970,16 @@ server:
     every consumed entry and return only unsubmitted slots to direct I/O.
     Refused operations disable further batching on the worker. Kernel support
     and permission to use a ring are optional.
+  - A worker may take a batch from the shared queue and spend a long
+    time in its first callback. Peers continually finding shared work
+    would never reach their ordinary idle steal. On the shared Linux
+    reactor, each worker records its progress at periodic readiness
+    checks and rotates through the other workers. If a peer's counter
+    stays unchanged for two poll intervals, up to 32 of that peer's
+    oldest tasks can return to the shared queue. The counter is a hint;
+    the deque transfers ownership, and notification follows publication.
+    This check can initialize the per-worker slots before any reader
+    returns a stack.
   - URL decoding returns an unescaped component directly. Shared strings remain
     immutable, and escaped/malformed input retains the existing byte decoder.
   - Request field scanning also collects framing, expectation and connection

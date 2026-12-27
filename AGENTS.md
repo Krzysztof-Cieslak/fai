@@ -2186,6 +2186,11 @@ idles. Each caller waits for its own result. Denied or
 unavailable rings fall back to ordinary nonblocking sends. A task switch
 clears the receive hint. The managed reader can still batch an explicit
 complete response of up to 512 bytes, keeping its stack through that send.
+At periodic readiness checks on a shared Linux reactor, busy workers also
+check their peers for progress. If a worker stays occupied in a callback
+after taking a batch, a peer can return up to 32 of its oldest tasks to
+the shared queue and notify idle workers. This includes ordinary tasks
+before any HTTP reader has started.
 Successful scheduled TCP, vectored TCP and UDP sends share one permanent
 `Ok ()` value. Inline execution keeps the ordinary owned result layout.
 Concurrent operations cannot consume the notification in that interval. Network

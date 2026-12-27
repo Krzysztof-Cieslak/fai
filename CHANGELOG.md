@@ -29,6 +29,10 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A continuously readable TCP connection could prevent a worker from
   servicing timers, other sockets and queued writes. Long runs of immediate
   reads now give the worker a chance to service them.
+- In a Linux pool sharing the I/O reactor, a callback could hold up tasks
+  on its worker's queue while other workers continually found shared work.
+  Busy workers now redistribute waiting tasks, including before the first
+  HTTP reader starts.
 
 ## [0.3.1] - 2026-12-27
 
