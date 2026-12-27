@@ -1,9 +1,9 @@
 # Compression
 
-Version **0.1.1** · Requires **Fai 0.1.x or 0.2.x** · [Changelog](changelog.md)
+Version **0.1.2** · Requires **Fai 0.1.x, 0.2.x or 0.3.x** · [Changelog](changelog.md)
 
 ```sh
-fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/compression --as compression --version '^0.1.1'
+fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/compression --as compression --version '^0.1.2'
 ```
 
 Bounded, pure gzip, zlib and raw DEFLATE codecs, with immutable incremental

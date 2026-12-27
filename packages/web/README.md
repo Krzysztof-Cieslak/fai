@@ -1,9 +1,9 @@
 # web — a micro web framework for Fai
 
-Version **0.2.1** · Requires **Fai 0.2.x** · [Changelog](changelog.md)
+Version **0.2.2** · Requires **Fai 0.2.x or 0.3.x** · [Changelog](changelog.md)
 
 ```sh
-fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/web --as web --version '^0.2.1'
+fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/web --as web --version '^0.2.2'
 ```
 
 A small, [Giraffe](https://github.com/giraffe-fsharp/Giraffe)-inspired web
@@ -215,6 +215,25 @@ let write value = Bytes.fromString (Json.toString value)
 
 let normalize = Web.bindJsonUsing read (Web.jsonUsing write)
 ```
+
+On Fai 0.3.1 and later, you can also use the standard `JsonDocument`
+module. This handler reads a whole document, rejects duplicate field names
+and sends compact JSON while preserving the original number spellings:
+
+```fai
+let readDocument bytes =
+  match JsonDocument.parseBytes bytes with
+  | Err error -> Err error.message
+  | Ok doc ->
+    if JsonDocument.hasUniqueNames doc then Ok doc else Err "duplicate field"
+
+let normalizeDocument = Web.bindJsonUsing readDocument (Web.jsonUsing JsonDocument.toBytes)
+```
+
+Use `Web.jsonUsing JsonDocument.encode` for newly constructed values,
+including arrays built with `JsonDocument.rows`. The document owns its
+decoded text. `JsonDocument.copyMembers` lets an application retain a
+single object's fields independently of the original document.
 
 ### Server-sent events
 

@@ -5,6 +5,10 @@ The workspace in this checkout supports **Fai 0.3.x** and the exact
 run `fai test -C packages --package json --locked` from the repository root.
 Published package tags retain their original compiler requirements.
 
+For **Fai 0.3.x**, use **web 0.2.2**, **json 0.1.2**, **compression 0.1.2**
+and **sse 0.1.2**. Web resolves the other three packages automatically.
+The standard `JsonDocument` module is available starting with Fai 0.3.1.
+
 For **Fai 0.2.x**, use **web 0.2.x** and **0.1.1** of the other 26 libraries.
 Those 0.1.1 releases also support Fai 0.1.x. For a Fai 0.1.x project, keep
 `web` at 0.1.0. Each library's README has an installation command and a link
@@ -20,7 +24,7 @@ After publication, add a library to an application using its repository and
 subdirectory, rather than copying sources:
 
 ```sh
-fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/json --as json --version '^0.1.1'
+fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/json --as json --version '^0.1.2'
 ```
 
 These libraries are ordinary Fai packages. Each `fai.toml` declares its public
