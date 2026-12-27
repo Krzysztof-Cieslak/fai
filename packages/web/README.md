@@ -319,9 +319,10 @@ alternative: `/user/new/edit` does not hide `/user/{id}` for `/user/new`.
 A real static endpoint wins path selection; if its method gates or handlers all
 `Skip`, the configured fallback runs rather than a different capture pattern.
 
-The server adapter prepares its immutable initial 404 response once when the
-handler is built. Each request still has independent context/response values;
-updating one request's headers or body cannot affect subsequent requests.
+The server handler keeps the application and one immutable initial 404
+response. It calls the application directly with a fresh context for each
+request. Updating one request's headers or body cannot affect subsequent
+requests. A `Skip` returns the original 404 even after a streaming reply.
 Terminal responders remove stale Content-Type/Content-Length metadata in one
 pass and preserve other middleware fields, including duplicate cookies. A simple
 terminal header set is reused directly when no middleware fields survive.
