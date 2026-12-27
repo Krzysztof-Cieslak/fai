@@ -2936,6 +2936,12 @@ server:
     before every resume. The single worker polls on a voluntary handoff after
     sixteen resumes, or after 64 resumes unconditionally. Reads still probe
     before a readiness wait, and check cancellation after the handoff.
+  - A task can repeatedly find TCP input without blocking. Before its 64th
+    input probe in one turn, it yields to the worker even if no other task
+    is runnable yet. The worker releases the task lock, flushes its Linux
+    write batch and checks readiness and timers before requeueing the
+    reader. This keeps a pending send or deadline from depending on a gap
+    in another connection's input. Each resume starts a fresh count.
   - On Linux the first write after a TCP receive in the same task turn can
     use the handoff to gather nonblocking sends on a busy worker. The hint
     names the registration token, expires on a task switch, and is consumed

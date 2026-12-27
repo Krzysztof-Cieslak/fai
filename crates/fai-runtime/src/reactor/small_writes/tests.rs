@@ -317,6 +317,40 @@ fn a_disabled_ring_retains_the_normal_send_path() {
 }
 
 #[test]
+fn continuous_input_flushes_a_previous_tasks_pending_packet() {
+    run_driver("batch-send:continuous", 1);
+}
+
+fn continuous_input() {
+    let (mut stream, mut peer) = connected_pair();
+    let result = scheduler::block_on(Box::new(move || {
+        let src = reactor::register(&mut stream).unwrap();
+        let connection = Arc::new(NetObject::Conn { sock: Mutex::new(stream), src });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sender = scheduler::spawn(Box::new(move || {
+            let NetObject::Conn { sock, src } = &*connection else { unreachable!() };
+            received(src.token);
+            reactor::send_loop(&connection, sock, src, b"sent").unwrap();
+            tx.send(()).unwrap();
+            crate::FAI_UNIT
+        }));
+        // The returning task is runnable when the sender queues its packet.
+        scheduler::note_tcp_write(1);
+        scheduler::before_tcp_read(1);
+        for _ in 0..64 {
+            scheduler::before_tcp_read(1);
+        }
+        let completed = rx.try_recv().is_ok();
+        scheduler::await_handle(&sender);
+        crate::from_bool(completed)
+    }));
+    assert_eq!(result, crate::from_bool(true));
+    let mut wire = Vec::new();
+    peer.read_to_end(&mut wire).unwrap();
+    assert_eq!(wire, b"sent");
+}
+
+#[test]
 fn a_full_peer_window_can_park_and_cancel_a_sender() {
     run_driver("batch-send:pressure", 1);
 }
@@ -457,6 +491,7 @@ fn exchange(disabled: bool) {
 
 pub(in crate::reactor) fn exercise(mode: &str) {
     match mode {
+        "continuous" => continuous_input(),
         "expire" => expire(),
         "pressure" => pressure(),
         "wake" | "cancel" => early_wake(mode == "cancel"),
