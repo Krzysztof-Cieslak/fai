@@ -646,6 +646,10 @@ The first worker to resume a task creates its coroutine or Windows fiber under
 the task lock. Cancellation before that point still reaches the body. A parked
 coroutine retains its own stack, and only a returned coroutine can surrender it.
 Unix workers share at most 32 spare stacks through the active-task lock.
+On a Linux pool with multiple workers, each worker can additionally reuse
+one stack returned between connection callbacks. An idle connection keeps
+its task and cancellation state. Only a fully returned coroutine can
+supply this stack, and a full slot falls back to the shared pool.
 The final task releases the spare mappings before signalling quiescence.
 When Linux supports `MADV_GUARD_INSTALL`, each new stack protects its low
 page inside a writable reservation. Adjacent reservations can then share a

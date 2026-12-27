@@ -79,7 +79,7 @@ pub(in crate::reactor) fn exercise(mode: &str) {
     let (mut stream, mut peer) = connected_pair();
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
-    let deferred = mode == "deferred";
+    let deferred = matches!(mode, "deferred" | "stacks");
     let handle = scheduler::spawn(Box::new(move || {
         let src = if deferred {
             crate::reactor::IoSource::new(crate::reactor::UNWATCHED)
@@ -92,6 +92,16 @@ pub(in crate::reactor) fn exercise(mode: &str) {
     }));
     let source = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     wait_for_registrations(&source.read, 1);
+    #[cfg(target_os = "linux")]
+    if mode == "stacks" {
+        // The waiter becomes visible just before the coroutine returns.
+        // Wait for the worker to finish handing back its stack.
+        while !scheduler::all_workers_waiting() {
+            std::thread::yield_now();
+        }
+        let expected = (!scheduler::has_single_worker()).then_some(1);
+        assert_eq!(scheduler::cached_driver_stacks(), expected);
+    }
     if deferred {
         assert_eq!(
             source.watched.load(std::sync::atomic::Ordering::Relaxed),
@@ -115,9 +125,26 @@ pub(in crate::reactor) fn exercise(mode: &str) {
     assert_eq!(peer.read(&mut [0]).unwrap(), 0);
     let status = scheduler::block_on(Box::new(move || scheduler::await_handle(&handle)));
     assert_eq!(status, FAI_UNIT);
+    #[cfg(target_os = "linux")]
+    if mode == "stacks" {
+        let expected = (!scheduler::has_single_worker()).then_some(0);
+        assert_eq!(scheduler::cached_driver_stacks(), expected);
+    }
     assert_eq!(source.read.lock().unwrap().waiters.len(), 0);
     assert!(!crate::reactor::reactor().sources.lock().unwrap().contains_key(&source.token));
     assert_eq!((crate::live_count(), crate::live_bytes()), base);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_single_worker_keeps_the_shared_stack_pool() {
+    run_driver("read-driver:stacks", 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn quiescence_reclaims_the_worker_stacks_after_reader_cancellation() {
+    run_driver("read-driver:stacks", 4);
 }
 
 #[cfg(target_os = "linux")]

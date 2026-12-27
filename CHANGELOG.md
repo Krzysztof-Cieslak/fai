@@ -20,6 +20,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Busy Linux workers can batch small HTTP responses after a handler resumes
   from a wait. The connection keeps its stack through the send and waits for
   its own write result before reading the next request.
+- Linux worker pools can reuse one returned HTTP reader stack per worker,
+  reducing contention for the shared stack pool. All spares are released
+  when the last task finishes.
 
 ### Fixed
 
