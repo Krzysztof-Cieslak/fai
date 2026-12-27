@@ -5,7 +5,8 @@ standard library. It follows [Keep a Changelog](https://keepachangelog.com/en/1.
 with an optional **Highlights** section for major changes and upgrade guidance.
 Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-[Unreleased]: https://github.com/Krzysztof-Cieslak/fai/compare/v0.3.0...main
+[Unreleased]: https://github.com/Krzysztof-Cieslak/fai/compare/v0.3.1...main
+[0.3.1]: https://github.com/Krzysztof-Cieslak/fai/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Krzysztof-Cieslak/fai/compare/v0.3.0-alpha...v0.3.0
 [0.3.0-alpha]: https://github.com/Krzysztof-Cieslak/fai/compare/v0.2.0...v0.3.0-alpha
 [0.2.0]: https://github.com/Krzysztof-Cieslak/fai/compare/v0.1.0...v0.2.0
@@ -14,43 +15,60 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-27
+
+### Highlights
+
+**Fai 0.3.1 reduces the cost of serving HTTP requests and working with JSON.**
+Linux workers share network and timer waits. On Unix, idle plaintext HTTP
+connections can return their stacks to the scheduler. The new `JsonDocument`
+standard module lets applications inspect, transform and encode JSON without
+rebuilding the entire document. The compiler also reuses more work when
+you switch between builds and focused tests.
+
+**Upgrading from 0.3.0:** Run `fai upgrade`. Projects pinned to 0.3.0 can
+switch with `fai toolchain pin 0.3.1`. Rename any local `JsonDocument`
+module before upgrading. Check the `Result` returned by HTTP and HTTPS
+servers for listener failures. If you compare compressed output byte for
+byte, review your fixtures because the encoder has changed.
+
 ### Added
 
-- `Wire.reusePortNet` lets Linux services share a TCP port across processes.
-  Each listener opts in. On other platforms `listen` returns `Err`.
 - `JsonDocument` parses UTF-8 JSON into an immutable index with owned text.
   Inspect values, check duplicate names, change array order, and encode
-  documents or selected subtrees directly to UTF-8. The new standard module
-  reserves the name `JsonDocument`; rename any local module with that name.
+  documents or selected subtrees directly to UTF-8. Invalid input reports
+  the first mismatched or missing byte.
 - `JsonDocument.rows` builds JSON arrays of objects from typed columns.
   Encoding reads the selected prefix of each column directly.
 - `JsonDocument.copyMembers` keeps an object's fields independently so
-  callers can release the surrounding JSON document.
+  callers can release the surrounding JSON document. Copied fields use
+  one byte of metadata per token.
+- `Wire.reusePortNet` lets Linux services share a TCP port across processes.
+  Each listener opts in. On other platforms `listen` returns `Err`.
 
 ### Changed
 
-- `JsonDocument` reuses the next input byte across parsing steps and reads
-  complete literals and hexadecimal escapes together. Invalid input still
-  reports the first mismatched or missing byte.
-- `JsonDocument.copyMembers` uses one byte of metadata per token instead of
-  two. Encoding copied fields also initializes less temporary output space.
-- Busy scheduler workers can reuse up to 208 KiB of recently freed page
-  mappings. Idle workers release them and all spares are released before
-  the scheduler reports completion.
-- Growing a `String` avoids a separate memory mapping when only its spare
-  capacity would take the allocation to 16 KiB or more.
-- Native code can check a `String` against a byte class directly when a
-  forward scan of `Bytes.fromString` tests whether every byte matches.
-  A successful check avoids the temporary byte buffer.
-- Native code can decode `Bytes.toString (Bytes.slice start end bytes)`
-  directly, avoiding a temporary buffer and validating just the chosen range.
+- The daemon keeps compiler queries for both package builds and focused tests
+  cached when you switch between them.
+- Adding a source or test file reuses unrelated name resolution and native
+  call analysis. Adding a type also preserves unrelated signatures, inferred
+  types and layout decisions.
 - Tasks acquire a stack on their first turn, reducing peak memory when many
   short tasks are queued together. On Unix, workers can reuse up to 32
   completed stacks and release all spares when the last task finishes.
 - Linux kernels with lightweight guard pages can keep adjacent task stacks
   in one virtual memory area, reducing pressure on the process mapping limit.
+- Busy scheduler workers can reuse up to 208 KiB of recently freed page
+  mappings. Idle workers release them and all spares are released before
+  the scheduler reports completion.
+- On Linux, TCP listeners now use the kernel's configured accept backlog so
+  larger connection bursts can queue while the server dispatches clients.
+- Accepted TCP connections request `TCP_NODELAY` so a short reply can follow
+  a TLS handshake without waiting for a delayed acknowledgement.
 - Short TCP reads and vectored writes use less coroutine stack space.
   On Unix each worker can reuse one 4 KiB receive window across connections.
+- HTTPS handshake and application reads now reuse 15 KiB TCP buffers, avoiding
+  a separate memory mapping for each ciphertext read.
 - On Unix, idle HTTPS connections and pending HTTP body reads can return
   their empty 15 KiB receive buffers to the worker cache while waiting for input.
 - On Unix, an idle plaintext HTTP connection can give its stack back to the
@@ -66,6 +84,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   between the reactor and scheduler.
 - Concurrent sleeps register on separate worker queues, reducing contention
   while preserving deadline order and cancellation across worker migration.
+- Completed `Clock.sleep` calls no longer scan pending timers. Cancellation
+  removes one registration, and only a new earliest deadline wakes the poll.
 - Busy Linux workers can submit short TCP replies together with `io_uring`.
   A plaintext HTTP reader can batch a complete reply of up to 2 KiB and
   release its stack while waiting. Packet storage stays at 32 KiB per worker.
@@ -79,6 +99,16 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The encoder now uses Sirocco at the requested compression level and
   reuses its tables across level changes. Encoded bytes and sizes can
   differ from earlier releases.
+- `JsonDocument` reuses the next input byte across parsing steps and reads
+  complete literals and hexadecimal escapes together. Encoding copied
+  fields initializes less temporary output space.
+- Growing a `String` avoids a separate memory mapping when only its spare
+  capacity would take the allocation to 16 KiB or more.
+- Native code can check a `String` against a byte class directly when a
+  forward scan of `Bytes.fromString` tests whether every byte matches.
+  A successful check avoids the temporary byte buffer.
+- Native code can decode `Bytes.toString (Bytes.slice start end bytes)`
+  directly, avoiding a temporary buffer and validating just the chosen range.
 - Native code can load more fields of small records, tuples and unions
   directly, including nested values. It can read an integer before releasing
   its parent and skip reference counting for immediate fields.
@@ -94,21 +124,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and `Result` payloads in registers when all value types are concrete.
 - Native callers can keep the final projections of a product returned in
   registers without incrementing and decrementing the same references.
-- HTTPS handshake and application reads now reuse 15 KiB TCP buffers, avoiding
-  a separate memory mapping for each ciphertext read.
-- Accepted TCP connections request `TCP_NODELAY` so a short reply can follow
-  a TLS handshake without waiting for a delayed acknowledgement.
-- On Linux, TCP listeners now use the kernel's configured accept backlog so
-  larger connection bursts can queue while the server dispatches clients.
-- Completed `Clock.sleep` calls no longer scan pending timers. Cancellation
-  removes one registration, and only a new earliest deadline wakes the poll.
 - The concurrency benchmark checks mixed HTTP/1.1 requests across 64
   persistent loopback connections at several scheduler worker counts.
-- The daemon keeps compiler queries for both package builds and focused tests
-  cached when you switch between them.
-- Adding a source or test file reuses unrelated name resolution and native
-  call analysis. Adding a type also preserves unrelated signatures, inferred
-  types and layout decisions.
 - In confirmed PR stacks targeting `main`, only the top PR automatically runs
   macOS checks for the compiler and packages. The lowest unmerged PR keeps
   Windows checks. Rerun all jobs before merging through a lower PR.
