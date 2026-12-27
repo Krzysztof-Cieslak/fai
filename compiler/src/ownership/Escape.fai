@@ -1,7 +1,7 @@
 module Escape
 
-// An application consumes its callee. If fewer arguments are supplied
-// than the closure's run-time arity, the returned partial can retain it.
+// Even a borrowed application can retain its callee if fewer arguments
+// are supplied than the closure's run-time arity.
 internal type Use =
   | Inspected
   | Applied Int
@@ -56,7 +56,8 @@ observe : Scan -> Anf.Binding -> Scan
 let observe scan binding =
   match binding.op with
   | Anf.Direct name args -> forward name 0 args scan
-  | Anf.Apply head args -> List.foldl keep (record head (Applied (List.length args)) None scan) args
+  | Anf.Apply head args | Anf.ApplyBorrowed head args ->
+    List.foldl keep (record head (Applied (List.length args)) None scan) args
   | Anf.Field base _ _ | Anf.FieldAt base _ | Anf.Part base _ -> read scan binding.id base
   | Anf.Tag _ _ | Anf.Unbox _ | Anf.Component _ _ | Anf.First _ -> scan
   | op -> List.foldl keep scan (Anf.inputs op)
@@ -161,7 +162,7 @@ let candidate calls lambdas state binding =
       arities = Dict.insert binding.id (List.length fn.arguments) state.arities
     }
     | _ -> state
-  | Anf.Apply head args ->
+  | Anf.Apply head args | Anf.ApplyBorrowed head args ->
     let remaining = Dict.getOr 0 head state.globals - List.length args
     if remaining > 0 then
       { state with arities = Dict.insert binding.id remaining state.arities }

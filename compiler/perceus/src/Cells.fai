@@ -32,6 +32,13 @@ let plus x y = x + y
 public partial : Int -> (Int -> Int)
 let partial n = plus n
 
+let addFirst xs amount = Array.unsafeSet 0 (Array.unsafeGet 0 xs + amount) xs
+
+// A caller can use this prefix repeatedly. Only its last call can
+// transfer the array into the update without copying.
+internal editor : Array Int -> (Int -> Array Int)
+let editor xs = addFirst xs
+
 // The caller knows the field types. This definition must store them
 // through the generic boundary, including every boxed Float.
 internal quad : 'a -> 'b -> 'c -> 'd -> Array { w : 'a, x : 'b, y : 'c, z : 'd }

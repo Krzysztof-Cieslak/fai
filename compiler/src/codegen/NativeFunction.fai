@@ -79,6 +79,34 @@ let nativeResult symbol args builder =
   let (payload, c) = Flow.emit Machine.I64 (Machine.Load Machine.I64 slot 0) b
   ([payload, tag], c)
 
+application : Context -> State -> Int -> Bool -> Int -> List Int -> NativeOps.Emission
+let application ctx state id borrowed callee args =
+  let builder = state.builder
+  let target = slot state.registers callee
+  let inputs = List.map (slot state.registers) args
+  match Dict.get id ctx.frame.closures with
+  | Some storage -> NativeOps.partial storage target inputs builder
+  | None ->
+    let known =
+      Option.andThen (fun index ->
+        Dict.get index ctx.definition.lambdas) (Dict.get callee ctx.lifted)
+    match known with
+    | Some fn ->
+      if List.length fn.original.arguments = List.length args then
+        let retained = borrowed || List.isEmpty fn.original.captures
+        NativeOps.lifted fn.original.id retained target inputs builder
+      else
+        NativeOps.apply borrowed target inputs builder
+    | None ->
+      match callback ctx callee with
+      | Some code -> NativeCallback.invoke borrowed code target inputs builder
+      | None ->
+        if Set.member id ctx.scalarCalls then
+          let (code, next) = NativeCallback.resolve target (List.length inputs) builder
+          NativeCallback.invoke borrowed code target inputs next
+        else
+          NativeOps.apply borrowed target inputs builder
+
 operation : Context -> State -> Anf.Binding -> Option Int -> List Int * Flow.Builder
 let operation ctx state binding reuse =
   let builder = state.builder
@@ -180,28 +208,8 @@ let operation ctx state binding reuse =
     | Some fn ->
       let stack = Dict.get binding.id ctx.frame.closures
       one (NativeOps.closure index (List.length fn.original.arguments) (List.map reg captures) stack builder)
-  | Anf.Apply callee args ->
-    match Dict.get binding.id ctx.frame.closures with
-    | Some slot -> one (NativeOps.partial slot (reg callee) (List.map reg args) builder)
-    | None ->
-      let known =
-        Option.andThen (fun id -> Dict.get id ctx.definition.lambdas) (Dict.get callee ctx.lifted)
-      let inputs = List.map reg args
-      match known with
-      | Some fn ->
-        if List.length fn.original.arguments = List.length args then
-          one (NativeOps.lifted fn.original.id (List.isEmpty fn.original.captures) (reg callee) inputs builder)
-        else
-          one (NativeOps.apply (reg callee) inputs builder)
-      | None ->
-        match callback ctx callee with
-        | Some code -> one (NativeCallback.invoke code (reg callee) inputs builder)
-        | None ->
-          if Set.member binding.id ctx.scalarCalls then
-            let (code, next) = NativeCallback.resolve (reg callee) (List.length inputs) builder
-            one (NativeCallback.invoke code (reg callee) inputs next)
-          else
-            one (NativeOps.apply (reg callee) inputs builder)
+  | Anf.Apply callee args -> one (application ctx state binding.id false callee args)
+  | Anf.ApplyBorrowed callee args -> one (application ctx state binding.id true callee args)
   | Anf.Direct name args ->
     match Dict.get name ctx.definition.calls with
     | None -> ([], builder)

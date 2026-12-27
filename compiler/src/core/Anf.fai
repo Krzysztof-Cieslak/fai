@@ -49,6 +49,7 @@ internal type Operator =
   | Closure Int (List Int)
   | Direct Global.Name (List Int)
   | Apply Int (List Int)
+  | ApplyBorrowed Int (List Int)
   | Intrinsic FunctionInfo.Intrinsic (List Int)
   | Native DataOp.Code (List Int)
   | External NativeSignature.Call (List Int)
@@ -305,7 +306,7 @@ let inputs op =
   | UpdateAt base index value -> [base, index, value]
   | Pack args | Bundle args | Make _ args | Closure _ args | Direct _ args | Intrinsic _ args | Native _ args ->
     args
-  | Apply head args -> head :: args
+  | Apply head args | ApplyBorrowed head args -> head :: args
   | External _ args -> args
 
 internal operands : Exit -> List Int

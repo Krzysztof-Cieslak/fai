@@ -34,6 +34,33 @@ class CostControls(unittest.TestCase):
         selected = costs.declarations(costs.compiler.ROOT / "compiler/perceus", costs.CONTROLS)
         self.assertEqual(len({(file, name) for file, _, name in selected.values()}), len(costs.CONTROLS))
 
+    def callback_entries(self):
+        def sample(enabled):
+            def entry(symbol):
+                return {"blocks": 8 if enabled else 4, "entry": {"name": "loop"},
+                        "imports": [symbol + "_borrowed" if enabled else symbol],
+                        "dupCalls": 0 if enabled else 1}
+            functions = {"CallbackEntries.walk": entry("fai_apply_one"),
+                         "CallbackEntries.fold": entry("fai_apply_n")}
+            return {"native": functions, "objects": dict.fromkeys(functions, enabled),
+                    "counters": {"allocations": 0}, "signatures": "t", "locals": "l"}
+        return sample(True), sample(False)
+
+    def test_callback_guard_preserves_borrowing_on_both_fallbacks(self):
+        verify.controls("CallbackEntries", *self.callback_entries())
+
+    def test_callback_fallback_cannot_consume_a_loan(self):
+        on, off = self.callback_entries()
+        on["native"]["CallbackEntries.fold"]["imports"] = ["fai_apply_n"]
+        with self.assertRaisesRegex(ValueError, "retained callback"):
+            verify.controls("CallbackEntries", on, off)
+
+    def test_callback_control_must_expose_the_saved_duplicate(self):
+        on, off = self.callback_entries()
+        off["native"]["CallbackEntries.walk"]["dupCalls"] = 0
+        with self.assertRaisesRegex(ValueError, "retained callback"):
+            verify.controls("CallbackEntries", on, off)
+
     def test_allocation_increase(self):
         self.assertEqual(self.detect(), [(50, 100)])
 

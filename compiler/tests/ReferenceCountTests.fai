@@ -60,6 +60,7 @@ let render step =
   | Owned.Dup id -> "dup " ++ Int.toString id
   | Owned.Drop id -> "drop " ++ Int.toString id
   | Owned.Reset id -> "reset " ++ Int.toString id
+  | Owned.Eval { op = Anf.ApplyBorrowed _ _ | _ } _ -> "borrow callee"
   | Owned.Eval _ _ -> "call"
 
 let describe steps = String.join ", " (List.map render steps)
@@ -74,6 +75,26 @@ let alias sample =
     | (Ok (), [block]) -> Expect.equal describe (schedule loan keep mask) block.steps
     | (Err why, _) -> Expect.fail why
     | _ -> Expect.fail "a single call needs one block"
+
+// A function can also appear in argument slots. Every such occurrence
+// transfers a separate owner, even if the call borrows the function.
+let application sample =
+  let (loan, keep, size) = sample
+  let args = List.map (fun _ -> 0) (List.range 0 (1 + Int.and size 15))
+  let (result, builder) = Anf.add 0 Anf.Word (Anf.Apply 0 args) (Anf.begin [Anf.Word])
+  let exit = Anf.Return (if keep then 0 else result)
+  let op = if loan || keep then Anf.ApplyBorrowed 0 args else Anf.Apply 0 args
+  let invoke = Owned.Eval { id = result, op = op, origin = 0 } None
+  let copies = List.map (fun _ -> Owned.Dup 0) args
+  let after =
+    if not keep then [] else if loan then [Owned.Drop result, Owned.Dup 0] else [Owned.Drop result]
+  match insert [loan] Dict.empty (Anf.finish exit builder) with
+  | Err why -> Expect.fail why
+  | Ok def ->
+    match (OwnershipVerify.check def, def.entry.blocks) with
+    | (Ok (), [block]) -> Expect.equal describe (List.append copies (invoke :: after)) block.steps
+    | (Err why, _) -> Expect.fail why
+    | _ -> Expect.fail "a single application needs one block"
 
 // The two jumps independently select the source of each join argument.
 // A reference used after the join must also survive both incoming edges.
@@ -187,6 +208,7 @@ let loop swap =
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "reference counts at calls and joins" [
   Test.property "repeated operands acquire the minimum owners in call order" (Test.tuple3 Test.bool Test.bool (Test.list Test.bool)) alias,
+  Test.property "borrowing the callee preserves every aliased argument owner" (Test.tuple3 Test.bool Test.bool Test.int) application,
   Test.property "each branch supplies exactly the owners consumed at the join" (Test.tuple4 Test.int Test.int (Test.list Test.int) Test.bool) edge,
   Test.test "a loan can be consumed twice and returned only with three acquisitions" (fun _ ->
     alias (true, true, [false, false])),

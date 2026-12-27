@@ -31,6 +31,7 @@ let inputs table op =
     | None -> all Consume args
   | Anf.Intrinsic (FunctionInfo.Builtin spec) args -> apply spec.borrowed args
   | Anf.Native code args -> apply (DataOp.borrowed code) args
+  | Anf.ApplyBorrowed callee args -> (callee, Read) :: all Consume args
   | Anf.Pair cursor state -> [(cursor, Read), (state, Consume)]
   | Anf.Tagged _ id | Anf.Payload id | Anf.Encode id | Anf.Decode id | Anf.OptionCast id | Anf.Unpack id _ -> [
     (id, Consume)

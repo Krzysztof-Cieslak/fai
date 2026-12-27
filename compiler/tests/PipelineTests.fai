@@ -51,15 +51,12 @@ let controls _ =
   let clean = compile pure (initial off)
   Expect.isTrue (report edit ++ String.join " " (loops edit)) (List.length (loops start) = 1 && List.length (loops edit) = 3 && clean.output = edit.output && List.member "fai_alloc_array" (callerImports edit) && not (List.member "fai_alloc_array" (callerImports start)))
 
+let uniform result = List.any ScalarCodeTests.runtimeApply (imports result)
+
 let callback _ =
   let specialized = compile pure (initial enabled)
-  let uniform = compile pure (initial { enabled with callbacks = false })
-  let indirect result =
-    List.any (fun name -> name = "fai_apply_one" || name = "fai_apply_n") (imports result)
-  Expect.isTrue "one loop, two callback conventions" (loops specialized = loops uniform && not (indirect specialized) && indirect uniform)
-
-let uniform result =
-  List.any (fun name -> name = "fai_apply_one" || name = "fai_apply_n") (imports result)
+  let control = compile pure (initial { enabled with callbacks = false })
+  Expect.isTrue "one loop, two callback conventions" (loops specialized = loops control && not (uniform specialized) && uniform control)
 
 let scalarPrefix text expected =
   let result = compile text (initial enabled)

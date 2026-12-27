@@ -62,6 +62,7 @@ let operands aliases op =
   | Anf.Update base index field -> Anf.Update (one base) index (one field)
   | Anf.Direct name args -> Anf.Direct name (many args)
   | Anf.Apply head args -> Anf.Apply (one head) (many args)
+  | Anf.ApplyBorrowed head args -> Anf.ApplyBorrowed (one head) (many args)
   | Anf.Intrinsic code args -> Anf.Intrinsic code (many args)
   | Anf.Native code args -> Anf.Native code (many args)
   | Anf.External call args -> Anf.External call (many args)

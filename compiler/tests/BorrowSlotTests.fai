@@ -55,7 +55,7 @@ let fixture plain steps exit =
 let check fn = OwnershipVerify.function Dict.empty fn
 
 let select original expected =
-  let changed = BorrowSlots.optimize Dict.empty original
+  let changed = BorrowSlots.optimize true Dict.empty original
   Expect.isTrue "exact owner and verified release schedule" (check original = Ok () && Dict.toList changed.peeks = expected && check changed = Ok () && (not (List.isEmpty expected) || changed = original))
 
 let dropped plain = fixture plain [field 3 0, Owned.Drop 0, Owned.Drop 3, result] (Anf.Return 5)
@@ -98,6 +98,37 @@ let unverified _ =
     peeks = Dict.singleton 3 0
   }
   Expect.isTrue "the descriptor might contain raw bits" (check invalid = Err "borrowed slot lacks a live uniform source")
+
+let lendCallback _ =
+  let call = eval 6 (Anf.Apply 3 [5])
+  let original =
+    fixture false [first, load, field 3 2, Owned.Drop 2, result, call, Owned.Drop 0] (Anf.Return 6)
+  let changed = BorrowSlots.optimize true Dict.empty original
+  let control = BorrowSlots.optimize false Dict.empty original
+  let steps = List.concatMap (fun b -> b.steps) changed.blocks
+  Expect.isTrue "the array protects a projected callback through its final application" (check original = Ok () && check changed = Ok () && check control = Ok () && Dict.toList changed.peeks = [
+    (2, 0),
+    (3, 0)
+  ] && not (Dict.member 3 control.peeks) && steps = [
+    first,
+    load,
+    field 3 2,
+    result,
+    eval 6 (Anf.ApplyBorrowed 3 [5]),
+    Owned.Drop 0
+  ])
+
+let transferOwner _ =
+  let code = [field 3 0, eval 6 (Anf.Apply 3 [0])]
+  select (fixture false code (Anf.Return 6)) []
+
+let expireInCall _ =
+  let code = [field 3 0, eval 6 (Anf.ApplyBorrowed 3 [0])]
+  Expect.isTrue "a callback loan cannot survive a transfer of its parent" (forged code (Anf.Return 6) (Dict.singleton 3 0) = Err "loan expired during call")
+
+let transferSlot _ =
+  let code = [field 3 0, eval 6 (Anf.ApplyBorrowed 3 [3]), Owned.Drop 0]
+  Expect.isTrue "an owned argument cannot be a borrowed slot" (forged code (Anf.Return 6) (Dict.singleton 3 0) = Err "a borrowed slot cannot be transferred")
 
 let evaluated source count =
   let options = { FunctionalOptimize.enabled with inline = false }
@@ -169,6 +200,12 @@ let tests = Test.describe "array and field borrowing" [
     evaluated "f : (Float * Int) -> (Int * (Float * Int))\nlet f p = match p with | (x, _) -> (if x > 0.0 then 1 else 0, p)" 0),
   Test.test "a captured field can outlive its parent" (fun _ ->
     evaluated "type Cell = | Cell String\nlet f c = match c with | Cell x -> (fun n -> x = n, c)" 0),
-  Test.test "a method using a callback does not acquire a borrowed closure" (fun _ ->
-    evaluated "type Box = | Box (Int -> Int)\nlet f b = match b with | Box apply -> (apply 1, b)" 0)
+  Test.test "a retained parent lends a callback for its call" (fun _ ->
+    evaluated "type Box = | Box (Int -> Int)\nlet f b = match b with | Box apply -> (apply 1, b)" 1),
+  Test.test "a callback that escapes into a result needs an owner" (fun _ ->
+    evaluated "type Box = | Box (Int -> Int)\nlet f b = match b with | Box apply -> (apply, b)" 0),
+  Test.test "nested callback loans use the ultimate root" lendCallback,
+  Test.test "passing the owner to the callback prevents a loan" transferOwner,
+  Test.test "reject a callback loan expired by another argument" expireInCall,
+  Test.test "reject a borrowed callback used as an owned argument" transferSlot
 ]

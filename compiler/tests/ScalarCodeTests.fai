@@ -38,6 +38,9 @@ let calls entry =
     | _ -> []
   List.concatMap name (operations entry)
 
+internal runtimeApply : String -> Bool
+let runtimeApply name = String.take 10 name = "fai_apply_"
+
 internal branches : Machine.Function -> List Machine.Block
 let branches entry =
   let conditional block =

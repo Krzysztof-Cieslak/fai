@@ -112,6 +112,9 @@ def group(op, args, result, types):
     elif op[0] == "native" and op[1][0] in {"payloadBit", "payloadInt"}:
         check(result == "int" and [types[i] for i in args] == ["result"],
               "nested result inspection needs a scalar payload carrier")
+    elif op[0] in {"apply", "applyBorrowed"}:
+        check(args and result == "word" and all(types[i] == "word" for i in args),
+              "application requires a uniform callee, arguments and result")
     elif op[0] == "field":
         check(result in ("word", "float") and [types[i] for i in args] == ["word"],
               "field requires a boxed parent and a valid result")
@@ -170,6 +173,8 @@ def access(op, args, calls):
                              "immediateCompare", "structural", "rawOrder", "hash"}] * len(args)
     if name == "pair":
         return [True, False]
+    if name == "applyBorrowed":
+        return [True] + [False] * (len(args) - 1)
     if name in {"tagged", "payload", "encode", "decode", "optionCast", "closure", "apply", "make", "pack", "unpack",
                 "update", "updateAt"}:
         return [False] * len(args)

@@ -445,6 +445,38 @@ fn prop_partial_prefixes_preserve_every_owned_slot_across_the_stack_limit() {
 }
 
 #[test]
+fn prop_borrowed_prefixes_have_independent_lifetimes_across_the_stack_limit() {
+    check((any::<[i64; 8]>(), 0usize..8, 0usize..8, any::<bool>()), |(values, a, b, shared)| {
+        let base = (live_count(), live_bytes());
+        let args = values.map(make_int);
+        let (lo, hi) = (a.min(b), a.max(b));
+        // SAFETY: the entry consumes eight owned words. Each call transfers
+        // a disjoint slice and the borrowed target stays alive through return.
+        let result = unsafe {
+            let f = fai_make_closure(
+                crate::tests::collect_args::<8> as *const u8,
+                8,
+                0,
+                std::ptr::null(),
+            );
+            let first = fai_apply_n_borrowed(f, lo as u64, args.as_ptr());
+            fai_drop(f);
+            if shared {
+                fai_mark_shared(first);
+            }
+            let next = fai_apply_n_borrowed(first, (hi - lo) as u64, args[lo..].as_ptr());
+            fai_drop(first);
+            let result = fai_apply_n_borrowed(next, (8 - hi) as u64, args[hi..].as_ptr());
+            fai_drop(next);
+            result
+        };
+        prop_assert_eq!(fai_equal(result, cons_list(&values.map(make_int))), TRUE);
+        prop_assert_eq!((live_count(), live_bytes()), base);
+        Ok(())
+    });
+}
+
+#[test]
 fn prop_reference_counting_is_balanced() {
     // Build a boxed value, duplicate it `dups` times (so the count is dups + 1),
     // then drop it that many times: the object is freed exactly at zero.

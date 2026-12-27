@@ -53,8 +53,17 @@ let binary _ =
 let closure code =
   let lifted symbol = String.take 7 symbol = "lambda_"
   inspect code (fun entry ->
-    List.length (List.filter lifted (calls entry)) = 2 && not (List.any (fun name ->
-      name = "fai_apply_one" || name = "fai_apply_n") (calls entry)))
+    List.length (List.filter lifted (calls entry)) = 2 && not (List.any ScalarCodeTests.runtimeApply (calls entry)))
+
+let twice source first last = inspect source (fun entry -> calls entry = [first, last])
+
+let retainedLocal _ =
+  let source = "let f k x y =\n  let g z = (k, z)\n  (g x, g y)"
+  let relevant name = String.take 7 name = "lambda_" || name = "fai_dup" || name = "fai_drop"
+  inspect source (fun entry ->
+    match List.filter relevant (calls entry) with
+    | [first, last, "fai_drop"] -> first = last && String.take 7 first = "lambda_"
+    | _ -> false)
 
 let captured = "let f k =\n  let add = fun x -> x + k\n  add 10 + add 20"
 
@@ -94,12 +103,17 @@ tests : Test.Suite Test.Context { }
 let tests = Test.describe "native calls and uniform slots" [
   Test.test "a unary callback passes one owned word" unary,
   Test.test "a binary callback stores its arguments in order" binary,
+  Test.test "the first unary call borrows without a duplicate or release" (fun _ ->
+    twice "let f g x = g (g x)" "fai_apply_one_borrowed" "fai_apply_one"),
+  Test.test "a retained binary callback still takes both owned arguments" (fun _ ->
+    twice "let f g x y z = g (g x y) z" "fai_apply_n_borrowed" "fai_apply_n"),
   Test.test "an inferred unary callback also avoids argument stores" (fun _ -> ordinary "let f g x = g x" "fai_apply_one" []),
   Test.test "an inferred binary callback retains its argument slots" (fun _ -> ordinary "let f g x y = g x y" "fai_apply_n" [
     0,
     8
   ]),
   Test.test "a captured local lambda calls the lifted entry" (fun _ -> closure captured),
+  Test.test "a lifted local releases its environment only after the second call" retainedLocal,
   Test.test "a closed local lambda calls the lifted entry" (fun _ -> closure immediate),
   Test.test "a partial application retains the owned prefix" short,
   Test.test "an over-application invokes the returned function" long,
