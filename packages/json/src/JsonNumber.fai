@@ -46,19 +46,10 @@ let numberEnd bytes start =
   else
     failure i "expected digit"
 
-/// Read one number at a byte offset. The following delimiter belongs to the
-/// enclosing parser. Offsets in errors are relative to the complete buffer.
-internal read : Bytes -> Int -> Result (Number * Int) Error
-let read bytes start =
-  if start < 0 || start > Bytes.length bytes then
-    failure 0 "invalid number offset"
-  else
-    match numberEnd bytes start with
-    | Err e -> Err e
-    | Ok finish ->
-      match Bytes.toString (Bytes.slice start finish bytes) with
-      | None -> failure start "invalid number text"
-      | Some text -> Ok (text, finish)
+/// A document number has already passed the JSON grammar. Keep its spelling
+/// without validating it again or retaining the surrounding document.
+public fromView : JsonDocument.View -> Option Number
+let fromView view = JsonDocument.numberText view
 
 /// Validate a complete JSON number, without surrounding whitespace.
 public fromString : String -> Result Number Error
@@ -157,10 +148,7 @@ let integerDigits digits count limit i acc =
     else
       integerDigits digits count limit (i + 1) (acc * 10 - d)
 
-/// Decode an exactly integral, signed 64-bit value. Fractional and out-of-range
-/// numbers fail rather than round or wrap. Integral exponent notation is allowed.
-public toInt : Number -> Result Int String
-let toInt number =
+let decimalToInt number =
   let d = decimal number
   let count = Bytes.length d.digits + d.exponent
   if d.exponent < 0 then
@@ -171,6 +159,21 @@ let toInt number =
     let limit = if d.negative then (-9223372036854775808) else (-9223372036854775807)
     Result.map (fun value ->
       if d.negative then value else 0 - value) (integerDigits d.digits count limit 0 0)
+
+/// Decode an exactly integral, signed 64-bit value. Fractional and out-of-range
+/// numbers fail rather than round or wrap. Integral exponent notation is allowed.
+public toInt : Number -> Result Int String
+let toInt number =
+  let text = toString number
+  // Int.fromString wraps. Up to 18 digits fit, including the special
+  // spelling -0. Longer integer tokens have one possible in-range spelling.
+  match Int.fromString text with
+  | Some n ->
+    if String.length text <= 18 || Int.toString n = text then
+      Ok n
+    else
+      Err "number is outside Int range"
+  | None -> decimalToInt number
 example: toInt (fromInt (-9223372036854775808)) = Ok (-9223372036854775808)
 
 // Small arbitrary-precision natural numbers, little-endian base 10^9. They are

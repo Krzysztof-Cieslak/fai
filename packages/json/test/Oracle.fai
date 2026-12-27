@@ -10,10 +10,29 @@ let floatLine text =
     | Err _ -> "error"
     | Ok value -> Int.toString (Float.toBits value)
 
+let integerLine text =
+  match JsonDecode.fromString JsonDecode.int text with
+  | Err error -> JsonDecode.readErrorToString error
+  | Ok value -> Int.toString value
+
 let jsonLine text =
   match Json.parse text with
   | Err _ -> "error"
   | Ok value -> Json.toString value
+
+// Check the indexed and materialized interfaces on the same decoded input.
+let documentLine text =
+  match JsonDecode.readDocument (Bytes.fromString text) with
+  | Err error -> JsonDecode.readErrorToString error
+  | Ok doc ->
+    let rendered = JsonDocument.toBytes doc
+    match JsonDecode.fromDocument JsonDecode.value doc with
+    | Err error -> JsonDecode.errorToString error
+    | Ok value ->
+      if JsonEncode.toBytes JsonEncode.value value = Ok rendered && Json.toBytes (Json.fromDocument doc) = rendered then
+        JsonDocument.toString doc
+      else
+        "writer disagreement"
 
 loop : Console -> (String -> String) -> Unit / { Console }
 let loop console convert =
@@ -28,4 +47,6 @@ public main : Runtime -> Unit / { Console, Env }
 let main runtime =
   match runtime.env.args () with
   | "float" :: _ -> loop runtime.console floatLine
+  | "integer" :: _ -> loop runtime.console integerLine
+  | "document" :: _ -> loop runtime.console documentLine
   | _ -> loop runtime.console jsonLine

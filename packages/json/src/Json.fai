@@ -10,6 +10,16 @@ public type Value =
   | Array (Array Value)
   | Object (Array (String * Value))
 
+/// Check only the already visited prefix of a small object. This keeps the
+/// first error in field order for both typed readers and object builders.
+internal earlierName : Array (String * Value) -> String -> Int -> Bool
+let earlierName members name i =
+  if i = 0 then
+    false
+  else
+    let (key, _) = Array.unsafeGet (i - 1) members
+    key = name || earlierName members name (i - 1)
+
 /// A parse failure. Offsets count bytes from zero; line and column count from
 /// one, with Unicode-scalar columns and LF line endings.
 public type ParseError = { column : Int, line : Int, message : String, offset : Int }
@@ -21,224 +31,133 @@ public type ParseOptions = { maxDepth : Int }
 public defaultOptions : ParseOptions
 let defaultOptions = { maxDepth = 256 }
 
-let at bytes i = if i < Bytes.length bytes then Bytes.unsafeGet i bytes else (-1)
-
-let whitespace b = b = 32 || b = 9 || b = 10 || b = 13
-
-let skip bytes i = if whitespace (at bytes i) then skip bytes (i + 1) else i
-
-let continuation b = b >= 128 && b <= 191
-
-// Locate the first invalid sequence only after the native UTF-8 check fails.
-let invalidUtf8 bytes i =
-  let a = at bytes i
-  let b = at bytes (i + 1)
-  let c = at bytes (i + 2)
-  let d = at bytes (i + 3)
-  if i = Bytes.length bytes then
-    i
-  else if a <= 127 then
-    invalidUtf8 bytes (i + 1)
-  else if a >= 194 && a <= 223 && continuation b then
-    invalidUtf8 bytes (i + 2)
-  else if ((a = 224 && b >= 160 && b <= 191) || (a >= 225 && a <= 236 && continuation b) || (a = 237 && b >= 128 && b <= 159) || (a >= 238 && a <= 239 && continuation b)) && continuation c then
-    invalidUtf8 bytes (i + 3)
-  else if ((a = 240 && b >= 144 && b <= 191) || (a >= 241 && a <= 243 && continuation b) || (a = 244 && b >= 128 && b <= 143)) && continuation c && continuation d then
-    invalidUtf8 bytes (i + 4)
-  else
-    i
-
+// The prefix up to the reported byte is valid UTF-8. Count scalar starts
+// and reset the column after each LF only when reporting an error.
 let locate bytes finish i line column =
   if i >= finish then
     (line, column)
   else
-    let b = at bytes i
+    let b = Bytes.unsafeGet i bytes
     if b = 10 then
       locate bytes finish (i + 1) (line + 1) 1
     else
-      locate bytes finish (i + 1) line (column + (if continuation b then 0 else 1))
+      locate bytes finish (i + 1) line (column + (if b >= 128 && b <= 191 then 0 else 1))
 
-let failure bytes offset message =
-  let (line, column) = locate bytes offset 0 1 1
-  Err { column = column, line = line, message = message, offset = offset }
+/// Parse once. Typed decoders can consume the index without building a Value.
+internal document : ParseOptions -> Bytes -> Result JsonDocument.Document ParseError
+let document options bytes =
+  match JsonDocument.parseBytesWithDepth options.maxDepth bytes with
+  | Ok input -> Ok input
+  | Err error ->
+    let (line, column) = locate bytes error.offset 0 1 1
+    Err { column = column, line = line, message = error.message, offset = error.offset }
 
-let text bytes start finish =
-  Option.withDefault "" (Bytes.toString (Bytes.slice start finish bytes))
+// A frame owns exactly the output prefix of one open container. The next
+// input position is the prefix length, even when the view was permuted.
+type ReadFrame =
+  | Elements JsonDocument.View (Array Value)
+  | Members JsonDocument.View (Array (String * Value)) String (Option (Array (String * Value)))
 
-let hex b =
-  if b >= 48 && b <= 57 then
-    b - 48
-  else if b >= 65 && b <= 70 then b - 55 else if b >= 97 && b <= 102 then b - 87 else (-1)
-
-let hex4 bytes i remaining value =
-  if remaining = 0 then
-    Ok (value, i)
-  else
-    let digit = hex (at bytes i)
-    if digit < 0 then
-      failure bytes i "expected hexadecimal escape digit"
-    else
-      hex4 bytes (i + 1) (remaining - 1) (value * 16 + digit)
-
-let unicodeEscape bytes start =
-  match hex4 bytes start 4 0 with
-  | Err e -> Err e
-  | Ok (code, finish) ->
-    if code >= 55296 && code <= 56319 then
-      if at bytes finish <> 92 || at bytes (finish + 1) <> 117 then
-        failure bytes finish "expected low-surrogate escape"
-      else
-        match hex4 bytes (finish + 2) 4 0 with
-        | Err e -> Err e
-        | Ok (low, end) ->
-          if low < 56320 || low > 57343 then
-            failure bytes (finish + 2) "expected low surrogate"
-          else
-            Ok (Char.toString (Option.withDefault '\u{FFFD}' (Char.fromCode (65536 + (code - 55296) * 1024 + low - 56320))), end)
-    else if code >= 56320 && code <= 57343 then
-      failure bytes start "unpaired low surrogate"
-    else
-      Ok (Char.toString (Option.withDefault '\u{FFFD}' (Char.fromCode code)), finish)
-
-let escape bytes i =
-  match at bytes i with
-  | 34 -> Ok ("\"", i + 1)
-  | 92 -> Ok ("\\", i + 1)
-  | 47 -> Ok ("/", i + 1)
-  | 98 -> Ok ("\u{8}", i + 1)
-  | 102 -> Ok ("\u{C}", i + 1)
-  | 110 -> Ok ("\n", i + 1)
-  | 114 -> Ok ("\r", i + 1)
-  | 116 -> Ok ("\t", i + 1)
-  | 117 -> unicodeEscape bytes (i + 1)
-  | _ -> failure bytes i "invalid string escape"
-
-let stringFrom bytes start i output =
-  let b = at bytes i
-  if b = 34 then
-    Ok (output ++ text bytes start i, i + 1)
-  else if b < 0 then
-    failure bytes i "unterminated string"
-  else if b < 32 then
-    failure bytes i "unescaped control character"
-  else if b = 92 then
-    match escape bytes (i + 1) with
-    | Err e -> Err e
-    | Ok (piece, finish) -> stringFrom bytes finish finish (output ++ text bytes start i ++ piece)
-  else
-    stringFrom bytes start (i + 1) output
-
-let literal bytes expected i j value =
-  if j = Bytes.length expected then
-    Ok (value, i)
-  else if at bytes i = at expected j then
-    literal bytes expected (i + 1) (j + 1) value
-  else
-    failure bytes i "invalid JSON literal"
-
-type Frame =
-  | InArray (Array Value)
-  | InObject (Array (String * Value)) String
-
-let stringValue pair =
-  let (value, finish) = pair
-  (String value, finish)
-
-type ReadState =
-  | ReadValue
-  | ReadMember (Array (String * Value))
+type ReadStep =
+  | Descend JsonDocument.View ReadFrame
   | Accept Value
 
-// One self-tail loop carries both the parser state and its container stack.
-// Neither input width nor nesting consumes native recursive frames.
-readLoop : ParseOptions -> Bytes -> Int -> ReadState -> List Frame -> Int -> Result Value ParseError
-let readLoop options bytes position state frames depth =
-  let i = skip bytes position
-  match state with
-  | ReadValue ->
-    let b = at bytes i
-    if b = 91 || b = 123 then
-      if depth >= options.maxDepth then
-        failure bytes i "maximum JSON nesting exceeded"
-      else
-        let next = skip bytes (i + 1)
-        if b = 91 then
-          if at bytes next = 93 then
-            readLoop options bytes (next + 1) (Accept (Array Array.empty)) frames depth
-          else
-            readLoop options bytes next ReadValue (InArray Array.empty :: frames) (depth + 1)
-        else
-          if at bytes next = 125 then
-            readLoop options bytes (next + 1) (Accept (Object Array.empty)) frames depth
-          else
-            readLoop options bytes next (ReadMember Array.empty) frames (depth + 1)
-    else
-      let scalar =
-        if b = 34 then
-          Result.map stringValue (stringFrom bytes (i + 1) (i + 1) "")
-        else if b = 116 then
-          literal bytes (Bytes.fromString "true") i 0 (Boolean true)
-        else if b = 102 then
-          literal bytes (Bytes.fromString "false") i 0 (Boolean false)
-        else if b = 110 then
-          literal bytes (Bytes.fromString "null") i 0 Null
-        else if b = 45 || (b >= 48 && b <= 57) then
-          match JsonNumber.read bytes i with
-          | Ok (number, finish) -> Ok (Number number, finish)
-          | Err e -> failure bytes e.offset e.message
-        else
-          failure bytes i "expected JSON value"
-      match scalar with
-      | Err e -> Err e
-      | Ok (value, finish) -> readLoop options bytes finish (Accept value) frames depth
-  | ReadMember members ->
-    if at bytes i <> 34 then
-      failure bytes i "expected object member name"
-    else
-      match stringFrom bytes (i + 1) (i + 1) "" with
-      | Err e -> Err e
-      | Ok (name, finish) ->
-        let colon = skip bytes finish
-        if at bytes colon <> 58 then
-          failure bytes colon "expected colon after member name"
-        else
-          readLoop options bytes (colon + 1) ReadValue (InObject members name :: frames) depth
+let scalar view =
+  match JsonDocument.kind view with
+  | JsonDocument.NullKind -> Some Null
+  | JsonDocument.BooleanKind ->
+    match JsonDocument.asBool view with
+    | Some b -> Some (Boolean b)
+    | None -> None
+  | JsonDocument.StringKind ->
+    match JsonDocument.asString view with
+    | Some s -> Some (String s)
+    | None -> None
+  | JsonDocument.NumberKind ->
+    match JsonNumber.fromView view with
+    | Some n -> Some (Number n)
+    | None -> None
+  | JsonDocument.ArrayKind | JsonDocument.ObjectKind -> None
+
+// Consume consecutive scalars here. Only another container needs a frame.
+let readArray view values =
+  match JsonDocument.element (Array.length values) view with
+  | None -> Accept (Array values)
+  | Some child ->
+    match scalar child with
+    | Some value -> readArray view (Array.push value values)
+    | None -> Descend child (Elements view values)
+
+// Adjacent objects in an array often use the same keys. Only the previous
+// row is consulted, and only a scalar value can share the entire field.
+let previousFields parents =
+  match parents with
+  | Elements _ values :: _ ->
+    match Array.get (Array.length values - 1) values with
+    | Some (Object fields) -> Some fields
+    | _ -> None
+  | _ -> None
+
+let previousField previous i =
+  match previous with
+  | None -> None
+  | Some fields -> Array.get i fields
+
+let scalarField previous i key value =
+  match previousField previous i with
+  | None -> (key, value)
+  | Some pair ->
+    let (name, prior) = pair
+    if name <> key then (key, value) else if prior = value then pair else (name, value)
+
+let fieldName previous i key =
+  match previousField previous i with
+  | None -> key
+  | Some (name, _) -> if name = key then name else key
+
+let readObject view previous fields =
+  let i = Array.length fields
+  match JsonDocument.member i view with
+  | None -> Accept (Object fields)
+  | Some (key, child) ->
+    match scalar child with
+    | Some value -> readObject view previous (Array.push (scalarField previous i key value) fields)
+    | None -> Descend child (Members view fields (fieldName previous i key) previous)
+
+let container view parents =
+  let size = Option.withDefault 0 (JsonDocument.length view)
+  if JsonDocument.kind view = JsonDocument.ArrayKind then
+    readArray view (Array.withCapacity size)
+  else
+    readObject view (previousFields parents) (Array.withCapacity size)
+
+let materialize step frames =
+  match step with
+  | Descend child parent ->
+    let parents = parent :: frames
+    materialize (container child parents) parents
   | Accept value ->
     match frames with
-    | [] ->
-      if i = Bytes.length bytes then
-        Ok value
-      else
-        failure bytes i "unexpected text after JSON value"
-    | InArray elements :: rest ->
-      let elements = Array.push value elements
-      if at bytes i = 93 then
-        readLoop options bytes (i + 1) (Accept (Array elements)) rest (depth - 1)
-      else if at bytes i = 44 then
-        readLoop options bytes (i + 1) ReadValue (InArray elements :: rest) depth
-      else
-        failure bytes i "expected comma or closing bracket"
-    | InObject members name :: rest ->
-      let members = Array.push (name, value) members
-      if at bytes i = 125 then
-        readLoop options bytes (i + 1) (Accept (Object members)) rest (depth - 1)
-      else if at bytes i = 44 then
-        readLoop options bytes (i + 1) (ReadMember members) rest depth
-      else
-        failure bytes i "expected comma or closing brace"
+    | [] -> value
+    | Elements view values :: rest -> materialize (readArray view (Array.push value values)) rest
+    | Members view fields key previous :: rest ->
+      materialize (readObject view previous (Array.push (key, value) fields)) rest
 
-let parseDocument options bytes knownUtf8 =
-  if options.maxDepth < 0 then
-    failure bytes 0 "negative maximum JSON depth"
-  else if knownUtf8 || Bytes.isValidUtf8 bytes then
-    readLoop options bytes 0 ReadValue [] 0
-  else
-    failure bytes (invalidUtf8 bytes 0) "invalid UTF-8"
+/// Materialize only the selected subtree, retaining order and duplicate names.
+public fromView : JsonDocument.View -> Value
+let fromView view =
+  match scalar view with
+  | Some value -> value
+  | None -> materialize (container view []) []
 
-/// Parse a complete UTF-8 document using explicit nesting options. A negative
-/// limit is an error. A leading byte-order mark is not JSON whitespace.
+/// Materialize an already parsed document for pattern matching or editing.
+public fromDocument : JsonDocument.Document -> Value
+let fromDocument input = fromView (JsonDocument.root input)
+
+/// Parse a complete UTF-8 document of at most 536,870,911 bytes with an
+/// explicit nesting limit. A negative limit and a leading byte-order mark fail.
 public parseBytesWith : ParseOptions -> Bytes -> Result Value ParseError
-let parseBytesWith options bytes = parseDocument options bytes false
+let parseBytesWith options bytes = Result.map fromDocument (document options bytes)
 example: parseBytesWith { maxDepth = 0 } (Bytes.fromString "null") = Ok Null
 
 /// Parse a complete UTF-8 JSON document.
@@ -248,7 +167,7 @@ example: parseBytes (Bytes.fromString "true") = Ok (Boolean true)
 
 /// Parse a complete JSON document using explicit nesting options.
 public parseWith : ParseOptions -> String -> Result Value ParseError
-let parseWith options source = parseDocument options (Bytes.fromString source) true
+let parseWith options source = parseBytesWith options (Bytes.fromString source)
 example: Result.isErr (parseWith { maxDepth = 0 } "[]")
 
 /// Parse a complete JSON document, allowing surrounding JSON whitespace.
@@ -267,24 +186,8 @@ example: errorToString {
   offset = 0
 } = "line 1, column 1: expected value"
 
-let hexDigit n = String.substring n 1 "0123456789abcdef"
-
-let escaped b =
-  if b = 34 then
-    "\\\""
-  else if b = 92 then
-    "\\\\"
-  else if b = 8 then
-    "\\b"
-  else if b = 12 then
-    "\\f"
-  else if b = 10 then
-    "\\n"
-  else if b = 13 then
-    "\\r"
-  else if b = 9 then "\\t" else "\\u00" ++ hexDigit (b / 16) ++ hexDigit (b % 16)
-
-// Keep the original spelling when a whole key or value needs no escapes.
+// Clean text can be appended in place. JsonDocument owns the escaping rules
+// for both object keys and string values, in compact and indented output.
 let nextEscape bytes i =
   if i = Bytes.length bytes then
     i
@@ -292,21 +195,13 @@ let nextEscape bytes i =
     let b = Bytes.unsafeGet i bytes
     if b = 34 || b = 92 || b < 32 then i else nextEscape bytes (i + 1)
 
-let quoteEscaped bytes start i output =
-  let output = output ++ text bytes start i ++ escaped (Bytes.unsafeGet i bytes)
-  let next = nextEscape bytes (i + 1)
-  if next = Bytes.length bytes then
-    output ++ text bytes (i + 1) next ++ "\""
-  else
-    quoteEscaped bytes (i + 1) next output
+let escaped text =
+  Option.withDefault "" (Bytes.toString (JsonDocument.encode (JsonDocument.String text)))
 
-let quoteInto output source =
-  let bytes = Bytes.fromString source
+let quoteInto output text =
+  let bytes = Bytes.fromString text
   let first = nextEscape bytes 0
-  if first = Bytes.length bytes then
-    output ++ "\"" ++ source ++ "\""
-  else
-    quoteEscaped bytes 0 first (output ++ "\"")
+  if first = Bytes.length bytes then output ++ "\"" ++ text ++ "\"" else output ++ escaped text
 
 type WriteTask =
   | WriteArray (Array Value) Int
@@ -316,8 +211,8 @@ let indent depth output = if depth = 0 then output else indent (depth - 1) (outp
 
 let newline pretty depth output = if pretty then indent depth (output ++ "\n") else output
 
-// Each open container has one cursor. The next value and current depth travel
-// directly around the loop, including when rendering a wide array of scalars.
+// Preserve validated number tokens directly, including negative zero and
+// arbitrary precision decimals. Only open containers need a cursor.
 let write pretty pending depth cursors output =
   match pending with
   | Some value ->
@@ -349,9 +244,8 @@ let write pretty pending depth cursors output =
         let prefix = quoteInto prefix name ++ (if pretty then ": " else ":")
         write pretty (Some value) depth (WriteObject members (i + 1) :: rest) prefix
 
-// Siblings reuse an index loop and the same growing output. Only entering a
-// nested container consumes a level. Deeper subtrees use the explicit cursor
-// stack, so the maximum call depth is independent of the input.
+// Walk a materialized tree without building another one for the encoder.
+// Switch to explicit cursors past the bounded recursive prefix.
 let compact remaining value output =
   match value with
   | Null -> output ++ "null"
@@ -390,6 +284,11 @@ let compactObject remaining members i output =
 public toString : Value -> String
 let toString value = compact 32 value ""
 example: toString (Object [| ("x", String "a\nb") |]) = "{\"x\":\"a\\nb\"}"
+
+/// Encode compact UTF-8 JSON, preserving number spellings and member order.
+public toBytes : Value -> Bytes
+let toBytes value = Bytes.fromString (toString value)
+example: toBytes (String "é") = Bytes.fromString "\"é\""
 
 /// Render JSON with two-space indentation and no trailing newline.
 public toPrettyString : Value -> String

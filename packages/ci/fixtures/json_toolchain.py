@@ -75,6 +75,22 @@ def main():
             expected = str(struct.unpack(">q", struct.pack(">d", value))[0]) if math.isfinite(value) else "error"
             assert actual == expected, (source, actual, expected)
 
+        # Exercise checked integer decoding on both sides of the word limits,
+        # including tokens whose low bits look like a valid small number.
+        integers = [str(bound + delta) for bits in (60, 63, 64, 128)
+                    for bound in (-(1 << bits), 1 << bits) for delta in range(-2, 3)]
+        integers += ["-0", "0.00e+5", "1.00001", "92233720368547758070e-1", "-9223372036854775808.00"]
+        integers += numbers
+        for source, actual in zip(integers, run("integer", integers), strict=True):
+            exact_number = Decimal(source)
+            if exact_number != exact_number.to_integral_value():
+                expected = "$: number is not an integer"
+            elif not -(1 << 63) <= exact_number < (1 << 63):
+                expected = "$: number is outside Int range"
+            else:
+                expected = str(int(exact_number))
+            assert actual == expected, (source, actual, expected)
+
         alphabet = ["a", "é", "😀", "\x00", "\n", '"', "\\", "\u2028"]
 
         def document(depth):
@@ -97,8 +113,20 @@ def main():
         def exact(text):
             return json.loads(text, parse_int=Decimal, parse_float=Decimal, object_pairs_hook=tuple)
 
-        for source, actual in zip(documents, run("json", documents)):
+        compact = run("json", documents)
+        for source, actual in zip(documents, compact, strict=True):
             assert exact(source) == exact(actual), (source, actual)
+        # The tree API retains duplicate members. Checked document input
+        # rejects them, including escaped names in otherwise unused fields.
+        indexed = run("document", documents)
+        assert indexed[:-2] == compact[:-2]
+        assert indexed[-2] == '$["a"]: duplicate object member'
+        assert indexed[-1] == compact[-1] == documents[-1]
+        invalid = ['{"unused":[{"é":1,"\\u00e9":2}]}', '["λ",1e+]']
+        assert run("document", invalid) == [
+            '$["unused"][0]["é"]: duplicate object member',
+            'line 1, column 9: expected exponent digit',
+        ]
     print("JSON compiler fixtures: JIT, AOT, and seeded conformance checks passed")
 
 

@@ -1,8 +1,8 @@
 # Source packages
 
-The workspace in this checkout supports **Fai 0.3.x** and the exact
-**0.3.0-alpha** bootstrap compiler. To try the JSON library with 0.3.0,
-run `fai test -C packages --package json --locked` from the repository root.
+Use **Fai 0.3.1** to work on the complete workspace in this checkout.
+The development JSON package and its local consumers use `JsonDocument`.
+Run `fai test -C packages --package json --locked` from the repository root.
 Published package tags retain their original compiler requirements.
 
 For **Fai 0.3.x**, use **web 0.2.2**, **json 0.1.2**, **compression 0.1.2**
@@ -51,7 +51,7 @@ project, so published libraries do not acquire example-only dependencies.
 
 ## Development and CI
 
-Package CI uses the published Fai **0.3.0-alpha** release pinned in
+Package CI uses the published Fai **0.3.1** release pinned in
 [`ci/compiler.json`](ci/compiler.json). To reproduce it with Python 3.12 and
 the system linker, run these commands from the workspace directory (`packages/`):
 

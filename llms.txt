@@ -30,15 +30,16 @@ pins with `fai toolchain which`. Use `fai-version = "^0.3.0"` for 0.3.x or
 only if the project also supports that exact prerelease.
 An explicit `*` excludes prereleases; an omitted `fai-version` lets a local
 project use the selected compiler. Published dependencies retain their own
-requirements. Use the in-tree `packages/` workspace with Fai 0.3.0.
+requirements. Use the in-tree `packages/` workspace with Fai 0.3.1.
 In 0.3.0, local functions, aliases and known partial applications can
 generalize over record rows. See `samples/LocalRows.fai` for an example with
 two different record layouts. A computed local data value still has one type.
 
-For Fai 0.2.x use `web` 0.2.x and the other maintained source packages at
-0.1.1. Those 0.1.1 releases also support Fai 0.1.x. Add one with, for example,
+For Fai 0.3.x use `web` 0.2.2 and `json`, `compression` and `sse` 0.1.2.
+These versions also support Fai 0.2.x. The three 0.1.2 releases additionally
+support Fai 0.1.x. Add a published package with, for example,
 `fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/json
---as json --version '^0.1.1'`, then `import json.Json`. Each package's README
+--as json --version '^0.1.2'`, then `import json.Json`. Each package's README
 and changelog describe its version. Compiler and source-package releases are
 independent.
 An example or application can set `[package] publish = false` to remain a private
@@ -1240,7 +1241,9 @@ objects from a larger document, use `JsonDocument.copyMembers` on the
 selected groups of fields. A copy owns compact decoded data. Encoding escapes
 strings afresh and preserves duplicate names, field order and exact number
 spellings. The optional `json` package supplies typed application decoders
-and a pattern-matchable tree.
+and a pattern-matchable tree. In the development checkout (Fai `^0.3.1`),
+use `JsonDecode.fromBytes decoder body` to decode directly from the index
+or `JsonDecode.fromDocument decoder doc` to reuse a parsed document.
 
 A clean EOF between requests ends the loop. A partial head or body is an error.
 HTTP/1.0 closes after its response. Cancel the serving task to terminate idle
@@ -2915,7 +2918,10 @@ siblings. `--` stays in effect after selecting a child. `Args.helpFor app ["conf
 "get"]` renders scoped help with inherited options. Parsing reports missing and
 unknown commands with their command paths and original argv indices.
 
-Including `packages/json/src` in a workspace supplies `Json` and `JsonNumber`.
+Import `json.Json`, `json.JsonNumber`, `json.JsonDecode` and `json.JsonEncode`
+as needed. The development package requires Fai `^0.3.1` for `JsonDocument`;
+the published json 0.1.2 supports older compilers and lacks the document
+and byte-output helpers.
 `Json.parse text` / `Json.parseBytes bytes` return `Result Json.Value Json.ParseError`;
 errors have a zero-based byte `offset`, one-based `line`/Unicode-scalar `column`,
 and `message`. Use `Json.errorToString` for display. `Json.Value` cases are
@@ -2927,19 +2933,27 @@ spellings. `JsonNumber.fromInt` creates an exact number; `fromString` validates
 arbitrary JSON decimal text; `toInt` rejects fractional/out-of-range values and
 `toFloat` rounds to finite binary64, ties to even. `fromFloat` rejects NaN/infinity.
 Parse nesting defaults to 256; `Json.parseWith { maxDepth = n } text` changes it.
+The document input limit is 536,870,911 UTF-8 bytes. `Json.fromDocument doc`
+and `Json.fromView view` return a tree without reparsing. `JsonNumber.fromView`
+returns `Some number` only for a numeric view. `Json.toBytes tree` emits compact
+UTF-8. Use `JsonDocument.toBytes doc` to render the index directly.
 See `packages/json/README.md` for the full source-library contract.
 `JsonDecode` supplies `string`/`bool`/`int`/`float`/`number`/`value` decoders;
 compose them with `field`, `optionalField`, `nullable`, `index`, `at`, `array`,
 `list`, `dict`, `map`, `map2`, `andMap`, `andThen`, `oneOf`, and `lazy`.
-`JsonDecode.fromString decoder text` returns a `Result` with distinct `Syntax`
-and `Data` errors. `decode decoder value` works on a tree. Duplicate names are
+`JsonDecode.fromString decoder text` and `fromBytes decoder bytes` return a
+`Result` with distinct `Syntax` and `Data` errors. `JsonDecode.readDocument bytes`
+returns the checked index with the same errors. `fromDocument decoder doc`
+navigates that index; `decode decoder value` works on a tree. `value` and
+`fromFunction` materialize the selected subtree. Duplicate names are
 rejected throughout the tree, even in unknown fields; other unknown fields are
 accepted. Optional means missing, nullable means explicit null. Errors carry
 field/index paths (`JsonDecode.readErrorToString` renders either error kind).
 `JsonEncode.Encoder 'a` is `'a -> Result Json.Value JsonEncode.Error`; define a
 record encoder with `JsonEncode.object [("id", JsonEncode.int record.id), ...]`.
 Primitive, `list`, `array`, `nullable`, and `dict` encoders compose; `toString
-encoder value` returns JSON text or a located encoding error. Object builders
+encoder value` returns JSON text or a located encoding error. `JsonEncode.toBytes`
+returns `Result Bytes JsonEncode.Error`. Object builders
 reject duplicate names, dictionary keys are sorted, and non-finite Floats fail.
 
 Including `packages/web/src` and its `packages/json/src` dependency in a workspace
