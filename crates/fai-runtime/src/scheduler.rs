@@ -53,6 +53,9 @@ enum Suspend {
     Park,
     /// Still runnable; the worker should transfer its reference to the queue.
     Runnable,
+    /// The task used its input budget without blocking. Service the
+    /// worker's pending I/O before requeueing the task.
+    Poll,
 }
 
 /// An ordinary return finishes the task. A driver can instead return all
@@ -671,6 +674,8 @@ thread_local! {
     // Each worker clears this hint at every resume. It owns no socket or
     // task reference and cannot follow a task onto another worker.
     static TCP_WRITE: Cell<Option<usize>> = const { Cell::new(None) };
+    // Only probes in the current uninterrupted task turn count.
+    static TCP_READS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Whether networking can be driven by the sole scheduler worker while idle.
@@ -717,11 +722,22 @@ pub(crate) fn note_tcp_write(token: usize) {
 /// single-use; the socket must still be probed before any readiness wait.
 #[inline(never)]
 pub(crate) fn before_tcp_read(token: usize) {
-    if TCP_WRITE.take() != Some(token) || !in_task() || is_cancelled() {
+    let replied = TCP_WRITE.take() == Some(token);
+    // A peer can supply input indefinitely. Even with an empty runnable
+    // queue, other tasks can be waiting for this worker to submit writes,
+    // deliver socket events or expire timers.
+    let reads = TCP_READS.get() + 1;
+    let reason = if reads == POLL_INTERVAL {
+        TCP_READS.set(0);
+        Suspend::Poll
+    } else if replied && more_runnable() {
+        Suspend::Runnable
+    } else {
+        TCP_READS.set(reads);
         return;
-    }
-    if more_runnable() {
-        suspend_current(Suspend::Runnable);
+    };
+    if in_task() && !is_cancelled() {
+        suspend_current(reason);
     }
 }
 
@@ -733,10 +749,12 @@ pub(crate) fn more_runnable() -> bool {
     !sched.stealers[id].is_empty() || !sched.injector.is_empty()
 }
 
+const POLL_INTERVAL: usize = 64;
+
 // A chain of voluntary handoffs can keep the queue busy without a single
 // failed read. Check readiness sooner then, so a parked peer gets its turn.
 fn poll_due(resumed: usize, handoff: bool) -> bool {
-    resumed >= 64 || (handoff && resumed >= 16)
+    resumed >= POLL_INTERVAL || (handoff && resumed >= 16)
 }
 
 /// A worker thread: run tasks until shutdown, stealing when its own queue is empty.
@@ -762,6 +780,7 @@ fn worker_loop(id: usize, local: Deque<Arc<Task>>) {
                     crate::reactor::handoff_timeout();
                 }
                 TCP_WRITE.set(None);
+                TCP_READS.set(0);
                 #[cfg(target_os = "linux")]
                 crate::reactor::small_writes::reset();
                 let handoff = run_task(&task);
@@ -891,6 +910,13 @@ fn run_task(task: &Arc<Task>) -> bool {
     CURRENT_TASK.with(|c| c.set(prev));
     match result {
         CoroutineResult::Yield(Suspend::Runnable) => return true,
+        CoroutineResult::Yield(Suspend::Poll) => {
+            drop(guard);
+            #[cfg(target_os = "linux")]
+            crate::reactor::small_writes::flush();
+            crate::reactor::poll_ready();
+            return true;
+        }
         CoroutineResult::Yield(Suspend::Park) => {
             // Parked: the object it waits on holds an `Arc` and will re-queue it.
             // Keep the coroutine so the next resume continues it.

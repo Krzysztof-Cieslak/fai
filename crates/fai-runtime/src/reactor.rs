@@ -2359,6 +2359,59 @@ mod tests {
     }
 
     #[test]
+    fn an_uninterrupted_tcp_exchange_cannot_starve_a_due_timer() {
+        run_worker_driver_case("continuous-replies");
+    }
+
+    #[test]
+    fn reading_buffered_tcp_input_also_services_a_due_timer() {
+        run_worker_driver_case("continuous-input");
+    }
+
+    fn continuous_input(replies: bool) {
+        let served = block_on(Box::new(move || {
+            let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let observed = Arc::clone(&ready);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let child = scheduler::spawn(Box::new(move || {
+                tx.send(scheduler::current_parked()).unwrap();
+                scheduler::park();
+                observed.store(true, Ordering::Release);
+                imm(1)
+            }));
+            // Give the sole worker to the child until it parks. Make its
+            // timer due without posting any more runnable work.
+            scheduler::note_tcp_write(9);
+            scheduler::before_tcp_read(9);
+            let waiter = rx.try_recv().unwrap();
+            let (_registration, _) = reactor().timers.register(Instant::now(), waiter);
+            if replies {
+                for _ in 0..64 {
+                    scheduler::note_tcp_write(9);
+                    scheduler::before_tcp_read(9);
+                }
+            } else {
+                let (mut socket, mut peer) = connected_pair();
+                let source = register(&mut socket).unwrap();
+                let mut socket = Mutex::new(socket);
+                peer.write_all(&[7; 64]).unwrap();
+                for _ in 0..64 {
+                    let byte = recv_value(&socket, &source, 1).unwrap();
+                    // SAFETY: the read returned an owned Bytes value.
+                    assert_eq!(unsafe { crate::bytes_bytes(byte) }, b"\x07");
+                    crate::fai_drop(byte);
+                }
+                deregister(&source, socket.get_mut().unwrap());
+            }
+            // Awaiting would let the worker poll even if the loop never did.
+            let ran = ready.load(Ordering::Acquire);
+            assert_eq!(scheduler::await_handle(&child), imm(1));
+            imm(i64::from(ran))
+        }));
+        assert_eq!(served, imm(1), "due timer was not served");
+    }
+
+    #[test]
     fn a_busy_receiver_gives_runnable_work_a_turn() {
         run_worker_driver_case("busy-receiver");
     }
@@ -2597,6 +2650,9 @@ mod tests {
             imm(0)
         }));
         match case.as_str() {
+            "continuous-replies" | "continuous-input" => {
+                continuous_input(case == "continuous-replies");
+            }
             #[cfg(target_os = "linux")]
             "shared-sockets" => shared_sockets(),
             #[cfg(target_os = "linux")]

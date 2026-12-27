@@ -21,6 +21,12 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   from a wait. The connection keeps its stack through the send and waits for
   its own write result before reading the next request.
 
+### Fixed
+
+- A continuously readable TCP connection could prevent a worker from
+  servicing timers, other sockets and queued writes. Long runs of immediate
+  reads now give the worker a chance to service them.
+
 ## [0.3.1] - 2026-12-27
 
 ### Highlights

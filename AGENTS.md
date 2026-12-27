@@ -2169,7 +2169,10 @@ any busy worker may first serve local or shared runnable work. The task joins
 the tail of the shared queue, so successive handoffs cannot bypass waiting
 clients. The hint expires on a read or a task switch. A single worker checks
 readiness after at most sixteen consecutive handoffs; other tasks keep the
-usual 64-resume poll budget.
+usual 64-resume poll budget. Within one uninterrupted task turn, a worker
+services queued writes, socket events and timers before the 64th TCP input
+probe. A continuous stream of available bytes can otherwise keep the
+worker inside one task even when other connections need service.
 On Linux a busy worker can batch the first short write after a TCP receive
 on that connection in the same task turn. A private io_uring packs up to 64
 packets into 32 KiB. Ordinary sends have a 512-byte limit. A reader returning
