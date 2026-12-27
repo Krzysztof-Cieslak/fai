@@ -2397,7 +2397,12 @@ server:
   A completed task detaches its coroutine under the resume lock before returning
   the stack. A stale wake therefore observes a finished task. Reuse keeps the
   guard page and constructs a new coroutine, including new task and yielder
-  state. The last completion releases all spares before notifying the host.
+  state. A Linux pool with multiple workers can keep one additional stack
+  per worker for connection drivers. These slots are created on first
+  return. A driver takes a spare on its current worker, including after
+  migration. A full slot returns the excess to the shared pool. No slot
+  lock is held when entering the shared pool or running a callback.
+  The last completion releases all spares before notifying the host.
   On Linux with `MADV_GUARD_INSTALL`, a task owns an anonymous writable
   reservation with an inaccessible first page. The kernel can merge adjacent
   ranges without losing the per-stack guard. Each mapping is still released

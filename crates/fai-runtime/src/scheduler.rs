@@ -439,7 +439,7 @@ fn register_child(child: &Arc<Task>) {
 // ---------------------------------------------------------------------------
 
 /// Finished stacks can move from any worker to the next task to start. Keep
-/// their guard pages and cap the number of idle mappings across the pool.
+/// their guard pages and bound the shared supply of idle mappings.
 #[cfg(not(windows))]
 const SPARE_STACKS: usize = 32;
 
@@ -468,6 +468,31 @@ impl Activity {
     fn finish(&mut self, completed: SendCoro) {
         self.recycle(completed);
         self.live -= 1;
+    }
+}
+
+// A busy Linux reader can return and reacquire a stack for every reply.
+// Keep one on its worker so these transitions need no pool-wide lock.
+// Only the last task can access another worker's slot, to release all
+// reservations before reporting quiescence.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+#[repr(align(64))]
+struct DriverStack(Mutex<Option<TaskStack>>);
+
+#[cfg(target_os = "linux")]
+impl DriverStack {
+    fn take(&self) -> Option<TaskStack> {
+        self.0.lock().expect("driver stack").take()
+    }
+
+    fn put(&self, completed: SendCoro) -> Option<SendCoro> {
+        let mut slot = self.0.lock().expect("driver stack");
+        if slot.is_some() {
+            return Some(completed);
+        }
+        *slot = Some(completed.0.into_stack());
+        None
     }
 }
 
@@ -506,6 +531,8 @@ struct Scheduler {
     injector: Injector<Arc<Task>>,
     stealers: Vec<Stealer<Arc<Task>>>,
     pages: Vec<OnceLock<crate::large_pages::Spares>>,
+    #[cfg(target_os = "linux")]
+    driver_stacks: OnceLock<Box<[DriverStack]>>,
     /// Register both kinds of sleep under the final work-check lock.
     idle: Mutex<Idle>,
     signal: Condvar,
@@ -517,6 +544,38 @@ struct Scheduler {
     /// woken, so waiting only for the root's completion would race that cleanup.
     active: Mutex<Activity>,
     quiescent: Condvar,
+}
+
+impl Scheduler {
+    fn recycle_driver(&self, completed: SendCoro) {
+        #[cfg(target_os = "linux")]
+        let completed = if self.stealers.len() > 1
+            && let Some(id) = WORKER_INDEX.get()
+        {
+            let slots = self
+                .driver_stacks
+                .get_or_init(|| (0..self.stealers.len()).map(|_| DriverStack::default()).collect());
+            let Some(overflow) = slots[id].put(completed) else { return };
+            overflow
+        } else {
+            completed
+        };
+        // Release the slot lock before acquiring the activity lock.
+        self.active.lock().expect("active lock").recycle(completed);
+    }
+
+    #[cfg(not(windows))]
+    fn take_stack(&self, _start: &Start) -> Option<TaskStack> {
+        #[cfg(target_os = "linux")]
+        if matches!(_start, Start::Driver(_))
+            && let Some(slots) = self.driver_stacks.get()
+            && let Some(id) = WORKER_INDEX.get()
+            && let Some(stack) = slots[id].take()
+        {
+            return Some(stack);
+        }
+        self.active.lock().expect("active lock").spares.pop()
+    }
 }
 
 static SCHEDULER: OnceLock<Scheduler> = OnceLock::new();
@@ -556,6 +615,8 @@ fn build_scheduler() -> Scheduler {
         injector: Injector::new(),
         stealers,
         pages: (0..n).map(|_| OnceLock::new()).collect(),
+        #[cfg(target_os = "linux")]
+        driver_stacks: OnceLock::new(),
         idle: Mutex::new(Idle::default()),
         signal: Condvar::new(),
         shutdown: AtomicBool::new(false),
@@ -709,6 +770,12 @@ pub(crate) fn page_spares() -> Option<&'static crate::large_pages::Spares> {
 pub(crate) fn all_workers_waiting() -> bool {
     let sched = scheduler();
     sched.idle.lock().unwrap().fully_parked(sched.stealers.len())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn cached_driver_stacks() -> Option<usize> {
+    let slots = scheduler().driver_stacks.get()?;
+    Some(slots.iter().filter(|slot| slot.0.lock().unwrap().is_some()).count())
 }
 
 /// Remember a completed, nonempty TCP write for this task's current turn.
@@ -931,7 +998,7 @@ fn run_task(task: &Arc<Task>) -> bool {
             };
             if let Some(driver) = next {
                 task.yielder.store(std::ptr::null_mut(), Ordering::Relaxed);
-                scheduler().active.lock().expect("active lock").recycle(completed);
+                scheduler().recycle_driver(completed);
                 *guard = Execution::Pending(Start::Driver(driver));
                 return false;
             }
@@ -940,6 +1007,12 @@ fn run_task(task: &Arc<Task>) -> bool {
             let mut active = sched.active.lock().expect("active lock");
             active.finish(completed);
             if active.live == 0 {
+                #[cfg(target_os = "linux")]
+                if let Some(slots) = sched.driver_stacks.get() {
+                    for slot in slots {
+                        drop(slot.take());
+                    }
+                }
                 for cache in sched.pages.iter().filter_map(OnceLock::get) {
                     cache.trim();
                 }
@@ -956,6 +1029,8 @@ fn start_task(slot: &mut Execution) {
     let Execution::Pending(start) = std::mem::replace(slot, Execution::Finished) else {
         unreachable!("only a pending task can start")
     };
+    #[cfg(not(windows))]
+    let spare = scheduler().take_stack(&start);
     let entry = move |yielder: &Yielder<(), Suspend>, ()| {
         let y = std::ptr::from_ref(yielder);
         CURRENT_YIELDER.with(|c| c.set(y));
@@ -986,7 +1061,6 @@ fn start_task(slot: &mut Execution) {
     #[cfg(not(windows))]
     let coro = {
         // Release the pool lock before reserving memory or touching the stack.
-        let spare = scheduler().active.lock().expect("active lock").spares.pop();
         let stack = spare.unwrap_or_else(|| {
             TaskStack::new(1024 * 1024)
                 .unwrap_or_else(|_| crate::fai_panic("cannot allocate a task stack"))
@@ -2099,6 +2173,38 @@ mod tests {
             activity.finish(returned(TaskStack::new(1024 * 1024).unwrap()));
             assert!(activity.spares.is_empty());
             assert_eq!(activity.live, 0);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_worker_transfers_a_returned_driver_stack_only_once() {
+            let slot = DriverStack::default();
+            let first = TaskStack::new(1024 * 1024).unwrap();
+            let base = first.base();
+            assert!(slot.put(returned(first)).is_none());
+            let reused = slot.take().unwrap();
+            assert!(slot.take().is_none());
+            assert_eq!(reused.base(), base);
+            let mut next = Coroutine::with_stack(reused, |y, ()| {
+                y.suspend(12);
+                25
+            });
+            assert!(matches!(next.resume(()), CoroutineResult::Yield(12)));
+            assert!(matches!(next.resume(()), CoroutineResult::Return(25)));
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn an_occupied_driver_slot_returns_the_overflow_to_the_pool() {
+            let slot = DriverStack::default();
+            let first = TaskStack::new(1024 * 1024).unwrap();
+            let second = TaskStack::new(1024 * 1024).unwrap();
+            let (saved, extra) = (first.base(), second.base());
+            assert!(slot.put(returned(first)).is_none());
+            let mut pool = Activity { live: 2, ..Activity::default() };
+            pool.recycle(slot.put(returned(second)).unwrap());
+            assert_eq!(pool.spares.pop().unwrap().base(), extra);
+            assert_eq!(slot.take().unwrap().base(), saved);
         }
     }
 
