@@ -1288,6 +1288,9 @@ the producer receives a lifetime-checked chunk writer after headers are sent.
 This supports structured source/timer tasks through an entire response. The
 optional `sse` package uses it for automatic heartbeat comments; `Web.sseWith`
 forwards producer effects and joins its tasks when sending ends.
+A channel captured by a handler or producer is shared across connections.
+The [producer sample](samples/HttpProducer.fai) reads both requests’ paths
+from the channel after the server joins.
 
 ---
 
@@ -2329,6 +2332,9 @@ Deferred: IANA time zones / `ZonedDateTime` with DST rules (this is offset-only)
    release the stack. A small reply after a handler resumes can join the same
    write batch while keeping its stack. Custom `recv`, `sendMany`, `close` or `spawn` methods keep
    normal capability dispatch, as do TLS listeners.
+   Native plaintext listeners can hold bounded copies of small immutable
+   handler data to reduce contention. Every request still runs the handler;
+   channels, sockets and file handles retain their identity.
    Server request streams contain independent byte chunks. All chunks are read
    before dispatch; surplus bytes stay with the next request. A client `resp.body` is a
    **lazy `Stream Bytes`** decoded on demand (chunked / Content-Length / read-to-EOF),

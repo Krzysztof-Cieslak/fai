@@ -2540,7 +2540,17 @@ type ReadAction =
 
 foreign "fai_net_driver_available" canDrive : Receive -> Receive -> Close -> Close -> Spawn -> Spawn -> SendMany -> SendMany -> Bool / { Concurrency, Net }
 
-foreign "fai_net_start_reader" startReader : Nursery -> Connection -> (Connection -> (Bytes -> ReadAction / 'e)) -> Unit / { Concurrency, Net | 'e }
+type ManagedHandler 'ein 'e = Request 'ein -> Result (ServerResponse 'e) String / 'e
+
+type ReaderFactory 'e = Connection -> (Bytes -> ReadAction / 'e) / { Concurrency }
+
+foreign "fai_net_start_reader" startReader : Nursery -> Connection -> ReaderFactory 'e -> Unit / { Concurrency, Net | 'e }
+
+// The serving scope owns the nonempty table. All entries have the same
+// behavior and keep the same native resources, including channels.
+foreign "fai_net_handler_array" handlerArray : ManagedHandler 'ein 'e -> Array (ManagedHandler 'ein 'e) / { Concurrency }
+
+foreign "fai_net_handler_slot" handlerSlot : Int -> Int / { Concurrency }
 
 let nextInput sent =
   match sent with
@@ -2560,13 +2570,17 @@ let answerReader sender c transport method close response =
     | CompleteResponse false _ chunks -> WriteThenRead chunks
     | _ -> nextInput (sendPrepared sender transport false ready)
 
-reader : Net -> Concurrency -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Connection -> Bytes -> ReadAction / { Concurrency, Net, Tls | 'e }
-let reader net c handler connection =
+reader : Net -> Concurrency -> Array (ManagedHandler 'ein 'e) -> ReaderFactory { Concurrency, Net, Tls | 'e }
+let reader net c handlers connection =
   let transport = plainTransport { net = net } connection
   let sender = plainChunkSender net connection
+  let handler =
+    // Select once on the worker starting this connection. The handler
+    // remains valid if later requests move to a different worker.
+    Array.unsafeGet (handlerSlot (Array.length handlers)) handlers
   fun bytes -> serveAvailable sender c transport bytes handler
 
-acceptManaged : { concurrency : Concurrency, net : Net, tls : Tls | 'r } -> Listener -> Option (Bytes * Bytes) -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Nursery -> Bool -> Result Unit String / { Concurrency, Net, Tls | 'e }
+acceptManaged : { concurrency : Concurrency, net : Net, tls : Tls | 'r } -> Listener -> Option (Bytes * Bytes) -> ManagedHandler 'ein 'e -> Nursery -> Option (ReaderFactory { Concurrency, Net, Tls | 'e }) -> Result Unit String / { Concurrency, Net, Tls | 'e }
 let acceptManaged env listener tlsConfig handler nursery driven =
   match env.net.accept listener with
   | Err "operation cancelled" ->
@@ -2576,9 +2590,9 @@ let acceptManaged env listener tlsConfig handler nursery driven =
   | Err reason -> Err reason
   | Ok connection ->
     let started =
-      if driven then
-        startReader nursery connection (reader env.net env.concurrency handler)
-      else
+      match driven with
+      | Some init -> startReader nursery connection init
+      | None ->
         let task =
           env.concurrency.spawn nursery (fun _ -> handleManaged env connection tlsConfig handler)
         ()
@@ -2594,7 +2608,8 @@ let acceptOwned env listener tlsConfig handler nursery self _ =
     | Some _ -> false
     | None ->
       canDrive env.net.recv stdNet.recv env.net.close stdNet.close env.concurrency.spawn stdConcurrency.spawn env.net.sendMany stdNet.sendMany
-  let result = acceptManaged env listener tlsConfig handler nursery driven
+  let init = if driven then Some (reader env.net env.concurrency (handlerArray handler)) else None
+  let result = acceptManaged env listener tlsConfig handler nursery init
   let stopped =
     match owner with
     | None -> ()

@@ -230,7 +230,9 @@ impl TimerQueues {
         if self.lanes.len() == 1 {
             return TimerRegistration::new(&self.lanes[0].0, deadline, task);
         }
-        self.register_at(scheduler::timer_queue_index() % self.lanes.len(), deadline, task)
+        // Keep this lane in the registration so cancellation retracts
+        // from the original queue even if the task later migrates.
+        self.register_at(scheduler::worker_index() % self.lanes.len(), deadline, task)
     }
 
     fn register_at(

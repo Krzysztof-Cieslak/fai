@@ -26,6 +26,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Linux worker pools limit simultaneous blocking waits on a shared network
   selector to two. Returning workers wake peers for remaining tasks before
   entering callbacks, reducing CPU use when traffic arrives in bursts.
+- On Unix, the native plaintext HTTP reader can distribute reference-count
+  updates across bounded copies of small immutable handler data. Captured
+  channels, files and other native resources keep their identity.
 
 ### Fixed
 

@@ -2,24 +2,39 @@ module HttpProducer
 
 // A scoped producer owns the lifetime of a streaming response. Headers are sent
 // first, each write emits a chunk, and returning finishes the response.
-produce : Http.BodyProducer { }
-let produce write =
+produce : Concurrency -> Channel String -> String -> Http.BodyProducer { }
+let produce c seen path write =
+  let sent = c.send seen path
   match write (Bytes.fromString "first\n") with
   | Err message -> Err message
   | Ok _ -> write (Bytes.fromString "second\n")
 
 session : Runtime -> Listener -> Nursery -> Unit / { Concurrency, Console, Net, Tls }
 let session runtime listener nursery =
+  // The handler and its producer share this channel with the serving task.
+  let seen = runtime.concurrency.channel 2
+  let handler request =
+    let body = produce runtime.concurrency seen (Url.path request.url)
+    Ok (Http.produced 200 Headers.empty body)
   let server =
-    runtime.concurrency.spawn nursery (fun _ ->
-      Http.serveManagedListener runtime listener (fun _ ->
-        Ok (Http.produced 200 Headers.empty produce)))
-  let result =
-    match Http.get runtime ("http://127.0.0.1:" ++ Int.toString (runtime.net.localPort listener) ++ "/") with
+    runtime.concurrency.spawn nursery (fun _ -> Http.serveManagedListener runtime listener handler)
+  let origin = "http://127.0.0.1:" ++ Int.toString (runtime.net.localPort listener)
+  let read path =
+    match Http.get runtime (origin ++ path) with
     | Err message -> Err message
     | Ok response -> Http.bodyText response.body
+  let first = read "/first"
+  let second = read "/second"
   let cancelled = runtime.concurrency.cancel server
-  runtime.console.writeLine (Result.withDefault "request failed" result)
+  let joined = runtime.concurrency.await server
+  let closed = runtime.concurrency.close seen
+  match (joined, runtime.concurrency.recv seen, runtime.concurrency.recv seen) with
+  | (Ok (), Some "/first", Some "/second") ->
+    if first = second then
+      runtime.console.writeLine (Result.withDefault "request failed" first)
+    else
+      runtime.console.writeError "the two responses differed"
+  | _ -> runtime.console.writeError "expected both request paths"
 
 public main : Runtime -> Unit / { Concurrency, Console, Net, Tls }
 let main runtime =

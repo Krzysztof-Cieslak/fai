@@ -229,7 +229,46 @@ let sharedMessage rt path temp =
   let gone = exists rt.fs path false
   Expect.all [Expect.isTrue "the first message was present" first, kept, second, gone]
 
-tests : Test.Suite Test.Context { Concurrency, FileSystem }
+// Use a fresh connection for each request. The listener and both handlers
+// release their captures before the test consumes the two saved owners.
+serveOwner : Runtime -> Listener -> Channel Io.Temporary -> Io.Temporary -> Nursery -> Bool / { Concurrency, Net, Tls }
+let serveOwner rt listener owners temp nursery =
+  let c = rt.concurrency
+  let handler request =
+    let _ = c.send owners temp
+    Ok (Http.Ready (Http.textResponse 200 (Url.path request.url)))
+  let server = c.spawn nursery (fun _ -> Http.serveManagedListener rt listener handler)
+  let origin = "http://127.0.0.1:" ++ Int.toString (rt.net.localPort listener)
+  let read path =
+    match Http.get rt (origin ++ path) with
+    | Err reason -> Err reason
+    | Ok response -> Http.bodyText response.body
+  let first = read "/first"
+  let second = read "/second"
+  let _ = c.cancel server
+  let stopped = c.await server
+  first = Ok "/first" && second = Ok "/second" && stopped = Ok ()
+
+handlerOwners : Runtime -> Path -> Io.Temporary -> Test.Check / { Concurrency, FileSystem, Net, Tls }
+let handlerOwners rt path temp =
+  match rt.net.listen 0 with
+  | Err message -> Test.error message
+  | Ok listener ->
+    let c = rt.concurrency
+    let messages = c.channel 2
+    let served = c.scope (serveOwner rt listener messages temp)
+    let _ = c.close messages
+    let first = removeItem c messages
+    let kept = exists rt.fs path true
+    let final = receive rt path messages ()
+    Expect.all [
+      Expect.isTrue "each connection ran its handler" served,
+      Expect.isTrue "the first handler saved the file" first,
+      kept,
+      final
+    ]
+
+tests : Test.Suite Test.Context { Concurrency, FileSystem, Net, Tls }
 let tests = Test.describe "last use of native resources" [
   Test.test "a final argument is released before the next effect" (withOwner lastUse),
   Test.test "a returned closure holds its resource across calls" (withOwner captured),
@@ -245,5 +284,6 @@ let tests = Test.describe "last use of native resources" [
   Test.test "a buffered message owns the file until receipt" (withOwner send),
   Test.test "a child task consuming the last message removes its file" (withOwner transferred),
   Test.test "the last of two published aliases is released in the receiving task" (withOwner sharedMessage),
+  Test.test "two HTTP handlers keep the file until the last channel receive" (withOwner handlerOwners),
   Test.test "a send after close discards its sole owner immediately" (withOwner closed)
 ]
