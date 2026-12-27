@@ -1,6 +1,6 @@
 //! The network I/O reactor: readiness-driven non-blocking sockets over [`mio`].
 //!
-//! On Linux, idle workers can wait concurrently on the same selector. Busy
+//! On Linux, up to two idle workers can wait on the same selector. Busy
 //! workers share a nonblocking poll. Single-worker schedulers use `mio::Poll`
 //! directly. Other configurations use a dedicated reactor thread. These
 //! paths translate OS readiness events
@@ -367,26 +367,36 @@ pub(crate) fn handoff_timeout() {
     }
 }
 
-/// A worker without runnable tasks can wait directly for the next event.
-pub(crate) fn poll_on_idle() -> bool {
+/// A waiting worker can return with one ready task already in hand.
+pub(crate) enum IdlePoll {
+    Unavailable,
+    Driven(Option<Parked>),
+}
+
+/// Decide which wait to use from one snapshot of the installed reactor.
+/// Never hold the busy poll driver's mutex across a shared pool wait.
+pub(crate) fn poll_on_idle() -> IdlePoll {
+    let Some(reactor) = REACTOR.get() else { return IdlePoll::Unavailable };
+    let Some(driver) = &reactor.worker_poll else { return IdlePoll::Unavailable };
     #[cfg(target_os = "linux")]
-    if shared_waits() {
-        if !scheduler::work_pending_before_poll() {
-            shared_wait::wait(reactor());
-        }
-        return true;
+    if !scheduler::has_single_worker() {
+        return IdlePoll::Driven(if scheduler::begin_poll() {
+            shared_wait::wait(reactor)
+        } else {
+            None
+        });
     }
-    poll_worker(true)
+    if poll_worker(driver, true) { IdlePoll::Driven(None) } else { IdlePoll::Unavailable }
 }
 
 /// Service ready events without blocking a worker that still has runnable tasks.
 pub(crate) fn poll_ready() {
-    poll_worker(false);
+    if let Some(driver) = REACTOR.get().and_then(|reactor| reactor.worker_poll.as_ref()) {
+        poll_worker(driver, false);
+    }
 }
 
-fn poll_worker(block: bool) -> bool {
-    let Some(reactor) = REACTOR.get() else { return false };
-    let Some(driver) = &reactor.worker_poll else { return false };
+fn poll_worker(driver: &Mutex<WorkerPoll>, block: bool) -> bool {
     let mut driver = match driver.try_lock() {
         Ok(driver) => driver,
         Err(std::sync::TryLockError::WouldBlock) => return false,
@@ -394,7 +404,7 @@ fn poll_worker(block: bool) -> bool {
     };
     // The driver can first appear after the worker's empty queue search.
     // Never skip a nonblocking fairness poll while the queue is busy.
-    if block && scheduler::work_pending_before_poll() {
+    if block && !scheduler::begin_poll() {
         return true;
     }
     let WorkerPoll { poll, events, ready } = &mut *driver;
@@ -520,7 +530,7 @@ fn dispatch_events(events: &Events, ready: &mut Vec<Parked>) {
             ready,
         );
     }
-    publish(ready, false);
+    let _ = publish(ready, false);
 }
 
 fn deliver(token: usize, read: bool, write: bool, ready: &mut Vec<Parked>) {
@@ -537,14 +547,15 @@ fn deliver(token: usize, read: bool, write: bool, ready: &mut Vec<Parked>) {
     }
 }
 
-fn publish(ready: &mut Vec<Parked>, available: bool) {
+fn publish(ready: &mut Vec<Parked>, available: bool) -> Option<Parked> {
     // No readiness or timer locks are held across scheduler notification.
-    scheduler::publish_ready(ready.drain(..), available);
+    let picked = scheduler::publish_ready(ready.drain(..), available);
     // A large timer wave or sockets with many waiters must not pin storage
     // proportional to the historical peak on the reactor thread.
     if ready.capacity() > 512 {
         *ready = Vec::new();
     }
+    picked
 }
 
 /// Latches a direction ready and wakes all its current operations. Each retries
@@ -2152,8 +2163,26 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn successive_batches_can_use_all_the_polling_workers() {
+    fn successive_batches_can_use_every_worker_in_the_shared_pool() {
         run_driver("shared-batches", 8);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_large_idle_pool_keeps_two_blocking_pollers() {
+        run_driver("shared-limit", 8);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn new_socket_edges_reach_replacements_for_occupied_pollers() {
+        run_driver("shared-replacement", 8);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_first_task_of_a_pair_can_block_waiting_for_the_second() {
+        run_driver("shared-pair", 8);
     }
 
     #[cfg(target_os = "linux")]
@@ -2163,22 +2192,27 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn all_polling() {
+    fn settled_pool() -> usize {
         assert!(shared_waits());
-        while !scheduler::all_workers_polling() {
+        loop {
+            if let Some(count) = scheduler::settled_pollers()
+                && count >= 2
+            {
+                return count;
+            }
             std::thread::yield_now();
         }
     }
 
     #[cfg(target_os = "linux")]
-    fn shared_sockets() {
+    fn shared_sockets(count: u8) {
         // Each handler holds its worker until all the other sockets
         // have made progress. No other work is submitted between writes.
-        let gate = Arc::new(std::sync::Barrier::new(5));
+        let gate = Arc::new(std::sync::Barrier::new(usize::from(count) + 1));
         let (sent, received) = std::sync::mpsc::channel();
         let mut peers = Vec::new();
         let mut tasks = Vec::new();
-        for byte in 1..=4 {
+        for byte in 1..=count {
             let (mut socket, peer) = connected_pair();
             let source = register(&mut socket).unwrap();
             let observer = Arc::clone(&source);
@@ -2195,7 +2229,7 @@ mod tests {
             wait_for_registrations(&observer.read, 1);
             peers.push((peer, byte));
         }
-        all_polling();
+        assert_eq!(settled_pool(), 2);
         for (mut peer, byte) in peers {
             peer.write_all(&[byte]).unwrap();
             assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), byte);
@@ -2220,7 +2254,7 @@ mod tests {
             imm(1)
         }));
         let parked = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        all_polling();
+        assert_eq!(settled_pool(), 2);
         let deadline = Instant::now() + Duration::from_millis(2);
         let (_registration, first) = reactor().timers.register(deadline, parked);
         assert!(first);
@@ -2528,15 +2562,18 @@ mod tests {
 
     fn idle_pool(count: usize) {
         let (send, recv) = std::sync::mpsc::channel();
+        let (enter, arrivals) = std::sync::mpsc::channel();
         let barrier = Arc::new(std::sync::Barrier::new(count + 1));
         let handles: Vec<_> = (0..count)
             .map(|_| {
                 let sender = send.clone();
+                let entered = enter.clone();
                 let started = Arc::clone(&barrier);
                 scheduler::spawn(Box::new(move || {
                     sender.send(scheduler::current_parked()).unwrap();
                     scheduler::park();
                     // All selected tasks must resume on separate workers.
+                    entered.send(()).unwrap();
                     started.wait();
                     imm(1)
                 }))
@@ -2547,6 +2584,9 @@ mod tests {
             std::thread::yield_now();
         }
         scheduler::unpark_many(tasks.into_iter());
+        for _ in 0..count {
+            arrivals.recv_timeout(Duration::from_secs(5)).expect("worker did not enter callback");
+        }
         barrier.wait();
         let total = block_on(Box::new(move || {
             imm(handles.iter().map(|task| of_imm(scheduler::await_handle(task))).sum())
@@ -2614,7 +2654,7 @@ mod tests {
                 assert!(REACTOR.get().is_none());
                 empty.send(()).unwrap();
                 resume.recv_timeout(limit).unwrap();
-                assert!(poll_on_idle());
+                assert!(matches!(poll_on_idle(), IdlePoll::Driven(None)));
                 imm(1)
             }));
             searched.recv_timeout(limit).unwrap();
@@ -2648,7 +2688,7 @@ mod tests {
                 imm(0)
             }));
             // No external submission can wake a stranded condition waiter.
-            all_polling();
+            assert_eq!(settled_pool(), 2);
             return;
         }
         block_on(Box::new(|| {
@@ -2666,13 +2706,33 @@ mod tests {
                 read_driver::tests::occupied();
             }
             #[cfg(target_os = "linux")]
-            "shared-sockets" => shared_sockets(),
+            "shared-sockets" => shared_sockets(4),
+            #[cfg(target_os = "linux")]
+            "shared-limit" => {
+                // Every pre-installation waiter must first run a callback.
+                idle_pool(8);
+                assert_eq!(settled_pool(), 2);
+            }
+            #[cfg(target_os = "linux")]
+            "shared-replacement" => {
+                idle_pool(8);
+                shared_sockets(8);
+            }
+            #[cfg(target_os = "linux")]
+            "shared-pair" => {
+                // Taking one task can leave the second in the injector,
+                // with no local remainder to trigger a refill notification.
+                for _ in 0..32 {
+                    assert_eq!(settled_pool(), 2);
+                    idle_pool(2);
+                }
+            }
             #[cfg(target_os = "linux")]
             "shared-deadline" => shared_deadline(),
             #[cfg(target_os = "linux")]
             "shared-batches" => {
                 for _ in 0..64 {
-                    all_polling();
+                    assert_eq!(settled_pool(), 2);
                     idle_pool(8);
                 }
             }

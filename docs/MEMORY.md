@@ -2910,9 +2910,10 @@ server:
     Up to four chunks need only four vector slots when sending. Longer
     lists use the full gathering limit, preserving grouping and order.
   - A single-worker scheduler drives network readiness and timers at its idle
-    point. On Linux, a reactor first used by a scheduled task also lets multiple
-    workers wait concurrently on the registry's epoll descriptor. Each idle
-    waiter has its own event array; busy checks share a nonblocking `mio::Poll`.
+    point. On Linux, a reactor first used by a scheduled task lets up to two
+    workers wait on the registry's epoll descriptor. This limits contention
+    inside the kernel while one worker delivers a batch. Each poller has its
+    own event array; busy checks share a nonblocking `mio::Poll`.
     Other configurations retain the dedicated thread. Registration, readiness
     locks and task ownership are common to every driver.
     Before blocking, a worker checks both the injector and all stealable
@@ -2921,12 +2922,19 @@ server:
     they become stealable. This covers an idle worker that checked both
     queues while the batch was in transit. Installing the shared selector
     also wakes workers already asleep on the condition variable.
-    The scheduler reserves at most one wake per waiting poller. A blocking
-    poll that returns consumes one reservation if present. Otherwise that
-    worker can serve one new task itself. Kernel wakeups can coalesce, so a
-    returning worker forwards outstanding reservations. A busy poll forwards
-    the wake without consuming a reservation. A worker starting a task after
-    a poll also signals remaining waiters to recheck any pending deadline.
+    Other idle workers wait on the condition variable. The last poller
+    leaving its wait wakes a replacement if one is available. A condition
+    waiter can itself find work before taking over the poll, so it passes
+    on the same responsibility while the poller count remains zero.
+    Submissions to the shared pool reserve one outstanding wake, preferring
+    a condition waiter. A notified waiter counts as asleep until it regains
+    the lock. Before starting a callback, a returning worker checks for
+    remaining work in the shared queue and all worker queues. This lets one
+    batch engage the full pool without waking every worker for a short burst.
+    A busy poll forwards a scheduler wake without consuming its reservation.
+    An unreserved blocking poller can take its first ready task directly when
+    the shared queue is empty. A worker starting a task after a wait also
+    signals remaining pollers to recheck any pending deadline.
     No scheduler lock is held across the OS wait.
     A bounded batch of task resumes also triggers a nonblocking poll, preventing
     a continuously runnable queue from starving sockets or expired timers.

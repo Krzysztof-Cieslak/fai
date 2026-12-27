@@ -2159,8 +2159,13 @@ Unix vectored sends suppress SIGPIPE per operation. A disconnected peer returns
 an ordinary error under default or custom signal handling; the runtime does not
 change the process-wide signal disposition.
 A sole scheduler worker drives network readiness and timers while idle.
-On Linux, when a task initializes the reactor, idle workers can wait together
-on its epoll descriptor. Each uses private event storage. Other multi-worker
+On Linux, when a task initializes the reactor, at most two idle workers wait
+on its epoll descriptor. Each uses private event storage. Additional idle
+workers wait on the scheduler condition variable. The last departing poller
+wakes a replacement. One outstanding wake can cover several submissions:
+before entering a callback, a returning worker checks for more runnable work
+and wakes another worker if needed. An unreserved poller can take its first
+ready task directly when the shared queue is empty. Other multi-worker
 configurations keep a dedicated reactor thread. Before blocking, a worker
 rechecks the shared queue and every worker queue under the lock that orders
 notifications. A transfer that makes a batch stealable signals waiting

@@ -29,7 +29,7 @@ thread_local! {
     }) };
 }
 
-pub(super) fn wait(reactor: &Reactor) {
+pub(super) fn wait(reactor: &Reactor) -> Option<Parked> {
     SCRATCH.with_borrow_mut(|scratch| {
         let Scratch { events, ready } = scratch;
         let fd = reactor.registry.as_raw_fd();
@@ -46,8 +46,8 @@ pub(super) fn wait(reactor: &Reactor) {
             let (read, write) = directions(event.events as i32);
             deliver(event.u64 as usize, read, write, ready);
         }
-        publish(ready, available);
-    });
+        publish(ready, available)
+    })
 }
 
 #[cfg(test)]

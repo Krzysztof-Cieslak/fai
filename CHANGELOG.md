@@ -23,6 +23,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Linux worker pools can reuse one returned HTTP reader stack per worker,
   reducing contention for the shared stack pool. All spares are released
   when the last task finishes.
+- Linux worker pools limit simultaneous blocking waits on a shared network
+  selector to two. Returning workers wake peers for remaining tasks before
+  entering callbacks, reducing CPU use when traffic arrives in bursts.
 
 ### Fixed
 

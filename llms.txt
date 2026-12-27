@@ -1185,8 +1185,10 @@ let serve env listener =
 The full tour (TCP + UDP) is `samples/NetDemo.fai`.
 
 A single scheduler worker drives network readiness and timers while idle.
-On Linux, idle workers can share this work when a task initializes the
-reactor. Other multi-worker configurations use a dedicated reactor thread.
+On Linux, when a task initializes the reactor, up to two idle workers wait
+for network readiness and timers. The whole pool can run callbacks. A worker
+leaving the last wait wakes a replacement if one is available. Other
+multi-worker configurations use a dedicated reactor thread.
 The direct-style `Net` and `Clock` APIs keep the same cancellation behavior.
 Small TCP receives use bounded scratch buffers and return independent Bytes
 values, including across suspension and concurrent reads.

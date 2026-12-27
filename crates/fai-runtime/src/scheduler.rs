@@ -312,23 +312,43 @@ pub fn unpark(parked: Parked) {
 /// Publish a poll's ready tasks together. Active workers can pick up work
 /// immediately, and sleeping workers need only one notification decision.
 pub(crate) fn unpark_many(tasks: impl Iterator<Item = Parked>) {
-    publish_ready(tasks, false);
+    let _ = publish_ready(tasks, false);
 }
 
-// An idle poller is itself available to run one of the returned tasks,
-// unless it was already woken to service a previous submission.
-pub(crate) fn publish_ready(mut tasks: impl Iterator<Item = Parked>, available: bool) {
-    let Some(first) = tasks.next() else { return };
+// An unreserved idle poller can take the first ready task directly. If
+// shared work already exists, join it in order and let the poller take
+// the older work. Either way the poller can serve one task itself.
+pub(crate) fn publish_ready(
+    mut tasks: impl Iterator<Item = Parked>,
+    available: bool,
+) -> Option<Parked> {
+    let first = tasks.next()?;
     let sched = scheduler();
-    sched.injector.push(first.0);
-    let mut count = usize::from(!available);
-    for task in tasks {
-        sched.injector.push(task.0);
-        count += 1;
-    }
+    let (picked, count) = post_ready(&sched.injector, first.0, tasks.map(|task| task.0), available);
     if count != 0 {
         notify(sched, count);
     }
+    picked.map(Parked)
+}
+
+fn post_ready<T>(
+    shared: &Injector<T>,
+    first: T,
+    rest: impl Iterator<Item = T>,
+    available: bool,
+) -> (Option<T>, usize) {
+    let picked = if available && shared.is_empty() {
+        Some(first)
+    } else {
+        shared.push(first);
+        None
+    };
+    let mut count = usize::from(!available);
+    for task in rest {
+        shared.push(task);
+        count += 1;
+    }
+    (picked, count)
 }
 
 /// The currently running task (for a suspension point to re-queue itself).
@@ -502,9 +522,23 @@ impl WorkerSlot {
     }
 }
 
+// Concurrent waits on one epoll descriptor compete inside the kernel.
+// Leave a second observer available while the first delivers a batch.
+const MAX_POLLERS: usize = 2;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Wake {
+    None,
+    Condition,
+    Poll,
+}
+
 #[derive(Default)]
 struct Idle {
     sleeping: usize,
+    // A notified condition waiter still counts as sleeping until it
+    // reacquires the idle lock. Any return can take over that wake.
+    notified: bool,
     polling: usize,
     // Each wake is a request for one more worker. The kernel can
     // coalesce multiple writes to the same waker into a single edge.
@@ -512,6 +546,32 @@ struct Idle {
 }
 
 impl Idle {
+    // On a shared selector, wake one worker at a time. Whoever returns
+    // checks for more work before entering an arbitrary callback.
+    fn request_worker(&mut self) -> Wake {
+        if self.notified || self.requested != 0 {
+            Wake::None
+        } else if self.sleeping != 0 {
+            self.notified = true;
+            Wake::Condition
+        } else if self.reserve(1) {
+            Wake::Poll
+        } else {
+            Wake::None
+        }
+    }
+
+    fn replace_poller(&mut self, signal: &Condvar) {
+        if self.polling == 0 && self.request_worker() == Wake::Condition {
+            signal.notify_one();
+        }
+    }
+
+    fn leave_condition(&mut self) {
+        self.sleeping -= 1;
+        self.notified = false;
+    }
+
     fn reserve(&mut self, count: usize) -> bool {
         let old = self.requested;
         self.requested = self.polling.min(old.saturating_add(count));
@@ -553,6 +613,10 @@ struct Scheduler {
 }
 
 impl Scheduler {
+    fn work_visible(&self) -> bool {
+        !self.injector.is_empty() || self.stealers.iter().any(|queue| !queue.is_empty())
+    }
+
     // Any task can hold a stolen batch, including before a reader has
     // returned its first stack. The two uses initialize the same slots.
     #[cfg(target_os = "linux")]
@@ -662,7 +726,7 @@ fn schedule(task: Arc<Task>) {
 
 fn notify(sched: &Scheduler, count: usize) {
     let worker = WORKER_INDEX.get().is_some();
-    if worker && sched.stealers.len() == 1 {
+    if count == 0 || (worker && sched.stealers.len() == 1) {
         return;
     }
     // Publish the queue change through the idle gate before checking for
@@ -670,7 +734,15 @@ fn notify(sched: &Scheduler, count: usize) {
     // waker is now visible to the submitting thread.
     let (waiting, wake) = {
         let mut idle = sched.idle.lock().expect("idle lock");
-        (idle.sleeping, idle.reserve(count))
+        if crate::reactor::shared_waits() {
+            match idle.request_worker() {
+                Wake::None => return,
+                Wake::Condition => return sched.signal.notify_one(),
+                Wake::Poll => (0, true),
+            }
+        } else {
+            (idle.sleeping, idle.reserve(count))
+        }
     };
     if waiting > 1 && count >= waiting {
         sched.signal.notify_all();
@@ -684,26 +756,39 @@ fn notify(sched: &Scheduler, count: usize) {
     }
 }
 
-/// Recheck the queue after acquiring the poll driver. An earlier submission
-/// may have signalled only the condition variable. A later submission crosses
-/// this same gate and can interrupt the poll.
-pub(crate) fn work_pending_before_poll() -> bool {
+/// Register a blocking poll or return to the work search. The final queue
+/// check and both kinds of wait use the same gate as task publication.
+pub(crate) fn begin_poll() -> bool {
     let sched = scheduler();
     let mut idle = sched.idle.lock().expect("idle lock");
-    if !sched.injector.is_empty()
-        || sched.shutdown.load(Ordering::Acquire)
-        || sched.stealers.iter().any(|queue| !queue.is_empty())
-    {
-        return true;
+    if sched.work_visible() || sched.shutdown.load(Ordering::Acquire) {
+        return false;
+    }
+    if idle.polling >= MAX_POLLERS {
+        debug_assert!(crate::reactor::shared_waits());
+        idle.sleeping += 1;
+        let mut idle = sched.signal.wait(idle).expect("idle wait");
+        idle.leave_condition();
+        // The last observer may have left for a callback while we slept.
+        idle.replace_poller(&sched.signal);
+        return false;
     }
     idle.polling += 1;
-    false
+    true
 }
 
 /// An interrupted wait can serve a submission too. Forward any outstanding
 /// wake before taking work, including when a busy poll consumed the edge.
 pub(crate) fn poll_returned(blocked: bool) -> bool {
-    let (available, forward) = scheduler().idle.lock().expect("idle lock").leave_poll(blocked);
+    let sched = scheduler();
+    let (available, forward) = {
+        let mut idle = sched.idle.lock().expect("idle lock");
+        let result = idle.leave_poll(blocked);
+        if blocked {
+            idle.replace_poller(&sched.signal);
+        }
+        result
+    };
     if forward {
         crate::reactor::wake_worker_poll();
     }
@@ -725,10 +810,14 @@ pub(crate) fn poll_installed() {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-pub(crate) fn all_workers_polling() -> bool {
+pub(crate) fn settled_pollers() -> Option<usize> {
     let sched = scheduler();
     let idle = sched.idle.lock().unwrap();
-    idle.polling == sched.stealers.len() && idle.requested == 0
+    (idle.fully_parked(sched.stealers.len())
+        && idle.requested == 0
+        && !idle.notified
+        && UNTIL_NOTIFIED.load(Ordering::Relaxed) == 0)
+        .then_some(idle.polling)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -841,7 +930,8 @@ fn worker_loop(id: usize, local: Deque<Arc<Task>>) {
     let sched = scheduler();
     let single_worker = sched.stealers.len() == 1;
     let mut resumed = 0;
-    let mut from_poll = false;
+    let mut from_wait = false;
+    let mut picked = None;
     #[cfg(target_os = "linux")]
     let mut progress = progress::Watch::new(id);
     #[cfg(target_os = "linux")]
@@ -850,14 +940,20 @@ fn worker_loop(id: usize, local: Deque<Arc<Task>>) {
         if sched.shutdown.load(Ordering::Acquire) {
             return;
         }
-        match find_task(sched, &local) {
+        match picked.take().or_else(|| find_task(sched, &local)) {
             Some(task) => {
-                if from_poll {
-                    from_poll = false;
+                if from_wait {
+                    from_wait = false;
                     // Another worker may still be in a wait that predates
                     // the earliest timer. Before running arbitrary code,
                     // let it recompute its timeout.
                     crate::reactor::handoff_timeout();
+                    // A single notification can cover several submissions.
+                    // Pass on any remaining work before a callback can hold
+                    // this worker, even when only a peer's FIFO has tasks.
+                    if sched.work_visible() {
+                        notify(sched, 1);
+                    }
                 }
                 TCP_WRITE.set(None);
                 TCP_READS.set(0);
@@ -906,8 +1002,9 @@ fn worker_loop(id: usize, local: Deque<Arc<Task>>) {
                     pages.trim();
                 }
                 resumed = 0;
-                if crate::reactor::poll_on_idle() {
-                    from_poll = !single_worker;
+                if let crate::reactor::IdlePoll::Driven(next) = crate::reactor::poll_on_idle() {
+                    picked = next.map(|task| task.0);
+                    from_wait = !single_worker;
                     continue;
                 }
                 let mut guard = sched.idle.lock().expect("idle lock");
@@ -932,7 +1029,13 @@ fn worker_loop(id: usize, local: Deque<Arc<Task>>) {
                             .expect("idle wait")
                             .0
                     };
-                    awake.sleeping -= 1;
+                    awake.leave_condition();
+                    // This wait can predate installation of the shared
+                    // selector. Its wake now carries the same obligation.
+                    from_wait = crate::reactor::shared_waits();
+                    if from_wait {
+                        awake.replace_poller(&sched.signal);
+                    }
                 }
             }
         }
@@ -2084,7 +2187,7 @@ mod tests {
 
     #[test]
     fn a_blocked_io_poller_counts_as_the_last_idle_worker() {
-        let mut idle = Idle { sleeping: 15, polling: 1, requested: 0 };
+        let mut idle = Idle { sleeping: 15, polling: 1, ..Idle::default() };
         assert!(idle.fully_parked(16));
         assert_eq!(idle.leave_poll(true), (true, false));
         assert!(!idle.fully_parked(16));
@@ -2092,12 +2195,118 @@ mod tests {
 
     #[test]
     fn a_busy_peer_still_requires_a_steal_recheck() {
-        assert!(!Idle { sleeping: 2, polling: 1, requested: 0 }.fully_parked(4));
+        assert!(!Idle { sleeping: 2, polling: 1, ..Idle::default() }.fully_parked(4));
     }
 
     #[test]
     fn a_pool_without_a_poller_can_sleep_until_notified() {
         assert!(Idle { sleeping: 4, ..Idle::default() }.fully_parked(4));
+    }
+
+    #[test]
+    fn a_condition_wake_covers_submissions_until_the_waiter_returns() {
+        let mut idle = Idle { sleeping: 1, polling: 2, ..Idle::default() };
+        assert_eq!(idle.request_worker(), Wake::Condition);
+        assert_eq!(idle.request_worker(), Wake::None);
+        assert_eq!(idle.requested, 0);
+        idle.leave_condition();
+        assert_eq!(idle.request_worker(), Wake::Poll);
+        assert_eq!(idle.request_worker(), Wake::None);
+        assert_eq!(idle.leave_poll(true), (false, false));
+        assert_eq!(idle.request_worker(), Wake::Poll);
+    }
+
+    #[test]
+    fn losing_the_last_poller_requests_a_replacement_even_without_a_submission() {
+        let mut idle = Idle { sleeping: 2, polling: 2, ..Idle::default() };
+        let signal = Condvar::new();
+        assert_eq!(idle.leave_poll(true), (true, false));
+        idle.replace_poller(&signal);
+        assert!(!idle.notified);
+        assert_eq!(idle.leave_poll(true), (true, false));
+        idle.replace_poller(&signal);
+        assert!(idle.notified);
+        // The first worker to leave can find work instead of polling.
+        idle.leave_condition();
+        idle.replace_poller(&signal);
+        assert!(idle.notified);
+        idle.leave_condition();
+        idle.replace_poller(&signal);
+        assert!(!idle.notified);
+    }
+
+    #[test]
+    fn a_busy_poll_does_not_consume_a_condition_notification() {
+        let mut idle = Idle { sleeping: 1, polling: 2, ..Idle::default() };
+        assert_eq!(idle.request_worker(), Wake::Condition);
+        assert_eq!(idle.leave_poll(false), (false, false));
+        assert_eq!(idle.request_worker(), Wake::None);
+        assert!(idle.notified);
+        assert!(idle.fully_parked(3));
+    }
+
+    #[test]
+    fn an_available_poller_takes_the_first_ready_task_and_shares_the_rest() {
+        let shared = Injector::new();
+        assert_eq!(post_ready(&shared, 1, 2..4, true), (Some(1), 2));
+        assert_eq!(shared.steal().success(), Some(2));
+        assert_eq!(shared.steal().success(), Some(3));
+        assert!(shared.is_empty());
+    }
+
+    #[test]
+    fn a_poller_reserved_for_older_work_shares_even_a_single_new_task() {
+        let shared = Injector::new();
+        assert_eq!(post_ready(&shared, 1, std::iter::empty(), false), (None, 1));
+        assert_eq!(shared.steal().success(), Some(1));
+        assert!(shared.is_empty());
+    }
+
+    #[test]
+    fn direct_pickup_respects_an_earlier_shared_submission() {
+        let shared = Injector::new();
+        shared.push(1);
+        assert_eq!(post_ready(&shared, 2, std::iter::empty(), true), (None, 0));
+        assert_eq!(shared.steal().success(), Some(1));
+        assert_eq!(shared.steal().success(), Some(2));
+    }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn a_shared_wait_keeps_at_most_one_wake_in_flight(
+                actions in proptest::collection::vec(0u8..6, 1..256)
+            ) {
+                let signal = Condvar::new();
+                let mut idle = Idle::default();
+                for action in actions {
+                    match action {
+                        0 if idle.polling < MAX_POLLERS => idle.polling += 1,
+                        0 => idle.sleeping += 1,
+                        1 if idle.sleeping > 0 => {
+                            idle.leave_condition();
+                            idle.replace_poller(&signal);
+                        }
+                        2 if idle.polling > 0 => {
+                            idle.leave_poll(true);
+                            idle.replace_poller(&signal);
+                        }
+                        3 => { idle.leave_poll(false); }
+                        _ => {
+                            let assigned = idle.notified || idle.requested != 0;
+                            let waiting = idle.polling + idle.sleeping > 0;
+                            prop_assert_eq!(idle.request_worker() != Wake::None, waiting && !assigned);
+                        }
+                    }
+                    prop_assert!(idle.requested <= idle.polling);
+                    prop_assert!(!idle.notified || idle.sleeping > 0);
+                    prop_assert!(idle.requested + usize::from(idle.notified) <= 1);
+                }
+            }
+        }
     }
 
     #[test]
