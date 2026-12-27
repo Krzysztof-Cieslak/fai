@@ -32,6 +32,8 @@ use std::time::Duration;
 
 #[cfg(all(target_os = "linux", not(miri)))]
 mod linux_stack;
+#[cfg(target_os = "linux")]
+mod progress;
 #[cfg(all(not(windows), any(not(target_os = "linux"), miri)))]
 use corosensei::stack::DefaultStack as TaskStack;
 #[cfg(not(windows))]
@@ -473,21 +475,25 @@ impl Activity {
 
 // A busy Linux reader can return and reacquire a stack for every reply.
 // Keep one on its worker so these transitions need no pool-wide lock.
-// Only the last task can access another worker's slot, to release all
-// reservations before reporting quiescence.
+// Only the last task can take another worker's stack, to release all
+// reservations before reporting quiescence. Peers can observe the turn
+// counter without touching the stack or acquiring its lock.
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 #[repr(align(64))]
-struct DriverStack(Mutex<Option<TaskStack>>);
+struct WorkerSlot {
+    stack: Mutex<Option<TaskStack>>,
+    turn: AtomicUsize,
+}
 
 #[cfg(target_os = "linux")]
-impl DriverStack {
+impl WorkerSlot {
     fn take(&self) -> Option<TaskStack> {
-        self.0.lock().expect("driver stack").take()
+        self.stack.lock().expect("driver stack").take()
     }
 
     fn put(&self, completed: SendCoro) -> Option<SendCoro> {
-        let mut slot = self.0.lock().expect("driver stack");
+        let mut slot = self.stack.lock().expect("driver stack");
         if slot.is_some() {
             return Some(completed);
         }
@@ -532,7 +538,7 @@ struct Scheduler {
     stealers: Vec<Stealer<Arc<Task>>>,
     pages: Vec<OnceLock<crate::large_pages::Spares>>,
     #[cfg(target_os = "linux")]
-    driver_stacks: OnceLock<Box<[DriverStack]>>,
+    worker_slots: OnceLock<Box<[WorkerSlot]>>,
     /// Register both kinds of sleep under the final work-check lock.
     idle: Mutex<Idle>,
     signal: Condvar,
@@ -547,15 +553,20 @@ struct Scheduler {
 }
 
 impl Scheduler {
+    // Any task can hold a stolen batch, including before a reader has
+    // returned its first stack. The two uses initialize the same slots.
+    #[cfg(target_os = "linux")]
+    fn slots(&self) -> &[WorkerSlot] {
+        self.worker_slots
+            .get_or_init(|| (0..self.stealers.len()).map(|_| WorkerSlot::default()).collect())
+    }
+
     fn recycle_driver(&self, completed: SendCoro) {
         #[cfg(target_os = "linux")]
         let completed = if self.stealers.len() > 1
             && let Some(id) = WORKER_INDEX.get()
         {
-            let slots = self
-                .driver_stacks
-                .get_or_init(|| (0..self.stealers.len()).map(|_| DriverStack::default()).collect());
-            let Some(overflow) = slots[id].put(completed) else { return };
+            let Some(overflow) = self.slots()[id].put(completed) else { return };
             overflow
         } else {
             completed
@@ -568,7 +579,7 @@ impl Scheduler {
     fn take_stack(&self, _start: &Start) -> Option<TaskStack> {
         #[cfg(target_os = "linux")]
         if matches!(_start, Start::Driver(_))
-            && let Some(slots) = self.driver_stacks.get()
+            && let Some(slots) = self.worker_slots.get()
             && let Some(id) = WORKER_INDEX.get()
             && let Some(stack) = slots[id].take()
         {
@@ -616,7 +627,7 @@ fn build_scheduler() -> Scheduler {
         stealers,
         pages: (0..n).map(|_| OnceLock::new()).collect(),
         #[cfg(target_os = "linux")]
-        driver_stacks: OnceLock::new(),
+        worker_slots: OnceLock::new(),
         idle: Mutex::new(Idle::default()),
         signal: Condvar::new(),
         shutdown: AtomicBool::new(false),
@@ -774,8 +785,8 @@ pub(crate) fn all_workers_waiting() -> bool {
 
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn cached_driver_stacks() -> Option<usize> {
-    let slots = scheduler().driver_stacks.get()?;
-    Some(slots.iter().filter(|slot| slot.0.lock().unwrap().is_some()).count())
+    let slots = scheduler().worker_slots.get()?;
+    Some(slots.iter().filter(|slot| slot.stack.lock().unwrap().is_some()).count())
 }
 
 /// Remember a completed, nonempty TCP write for this task's current turn.
@@ -832,6 +843,8 @@ fn worker_loop(id: usize, local: Deque<Arc<Task>>) {
     let mut resumed = 0;
     let mut from_poll = false;
     #[cfg(target_os = "linux")]
+    let mut progress = progress::Watch::new(id);
+    #[cfg(target_os = "linux")]
     let mut turns = 0;
     loop {
         if sched.shutdown.load(Ordering::Acquire) {
@@ -875,6 +888,10 @@ fn worker_loop(id: usize, local: Deque<Arc<Task>>) {
                         // A runnable queue need not become empty. Give ready I/O
                         // and expired timers a turn without waiting for idle.
                         crate::reactor::poll_ready();
+                        #[cfg(target_os = "linux")]
+                        if crate::reactor::shared_waits() {
+                            progress.check(sched);
+                        }
                         resumed = 0;
                     }
                 }
@@ -1008,7 +1025,7 @@ fn run_task(task: &Arc<Task>) -> bool {
             active.finish(completed);
             if active.live == 0 {
                 #[cfg(target_os = "linux")]
-                if let Some(slots) = sched.driver_stacks.get() {
+                if let Some(slots) = sched.worker_slots.get() {
                     for slot in slots {
                         drop(slot.take());
                     }
@@ -2178,7 +2195,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         #[test]
         fn a_worker_transfers_a_returned_driver_stack_only_once() {
-            let slot = DriverStack::default();
+            let slot = WorkerSlot::default();
             let first = TaskStack::new(1024 * 1024).unwrap();
             let base = first.base();
             assert!(slot.put(returned(first)).is_none());
@@ -2196,7 +2213,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         #[test]
         fn an_occupied_driver_slot_returns_the_overflow_to_the_pool() {
-            let slot = DriverStack::default();
+            let slot = WorkerSlot::default();
             let first = TaskStack::new(1024 * 1024).unwrap();
             let second = TaskStack::new(1024 * 1024).unwrap();
             let (saved, extra) = (first.base(), second.base());

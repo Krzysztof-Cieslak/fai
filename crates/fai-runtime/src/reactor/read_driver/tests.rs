@@ -75,11 +75,15 @@ pub(in crate::reactor) fn exercise(mode: &str) {
     if mode == "resumed" {
         return resumed();
     }
+    #[cfg(target_os = "linux")]
+    if mode == "continuations" {
+        return continuations();
+    }
     let base = (crate::live_count(), crate::live_bytes());
     let (mut stream, mut peer) = connected_pair();
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
-    let deferred = matches!(mode, "deferred" | "stacks");
+    let deferred = matches!(mode, "deferred" | "stacks" | "occupied");
     let handle = scheduler::spawn(Box::new(move || {
         let src = if deferred {
             crate::reactor::IoSource::new(crate::reactor::UNWATCHED)
@@ -92,6 +96,11 @@ pub(in crate::reactor) fn exercise(mode: &str) {
     }));
     let source = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     wait_for_registrations(&source.read, 1);
+    #[cfg(target_os = "linux")]
+    if mode == "occupied" {
+        occupied();
+        assert_eq!(scheduler::cached_driver_stacks(), Some(1));
+    }
     #[cfg(target_os = "linux")]
     if mode == "stacks" {
         // The waiter becomes visible just before the coroutine returns.
@@ -145,6 +154,120 @@ fn a_single_worker_keeps_the_shared_stack_pool() {
 #[test]
 fn quiescence_reclaims_the_worker_stacks_after_reader_cancellation() {
     run_driver("read-driver:stacks", 4);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn continuous_handoffs_service_work_behind_an_occupied_peer() {
+    run_driver("read-driver:occupied", 2);
+}
+
+#[cfg(target_os = "linux")]
+pub(in crate::reactor) fn occupied() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+
+    let (started, ready) = mpsc::channel();
+    let hold = || {
+        let started = started.clone();
+        let (release, wait) = mpsc::channel();
+        let _task = scheduler::spawn(Box::new(move || {
+            started.send(()).unwrap();
+            wait.recv().unwrap();
+            FAI_UNIT
+        }));
+        release
+    };
+    let first = hold();
+    let second = hold();
+    ready.recv().unwrap();
+    ready.recv().unwrap();
+
+    // Release one worker to take a batch. Its first task occupies the
+    // worker, leaving the rest of the batch on its stealable FIFO.
+    let owner = hold();
+    let markers = Arc::new(AtomicUsize::new(0));
+    for _ in 0..32 {
+        let markers = markers.clone();
+        let _task = scheduler::spawn(Box::new(move || {
+            markers.fetch_add(1, Ordering::Relaxed);
+            FAI_UNIT
+        }));
+    }
+    first.send(()).unwrap();
+    ready.recv().unwrap();
+    assert_eq!(markers.load(Ordering::Relaxed), 0);
+
+    // Two runnable tasks keep the second worker from reaching an idle
+    // steal. The markers must run before either task finishes.
+    let (send, receive) = mpsc::channel();
+    for _ in 0..2 {
+        let send = send.clone();
+        let markers = markers.clone();
+        let _task = scheduler::spawn(Box::new(move || {
+            for _ in 0..512 {
+                scheduler::note_tcp_write(1);
+                scheduler::before_tcp_read(1);
+            }
+            send.send(markers.load(Ordering::Relaxed)).unwrap();
+            FAI_UNIT
+        }));
+    }
+    second.send(()).unwrap();
+    let completed = receive.recv().unwrap();
+    owner.send(()).unwrap();
+    assert_eq!(completed, 32);
+    assert_eq!(receive.recv().unwrap(), 32);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn established_readers_resume_with_their_own_reply_after_each_wave() {
+    run_driver("read-driver:continuations", 4);
+}
+
+#[cfg(target_os = "linux")]
+fn continuations() {
+    let base = (crate::live_count(), crate::live_bytes());
+    scheduler::block_on(Box::new(|| {
+        assert!(crate::reactor::reactor().worker_poll.is_some());
+        FAI_UNIT
+    }));
+    let mut readers = Vec::new();
+    for id in 0..64_u8 {
+        let (stream, peer) = connected_pair();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let source = crate::reactor::IoSource::new(crate::reactor::UNWATCHED);
+        let socket = NetObject::Conn { sock: Mutex::new(stream), src: source.clone() };
+        let task = scheduler::spawn(Box::new(move || {
+            scheduler::fai_scope(closure(start, &[net_handle_value(socket)]))
+        }));
+        // The first step must return its stack before the first input.
+        wait_for_registrations(&source.read, 1);
+        readers.push((id, peer, task));
+    }
+    for round in 0..8 {
+        // Odd markers up to 127 select a one-byte buffered echo.
+        let marker = |id: u8| ((id + round) % 64) * 2 + 1;
+        for (id, peer, _) in &mut readers {
+            peer.write_all(&[marker(*id)]).unwrap();
+        }
+        for (id, peer, _) in readers.iter_mut().rev() {
+            let mut value = [0];
+            peer.read_exact(&mut value).unwrap();
+            assert_eq!(value, [marker(*id)]);
+        }
+    }
+    for (_, peer, _) in &readers {
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+    }
+    scheduler::block_on(Box::new(move || {
+        for (_, _peer, task) in readers {
+            assert_eq!(scheduler::await_handle(&task), FAI_UNIT);
+        }
+        FAI_UNIT
+    }));
+    assert_eq!((crate::live_count(), crate::live_bytes()), base);
 }
 
 #[cfg(target_os = "linux")]
