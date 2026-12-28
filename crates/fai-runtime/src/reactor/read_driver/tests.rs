@@ -385,14 +385,16 @@ fn pending() {
             callback: FAI_UNIT,
             fresh: false,
             waiting: false,
-            pending: Some((chunks, 7)),
+            pending: Some(Pending { chunks, completion: Completion::Submitted(7) }),
         };
         // A previous packet has completed. Entering the new wait must
         // invalidate that result before an unrelated wake can observe it.
         let completion = scheduler::current_parked().complete_send(7);
         scheduler::begin_send();
         assert!(reader.step().is_pending());
-        assert_eq!(reader.pending, Some((chunks, 7)));
+        assert!(
+            matches!(&reader.pending,Some(Pending{chunks:held,completion:Completion::Submitted(7)})if *held==chunks)
+        );
         let _published = completion.complete_send(-libc::EPIPE);
         assert!(reader.step().is_ready());
         assert!(reader.pending.is_none());
@@ -531,4 +533,21 @@ fn eof_without_input_drops_the_unused_factory() {
 #[test]
 fn cancellation_without_input_drops_the_unused_factory() {
     run_driver("read-driver:first-cancel", 4);
+}
+
+// Use the reader's actual cursor for successful, denied and short writes.
+#[cfg(target_os = "linux")]
+pub(in crate::reactor) fn finish_timed(socket: &NetObject, result: i32) {
+    let before = (crate::live_count(), crate::live_bytes());
+    let chunks = crate::cons_list(&[crate::make_bytes(b"a"), crate::make_bytes(b"bc")]);
+    assert!(complete_reply(socket, chunks, 3, result));
+    assert_eq!((crate::live_count(), crate::live_bytes()), before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn scheduling_a_reply_does_not_grow_the_idle_reader_slot() {
+    assert!(
+        std::mem::size_of::<Option<Pending>>() <= std::mem::size_of::<Option<(Value, usize)>>()
+    );
 }

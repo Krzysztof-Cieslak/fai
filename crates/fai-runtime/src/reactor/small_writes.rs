@@ -15,7 +15,7 @@ use crate::scheduler::{self, Parked};
 pub(crate) const BATCH: usize = 64;
 // A completed reader can release its stack while the packet is pending.
 // Ordinary sends keep their suspended frames, so keep their smaller limit.
-const SEND_LIMIT: usize = 512;
+pub(super) const SEND_LIMIT: usize = 512;
 const LIMIT: usize = 2 * 1024;
 const STORAGE: usize = BATCH * SEND_LIMIT;
 const _: () = assert!(LIMIT <= STORAGE);
@@ -71,11 +71,24 @@ impl Queue {
     }
 
     fn flush(&mut self) -> bool {
+        self.flush_group(false)
+    }
+
+    fn flush_group(&mut self, scheduled: bool) -> bool {
         let available = self.drain();
         self.used = 0;
-        let ready =
-            self.pending.drain(..).map(|request| request.task.complete_send(request.completion));
-        scheduler::unpark_many(ready);
+        if scheduled {
+            scheduler::completed::after_send(self.pending.drain(..).map(|request| {
+                let written = request.completion == request.length as i32;
+                (request.task.complete_send(request.completion), written)
+            }));
+        } else {
+            scheduler::unpark_many(
+                self.pending
+                    .drain(..)
+                    .map(|request| request.task.complete_send(request.completion)),
+            );
+        }
         available
     }
 
@@ -303,6 +316,60 @@ pub(super) fn outcome(n: i32, cancelled: bool) -> Option<io::Result<usize>> {
         };
     }
     Some(if n < 0 { Err(io::Error::from_raw_os_error(-n)) } else { Ok(n as usize) })
+}
+
+// Only plain bytes cross the deadline queue. The reader retains its
+// original chunks through completion, including after a short write.
+pub(super) fn copy_packet(parts: &[io::IoSlice<'_>]) -> Option<Box<[u8]>> {
+    let n = packet_size(parts, SEND_LIMIT)?;
+    let mut bytes = vec![0; n].into_boxed_slice();
+    gather(&mut bytes, parts);
+    Some(bytes)
+}
+
+// Called between task turns on a scheduler worker. Every packet has
+// left its timer queue and retains its own completion destination.
+pub(super) fn send_due(jobs: Vec<super::timer_packets::Packet>) {
+    STATE.with_borrow_mut(|slot| {
+        if matches!(slot, State::Cold) {
+            *slot = Queue::new().map_or(State::Disabled, |q| State::Open(Box::new(q)));
+        }
+        let mut retry = Vec::new();
+        if let State::Open(q) = slot
+            && !q.pending.is_empty()
+            && !q.flush()
+        {
+            *slot = State::Disabled;
+        }
+        for job in jobs {
+            if job.task.cancelled_for_write() {
+                retry.push(job.task.complete_send(-libc::ECANCELED));
+                continue;
+            }
+            let State::Open(q) = slot else {
+                retry.push(job.task.complete_send(RETRY));
+                continue;
+            };
+            let n = job.data.len();
+            assert!(room(q.pending.len(), q.used, n));
+            let end = q.used + n;
+            q.data[q.used..end].copy_from_slice(&job.data);
+            q.used = end;
+            q.pending.push(Request {
+                task: job.task,
+                socket: job.socket,
+                length: n,
+                completion: RETRY,
+            });
+        }
+        if let State::Open(q) = slot
+            && !q.pending.is_empty()
+            && !q.flush_group(true)
+        {
+            *slot = State::Disabled;
+        }
+        scheduler::unpark_many(retry.into_iter());
+    });
 }
 
 #[cfg(test)]

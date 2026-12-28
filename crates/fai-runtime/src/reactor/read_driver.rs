@@ -50,7 +50,7 @@ struct Reader {
     fresh: bool,
     waiting: bool,
     #[cfg(target_os = "linux")]
-    pending: Option<(Value, usize)>,
+    pending: Option<Pending>,
 }
 
 impl Drop for Reader {
@@ -66,7 +66,10 @@ impl Drop for Reader {
 // A short list fits in one bounded nonblocking send. All bytes are
 // copied into the worker's packet before the stack can be returned.
 #[cfg(target_os = "linux")]
-fn start_reply(socket: &std::sync::Arc<NetObject>, mut chunks: Value) -> Option<Reply> {
+fn with_reply_parts<R>(
+    mut chunks: Value,
+    f: impl FnOnce(&[io::IoSlice<'_>]) -> Option<R>,
+) -> Option<R> {
     let mut segments = [io::IoSlice::new(&[]); 4];
     let mut count = 0;
     while crate::is_boxed(chunks) {
@@ -77,7 +80,12 @@ fn start_reply(socket: &std::sync::Arc<NetObject>, mut chunks: Value) -> Option<
         chunks = tail;
         count += 1;
     }
-    super::small_writes::start_reply(socket, &segments[..count])
+    f(&segments[..count])
+}
+
+#[cfg(target_os = "linux")]
+fn start_reply(socket: &std::sync::Arc<NetObject>, chunks: Value) -> Option<Reply> {
+    with_reply_parts(chunks, |parts| super::small_writes::start_reply(socket, parts))
 }
 
 #[cfg(target_os = "linux")]
@@ -138,17 +146,106 @@ fn take_chunks(action: Value) -> Value {
     chunks
 }
 
+// Only a scheduled reply needs a ticket. An idle reader or an ordinary
+// queued write keeps the same storage as the original (chunks, length).
+#[cfg(target_os = "linux")]
+enum Completion {
+    Submitted(usize),
+    Scheduled(Box<Scheduled>),
+}
+
+#[cfg(target_os = "linux")]
+struct Scheduled {
+    length: usize,
+    ticket: super::timer_packets::Ticket,
+}
+
+#[cfg(target_os = "linux")]
+struct Pending {
+    chunks: Value,
+    completion: Completion,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Pending {
+    fn drop(&mut self) {
+        // The queued send owns a separate copy. Keep the original list
+        // through any partial-write retry and release it exactly once.
+        fai_drop(self.chunks);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn schedule_reply(socket: &std::sync::Arc<NetObject>, chunks: Value, ms: i64) -> Option<Pending> {
+    if ms <= 0 || !super::shared_waits() || scheduler::is_cancelled() {
+        return None;
+    }
+    let data = with_reply_parts(chunks, super::small_writes::copy_packet)?;
+    let length = data.len();
+    let ticket = super::timer_packets::register(ms, socket, data)?;
+    Some(Pending {
+        chunks,
+        completion: Completion::Scheduled(Box::new(Scheduled { length, ticket })),
+    })
+}
+
+// WriteAfter transfers its chunks, interval and both methods. The exact
+// default method authorizes registering an asynchronous write. A wrapper
+// may run arbitrary clock effects and must be invoked on this task.
+fn delayed_action(
+    reader: &mut Reader,
+    socket: &std::sync::Arc<NetObject>,
+    action: Value,
+) -> Option<Value> {
+    let chunks = crate::fai_data_field(action, 0);
+    let millis = crate::fai_data_field(action, 1);
+    let wait = crate::fai_data_field(action, 2);
+    let native = crate::fai_data_field(action, 3);
+    fai_drop(action);
+    #[cfg(target_os = "linux")]
+    if wait == native
+        && let Some(pending) = schedule_reply(socket, chunks, crate::unbox_int(millis))
+    {
+        reader.pending = Some(pending);
+        fai_drop(wait);
+        fai_drop(native);
+        fai_drop(millis);
+        return None;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (reader, socket);
+    fai_drop(native);
+    // SAFETY: the clock method consumes one Int and returns Unit. The
+    // transferred closure and its captures stay alive across suspension.
+    fai_drop(unsafe { fai_apply_one(wait, millis) });
+    Some(chunks)
+}
+
 impl Reader {
     fn step(&mut self) -> Poll<()> {
         let socket = net_of(self.conn);
         let NetObject::Conn { sock, src } = &**socket else { return Poll::Ready(()) };
         #[cfg(target_os = "linux")]
-        if let Some((chunks, size)) = self.pending {
-            // An unrelated wake cannot authorize a retry of a submitted
-            // packet. Only its own completion can advance the cursor.
-            let Some(status) = scheduler::send_result() else { return Poll::Pending };
+        if let Some(pending) = self.pending.as_ref() {
+            let size = match &pending.completion {
+                Completion::Submitted(size) => *size,
+                Completion::Scheduled(operation) => {
+                    // Either the reader retracts its registration or the
+                    // sender owns it. Only the latter publishes a result.
+                    if scheduler::is_cancelled() && operation.ticket.retract() {
+                        self.pending = None;
+                        return Poll::Ready(());
+                    }
+                    operation.length
+                }
+            };
+            // A spurious wake cannot authorize sending a second copy.
+            let Some(status) = scheduler::send_result() else {
+                return Poll::Pending;
+            };
+            let sent = finish_reply(&socket, pending.chunks, size, status);
             self.pending = None;
-            if !complete_reply(&socket, chunks, size, status) {
+            if !sent {
                 return Poll::Ready(());
             }
         }
@@ -202,7 +299,14 @@ impl Reader {
             if action == crate::imm_int(1) {
                 continue;
             }
-            let chunks = take_chunks(action);
+            let chunks = if crate::data_tag_of(action) == 3 {
+                let Some(chunks) = delayed_action(self, &socket, action) else {
+                    return Poll::Pending;
+                };
+                chunks
+            } else {
+                take_chunks(action)
+            };
             #[cfg(target_os = "linux")]
             if !scheduler::is_cancelled()
                 && let Some(reply) = start_reply(&socket, chunks)
@@ -210,7 +314,8 @@ impl Reader {
                 match reply {
                     Reply::ReturnStack(size) => {
                         scheduler::begin_send();
-                        self.pending = Some((chunks, size));
+                        self.pending =
+                            Some(Pending { chunks, completion: Completion::Submitted(size) });
                         return Poll::Pending;
                     }
                     Reply::KeepStack(size) => {

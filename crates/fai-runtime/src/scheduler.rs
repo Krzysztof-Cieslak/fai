@@ -30,6 +30,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+pub(crate) mod completed;
 #[cfg(all(target_os = "linux", not(miri)))]
 mod linux_stack;
 #[cfg(target_os = "linux")]
@@ -222,6 +224,14 @@ pub fn in_task() -> bool {
 pub struct Parked(Arc<Task>);
 
 impl Parked {
+    /// Observe a parked sender's cancellation state on the worker
+    /// servicing its deadline, including any active cleanup mask.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn cancelled_for_write(&self) -> bool {
+        self.0.cancelled.load(Ordering::Acquire)
+            && self.0.cleanup_depth.load(Ordering::Acquire) == 0
+    }
+
     #[cfg(test)]
     pub(crate) fn same_task(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
@@ -272,14 +282,15 @@ pub fn park() {
     suspend_current(Suspend::Park);
 }
 
-/// Record that the task has submitted a packet on this worker.
+/// Clear any prior result before making a new packet available to a sender.
 #[cfg(target_os = "linux")]
 pub(crate) fn begin_send() {
     let task = current_task_ptr();
     // SAFETY: the currently running task is live. The queued
     // packet owns a Parked reference until it publishes the completion.
     let status = unsafe { &(*task).send_result };
-    // The queue is local to this worker and cannot run until we suspend.
+    // Set before yielding to the local sender, or while the deadline
+    // queue is locked, before another worker can claim the packet.
     status.store(i32::MIN, Ordering::Relaxed);
 }
 
@@ -613,8 +624,16 @@ struct Scheduler {
 }
 
 impl Scheduler {
+    fn shared_work(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if completed::pending() {
+            return true;
+        }
+        !self.injector.is_empty()
+    }
+
     fn work_visible(&self) -> bool {
-        !self.injector.is_empty() || self.stealers.iter().any(|queue| !queue.is_empty())
+        self.shared_work() || self.stealers.iter().any(|queue| !queue.is_empty())
     }
 
     // Any task can hold a stolen batch, including before a reader has
@@ -918,7 +937,7 @@ pub(crate) fn before_tcp_read(token: usize) {
 pub(crate) fn more_runnable() -> bool {
     let Some(id) = WORKER_INDEX.get() else { return false };
     let sched = scheduler();
-    !sched.stealers[id].is_empty() || !sched.injector.is_empty()
+    !sched.stealers[id].is_empty() || sched.shared_work()
 }
 
 const POLL_INTERVAL: usize = 64;
@@ -939,6 +958,8 @@ fn worker_loop(id: usize, local: Deque<Arc<Task>>) {
     let mut picked = None;
     #[cfg(target_os = "linux")]
     let mut progress = progress::Watch::new(id);
+    #[cfg(target_os = "linux")]
+    let mut packet_tick = 0usize;
     #[cfg(target_os = "linux")]
     let mut turns = 0;
     loop {
@@ -965,6 +986,13 @@ fn worker_loop(id: usize, local: Deque<Arc<Task>>) {
                 #[cfg(target_os = "linux")]
                 crate::reactor::small_writes::reset();
                 let handoff = run_task(&task);
+                #[cfg(target_os = "linux")]
+                {
+                    packet_tick = packet_tick.wrapping_add(1);
+                    if packet_tick.is_multiple_of(16) {
+                        crate::reactor::timer_packets::service(id, packet_tick / 16, false);
+                    }
+                }
                 if handoff {
                     // Join the tail of the shared queue. A worker is still
                     // active and the number of runnable tasks has not grown.
@@ -1003,6 +1031,10 @@ fn worker_loop(id: usize, local: Deque<Arc<Task>>) {
                     turns = 0;
                     continue;
                 }
+                #[cfg(target_os = "linux")]
+                if crate::reactor::timer_packets::service(id, 0, true) {
+                    continue;
+                }
                 if let Some(pages) = sched.pages[id].get() {
                     pages.trim();
                 }
@@ -1016,7 +1048,7 @@ fn worker_loop(id: usize, local: Deque<Arc<Task>>) {
                 if crate::reactor::shared_waits() {
                     continue;
                 }
-                if sched.injector.is_empty() && !sched.shutdown.load(Ordering::Acquire) {
+                if !sched.shared_work() && !sched.shutdown.load(Ordering::Acquire) {
                     guard.sleeping += 1;
                     // Recheck for a steal while peers are active. When all
                     // workers are parked only a new submission can add work.
@@ -1054,7 +1086,11 @@ fn find_task(sched: &Scheduler, local: &Deque<Arc<Task>>) -> Option<Arc<Task>> {
         return Some(t);
     }
     loop {
-        match sched.injector.steal_batch_and_pop(local) {
+        #[cfg(target_os = "linux")]
+        let next = completed::take(sched, local);
+        #[cfg(not(target_os = "linux"))]
+        let next = sched.injector.steal_batch_and_pop(local);
+        match next {
             Steal::Success(t) => {
                 // The batch briefly left the injector before it became
                 // stealable here. A poller may have checked both queues

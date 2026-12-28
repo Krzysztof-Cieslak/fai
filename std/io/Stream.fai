@@ -26,6 +26,7 @@ module Stream
 public opaque type Stream 'a 'e =
   | MkStream (Unit -> Step 'a 'e / 'e)
   | Materialized (List 'a)
+  | Waiting (Int -> Unit / 'e) Int (List 'a)
 
 // One observation of a stream: the end, an element with the rest, or an error.
 // Internal: `Stream` is fully opaque — build streams with the construction kit and
@@ -50,6 +51,20 @@ let next s =
   match s with
   | MkStream thunk -> thunk ()
   | Materialized xs -> listStep xs
+  | Waiting wait ms xs ->
+    let elapsed = wait ms
+    listStep xs
+
+// A delayed list performs its first wait only on demand. Subsequent
+// elements are materialized. Repeating the first pull repeats the wait.
+internal waiting : (Int -> Unit / 'e) -> Int -> List 'a -> Stream 'a 'e
+let waiting wait ms xs = Waiting wait ms xs
+
+internal waitingBytes : Stream Bytes 'e -> Option ((Int -> Unit / 'e) * Int * List Bytes)
+let waitingBytes body =
+  match body with
+  | Waiting wait ms chunks -> Some (wait, ms, chunks)
+  | _ -> None
 
 // --- Construction kit (representation-agnostic; build custom sources here) ---
 /// The empty stream.
@@ -61,7 +76,7 @@ public cons : 'a -> Stream 'a 'e -> Stream 'a 'e
 let cons x rest =
   match rest with
   | Materialized xs -> Materialized (x :: xs)
-  | MkStream _ -> MkStream (fun u -> Yield x rest)
+  | _ -> MkStream (fun u -> Yield x rest)
 
 /// Suspends a stream-producing computation: nothing in `f` runs until the result
 /// is forced. The laziness primitive for hand-written producers.
@@ -144,6 +159,10 @@ public map : ('a -> 'b / 'e) -> Stream 'a 'e -> Stream 'b 'e
 let map f s =
   match s with
   | Materialized xs -> mapList f xs
+  | Waiting wait ms xs ->
+    MkStream (fun _ ->
+      match wait ms with
+      | _ -> next (mapList f xs))
   | MkStream step ->
     MkStream (fun u ->
       match step u with
@@ -175,8 +194,8 @@ filterStep : ('a -> Bool / 'e) -> Stream 'a 'e -> Step 'a 'e / 'e
 let filterStep p s =
   match s with
   | Materialized xs -> filterListStep p xs
-  | MkStream step ->
-    match step () with
+  | _ ->
+    match next s with
     | Done -> Done
     | Fail e -> Fail e
     | Yield x rest -> if p x then Yield x (filter p rest) else filterStep p rest
@@ -357,8 +376,8 @@ public fold : ('acc -> 'a -> 'acc / 'e) -> 'acc -> Stream 'a 'e -> Result 'acc S
 let fold f acc s =
   match s with
   | Materialized xs -> Ok (List.foldl f acc xs)
-  | MkStream step ->
-    match step () with
+  | _ ->
+    match next s with
     | Done -> Ok acc
     | Fail e -> Err e
     | Yield x rest -> fold f (f acc x) rest
@@ -384,7 +403,7 @@ public toList : Stream 'a 'e -> Result (List 'a) String / 'e
 let toList s =
   match s with
   | Materialized xs -> Ok xs
-  | MkStream _ -> toListLoop s []
+  | _ -> toListLoop s []
 
 // A concrete byte consumer can return the owned list and status directly.
 // A suspended tail still runs through the same strict collector as toList.
@@ -392,7 +411,7 @@ internal byteChunks : Stream Bytes 'e -> Result (List Bytes) String / 'e
 let byteChunks body =
   match body with
   | Materialized chunks -> Ok chunks
-  | MkStream _ -> toListLoop body []
+  | _ -> toListLoop body []
 
 /// Collects every element into an array.
 public toArray : Stream 'a 'e -> Result (Array 'a) String / 'e

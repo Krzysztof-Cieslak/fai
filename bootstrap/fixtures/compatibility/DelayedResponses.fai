@@ -1,0 +1,75 @@
+module DelayedResponses
+
+// A supplied clock may implement waits itself, including values outside
+// the range of a native timer. The handler chooses the clock explicitly.
+let immediate = { Clock with localOffset u = 0, now u = 0, sleep ms = () }
+
+let maximum = 9223372036854775807
+
+let large = String.joinArray "" (Array.repeat 2048 "ü")
+
+answer : Clock -> Http.Request 'a -> Result (Http.ServerResponse { Clock }) String / { Clock }
+let answer clock request =
+  let path = Url.path request.url
+  let waiting method delay value = Http.delayedBody method delay (Bytes.fromString value)
+  let response =
+    if path = "/ignored" then
+      Http.response 204 (waiting clock maximum "do not deliver")
+    else if path = "/custom" then
+      Http.response 200 (waiting immediate maximum "custom")
+    else if path = "/ordinary" then
+      let _ = clock.sleep 1
+      Http.textResponse 200 "after sleep"
+    else if path = "/large" then
+      Http.response 200 (waiting clock 1 large)
+    else if path = "/chunks" then
+      Http.chunkedResponse 200 Headers.empty (waiting clock 1 "streaming")
+    else if path = "/head" then
+      Http.response 200 (waiting clock maximum "not read")
+    else
+      Http.response 200 (waiting clock 2 path)
+  Ok (Http.Ready response)
+
+verify : Runtime -> String -> Http.Client -> Bool / { Concurrency, Net, Tls }
+let verify rt origin client =
+  let fetch method path =
+    match Url.parse (origin ++ path) with
+    | Err e -> Err e
+    | Ok url ->
+      let req = { body = Http.emptyBody, headers = Headers.empty, method = method, url = url }
+      match Http.withResponseOn rt client req (fun response ->
+        Result.map (fun body -> (response.status, body)) (Http.bodyText response.body)) with
+      | Err message -> Err message
+      | Ok result -> result
+  fetch Http.GET "/first" = Ok (200, "/first") && fetch Http.HEAD "/head" = Ok (200, "") && fetch Http.GET "/custom" = Ok (200, "custom") && fetch Http.GET "/ignored" = Ok (204, "") && fetch Http.GET "/large" = Ok (200, large) && fetch Http.GET "/chunks" = Ok (200, "streaming") && fetch Http.GET "/ordinary" = Ok (200, "after sleep") && fetch Http.GET "/last" = Ok (200, "/last")
+
+session : Runtime -> Listener -> Nursery -> Bool / { Clock, Concurrency, Net, Tls }
+let session rt listener owner =
+  let c = rt.concurrency
+  let running = c.spawn owner (fun _ -> Http.serveManagedListener rt listener (answer rt.clock))
+  let origin = "http://127.0.0.1:" ++ Int.toString (rt.net.localPort listener)
+  let checked = Http.withClient rt (verify rt origin)
+  let _ = c.cancel running
+  let end = c.await running
+  checked && end = Ok ()
+
+aliases : Clock -> Bool / { Clock }
+let aliases clock =
+  let data = Bytes.fromList [0, 15, 128, 255]
+  let saved = Http.delayedBody clock 1 data
+  let unread = Http.delayedBody clock maximum data
+  let head = Stream.take 0 unread
+  let rest = Stream.filter (fun bytes -> bytes = data) (Stream.map identity saved)
+  let bytes = Http.bodyBytes rest
+  Http.bodyBytes head = Ok Bytes.empty && bytes = Ok data && Http.bodyBytes saved = Ok data && Http.bodyBytes (Stream.cons data saved) = Ok (Bytes.concat data data) && Stream.fold (fun n item ->
+    n + Bytes.length item) 0 saved = Ok 4
+
+public main : Runtime -> Unit / { Clock, Concurrency, Console, Net, Tls }
+let main rt =
+  match rt.net.listen 0 with
+  | Err message -> rt.console.writeError message
+  | Ok listener ->
+    if aliases rt.clock && rt.concurrency.scope (session rt listener) then
+      rt.console.writeLine "checked"
+    else
+      rt.console.writeError "unexpected delayed response"

@@ -1266,6 +1266,12 @@ On a persistent connection, a body-bearing reply with no fields or a single
 `Content-Type` passes its completed chunks directly to the sender or queue.
 An error while collecting a buffered response prevents its head and body from
 being sent. A chunked stream can fail after the head has already been sent.
+When the bytes are ready and only delivery should wait, use
+`Http.response 200 (Http.delayedBody runtime.clock 100 bytes)`. The delay
+is in milliseconds. The first pull of the body uses `Clock`; a suppressed
+body, such as a response to HEAD, skips the wait. Use `clock.sleep` in the
+handler when later computation must start after the delay. See
+`samples/HttpDelayedBody.fai`.
 Use `Url.encodeComponent` on a single query key or value before joining fields.
 It escapes UTF-8 bytes, including a literal `+` as `%2B`. `Int.fromString`
 accepts only ASCII decimal digits with an optional leading minus and wraps
@@ -2346,6 +2352,10 @@ Deferred: IANA time zones / `ZonedDateTime` with DST rules (this is offset-only)
    after collection succeeds; even a final pull error prevents the send);
    responses via `response`/`textResponse`/`errorResponse`. `textResponse`
    constructs its Content-Type field directly, with ordinary immutable header values.
+   `Http.delayedBody : Clock -> Int -> Bytes -> Stream Bytes { Clock | 'e }`
+   makes a single chunk. Each independent first pull waits on the supplied
+   clock. With ordinary Content-Length framing the head also waits for the
+   body. With chunked framing the head can be sent before the first pull.
    HEAD, 204, and 304 responses have empty bodies; the server does not evaluate a
    suppressed body stream. Clients skip informational 1xx responses before the
    final response and reject unsupported upgrades/tunnels. To **stream** a body

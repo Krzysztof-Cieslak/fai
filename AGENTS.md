@@ -1902,6 +1902,18 @@ The same nursery child and cancellation state own the connection until
 completion. Voluntary handoffs, reads within a request and suspended callbacks
 keep their stacks. A pipelined session stays with the ordered writer. TLS and
 custom methods retain the original dispatch path.
+`Http.delayedBody clock ms bytes` creates a one-chunk body. Its first pull
+waits on the supplied clock; each independent consumption repeats that wait.
+Suppressed bodies skip it. On Linux a managed plaintext reader can register
+a complete, small keep-alive reply with a monotonic deadline when the clock
+method is the native sleep. Only a pending registration can be retracted.
+Once claimed, the sender must publish a completion before the reader resumes.
+TLS, custom clocks and streaming retain their usual sequencing. Ordinary
+`Clock.sleep` still suspends the calling task at the point of use.
+A successfully delivered timed reply resumes its reader through a separate
+FIFO. A refill accounts for the sleep and send resumptions it replaces.
+Both queues remain visible to idle workers, and a partial write or error
+uses the ordinary ready queue until the operation finishes.
 The native plaintext path can use a bounded array of handlers for the
 serving scope. Only small immutable captures are copied. Channels and
 other native resources keep the same owners and identity. There are at

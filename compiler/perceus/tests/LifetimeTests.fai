@@ -365,7 +365,33 @@ let handlerOwners rt path temp =
       final
     ]
 
-tests : Test.Suite Test.Context { Concurrency, FileSystem, Net, Tls }
+// The supplied sleep method contains the last references to the file.
+// A separate consumer can still call that method after the first pull.
+retainingClock : Clock -> Io.Temporary -> Clock
+let retainingClock clock temp =
+  let saved = HashSet.singleton temp
+  let wait ms = clock.sleep (if HashSet.member temp saved then ms else 0)
+  { Clock with localOffset = clock.localOffset, now = clock.now, sleep = wait }
+
+delayedOwner : Bool -> Runtime -> Path -> Io.Temporary -> Test.Check / { Clock, FileSystem }
+let delayedOwner skip rt path temp =
+  let payload = Bytes.fromString "retained"
+  let body = Http.delayedBody (retainingClock rt.clock temp) 1 payload
+  let other = Stream.map identity body
+  let first = Http.bodyBytes body
+  let kept = exists rt.fs path true
+  let last = if skip then Stream.take 0 other else other
+  let final = Http.bodyBytes last
+  let gone = exists rt.fs path false
+  let expected = if skip then Bytes.empty else payload
+  Expect.all [
+    Expect.isTrue "the first pull returned the original value" (first = Ok payload),
+    kept,
+    Expect.isTrue "the final consumer made its own selection" (final = Ok expected),
+    gone
+  ]
+
+tests : Test.Suite Test.Context { Clock, Concurrency, FileSystem, Net, Tls }
 let tests = Test.describe "last use of native resources" [
   Test.test "a final argument is released before the next effect" (withOwner lastUse),
   Test.test "a returned closure holds its resource across calls" (withOwner captured),
@@ -386,5 +412,7 @@ let tests = Test.describe "last use of native resources" [
   Test.test "a child task consuming the last message removes its file" (withOwner transferred),
   Test.test "the last of two published aliases is released in the receiving task" (withOwner sharedMessage),
   Test.test "two HTTP handlers keep the file until the last channel receive" (withOwner handlerOwners),
-  Test.test "a send after close discards its sole owner immediately" (withOwner closed)
+  Test.test "a send after close discards its sole owner immediately" (withOwner closed),
+  Test.test "a delayed body's clock survives separate consumptions" (withOwner (delayedOwner false)),
+  Test.test "discarding the last delayed body releases its clock" (withOwner (delayedOwner true))
 ]
