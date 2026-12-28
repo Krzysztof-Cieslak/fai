@@ -2979,6 +2979,14 @@ server:
     write batch and checks readiness and timers before requeueing the
     reader. This keeps a pending send or deadline from depending on a gap
     in another connection's input. Each resume starts a fresh count.
+  - A native plaintext HTTP reader on Unix can wait for input with just
+    the shared factory and its connection. The factory constructs the
+    per-connection transport, sender and callback, so applying it at
+    accept time would retain those closures on every silent connection.
+    The reader applies it once after its first nonempty receive, outside
+    the readiness lock. Its callback then owns the selected handler for
+    the rest of the connection. The reader's normal teardown releases
+    whichever value it holds, including an unused factory after early EOF.
   - On Linux the first write after a TCP receive in the same task turn can
     use the handoff to gather nonblocking sends on a busy worker. The hint
     names the registration token, expires on a task switch, and is consumed

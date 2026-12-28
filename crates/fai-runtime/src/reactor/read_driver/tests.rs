@@ -64,6 +64,10 @@ unsafe extern "C" fn start(env: *const Value, args: *const Value) -> Value {
 
 pub(in crate::reactor) fn exercise(mode: &str) {
     #[cfg(target_os = "linux")]
+    if mode.starts_with("first-") {
+        return first_input_case(mode);
+    }
+    #[cfg(target_os = "linux")]
     if mode == "packed" {
         return packed();
     }
@@ -444,4 +448,87 @@ fn a_different_writer_requires_ordinary_dispatch() {
     );
     assert_eq!(selected, from_bool(false));
     assert_eq!(crate::live_count(), before);
+}
+
+#[cfg(target_os = "linux")]
+fn first_input_case(mode: &str) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn counted(_env: *const Value, args: *const Value) -> Value {
+        assert_eq!(CALLS.fetch_add(1, Ordering::AcqRel), 0);
+        // SAFETY: one connection is transferred from this reader.
+        closure(echo, &[unsafe { *args }])
+    }
+    unsafe extern "C" fn begin(env: *const Value, args: *const Value) -> Value {
+        // SAFETY: one nursery is owned and the captured connection is
+        // borrowed for the duration of this call.
+        let (scope, conn) = unsafe { (*args, fai_dup(*env)) };
+        fai_net_start_reader(scope, conn, closure(counted, &[]))
+    }
+    let base = (crate::live_count(), crate::live_bytes());
+    let (stream, mut peer) = connected_pair();
+    peer.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let immediate = mode == "first-buffered";
+    let exchange = immediate || mode == "first-late";
+    if immediate {
+        peer.write_all(&[12]).unwrap();
+    }
+    let parent = scheduler::spawn(Box::new(move || {
+        let src = crate::reactor::IoSource::new(crate::reactor::UNWATCHED);
+        tx.send(src.clone()).unwrap();
+        let conn = net_handle_value(NetObject::Conn { sock: Mutex::new(stream), src });
+        scheduler::fai_scope(closure(begin, &[conn]))
+    }));
+    let source = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    if !immediate {
+        wait_for_registrations(&source.read, 1);
+        assert_eq!(CALLS.load(Ordering::Acquire), 0);
+    }
+    if exchange {
+        if !immediate {
+            peer.write_all(&[12]).unwrap();
+        }
+        let mut byte = [0];
+        peer.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [12]);
+        assert_eq!(CALLS.load(Ordering::Acquire), 1);
+        wait_for_registrations(&source.read, 1);
+        peer.write_all(&[15]).unwrap();
+        peer.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [15]);
+        wait_for_registrations(&source.read, 1);
+    }
+    if mode == "first-cancel" {
+        scheduler::cancel_handle(&parent);
+    } else {
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+    }
+    let result = scheduler::block_on(Box::new(move || scheduler::await_handle(&parent)));
+    assert_eq!(result, FAI_UNIT);
+    assert_eq!(CALLS.load(Ordering::Acquire), usize::from(exchange));
+    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    assert!(source.read.lock().unwrap().waiters.first.is_none());
+    assert_eq!((crate::live_count(), crate::live_bytes()), base);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn buffered_input_constructs_one_callback_for_both_replies() {
+    run_driver("read-driver:first-buffered", 4);
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn delayed_first_input_constructs_one_callback_on_arrival() {
+    run_driver("read-driver:first-late", 4);
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn eof_without_input_drops_the_unused_factory() {
+    run_driver("read-driver:first-eof", 4);
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn cancellation_without_input_drops_the_unused_factory() {
+    run_driver("read-driver:first-cancel", 4);
 }

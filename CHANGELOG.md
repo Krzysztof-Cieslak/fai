@@ -17,6 +17,10 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Native plaintext HTTP readers on Unix wait for the first request bytes
+  before constructing a connection's callback and transport. This reduces
+  memory use while newly accepted connections are idle and skips setup
+  for connections that close without sending data.
 - Busy Linux workers can batch small HTTP responses after a handler resumes
   from a wait. The connection keeps its stack through the send and waits for
   its own write result before reading the next request.

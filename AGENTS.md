@@ -1906,8 +1906,11 @@ The native plaintext path can use a bounded array of handlers for the
 serving scope. Only small immutable captures are copied. Channels and
 other native resources keep the same owners and identity. There are at
 most 64 entries, including the original handler.
-Each connection selects a handler on its first worker. It keeps that
-handler when a subsequent read runs on another worker.
+The native reader owns the connection and the shared factory while waiting
+for its first input. The first nonempty read initializes the callback and
+selects a handler once, after releasing the readiness lock. Subsequent reads
+keep that handler even on another worker. EOF, cancellation or a read error
+before input releases the unused factory.
 
 Header validation uses fixed ASCII token predicates and carries immutable byte
 lengths through scans. Outgoing response heads are validated before body framing.
