@@ -5,7 +5,8 @@ standard library. It follows [Keep a Changelog](https://keepachangelog.com/en/1.
 with an optional **Highlights** section for major changes and upgrade guidance.
 Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-[Unreleased]: https://github.com/Krzysztof-Cieslak/fai/compare/v0.3.1...main
+[Unreleased]: https://github.com/Krzysztof-Cieslak/fai/compare/v0.3.2...main
+[0.3.2]: https://github.com/Krzysztof-Cieslak/fai/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Krzysztof-Cieslak/fai/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Krzysztof-Cieslak/fai/compare/v0.3.0-alpha...v0.3.0
 [0.3.0-alpha]: https://github.com/Krzysztof-Cieslak/fai/compare/v0.2.0...v0.3.0-alpha
@@ -14,6 +15,20 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 [0.0.1]: https://github.com/Krzysztof-Cieslak/fai/releases/tag/v0.0.1
 
 ## [Unreleased]
+
+## [0.3.2] - 2026-12-28
+
+### Highlights
+
+**Fai 0.3.2 improves HTTP scheduling under load.** Busy connections give
+other sockets and timers a chance to run. For handlers that return a
+buffered response after a delay, `Http.delayedBody` lets the server wait
+without keeping a handler stack on supported Linux connections.
+`Clock.sleep` keeps its existing behavior.
+
+**Upgrading from 0.3.1:** Run `fai upgrade`. Projects pinned to 0.3.1 can
+switch with `fai toolchain pin 0.3.2`. Rebuild native applications to pick
+up the runtime changes.
 
 ### Added
 
