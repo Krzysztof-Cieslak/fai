@@ -3010,6 +3010,26 @@ server:
     every consumed entry and return only unsubmitted slots to direct I/O.
     Refused operations disable further batching on the worker. Kernel support
     and permission to use a ring are optional.
+  - An explicit `Http.delayedBody clock ms bytes` keeps the clock effect on
+    the stream. Each first pull invokes that method; no pull means no wait.
+    The managed plaintext reader can prepare a complete keep-alive reply
+    before a native wait. Linux workers share up to 32 deadline queues, with
+    at most 65,536 pending writes in total. Each entry owns a socket, a
+    wake-up handle and a copy of at most 512 bytes. The reader retains the
+    original chunks through any partial write. An expiry pass can claim up
+    to 32 packets; other workers can cover a busy worker. Cancellation removes
+    an unclaimed entry or waits for its result, so a late wake cannot replay
+    a write. A custom clock, a full queue or an unrepresentable interval
+    uses the supplied method directly. Ordinary sleeps and effects following
+    them retain their original order.
+  - A confirmed timed send leaves its reader ready for the next input.
+    The scheduler keeps this work in a second FIFO. When both queues are
+    nonempty, their relative sizes guide a worker's next batch. Charge a
+    completed timer two ordinary resumes, one for the wait and one for
+    the write. Per-worker credit gives both queues an opportunity within
+    64 refills. An empty queue reserves no work. Failed and short writes,
+    cancellations and ordinary tasks use the main queue. Both queues
+    participate in the final check before sleeping.
   - A worker may take a batch from the shared queue and spend a long
     time in its first callback. Peers continually finding shared work
     would never reach their ordinary idle steal. On the shared Linux

@@ -15,6 +15,12 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `Http.delayedBody clock ms bytes` delays the first pull of a buffered
+  body. A managed Linux server can schedule small plaintext replies for
+  their deadline, freeing the handler's stack while the reply waits.
+
 ### Changed
 
 - Native plaintext HTTP readers on Unix wait for the first request bytes

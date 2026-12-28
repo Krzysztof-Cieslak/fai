@@ -1,0 +1,47 @@
+module HttpBodyTests
+
+// Any pull of a guarded body would attempt an invalid array access.
+// Merely constructing, mapping or skipping that body must stay pure.
+let guarded = { Clock with localOffset u = 0, now u = 0, sleep ms = Array.unsafeGet ms Array.empty }
+
+let payload = Bytes.fromList [0, 99, 128, 255]
+
+let unused () =
+  let body = Http.delayedBody guarded 1 payload
+  let transformed = Stream.filter (fun _ -> true) (Stream.map identity body)
+  Expect.isTrue "zero chunks were requested" (Http.bodyBytes (Stream.take 0 transformed) = Ok Bytes.empty)
+
+let prefix () =
+  let delayed = Http.delayedBody guarded 2 Bytes.empty
+  let data = Stream.cons payload delayed
+  Expect.isTrue "the prefix did not demand the delayed tail" (Stream.head data = Ok (Some payload))
+
+let single clock =
+  let body = Http.delayedBody clock 0 Bytes.empty
+  match Stream.uncons body with
+  | Ok (Some (bytes, rest)) -> Expect.all [
+    Expect.isTrue "the empty binary chunk is still a chunk" (Bytes.isEmpty bytes),
+    Expect.isTrue "there are no more chunks" (Stream.toList rest = Ok [])
+  ]
+  | _ -> Expect.fail "expected a chunk"
+
+let retained clock =
+  let original = Http.delayedBody clock 1 payload
+  let saved = Stream.map (fun chunk -> Bytes.concat chunk chunk) original
+  let first = Http.bodyBytes saved
+  let second = Http.bodyBytes (Stream.filter (fun _ -> true) original)
+  let count = Stream.fold (fun total chunk -> total + Bytes.length chunk) 0 original
+  Expect.all [
+    Expect.isTrue "the mapped body sees its own value" (first = Ok (Bytes.concat payload payload)),
+    Expect.isTrue "the original bytes remain usable" (second = Ok payload),
+    Expect.isTrue "a fresh fold sees all four bytes" (count = Ok 4)
+  ]
+
+tests : Test.Suite Test.Context { Clock }
+let tests = Test.describe "delayed HTTP bodies" [
+  Test.test "taking zero from a transformed body leaves the clock untouched" (fun _ -> unused ()),
+  Test.test "consuming a prefix leaves the tail suspended" (fun _ -> prefix ()),
+  Test.test "an empty payload is one empty chunk" (fun ctx -> single ctx.runtime.clock),
+  Test.test "separate consumers preserve immutable binary aliases" (fun ctx ->
+    retained ctx.runtime.clock)
+]

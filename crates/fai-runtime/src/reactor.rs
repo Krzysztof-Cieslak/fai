@@ -41,6 +41,9 @@ use crate::scheduler::{self, Parked};
 #[cfg(target_os = "linux")]
 pub(crate) mod small_writes;
 
+#[cfg(target_os = "linux")]
+pub(crate) mod timer_packets;
+
 mod read_driver;
 pub use read_driver::{fai_net_driver_available, fai_net_start_reader};
 
@@ -364,7 +367,7 @@ pub(crate) fn shared_waits() -> bool {
 // it starts a task instead of waiting again, pass the alarm to a peer.
 // A wake with no work just re-enters the wait with the current timeout.
 pub(crate) fn handoff_timeout() {
-    if shared_waits() && reactor().timers.first().is_some() && scheduler::worker_is_polling() {
+    if shared_waits() && next_timeout().is_some() && scheduler::worker_is_polling() {
         wake_worker_poll();
     }
 }
@@ -429,7 +432,13 @@ mod shared_wait;
 /// The duration until the earliest pending timer's deadline (zero if one is already
 /// due), or `None` if there are no timers — the poll timeout for the next iteration.
 fn next_timeout() -> Option<Duration> {
-    reactor().timers.first().map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    let delay =
+        reactor().timers.first().map(|deadline| deadline.saturating_duration_since(Instant::now()));
+    #[cfg(target_os = "linux")]
+    if let Some(next) = timer_packets::next() {
+        return Some(delay.map_or(next, |d| d.min(next)));
+    }
+    delay
 }
 
 struct TimerRegistration<'a> {
@@ -2630,6 +2639,10 @@ mod tests {
         #[cfg(target_os = "linux")]
         if let Some(mode) = case.strip_prefix("batch-send:") {
             return small_writes::tests::exercise(mode);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(mode) = case.strip_prefix("packet-clock:") {
+            return super::timer_packets::tests::exercise(mode);
         }
         #[cfg(unix)]
         if let Some(mode) = case.strip_prefix("read-driver:") {

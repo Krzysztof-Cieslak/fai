@@ -1,0 +1,32 @@
+module HttpDelayedBody
+
+// A buffered response can postpone delivery without running more handler
+// code when the delay expires. Reading the body directly performs the same
+// wait. A HEAD request leaves the body untouched.
+handler : Clock -> Http.Request 'e -> Result (Http.Response { Clock }) String
+let handler clock request =
+  let path = Url.path request.url
+  let payload = Bytes.fromString ("Ready: " ++ path)
+  let response = Http.response 200 (Http.delayedBody clock 10 payload)
+  Ok { response with headers = Headers.fromList [("Content-Type", "text/plain; charset=utf-8")] }
+
+session : Runtime -> Listener -> Nursery -> Unit / { Clock, Concurrency, Console, Net, Tls }
+let session rt listener nursery =
+  let server =
+    rt.concurrency.spawn nursery (fun _ -> Http.serveListener rt listener (handler rt.clock))
+  let origin = "http://127.0.0.1:" ++ Int.toString (rt.net.localPort listener)
+  let fetch client =
+    match Http.getOn rt client (origin ++ "/preview") with
+    | Err e -> Err e
+    | Ok response -> Http.bodyText response.body
+  let answer = Http.withClient rt fetch
+  let _ = rt.concurrency.cancel server
+  match answer with
+  | Ok text -> rt.console.writeLine text
+  | Err e -> rt.console.writeError e
+
+public main : Runtime -> Unit / { Clock, Concurrency, Console, Net, Tls }
+let main rt =
+  match rt.net.listen 0 with
+  | Err e -> rt.console.writeError e
+  | Ok listener -> rt.concurrency.scope (session rt listener)
