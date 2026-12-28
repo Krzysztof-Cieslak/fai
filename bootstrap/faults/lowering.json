@@ -283,8 +283,8 @@
   {
     "module": "FunctionalLower",
     "fault": "Repeat the successful prefix test for every remaining fallback arm",
-    "before": "let (locals, b) = MatchLower.selected test names first.pattern input observed a",
-    "after": "let retest state _ =\n      let (_, next) = MatchLower.selected test names first.pattern input observed state\n      next\n    let repeated = List.foldl retest a rest\n    let (locals, b) = MatchLower.selected test names first.pattern input observed repeated",
+    "before": "let (locals, b) = selected test names first.pattern input a",
+    "after": "let retest state _ =\n      let (_, next) = selected test names first.pattern input state\n      next\n    let repeated = List.foldl retest a rest\n    let (locals, b) = selected test names first.pattern input repeated",
     "tests": {
       "MatchLowerTests": [
         "singleton list arms have linear lowered size"
