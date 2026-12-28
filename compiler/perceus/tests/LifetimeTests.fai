@@ -391,8 +391,95 @@ let delayedOwner skip rt path temp =
     gone
   ]
 
+container : Path -> Io.Temporary -> RetainedView.Container
+let container path temp = { nested = { file = temp, path = path }, setting = "default" }
+
+observations : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let observations rt path temp =
+  let box = container path temp
+  let first = RetainedView.present rt.fs box
+  let last = RetainedView.present rt.fs box
+  Expect.isTrue "the final projection releases its sibling before the next effect" (first && not last)
+
+throughClosure : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let throughClosure rt path temp =
+  let box = container path temp
+  let later = RetainedView.save box
+  let shared = RetainedView.present rt.fs box
+  let observed = rt.fs.temporaryPath (later ())
+  Expect.all [
+    Expect.isTrue "the escaped file is independent of the record" (shared && observed = Ok path),
+    exists rt.fs path false
+  ]
+
+throughPartial : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let throughPartial rt path temp =
+  let read = RetainedView.present rt.fs
+  let box = container path temp
+  let first = read box
+  let final = read box
+  Expect.isTrue "the uniform bridge transfers its last owner" (first && not final)
+
+pauseWithView : Runtime -> Path -> Io.Temporary -> Nursery -> Test.Check / { Concurrency, FileSystem }
+let pauseWithView rt path temp nursery =
+  let c = rt.concurrency
+  let box = container path temp
+  let ready = c.channel 1
+  let resume = c.channel 1
+  let other = c.spawn nursery (waitForReader rt path ready resume)
+  let present = RetainedView.pause rt ready resume box
+  let kept = c.await other
+  let last = RetainedView.present rt.fs box
+  Expect.all [kept, Expect.isTrue "suspension ends before the last use" (present && not last)]
+
+pausedView : Runtime -> Path -> Io.Temporary -> Test.Check / { Concurrency, FileSystem }
+let pausedView rt path temp = rt.concurrency.scope (pauseWithView rt path temp)
+
+cancelWithView : Runtime -> Path -> Io.Temporary -> Nursery -> Test.Check / { Concurrency, FileSystem }
+let cancelWithView rt path temp nursery =
+  let c = rt.concurrency
+  let box = container path temp
+  let ready = c.channel 1
+  let task = c.spawn nursery (fun _ -> RetainedView.pause rt ready (c.channel 1) box)
+  let seen = c.recv ready
+  let kept = exists rt.fs path true
+  let _ = c.cancel task
+  let observed = c.await task
+  let gone = exists rt.fs path false
+  Expect.all [
+    kept,
+    Expect.isTrue "the captured owner survives cancellation cleanup" (observed && seen = Some ()),
+    gone
+  ]
+
+cancelledView : Runtime -> Path -> Io.Temporary -> Test.Check / { Concurrency, FileSystem }
+let cancelledView rt path temp = rt.concurrency.scope (cancelWithView rt path temp)
+
+lookupShared : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let lookupShared rt path temp =
+  let table = HashDict.singleton "row" temp
+  let found = HashDict.get "row" table
+  let missing = HashDict.get "absent" table
+  let read = HashDict.member "row" table
+  let kept = exists rt.fs path true
+  let same =
+    match found with
+    | Some other -> rt.fs.temporaryPath other = Ok path
+    | None -> false
+  Expect.all [
+    kept,
+    Expect.isTrue "the selected owner outlives the table, and the missing lookup returns None" (same && read && Option.isNone missing),
+    exists rt.fs path false
+  ]
+
 tests : Test.Suite Test.Context { Clock, Concurrency, FileSystem, Net, Tls }
 let tests = Test.describe "last use of native resources" [
+  Test.test "a successful dictionary lookup returns an owner after the table dies" (withOwner lookupShared),
+  Test.test "a retained and a final record projection have distinct release points" (withOwner observations),
+  Test.test "a nested field can escape in a closure" (withOwner throughClosure),
+  Test.test "a partially applied reader releases the last record" (withOwner throughPartial),
+  Test.test "a retained record survives a suspended field reader" (withOwner pausedView),
+  Test.test "a cancelled field reader retains its capture through cleanup" (withOwner cancelledView),
   Test.test "a final argument is released before the next effect" (withOwner lastUse),
   Test.test "a returned closure holds its resource across calls" (withOwner captured),
   Test.test "a partial outlives the closure loan that created it" (withOwner savedReader),

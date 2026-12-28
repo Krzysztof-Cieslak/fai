@@ -1,0 +1,15 @@
+module ObservedPath
+
+// Looking up the path can observe whether a sibling was released before
+// entering this call. The path itself has no reference to its file.
+internal present : FileSystem -> Path -> Bool / { FileSystem }
+let present fs path = Result.isOk (fs.metadata path)
+
+internal save : Io.Temporary -> Unit -> Io.Temporary
+let save file = fun _ -> file
+
+internal pause : Runtime -> Channel Unit -> Channel Unit -> Path -> Bool / { Concurrency, FileSystem }
+let pause rt ready resume path =
+  let _ = rt.concurrency.send ready ()
+  let _ = rt.concurrency.recv resume
+  Wire.cleanup rt.concurrency (fun _ -> present rt.fs path)

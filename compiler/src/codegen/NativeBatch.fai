@@ -263,7 +263,21 @@ let emit definition =
   | Ok _ ->
     match NativeFunction.emit definition definition.entry with
     | Err why -> Err why
-    | Ok (entry, literals) -> build definition entry literals
+    | Ok (entry, literals) ->
+      match definition.alternate with
+      | None -> build definition entry literals
+      | Some alternate ->
+        let other = { definition with
+          alternate = None,
+          entry = alternate,
+          id = RetainedCall.name definition.id
+        }
+        match NativeFunction.emit other alternate with
+        | Err why -> Err why
+        | Ok (extra, data) ->
+          match build definition entry (List.append literals data) with
+          | Ok code -> Ok (batch (List.append code.functions [extra]) code.data)
+          | Err why -> Err why
 
 // The default runtime's only observation in this subset is Console. Use
 // a permanent, zero-arity builder for its token. The runtime's real entry

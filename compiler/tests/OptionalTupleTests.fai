@@ -1,0 +1,92 @@
+module OptionalTupleTests
+
+let id = Global.name "M" "f"
+
+let pair =
+  "f : Option Int -> Option Int -> Int\nlet f a b = match (a, b) with | (Some x, Some y) -> x + y | _ -> -1"
+
+let settings = FunctionalOptimize.enabled
+
+let source text controls =
+  let prelude = Library.key "Prelude"
+  let library = Bytes.fromString "module Prelude\npublic type Option 'a = | None | Some 'a"
+  let db = FunctionalBackend.put prelude library (DataTests.source text)
+  FunctionalBackend.configure controls (FunctionalBackend.members ["M", prelude] db)
+
+let group binding =
+  match binding.op with
+  | Anf.Encode _ | Anf.Pack _ | Anf.Part _ _ | Anf.Make _ _ -> true
+  | _ -> false
+
+let inspect controls text expected =
+  let db = source text controls
+  let (_, response) = Query.get (FunctionalBackend.OwnershipOf id) db
+  match response.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let bindings = List.concatMap (fun block -> block.bindings) def.entry.original.blocks
+    let niche binding =
+      match binding.op with
+      | Anf.Tag base _ -> Anf.niche (Dict.getOr Anf.Word base def.entry.original.repr)
+      | _ -> false
+    let direct = List.any niche bindings && not (List.any group bindings)
+    Expect.all [
+      Expect.isTrue text (direct = expected),
+      Expect.isTrue "each call, failed match and arm balances its owners" (OwnershipVerify.check def = Ok () && Result.isOk (NativeBatch.emit def))
+    ]
+  | _ -> Expect.fail ("failed to compile " ++ text)
+
+let width n expected =
+  let indices = List.range 0 n
+  let copies piece = String.join ", " (List.map (fun _ -> piece) indices)
+  let text =
+    "f : Option Int -> Int\nlet f a = match (" ++ copies "a" ++ ") with | (" ++ copies "Some _" ++ ") -> 1 | _ -> 0"
+  inspect settings text expected
+
+let edit _ =
+  let paths = ["M", Library.key "Prelude"]
+  let compile db = FunctionalWorkspace.run ScalarWorkspace.Objects paths db
+  let first = compile (source pair settings)
+  let disabled = { settings with constructors = false }
+  let second = compile (FunctionalBackend.configure disabled first.db)
+  let returned = compile (FunctionalBackend.configure settings second.db)
+  let changed = String.join "String" (String.split "Int" pair)
+  let broken =
+    compile (FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ changed)) returned.db)
+  let repair =
+    compile (FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ pair)) broken.db)
+  Expect.all [
+    Expect.isTrue "the option match respects the constructor control" (Dict.member "M.f" first.output.objects && first.output.objects <> second.output.objects && second.output = (compile (source pair disabled)).output),
+    Expect.isTrue "restoring the control matches a clean build" (first.output = returned.output),
+    Expect.isTrue "invalid types and repairs match clean revisions" (not (List.isEmpty broken.output.diagnostics) && broken.output = (compile (source changed settings)).output && repair.output = first.output)
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "direct matching of optional tuple fields" [
+  Test.test "two optional integers stay in their original slots" (fun _ ->
+    inspect settings pair true),
+  Test.test "different representations and repeated pattern tests" (fun _ ->
+    inspect settings "f : Option String -> Option Int -> Int\nlet f a b = match (a,b) with | (Some \"λ\", None) -> 1 | (Some _, Some 7) -> 2 | (None, Some n) -> n | _ -> 0" true),
+  Test.test "repeated uses of the same option preserve its owner" (fun _ ->
+    inspect settings "f : Option String -> Bool\nlet f a = match (a,a) with | (Some x, Some y) -> x = y | _ -> false" true),
+  Test.test "a nested option keeps the standard representation" (fun _ ->
+    inspect settings "f : Option (Option Int) -> Option Int -> Int\nlet f a b = match (a,b) with | (Some (Some x), Some y) -> x + y | _ -> 0" false),
+  Test.test "a generic payload can contain a native resource" (fun _ ->
+    inspect settings "let f a b = match (a,b) with | (Some _, Some _) -> true | _ -> false" false),
+  Test.test "a function payload keeps its original owner" (fun _ ->
+    inspect settings "f : Option (Int -> Int) -> Option Int -> Int\nlet f a b = match (a,b) with | (Some g, Some x) -> g x | _ -> 0" false),
+  Test.test "an optional Float still crosses its normal boundary" (fun _ ->
+    inspect settings "f : Option Float -> Option Int -> Bool\nlet f a b = match (a,b) with | (Some _, Some _) -> true | _ -> false" false),
+  Test.test "a field bound as a whole keeps its conversion" (fun _ ->
+    inspect settings "f : Option Int -> Option Int -> Option Int\nlet f a b = match (a,b) with | (Some _, saved) -> saved | _ -> a" false),
+  Test.test "a whole tuple binder retains a materialized value" (fun _ ->
+    inspect settings "f : Option Int -> Option Int -> Option Int * Option Int\nlet f a b = match (a,b) with | (Some _, Some _) -> (b,a) | saved -> saved" false),
+  Test.test "a type named Option declared by the application keeps its own representation" (fun _ ->
+    inspect settings "type Option = | None | Some Int\nf : Option -> Option -> Int\nlet f a b = match (a,b) with | (Some x, Some y) -> x + y | _ -> 0" false),
+  Test.test "eight optional fields fit the bound" (fun _ -> width 8 true),
+  Test.test "nine fields use the ordinary tuple" (fun _ -> width 9 false),
+  Test.test "disabling niche layouts restores the boxed match" (fun _ ->
+    inspect { settings with niche = false } pair false),
+  Test.test "disabling constructor elimination preserves conversions" (fun _ ->
+    inspect { settings with constructors = false } pair false),
+  Test.test "an edit, a malformed revision and a repair agree with fresh compilation" edit
+]

@@ -92,7 +92,11 @@ let ownership names db reversed =
     match answer.result with
     | Ok (FunctionalBackend.Function def) ->
       let fields = (Global.text id, OwnershipReport.definition def)
-      ownership rest next (fields :: reversed)
+      let more =
+        match OwnershipReport.alternate def with
+        | None -> fields :: reversed
+        | Some extra -> (Global.text (RetainedCall.name id), extra) :: fields :: reversed
+      ownership rest next more
     | Ok (FunctionalBackend.Rejected problem) -> SourceDriver.failure (rejection problem)
     | Ok (FunctionalBackend.Failed why) -> SourceDriver.failure (Global.text id ++ ": " ++ why)
     | _ -> SourceDriver.failure ("missing owned function " ++ Global.text id)

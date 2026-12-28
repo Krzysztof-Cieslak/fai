@@ -691,14 +691,31 @@ let access id result options =
       Query.Done result
   | _ -> Query.Done result
 
+let singleEntry id sig index result =
+  match result with
+  | Definitions [only] ->
+    if only = id then Query.Done (Abi { sig with retained = Some index }) else Query.Done (Abi sig)
+  | Definitions _ -> Query.Done (Abi sig)
+  | _ -> Query.Done result
+
+let chooseEntry controls definition answer =
+  match answer with
+  | Borrowed loans ->
+    let sig = CallFacts.signature controls definition loans
+    match RetainedCall.candidate definition loans with
+    | Some index ->
+      if Option.isNone sig.reuse then
+        Query.Demand (Component definition.id) (singleEntry definition.id sig index)
+      else
+        Query.Done (Abi sig)
+    | None -> Query.Done (Abi sig)
+  | _ -> Query.Done answer
+
 let convention body options =
   match (body, options) with
   | (Body definition, Options controls) ->
     if controls.borrow then
-      Query.Demand (Borrow definition.id) (fun answer ->
-        match answer with
-        | Borrowed loans -> Query.Done (Abi (CallFacts.signature controls definition loans))
-        | _ -> Query.Done answer)
+      Query.Demand (Borrow definition.id) (chooseEntry controls definition)
     else
       Query.Done (Abi (CallFacts.signature controls definition []))
   | _ -> Query.Done body

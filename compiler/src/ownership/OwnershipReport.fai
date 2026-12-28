@@ -106,3 +106,6 @@ internal definition : Owned.Definition -> String
 let definition item =
   let functions = item.entry :: Dict.values item.lambdas
   JsonText.array (List.map (function item.calls) functions)
+
+internal alternate : Owned.Definition -> Option String
+let alternate item = Option.map (fun fn -> JsonText.array [function item.calls fn]) item.alternate

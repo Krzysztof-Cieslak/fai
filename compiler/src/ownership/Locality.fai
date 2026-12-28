@@ -358,7 +358,11 @@ let analyze calls name fn =
 
 reports : Option Calls -> Owned.Definition -> List Report
 let reports calls definition =
-  List.map (analyze calls definition.id) (definition.entry :: Dict.values definition.lambdas)
+  let primary =
+    List.map (analyze calls definition.id) (definition.entry :: Dict.values definition.lambdas)
+  match definition.alternate with
+  | None -> primary
+  | Some fn -> List.append primary [analyze calls (RetainedCall.name definition.id) fn]
 
 internal local : Owned.Definition -> List Report
 let local definition = reports None definition

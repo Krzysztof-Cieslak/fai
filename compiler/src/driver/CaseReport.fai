@@ -103,7 +103,9 @@ let code target id run =
           ("workerDigest", hash unit),
           ("batch", encoded)
         ]
-        (done, Ok observed)
+        match OwnershipReport.alternate def with
+        | None -> (done, Ok observed)
+        | Some extra -> (done, Ok (("alternateAudit", extra) :: observed))
       | _ -> (done, Err worker)
     | _ -> (ready, Err result)
   | _ -> (checked, Err owner)

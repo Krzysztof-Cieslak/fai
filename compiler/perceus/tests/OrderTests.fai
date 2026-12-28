@@ -113,8 +113,33 @@ let skip log =
   let answer = mark log 1 false && mark log 2 true || mark log 3 true || mark log 4 false
   if answer then 42 else 0
 
+let field log n =
+  let _ = mark log n ()
+  if n < 0 then None else Some n
+
+let observedPair first log =
+  match (field log first, field log 22) with
+  | (Some 1, Some n) -> mark log 3 n
+  | (Some x, Some y) -> mark log 4 (x + y)
+  | _ -> mark log 5 0
+
 tests : Test.Suite Test.Context { Concurrency }
 let tests = Test.describe "observable evaluation order" [
+  Test.test "a missing first value still evaluates the second initializer" (observe (observedPair (-1)) 0 [
+    -1,
+    22,
+    5
+  ]),
+  Test.test "retrying the pattern uses the same two evaluated results" (observe (observedPair 20) 42 [
+    20,
+    22,
+    4
+  ]),
+  Test.test "the first matching arm runs alone after both effects" (observe (observedPair 1) 22 [
+    1,
+    22,
+    3
+  ]),
   Test.test "a computed callback runs once before its input and each array element" (observe (indirect false) 9 [
     1,
     2,

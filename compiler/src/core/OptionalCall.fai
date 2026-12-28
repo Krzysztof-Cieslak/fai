@@ -23,6 +23,34 @@ let simple typed site =
   ]
   | _ -> false
 
+// An immediately matched tuple never needs a uniform slot for each
+// option if no arm binds the tuple or an optional field as a whole.
+// The restricted payloads have no resource release that could move.
+let inspected field =
+  match field with
+  | Functional.Pattern _ Functional.Any -> true
+  | Functional.Pattern _ (Functional.Case { binding, scope = "Prelude" } _) ->
+    binding = "Some" || binding = "None"
+  | _ -> false
+
+let columns width arm =
+  match arm.pattern with
+  | Functional.Pattern _ Functional.Any -> true
+  | Functional.Pattern _ (Functional.TuplePattern fields) ->
+    List.length fields = width && List.all inspected fields
+  | _ -> false
+
+internal tuple : FunctionInfo.Typed -> Int -> List Functional.Arm -> Option (List Int)
+let tuple typed input arms =
+  match Dict.get (FunctionalOptimize.bare typed.body input) typed.body.nodes with
+  | Some (Functional.Tuple ids) ->
+    let width = List.length ids
+    if width >= 2 && width <= 8 && List.all (simple typed) ids && List.all (columns width) arms then
+      Some ids
+    else
+      None
+  | _ -> None
+
 select : FunctionInfo.Typed -> Int -> Global.Name -> Int -> Int -> Option Plan
 let select typed site operation callback argument =
   if operation.scope <> "Option" || (operation.binding <> "map" && operation.binding <> "andThen") || not (simple typed argument && simple typed site) then

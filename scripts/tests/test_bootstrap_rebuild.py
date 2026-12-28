@@ -124,6 +124,52 @@ class SnapshotTests(unittest.TestCase):
             self.inspect(self.start.replace(b"entry", b"other") + self.line)
 
 
+class RetainedEntryTests(unittest.TestCase):
+    def setUp(self):
+        self.ordinary = {"arguments": ["word", "word"], "borrowed": [False, False],
+                         "result": "word", "reuse": None}
+        self.loan = dict(self.ordinary, borrowed=[True, False])
+        self.owned = {"id": ["M", "read"], "lambdas": [],
+                      "entry": {"signature": self.ordinary}, "alternate": {"signature": self.loan}}
+        self.calls = {("M", "read"): self.ordinary, ("M", "read$retained"): self.loan}
+
+    def read(self):
+        return rebuild.retained_entry("M.read", self.owned, self.calls)
+
+    def test_one_additional_word_is_borrowed(self):
+        self.assertIs(self.read(), self.owned["alternate"])
+
+    def test_ordinary_definition_needs_no_alternate(self):
+        del self.owned["alternate"]
+        del self.calls["M", "read$retained"]
+        self.assertIsNone(self.read())
+
+    def test_declared_loan_requires_a_body(self):
+        del self.owned["alternate"]
+        with self.assertRaisesRegex(ValueError, "missing or unexpected retained entry"):
+            self.read()
+
+    def test_alternate_cannot_change_a_second_argument(self):
+        self.loan["borrowed"][1] = True
+        with self.assertRaisesRegex(ValueError, "one additional word"):
+            self.read()
+
+    def test_a_scalar_cannot_supply_the_loan(self):
+        self.ordinary["arguments"][0] = "int"
+        with self.assertRaisesRegex(ValueError, "one additional word"):
+            self.read()
+
+    def test_changing_only_the_callers_mask_is_rejected(self):
+        self.calls["M", "read$retained"] = dict(self.loan, borrowed=[False, True])
+        with self.assertRaisesRegex(ValueError, "inconsistent retained call shape"):
+            self.read()
+
+    def test_a_reuse_parameter_cannot_also_be_borrowed(self):
+        self.loan["reuse"] = self.ordinary["reuse"] = 2
+        with self.assertRaisesRegex(ValueError, "inconsistent retained call shape"):
+            self.read()
+
+
 class GenerationTests(unittest.TestCase):
     """Exercise the reader with synthetic traces; none of the files is executable."""
     def setUp(self):

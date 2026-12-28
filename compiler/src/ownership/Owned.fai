@@ -45,6 +45,7 @@ internal type Function = {
 }
 
 internal type Definition = {
+  alternate : Option Function,
   callbacks : Bool,
   calls : CallFacts.Table,
   entry : Function,

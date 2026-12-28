@@ -1003,16 +1003,30 @@ let decide ctx names dest site test yes no builder =
       deliver ctx dest site flag next
   arm ctx names dest site no (Anf.enter right d)
 
-cases : Context -> EnvMap -> Destination -> Int -> Option MatchLower.Discriminator -> List Functional.Arm -> Build -> Build
-let cases ctx names dest input observed arms builder =
+type MatchInput =
+  | Whole Int (Option MatchLower.Discriminator)
+  | Columns (List Int)
+
+let selected test names pattern input builder =
+  match input with
+  | Whole value observed -> MatchLower.selected test names pattern value observed builder
+  | Columns items ->
+    match pattern with
+    | Functional.Pattern _ Functional.Any -> (names, builder)
+    | Functional.Pattern _ (Functional.TuplePattern fields) ->
+      MatchLower.parameters test names fields items builder
+    | _ -> (names, Anf.fail "tuple match requires a materialized input" builder)
+
+cases : Context -> EnvMap -> Destination -> MatchInput -> List Functional.Arm -> Build -> Build
+let cases ctx names dest input arms builder =
   match arms with
   | [] -> Anf.finish Anf.Trap builder
   | first :: rest ->
     let (failure, a) = if List.isEmpty rest then (ctx.failure, builder) else Anf.reserve [] builder
     let test = { failure = failure, keys = ctx.keys, typed = ctx.typed }
-    let (locals, b) = MatchLower.selected test names first.pattern input observed a
+    let (locals, b) = selected test names first.pattern input a
     let c = into ctx locals dest first.body b
-    if List.isEmpty rest then c else cases ctx names dest input observed rest (Anf.enter failure c)
+    if List.isEmpty rest then c else cases ctx names dest input rest (Anf.enter failure c)
 
 type Routes = {
   absent : Anf.Label,
@@ -1108,12 +1122,24 @@ let ordinaryChoice ctx names dest input arms builder =
     let (locals, last) = MatchLower.parameters (matching ctx) names patterns args next
     into ctx locals dest result last
   | None ->
-    let (arg, next) =
-      match arms with
-      | [arm] -> scrutinee ctx names arm.pattern input builder
-      | _ -> value ctx names input builder
-    let (observed, ready) = MatchLower.observe ctx.typed.targets input arg arms next
-    cases ctx names dest arg observed arms ready
+    let columns =
+      if ctx.options.constructors && ctx.options.spread && ctx.options.niche then
+        OptionalCall.tuple ctx.typed input arms
+      else
+        None
+    match columns with
+    | Some ids ->
+      // Force every initializer, including later effects and traps, before
+      // the first presence test. Failed patterns reuse those same values.
+      let (items, next) = values ctx names ids [] builder
+      cases ctx names dest (Columns items) arms next
+    | None ->
+      let (arg, next) =
+        match arms with
+        | [arm] -> scrutinee ctx names arm.pattern input builder
+        | _ -> value ctx names input builder
+      let (observed, ready) = MatchLower.observe ctx.typed.targets input arg arms next
+      cases ctx names dest (Whole arg observed) arms ready
 
 recursive : Context -> Int -> Option (List Int)
 let recursive ctx site =
