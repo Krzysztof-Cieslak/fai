@@ -140,12 +140,6 @@ fn take_chunks(action: Value) -> Value {
 
 impl Reader {
     fn step(&mut self) -> Poll<()> {
-        if self.fresh {
-            // SAFETY: the initializer takes one owned connection and returns
-            // the fully applied, task-private Bytes -> ReadAction callback.
-            self.callback = unsafe { fai_apply_one(self.callback, fai_dup(self.conn)) };
-            self.fresh = false;
-        }
         let socket = net_of(self.conn);
         let NetObject::Conn { sock, src } = &**socket else { return Poll::Ready(()) };
         #[cfg(target_os = "linux")]
@@ -190,6 +184,12 @@ impl Reader {
             if crate::fai_bytes_length_borrowed(bytes) == crate::imm_int(0) {
                 fai_drop(bytes);
                 return Poll::Ready(());
+            }
+            if self.fresh {
+                // SAFETY: the initializer takes one owned connection and returns
+                // the fully applied, task-private Bytes -> ReadAction callback.
+                self.callback = unsafe { fai_apply_one(self.callback, fai_dup(self.conn)) };
+                self.fresh = false;
             }
             #[cfg(target_os = "linux")]
             super::small_writes::received(src.token);
