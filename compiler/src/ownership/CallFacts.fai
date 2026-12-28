@@ -1,6 +1,11 @@
 module CallFacts
 
-internal type Signature = { borrowed : List Bool, reuse : Option Int, shape : Anf.Shape }
+internal type Signature = {
+  borrowed : List Bool,
+  retained : Option Int,
+  reuse : Option Int,
+  shape : Anf.Shape
+}
 
 internal type Table = Dict Global.Name Signature
 
@@ -361,7 +366,24 @@ let signature options definition loans =
       reuse definition.id options.staticData fn
     else
       None
-  { borrowed = borrowed, reuse = token, shape = fn.shape }
+  { borrowed = borrowed, retained = None, reuse = token, shape = fn.shape }
+
+internal partner : Signature -> Option Signature
+let partner sig =
+  match sig.retained with
+  | None -> None
+  | Some position ->
+    let indices = List.range 0 (List.length sig.borrowed)
+    let mask = List.map (fun (i, loan) -> loan || i = position) (List.zip indices sig.borrowed)
+    Some { sig with borrowed = mask, retained = None }
+
+internal withPartners : Table -> Table
+let withPartners calls =
+  let add key sig result =
+    match partner sig with
+    | None -> result
+    | Some other -> Dict.insert (RetainedCall.name key) other result
+  Dict.foldl add calls calls
 
 // A raw scalar has no projection or borrowing primitive. A loan on that
 // representation therefore proves that its register is entirely unused.

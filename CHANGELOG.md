@@ -16,6 +16,15 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Small record readers and lookups can borrow a caller's retained argument
+  through nested field reads. Last uses and first-class calls keep their
+  original release timing.
+- Matching a tuple of two to eight simple `Option` values can skip the
+  temporary tuple and `Some` cells. All initializers still run once, in
+  source order, before the first pattern test.
+
 ## [0.3.2] - 2026-12-28
 
 ### Highlights

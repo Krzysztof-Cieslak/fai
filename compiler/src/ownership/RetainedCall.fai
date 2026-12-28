@@ -1,0 +1,87 @@
+module RetainedCall
+
+// The ordinary entry can release a parent before calling the next helper.
+// A second entry is useful only to a caller that independently retains it.
+// Neither an escaping field nor a sibling with its own finalizer changes
+// the lifetime of that owner.
+internal name : Global.Name -> Global.Name
+let name id = Global.name id.scope (id.binding ++ "$retained")
+
+let position root args borrowed index =
+  match (args, borrowed) with
+  | (id :: rest, loan :: more) ->
+    if id = root then if loan then None else Some index else position root rest more (index + 1)
+  | _ -> None
+
+// Recognize a fixed chain of uniform projections feeding a single
+// saturated call. Keep rebuilding, row offsets and scalar conversions
+// on their ordinary entry.
+let chain fn owner root result current fuel bindings =
+  match bindings with
+  | [{ id, op = Anf.Direct target args | _ }] ->
+    let forwarded arg = arg = current || (arg <> root && List.member arg fn.arguments)
+    id = result && target <> owner && current <> root && List.member current args && List.all forwarded args
+  | { id, op = Anf.Field base _ _ | _ } :: rest ->
+    fuel > 0 && base = current && Dict.member id fn.projections && Dict.get id fn.compactFields = Some ValueShape.Uniform && chain fn owner root result id (fuel - 1) rest
+  | _ -> false
+
+// A field of a live record is still held by the record, even after the
+// local name for the field has its last use. Only follow proven uniform
+// field loads. Array updates, decoded options and join arguments stop here.
+internal held : Dict Int Bool -> Dict Int Int -> Set Int -> Set Int -> Int -> Int -> Bool
+let held projections parents loans later slot fuel =
+  if Set.member slot loans || Set.member slot later then
+    true
+  else if fuel <= 0 || not (Dict.member slot projections) then
+    false
+  else
+    match Dict.get slot parents with
+    | None -> false
+    | Some parent -> held projections parents loans later parent (fuel - 1)
+
+// A small lookup may first select a field by constructor tag. The tag
+// and field reads are the only uses of this parameter. A selected field
+// crossing a join or an escaping optional payload still needs an owner.
+let lookup fn owner root =
+  let allowed exit binding =
+    let separate = not (List.member root (Anf.inputs binding.op))
+    match binding.op with
+    | Anf.Field _ _ _ | Anf.Tag _ _ -> true
+    | Anf.Literal _ | Anf.Immediate _ | Anf.EmptyOption -> true
+    | Anf.Compare _ _ _ | Anf.Arithmetic _ _ _ | Anf.Tagged _ _ | Anf.Decode _ | Anf.Payload _ ->
+      separate
+    | Anf.Native (DataOp.Length | DataOp.ByteLength | DataOp.TextLength | DataOp.Hash _ | DataOp.Bits _) _ ->
+      separate
+    | Anf.Direct target _ -> target <> owner && exit = Anf.Return binding.id && separate
+    | _ -> false
+  let block b =
+    match b.exit with
+    | Anf.Recur _ | Anf.Link _ _ -> false
+    | exit -> not (List.member root (Anf.operands exit)) && List.all (allowed exit) b.bindings
+  let field b =
+    match b.op with
+    | Anf.Field base _ _ -> base = root && Dict.member b.id fn.projections
+    | _ -> false
+  let direct b =
+    match b.op with
+    | Anf.Direct _ _ -> true
+    | _ -> false
+  if List.length fn.blocks > 12 || Dict.size fn.repr > 32 then
+    false
+  else
+    let all = List.concatMap (fun b -> b.bindings) fn.blocks
+    List.any field all && List.length (List.filter direct all) = 1 && List.all block fn.blocks
+
+internal candidate : Anf.Definition -> List Bool -> Option Int
+let candidate def borrowed =
+  let fn = def.entry
+  let accept root condition =
+    if condition && Dict.get root fn.repr = Some Anf.Word && List.length fn.arguments <= 6 && Dict.isEmpty def.lambdas && Dict.isEmpty def.generated && Option.isNone def.scan && Option.isNone (Global.owner def.id) then
+      position root fn.arguments borrowed 0
+    else
+      None
+  match fn.blocks with
+  | [{ bindings = ({ op = Anf.Field root _ _ | _ } :: _ as body), exit = Anf.Return result | _ }] ->
+    accept root (chain fn def.id root result root 4 body)
+  | { bindings = { op = Anf.Tag root _ | _ } :: _ | _ } :: _ -> accept root (lookup fn def.id root)
+  | _ -> None

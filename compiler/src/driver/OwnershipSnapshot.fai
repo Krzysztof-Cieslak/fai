@@ -265,10 +265,14 @@ let function fn = object [
 ]
 
 internal definition : Owned.Definition -> String
-let definition def = object [
-  ("id", global def.id),
-  ("calls", table global signature def.calls),
-  ("entry", function def.entry),
-  ("lambdas", table number function def.lambdas),
-  ("targets", CoreSnapshot.environment def.targets)
-]
+let definition def =
+  let fields = [
+    ("id", global def.id),
+    ("calls", table global signature def.calls),
+    ("entry", function def.entry),
+    ("lambdas", table number function def.lambdas),
+    ("targets", CoreSnapshot.environment def.targets)
+  ]
+  match def.alternate with
+  | None -> object fields
+  | Some fn -> object (("alternate", function fn) :: fields)

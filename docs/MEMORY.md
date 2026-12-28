@@ -1379,6 +1379,12 @@ server:
   including mutually recursive definitions and module boundaries. An unchanged tail
   parameter may stay borrowed; a changing parameter must have an owner for the next
   iteration. A changed borrowing summary invalidates affected callers.
+  A small non-recursive reader can also expose a direct entry borrowing one
+  additional parameter. A retained argument, capture or live ancestor through
+  at most four uniform projections can supply that loan. Its availability is
+  part of the calling convention. The ordinary entry remains responsible for
+  last uses: projecting a field can release a native resource in a sibling
+  before a subsequent effect. First-class calls keep that same entry.
 
 - **D101 Inline releases.** Use the known storage layout to specialize local release
   paths. Keep tag, immortality and shared-count checks where applicable. The runtime
@@ -2069,6 +2075,11 @@ server:
   function reference with no forcing work or offset evidence. A nullary
   initializer, a partial callback and an unknown function value retain
   first-class dispatch and the original evaluation order.
+  Matching a tuple expression of two through eight simple Prelude options
+  can test each component in its native layout. All components evaluate in
+  source order before any test. A failed arm reuses those values. Binding
+  the tuple or an entire option, or using a payload outside `Int`, `Bool`,
+  `Char`, `Unit`, `String` and `Bytes`, keeps the usual materialization.
   - **Owned, not borrowed.** A niche `Option` parameter is always passed **owned**
     (the borrow signature never borrows one): a borrowed niche argument would force
     the caller to convert a *duplicate* (the conversion consumes its input), so

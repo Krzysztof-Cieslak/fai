@@ -1,0 +1,12 @@
+module RetainedView
+
+internal type Container = { nested : { file : Io.Temporary, path : Path }, setting : String }
+
+internal present : FileSystem -> Container -> Bool / { FileSystem }
+let present fs box = ObservedPath.present fs box.nested.path
+
+internal save : Container -> (Unit -> Io.Temporary)
+let save box = ObservedPath.save box.nested.file
+
+internal pause : Runtime -> Channel Unit -> Channel Unit -> Container -> Bool / { Concurrency, FileSystem }
+let pause rt ready resume box = ObservedPath.pause rt ready resume box.nested.path

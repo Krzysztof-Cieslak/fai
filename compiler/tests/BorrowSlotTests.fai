@@ -48,7 +48,7 @@ let fixture plain steps exit =
     loans = Set.empty,
     original = fn,
     peeks = Dict.empty,
-    signature = { borrowed = [false], reuse = None, shape = signature },
+    signature = { borrowed = [false], retained = None, reuse = None, shape = signature },
     tree = None
   }
 

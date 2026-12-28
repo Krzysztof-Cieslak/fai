@@ -70,12 +70,14 @@ let subject = Global.name "Cells" "choose"
 
 let child width = {
   borrowed = [false],
+  retained = None,
   reuse = Some width,
   shape = { inputs = [Anf.Word], output = Anf.Word }
 }
 
 let parent loan = {
   borrowed = [true, loan],
+  retained = None,
   reuse = None,
   shape = { inputs = Anf.words 2, output = Anf.Word }
 }

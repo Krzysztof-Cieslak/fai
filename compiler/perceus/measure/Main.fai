@@ -194,9 +194,17 @@ let large n sum =
 
 let temporary n = large n 0
 
+let nonnegative n = if n < 0 then None else Some n
+
+let both n =
+  match (nonnegative n, nonnegative (n + 2)) with
+  | (Some x, Some y) -> x + y
+  | _ -> -1
+
 let select key =
   match key with
   | "scalar" -> Some (fun x -> x + 1)
+  | "both" -> Some both
   | "mapList" -> Some mapList
   | "sharedList" -> Some sharedList
   | "filterList" -> Some filterList

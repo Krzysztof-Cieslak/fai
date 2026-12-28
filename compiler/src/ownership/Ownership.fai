@@ -41,8 +41,8 @@ let actions ctx later uses =
   let initial = { after = [], before = [], live = later }
   Dict.foldl (charges ctx later) initial (List.foldl usage Dict.empty uses)
 
-binding : Bool -> Owned.Context -> Anf.Binding -> Life -> Life
-let binding callbacks ctx instruction future =
+binding : Bool -> Dict Int Int -> Owned.Context -> Anf.Binding -> Life -> Life
+let binding callbacks parents ctx instruction future =
   let id = instruction.id
   let released =
     if Owned.owned ctx id && not (Set.member id future.live) then
@@ -52,6 +52,17 @@ let binding callbacks ctx instruction future =
   let after = Set.remove id future.live
   let selected =
     match instruction.op with
+    | Anf.Direct target args ->
+      match Dict.get target ctx.calls with
+      | Some { retained = Some index | _ } ->
+        match List.head (List.drop index args) with
+        | Some root ->
+          if RetainedCall.held ctx.fn.projections parents ctx.loans after root 4 then
+            { instruction with op = Anf.Direct (RetainedCall.name target) args }
+          else
+            instruction
+        | None -> instruction
+      | _ -> instruction
     | Anf.Apply callee args ->
       // Only remove a temporary callee owner. A final application can
       // release a saved prefix before entering the callback, or release
@@ -104,7 +115,8 @@ type Backwards = {
 block : FunctionalOptimize.Options -> Dict Int Int -> Owned.Context -> Anf.Block -> Backwards -> Backwards
 let block options parents ctx source acc =
   let (ending, yes, no) = exit ctx acc.inherited source.exit
-  let start = List.foldr (binding (options.borrow && options.callbacks) ctx) ending source.bindings
+  let start =
+    List.foldr (binding (options.borrow && options.callbacks) parents ctx) ending source.bindings
   let params = Set.fromList source.label.params
   let inherited = Set.difference start.live params
   let unused = List.map Owned.Drop (discard ctx params start.live)
@@ -148,7 +160,11 @@ let function options calls analysis profiles scan signature fn =
   let loans = Set.union parameters cursors
   let ctx = { calls = calls, cursors = cursors, fn = fn, loans = loans, signature = signature }
   let empty = { blocks = [], candidates = Dict.empty, inherited = Dict.empty }
-  let parents = if options.reuse then Reset.parents fn else Dict.empty
+  let parents =
+    if options.reuse || (options.borrow && not (Dict.isEmpty fn.projections)) then
+      Reset.parents fn
+    else
+      Dict.empty
   let result = List.foldr (block options parents ctx) empty fn.blocks
   let blocks =
     if options.reuse then
@@ -173,11 +189,17 @@ let function options calls analysis profiles scan signature fn =
 
 lifted : FunctionalOptimize.Options -> CallFacts.Table -> ClosureUse.Analysis -> Escape.Profiles -> Int -> Anf.Function -> Owned.Function
 let lifted options calls analysis profiles _ fn =
-  let sig = { borrowed = List.map (fun _ -> false) fn.arguments, reuse = None, shape = fn.shape }
+  let sig = {
+    borrowed = List.map (fun _ -> false) fn.arguments,
+    retained = None,
+    reuse = None,
+    shape = fn.shape
+  }
   function options calls analysis profiles None sig fn
 
 internal insertWith : FunctionalOptimize.Options -> CallFacts.Table -> ClosureUse.Analysis -> Escape.Profiles -> Anf.Definition -> Result Owned.Definition String
-let insertWith options calls analysis profiles definition =
+let insertWith options ordinary analysis profiles definition =
+  let calls = CallFacts.withPartners ordinary
   match Dict.get definition.id calls with
   | None -> Err "missing ownership signature"
   | Some signature ->
@@ -186,8 +208,12 @@ let insertWith options calls analysis profiles definition =
     else
       let entry =
         function options calls analysis profiles definition.scan signature definition.entry
+      let alternate =
+        Option.map (fun sig ->
+          function options calls analysis profiles None sig definition.entry) (CallFacts.partner signature)
       let lambdas = Dict.map (lifted options calls analysis profiles) definition.lambdas
       Ok {
+        alternate = alternate,
         callbacks = options.callbacks,
         calls = calls,
         entry = entry,

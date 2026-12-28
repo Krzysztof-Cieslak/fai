@@ -544,7 +544,24 @@ let verify calls result fn =
   | Ok _ -> function calls fn
   | Err e -> Err e
 
+let validRetained sig =
+  match sig.retained with
+  | None -> true
+  | Some i ->
+    i >= 0 && Option.isNone sig.reuse && List.head (List.drop i sig.borrowed) = Some false && List.head (List.drop i sig.shape.inputs) = Some Anf.Word
+
 internal check : Owned.Definition -> Result Unit String
 let check definition =
   let all = definition.entry :: Dict.values definition.lambdas
-  List.foldl (verify definition.calls) (Ok ()) all
+  let ordinary = List.foldl (verify definition.calls) (Ok ()) all
+  if not (validRetained definition.entry.signature) then
+    Err "invalid retained parameter"
+  else
+    match (CallFacts.partner definition.entry.signature, definition.alternate) with
+    | (None, None) -> ordinary
+    | (Some sig, Some fn) ->
+      if fn.original = definition.entry.original && sig = fn.signature && Dict.get (RetainedCall.name definition.id) definition.calls = Some sig then
+        verify definition.calls ordinary fn
+      else
+        Err "inconsistent retained entry"
+    | _ -> Err "missing or unexpected retained entry"

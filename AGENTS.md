@@ -544,6 +544,16 @@ Direct and piped uses of `Option.map` and `Option.andThen` can call a known
 unary definition in the present branch. The scalar, String or Bytes input
 and result retain their wrapper-free layouts. A function-valued initializer
 is still forced in source order, and a missing payload skips the callback.
+An immediately matched tuple of two to eight Prelude options can keep each
+component in its own slot. All initializers run before any pattern test.
+Whole-value bindings, unknown or resource-bearing payloads and nested options
+keep the ordinary representation.
+
+A small non-recursive reader can have a second direct entry borrowing one
+record or union parameter. The caller must retain the actual argument or a
+proven ancestor through the call. Both entries run through ownership insertion
+and verification. Escaping fields acquire references, and final uses, partial
+applications and first-class calls keep the original entry.
 
 A runtime function value that is an immortal closure and is exactly saturated
 can use a guarded indirect call to its uniform entry, avoiding `apply_n` dispatch.

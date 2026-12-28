@@ -1,0 +1,290 @@
+module RetainedCallTests
+
+let settings = { FunctionalOptimize.enabled with inline = false }
+
+let prefix =
+  "type Row = { name : String, other : String }\ntype Box = { row : Row, sibling : String }\nlet isName s = s = \"name\"\n"
+
+let reader = prefix ++ "read : Box -> Bool\nlet read b = isName b.row.name\n"
+
+let subject = Global.name "M" "read"
+
+let alternate = RetainedCall.name subject
+
+let steps fn = List.concatMap (fun b -> b.steps) fn.blocks
+
+let direct step =
+  match step with
+  | Owned.Eval { op = Anf.Direct name _ | _ } _ -> [name]
+  | _ -> []
+
+let targets fn = List.concatMap direct (steps fn)
+
+let examine options source name predicate =
+  let db = FunctionalBackend.configure options (DataTests.source source)
+  let (_, response) = Query.get (FunctionalBackend.OwnershipOf (Global.name "M" name)) db
+  match response.result with
+  | Ok (FunctionalBackend.Function def) ->
+    match NativeBatch.emit def with
+    | Ok batch -> Expect.isTrue source (OwnershipVerify.check def = Ok () && predicate def batch)
+    | Err why -> Expect.fail why
+  | _ -> Expect.fail ("failed to compile " ++ source)
+
+let twoEntries _ =
+  let valid def batch =
+    match def.alternate with
+    | None -> false
+    | Some other ->
+      let ordinary = (NativeLayout.direct subject def.entry.signature).name
+      let extra = (NativeLayout.direct alternate other.signature).name
+      let exported = List.filter (fun f -> f.export) batch.functions
+      let called name =
+        match List.find (fun f -> f.signature.name = name) batch.functions with
+        | Some f -> ScalarCodeTests.calls f
+        | None -> []
+      let actual = List.map (fun f -> f.signature.name) exported
+      def.entry.signature.borrowed = [
+        false
+      ] && def.entry.signature.retained = Some 0 && other.signature.borrowed = [
+        true
+      ] && Dict.toList other.peeks = [
+        (1, 0),
+        (2, 0)
+      ] && actual = [
+        ordinary,
+        extra
+      ] && List.member ordinary (called (NativeLayout.wrapper subject)) && not (List.member extra (called (NativeLayout.wrapper subject))) && not (List.member "fai_dup" (called extra)) && not (List.member "fai_drop" (called extra))
+  examine settings reader "read" valid
+
+let uses tail expected dup =
+  let check def _ =
+    let root = List.head def.entry.original.arguments
+    let copies step =
+      match step with
+      | Owned.Dup id -> Some id = root
+      | _ -> false
+    targets def.entry = expected && List.length (List.filter copies (steps def.entry)) = dup
+  examine settings (reader ++ tail) "f" check
+
+let escaping _ =
+  let source = prefix ++ "let save s = s\nread : Box -> String\nlet read b = save b.row.name"
+  let inspect def _ =
+    match def.alternate with
+    | Some other -> Dict.toList other.peeks = [(1, 0)] && other.signature.borrowed = [true]
+    | None -> false
+  examine settings source "read" inspect
+
+let alias _ =
+  let source =
+    prefix ++ "save : Box -> String -> Box * String\nlet save x text = (x, text)\nread : Box -> Box -> (Box * String)\nlet read x b = save x b.row.name\nlet f x = (read x x, x)"
+  let inspect def _ =
+    targets def.entry = [
+      alternate
+    ] && List.filter (fun s -> s = Owned.Dup 0) (steps def.entry) = [Owned.Dup 0]
+  examine settings source "f" inspect
+
+let compiledClosure _ =
+  let source = reader ++ "let f x = fun _ -> read x"
+  let check def _ =
+    match Dict.values def.lambdas with
+    | [fn] -> targets fn = [alternate] && not (List.member (Owned.Dup 0) (steps fn))
+    | _ -> false
+  examine settings source "f" check
+
+let never source = examine settings source "read" (fun d _ -> Option.isNone d.alternate)
+
+let lookup =
+  "type Item = | Nothing | Entry String\ntype Cell = { item : Item, label : String }\ntype Frame = { cell : Cell, sibling : String }\nlet accept s = if s = \"\" then None else Some s\nlet value item = match item with | Entry s -> accept s | Nothing -> None\nread : Frame -> Option String\nlet read x = value x.cell.item"
+
+let composed _ =
+  let value = Global.name "M" "value"
+  let check def _ =
+    match def.alternate with
+    | Some other ->
+      Dict.toList other.peeks = [
+        (1, 0),
+        (2, 0)
+      ] && targets other = [
+        RetainedCall.name value
+      ] && targets def.entry = [value] && Dict.isEmpty def.entry.peeks
+    | None -> false
+  examine settings lookup "read" check
+
+let consumeSelected _ =
+  let check def _ =
+    match def.alternate with
+    | Some other ->
+      def.entry.signature.borrowed = [
+        false
+      ] && other.signature.borrowed = [true] && Dict.isEmpty other.peeks
+    | None -> false
+  examine settings lookup "value" check
+
+let nesting sample =
+  let (n, at, gap, (loan, live)) = sample
+  let depth = 1 + Int.and n 7
+  let keep = Int.and at 7
+  let hole = Int.and gap 7
+  let slots = List.range 1 (depth + 1)
+  let parents = Dict.fromList (List.map (fun id -> (id, id - 1)) slots)
+  let known = Dict.fromList (List.map (fun id -> (id, false)) slots)
+  let projections = Dict.remove hole known
+  let root enabled = if enabled then Set.singleton keep else Set.empty
+  let actual = RetainedCall.held projections parents (root loan) (root live) depth 4
+  let proof = keep <= depth && depth - keep <= 4 && (hole <= keep || hole > depth)
+  Expect.isTrue "the chain must reach an independent live owner without crossing an unknown slot" (actual = ((loan || live) && proof))
+
+let holder tail expected =
+  let source = reader ++ "type State = { item : Box, version : Int }\n" ++ tail
+  examine settings source "f" (fun def _ -> targets def.entry = [expected])
+
+let table =
+  "type Bucket = | Store Int (Array Int)\ntake : Int -> Array Int -> Int\nlet take fallback slots = if Array.length slots = 0 then fallback else Array.unsafeGet 0 slots\nlet read fallback b = match b with | Store _ slots -> if Array.length slots = 0 then fallback else take fallback slots"
+
+let withArray source name predicate =
+  let array = Library.key "Array"
+  let library =
+    "module Array\npublic length : Array 'a -> Int\nlet length xs = Prim.arrayLength xs\npublic unsafeGet : Int -> Array 'a -> 'a\nlet unsafeGet i xs = Prim.arrayGet xs i"
+  let loaded = FunctionalBackend.put array (Bytes.fromString library) (DataTests.source source)
+  let db = FunctionalBackend.configure settings (FunctionalBackend.members ["M", array] loaded)
+  let (_, response) = Query.get (FunctionalBackend.OwnershipOf (Global.name "M" name)) db
+  match response.result with
+  | Ok (FunctionalBackend.Function def) ->
+    Expect.isTrue source (OwnershipVerify.check def = Ok () && Result.isOk (NativeBatch.emit def) && predicate def)
+  | _ -> Expect.fail ("failed to compile " ++ source)
+
+let mapping _ =
+  let check def =
+    match def.alternate with
+    | Some other ->
+      def.entry.signature.borrowed = [
+        false,
+        false
+      ] && other.signature.borrowed = [false, true] && Dict.values other.peeks = [1]
+    | None -> false
+  withArray table "read" check
+
+let capturedTable _ =
+  let source =
+    table ++ "\ntype Cache = { slots : Bucket, other : String }\nf : Cache -> (Int -> Int)\nlet f c = fun fallback -> read fallback c.slots"
+  let check def =
+    match Dict.values def.lambdas with
+    | [body] -> targets body = [alternate] && Dict.size body.peeks = 1
+    | _ -> false
+  withArray source "f" check
+
+let cycles _ =
+  let source =
+    "type Box = { child : String, other : String }\nread : Box -> Bool\nlet read x = next x.child\nnext : String -> Bool\nlet next s = if s = \"\" then true else read { child = \"\", other = s }"
+  never source
+
+let bounded _ =
+  let make n =
+    let value = List.foldl (fun ty _ -> "{ item : " ++ ty ++ " }") "String" (List.range 0 n)
+    let path = List.foldl (fun text _ -> text ++ ".item") "b" (List.range 0 n)
+    "let isName s = s = \"name\"\nread : " ++ value ++ " -> Bool\nlet read b = isName " ++ path
+  Expect.all [
+    examine settings (make 4) "read" (fun def _ -> Option.isSome def.alternate),
+    never (make 5)
+  ]
+
+let forged _ =
+  let inspect def _ =
+    match def.alternate with
+    | Some other ->
+      let corrupt = { other with signature = def.entry.signature }
+      OwnershipVerify.check { def with
+        alternate = Some corrupt
+      } = Err "inconsistent retained entry" && OwnershipVerify.check { def with
+        alternate = None
+      } = Err "missing or unexpected retained entry"
+    | None -> false
+  examine settings reader "read" inspect
+
+let invalidIndex _ =
+  let check def _ =
+    let altered = { def.entry.signature with retained = Some 1 }
+    let bad = { def with entry = { def.entry with signature = altered } }
+    OwnershipVerify.check bad = Err "invalid retained parameter" && NativeBatch.emit bad = Err "invalid retained parameter"
+  examine settings reader "read" check
+
+let crossFile _ =
+  let caller = Bytes.fromString "module M\nlet f x = (B.read x, x)"
+  let initial = FunctionalBackend.configure settings (FunctionalBackend.empty 4096)
+  let db = FunctionalBackend.put "M" caller initial
+  let text =
+    "module B\n" ++ String.join "public type " (String.split "type " prefix) ++ "public read : Box -> Bool\nlet read b = "
+  let compile value state =
+    let source = Bytes.fromString (text ++ value)
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      "M",
+      "B"
+    ] (FunctionalBackend.put "B" source state)
+  let x = "isName b.row.name"
+  let y = "isName b.row.other"
+  let z = "if isName b.row.name then true else isName b.row.other"
+  let start = compile x db
+  let edit = compile y start.db
+  let lose = compile z edit.db
+  let broken = compile "missing b.row.name" lose.db
+  let back = compile x broken.db
+  let id = Global.name "M" "f"
+  let output result = Dict.get "M.f" result.output.objects
+  let rerun result =
+    List.member (FunctionalBackend.OwnershipOf id) result.trace.runs || List.member (FunctionalBackend.Object id) result.trace.runs
+  Expect.all [
+    Expect.isTrue "caller compiled" (List.isEmpty start.output.diagnostics && Option.isSome (output start)),
+    Expect.isTrue "another field keeps the same entry" (edit.output = (compile y db).output && output start = output edit && not (rerun edit)),
+    Expect.isTrue "losing the loan changes the call" (lose.output = (compile z db).output && output lose <> output start && rerun lose),
+    Expect.isTrue "invalid and repaired revisions agree with clean builds" (not (List.isEmpty broken.output.diagnostics) && broken.output = (compile "missing b.row.name" db).output && back.output = start.output)
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "retained record argument" [
+  Test.property "only a live ancestor through proven uniform fields permits a retained call" (Test.tuple4 Test.int Test.int Test.int (Test.tuple2 Test.bool Test.bool)) nesting,
+  Test.test "a later use of the parent holds its projected argument" (fun _ ->
+    holder "f : State -> Bool * State\nlet f s = (read s.item, s)" alternate),
+  Test.test "the last projection of a dead parent keeps the normal entry" (fun _ ->
+    holder "f : State -> Bool\nlet f s = read s.item" subject),
+  Test.test "a branching accessor borrows its selected array" mapping,
+  Test.test "a table projection in a callback retains the captured root" capturedTable,
+  Test.test "a direct reader has a second verified entry and its first-class bridge remains consuming" twoEntries,
+  Test.test "a final call still releases the record before entering the callee" (fun _ ->
+    uses "let f b = read b" [subject] 0),
+  Test.test "a later use borrows the outer owner" (fun _ ->
+    uses "let f b = (read b, b)" [alternate] 0),
+  Test.test "repeated calls only consume the final use" (fun _ ->
+    uses "let f b = (read b, read b)" [alternate, subject] 0),
+  Test.test "retained and consuming paths are independent" (fun _ ->
+    uses "let f b flag = if flag then (read b, read b) else (read b, true)" [
+      alternate,
+      subject,
+      subject
+    ] 0),
+  Test.test "the same actual can have an independent consuming position" alias,
+  Test.test "a projected argument can follow a retained record through another direct reader" composed,
+  Test.test "the selected payload can outlive the borrowed wrapper" consumeSelected,
+  Test.test "a generic call followed by a result layout conversion stays consuming" (fun _ ->
+    never (prefix ++ "let save x text = (x, text)\nread : Box -> Box -> Box * String\nlet read x b = save x b.row.name")),
+  Test.test "a mutually recursive forwarding call keeps its tail edge" cycles,
+  Test.test "at most four consecutive loads" bounded,
+  Test.test "an escaping child acquires its own reference" escaping,
+  Test.test "a capture keeps the root through a call" compiledClosure,
+  Test.test "borrowing disabled removes the additional entry" (fun _ ->
+    examine { settings with
+      borrow = false
+    } reader "read" (fun def _ -> Option.isNone def.alternate)),
+  Test.test "a row offset has no fixed field evidence" (fun _ ->
+    never "let eq x = x = \"hi\"\nlet read r = eq r.name"),
+  Test.test "a generic field might be raw" (fun _ ->
+    never "let keep x = x\nread : ('a * String) -> 'a\nlet read (x, _) = keep x"),
+  Test.test "a float field keeps its scalar conversion" (fun _ ->
+    never "let keep x = x\nread : { x : Float } -> Float\nlet read b = keep b.x"),
+  Test.test "a building path can recycle its input" (fun _ ->
+    never (prefix ++ "read : Box -> Box\nlet read b = { b with sibling = b.row.name }")),
+  Test.test "passing the root itself keeps ownership" (fun _ ->
+    never (prefix ++ "let use x y = (x, y)\nread : Box -> Box * String\nlet read b = use b b.row.name")),
+  Test.test "the verifier rejects a mismatched or missing entry" forged,
+  Test.test "a nonexistent argument cannot qualify for a loan" invalidIndex,
+  Test.test "cross-file changes invalidate only affected callers and survive recovery" crossFile
+]

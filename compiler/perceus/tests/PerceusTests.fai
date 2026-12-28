@@ -130,6 +130,10 @@ let retag shared ctx =
 
 tests : Test.Suite Test.Context { Env, ProcessHost.Process }
 let tests = Test.describe "native Perceus costs" [
+  Test.test "two present small integer results need no tuple or option cells" (fun ctx ->
+    RuntimeStats.measure ctx "both" 20 42 (cells 0)),
+  Test.test "a failed first pattern still needs no cell for the second present result" (fun ctx ->
+    RuntimeStats.measure ctx "both" (-1) (-1) (cells 0)),
   Test.test "the harness itself allocates nothing in the measured interval" (fun ctx ->
     RuntimeStats.measure ctx "scalar" 41 42 (cells 0)),
   Test.test "the empty list has no cell to reset" (listMap 0),

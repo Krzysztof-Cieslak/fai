@@ -35,6 +35,9 @@ before its source and execution of strict producers before a fold.
 Callback tests observe an owner across a channel wait, through an escaping
 partial, and inside the suffix of an over-application. That suffix must see
 the original file during a retained call and its removal on the last call.
+The nested reader cases observe a file through a sibling path. They check
+the release point on a final projection, during a suspended or cancelled
+call, and when a closure takes an independent reference to the file.
 
 The [cost tests](tests/PerceusTests.fai) start a fresh [workload](measure/Main.fai)
 for each input. Allocation accounting starts after argument decoding and
@@ -42,6 +45,9 @@ stops before printing the answer. The same workload must compute the right
 value **and** meet its storage bound. For example, mapping 50 elements
 returns 1,325 and allocates 50 cells including the input. Keeping the
 original for a second sum returns 2,600 and allocates 100 cells.
+Matching two small optional integers needs no temporary cells, even when
+the first result is absent. The order tests record both initializers
+before the selected arm and ensure that later patterns reuse the results.
 [RebuildTests](tests/RebuildTests.fai) also checks that a descending
 insertion order needs exactly one fresh `Dict` or `Set` node per entry.
 [MapOwnerTests](tests/MapOwnerTests.fai) exercises arbitrary 64-bit words

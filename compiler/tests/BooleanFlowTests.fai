@@ -81,7 +81,7 @@ let synthetic steps =
     loans = Set.empty,
     original = original,
     peeks = Dict.empty,
-    signature = { borrowed = [false, false], reuse = None, shape = shape },
+    signature = { borrowed = [false, false], retained = None, reuse = None, shape = shape },
     tree = None
   }
 

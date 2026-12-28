@@ -183,6 +183,27 @@ def validate_view(name, value):
               f"{name}: unknown type reference or repeated slot")
 
 
+def retained_entry(name, owned, calls):
+    """Match a second entry to the ordinary layout and one additional loan."""
+    scope, ident = owned["id"]
+    other = calls.get((scope, ident + "$retained"))
+    additional = owned.get("alternate")
+    check((other is None) == (additional is None), f"{name}: missing or unexpected retained entry")
+    if additional is None:
+        return None
+    check("$loop$" not in name and not owned["lambdas"], f"{name}: unexpected additional entry")
+    shape = owned["entry"]["signature"]
+    variant = additional["signature"]
+    check(calls.get((scope, ident)) == shape and other == variant
+          and dict(shape, borrowed=variant["borrowed"]) == variant
+          and shape["reuse"] is None, f"{name}: inconsistent retained call shape")
+    changed = [i for i, (old, new) in enumerate(zip(shape["borrowed"], variant["borrowed"], strict=True))
+               if old != new]
+    check(len(changed) == 1 and variant["borrowed"][changed[0]] is True and shape["arguments"][changed[0]] == "word",
+          f"{name}: retained entry must lend one additional word")
+    return additional
+
+
 def validate_core(name, row, expected):
     typed, owned = row["typed"], row["owned"]
     check(".".join(owned["id"]) == name and owned["entry"]["blocks"],
@@ -207,13 +228,17 @@ def validate_core(name, row, expected):
           f"{name}: a uniform lifted entry inherited its parent's physical type")
     shape = owned["entry"]["signature"]
     check(len(shape["borrowed"]) == len(shape["arguments"]), f"{name}: incomplete call layout")
+    additional = retained_entry(name, owned, calls)
+    if additional is not None:
+        ownership.check_parameters(physical, additional)
+        projections.append(ownership.project(additional, calls))
     return {"typed": digest(typed), "owned": digest(owned),
             "moving": bool(ownership.slot_operations(owned["entry"])),
             "privateArrays": sorted(ownership.exclusive_calls(owned["entry"])),
             "representations": digest([owned["entry"]["registers"], owned["entry"]["counts"],
                                        owned["calls"], shape]),
             "projection": digest(projections),
-            "blocks": len(owned["entry"]["blocks"]) +
+            "blocks": len(owned["entry"]["blocks"]) + (len(additional["blocks"]) if additional else 0) +
                       sum(len(fn["blocks"]) for _, fn in owned["lambdas"])}
 
 
