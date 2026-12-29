@@ -94,6 +94,37 @@ let fields n headers total =
 let headerReads n =
   fields n (Headers.fromList [("Accept", "text/plain"), ("x-request", ""), ("X-Request", "b")]) 0
 
+let matching n program hay request total =
+  if n <= 0 then
+    total
+  else
+    match RegexEngine.isMatchText program hay request with
+    | Ok present -> matching (n - 1) program hay request (total + (if present then 1 else 0))
+    | Err (RegexEngine.EngineError code _ _ _) ->
+      matching (n - 1) program hay request (total + code)
+
+let textProbe n request =
+  match RegexEngine.compile "a+" [| 2, 65536, 10485760, 2097152, 128, 256, 1 |] with
+  | Ok program -> matching n program "éaaa" request 0
+  | Err _ -> -1
+
+let matches n = textProbe n [| 2, 1, 0, 5 |]
+
+let invalidOffset n = textProbe n [| 1, 0, 0, 5 |]
+
+let misses n program hay request total =
+  if n <= 0 then
+    total
+  else
+    match RegexEngine.isMatchBytes program hay request with
+    | Ok false -> misses (n - 1) program hay request (total + 1)
+    | _ -> -1
+
+let binaryProbe n =
+  match RegexEngine.compile "a" [| 1, 65536, 10485760, 2097152, 128, 256, 1 |] with
+  | Ok program -> misses n program (Bytes.fromList [255, 0]) [| 0, 1, 0, 2 |] 0
+  | Err _ -> -1
+
 internal select : String -> Option (Int -> Int)
 let select name =
   match name with
@@ -107,4 +138,7 @@ let select name =
   | "indirectRoot" -> Some squareRoot
   | "pathReads" -> Some pathReads
   | "headerReads" -> Some headerReads
+  | "regexHit" -> Some matches
+  | "regexInvalid" -> Some invalidOffset
+  | "regexMiss" -> Some binaryProbe
   | _ -> None

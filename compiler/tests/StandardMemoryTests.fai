@@ -42,6 +42,7 @@ let functions = group "function total" [
   ("Path", "errorToString fromNativeBytes isAbsolute isRelative toNativeBytes"),
   ("Period", "days hours minutes months nanoseconds seconds years"),
   ("Prelude", "compare const identity not"),
+  ("RegexEngine", "answer isMatchBytes isMatchText"),
   ("Result", "isErr isOk toOption withDefault"),
   ("Set", "isEmpty isSubset member size"),
   ("String", "contains length"),

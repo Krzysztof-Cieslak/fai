@@ -6386,9 +6386,9 @@ pub use path::{
 };
 pub use regex_engine::{
     fai_regex_byte_index, fai_regex_compile, fai_regex_escape, fai_regex_find_bytes,
-    fai_regex_find_text, fai_regex_names, fai_regex_slice, fai_regex_slice_borrowed,
-    fai_regex_slice_parts, fai_regex_slice_parts_borrowed, fai_regex_test_bytes,
-    fai_regex_test_text,
+    fai_regex_find_text, fai_regex_names, fai_regex_probe_bytes, fai_regex_probe_text,
+    fai_regex_slice, fai_regex_slice_borrowed, fai_regex_slice_parts,
+    fai_regex_slice_parts_borrowed, fai_regex_test_bytes, fai_regex_test_text,
 };
 pub use text_pairs::{
     fai_text_pairs_contains_borrowed, fai_text_pairs_from_list, fai_text_pairs_from_ranges,

@@ -29,6 +29,8 @@ let result ok error = Poly.Apply "Prelude.Result" [ok, error]
 
 let regex = Poly.atom "RegexEngine.Program"
 
+let probe = Poly.atom "RegexEngine.Probe"
+
 let regexResult ty = result ty (Poly.atom "RegexEngine.Error")
 
 let spans = array (Poly.Apply "*" [int, int, int, int])
@@ -181,8 +183,8 @@ let lookup name =
   | "regexCompile" -> owned "regex_compile" [text, array int] (regexResult regex)
   | "regexFindText" -> owned "regex_find_text" [regex, text, array int] (regexResult spans)
   | "regexFindBytes" -> owned "regex_find_bytes" [regex, bytes, array int] (regexResult spans)
-  | "regexTestText" -> owned "regex_test_text" [regex, text, array int] (regexResult Poly.bool)
-  | "regexTestBytes" -> owned "regex_test_bytes" [regex, bytes, array int] (regexResult Poly.bool)
+  | "regexProbeText" -> owned "regex_probe_text" [regex, text, array int] probe
+  | "regexProbeBytes" -> owned "regex_probe_bytes" [regex, bytes, array int] probe
   | "regexNames" -> owned "regex_names" [regex] (regexResult (array (option text)))
   | "regexByteIndex" ->
     owned "regex_byte_index" [text, int] (regexResult (Poly.Apply "*" [int, int]))

@@ -1430,6 +1430,9 @@ description-based equality, ordering and hashing, independent of their bounded
 scratch caches. Text search reports UTF-8 ranges and scalar offsets relative to
 an explicit byte checkpoint; binary search supports arbitrary bytes. Whole-input
 mode anchors parsed HIR, preserving alternatives and verbose pattern comments.
+Text and binary existence tests share request validation with span searches.
+They return an immediate match or failure tag to Fai. Fixed failures keep their
+code, message and absent span. The search engine can still need native scratch.
 The optional `packages/regex` package provides distinct text and binary regex,
 match and capture types. Text spans expose Unicode-scalar and UTF-8 coordinates;
 search offsets preserve original-input anchor context. Capture access separates

@@ -490,6 +490,10 @@ decision numbers. The compiler in this repository is maintained in Fai.
   and fully specified options, never by a native address or search-cache state.
   The typed RegexEngine bridge separates text and binary calls; whole-input mode
   anchors the parsed expression. Private scratch leases have bounded retention.
+  Existence tests and span searches share request checks in the same order.
+  An existence test returns a private nullary `Probe` value. The two Boolean
+  answers and the fixed request errors map to permanent values in Fai; pattern
+  compilation errors retain their dynamic messages and source spans.
 
 - Compression is an optional source package over a minimal embedded native
   bridge, not a new effectful foreign boundary. Snapshots compare/hash by content

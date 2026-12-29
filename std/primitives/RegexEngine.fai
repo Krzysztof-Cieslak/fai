@@ -28,12 +28,41 @@ public findBytes : Program -> Bytes -> Array Int -> Result (Array Span) Error
 let findBytes program bytes request = Prim.regexFindBytes program bytes request
 example: checkBytes findBytes (Ok [| (1, 2, 1, 2) |])
 
+// Native search returns one immediate tag. The failure alternatives follow
+// the runtime SearchError discriminants. All have absent pattern spans.
+type Probe =
+  | Miss
+  | Hit
+  | Arity
+  | InvalidProgram
+  | Mode
+  | Limit
+  | Offset
+  | Boundary
+  | Internal
+
+let answer probe =
+  match probe with
+  | Miss -> Ok false
+  | Hit -> Ok true
+  | Arity -> Err (EngineError 1 "invalid regex request arity" (-1) (-1))
+  | InvalidProgram -> Err (EngineError 8 "invalid compiled regex value" (-1) (-1))
+  | Mode -> Err (EngineError 8 "text/binary regex mode mismatch" (-1) (-1))
+  | Limit -> Err (EngineError 10 "input byte limit exceeded" (-1) (-1))
+  | Offset -> Err (EngineError 7 "invalid search offset" (-1) (-1))
+  | Boundary -> Err (EngineError 7 "search offset splits a Unicode scalar" (-1) (-1))
+  | Internal -> Err (EngineError 9 "regex engine internal failure" (-1) (-1))
+example: answer InvalidProgram = Err (EngineError 8 "invalid compiled regex value" (-1) (-1))
+example: answer Internal = Err (EngineError 9 "regex engine internal failure" (-1) (-1))
+
+/// Test for a text match without constructing capture spans.
 public isMatchText : Program -> String -> Array Int -> Result Bool Error
-let isMatchText program text request = Prim.regexTestText program text request
+let isMatchText program text request = answer (Prim.regexProbeText program text request)
 example: checkText isMatchText (Ok true)
 
+/// Test for a binary match without constructing capture spans.
 public isMatchBytes : Program -> Bytes -> Array Int -> Result Bool Error
-let isMatchBytes program bytes request = Prim.regexTestBytes program bytes request
+let isMatchBytes program bytes request = answer (Prim.regexProbeBytes program bytes request)
 example: checkBytes isMatchBytes (Ok true)
 
 public names : Program -> Result (Array (Option String)) Error

@@ -52,6 +52,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and `Headers.contains` avoid temporary Fai values. `TextCells.width`
   returns a direct integer. `Crypto.equal` uses the existing constant-time
   comparison without copying the two buffers.
+- `RegexEngine.isMatchText` and `isMatchBytes` skip the temporary match
+  vector and use fixed results for successful checks and request errors.
 
 ## [0.3.3] - 2026-12-29
 

@@ -1486,6 +1486,8 @@ Its opaque Program values compile and search purely and compare by immutable
 description. Text/binary search methods validate their modes and byte boundaries;
 capture spans include scalar offsets relative to the requested text checkpoint.
 The runtime retains a bounded scratch pool and releases it with the program.
+For a Boolean result use `isMatchText` or `isMatchBytes`. These calls skip
+capture storage and report the same request errors as the span searches.
 Bridge compilation takes a pattern and seven integers: flags, maximum pattern
 bytes, compiled bytes, cache bytes, nesting, explicit groups, retained caches.
 Flags are binary=1, Unicode=2, case-insensitive=4, multiline=8, dot-newline=16,
