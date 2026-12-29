@@ -3080,6 +3080,13 @@ server:
   - Request field scanning also collects framing, expectation and connection
     values, preserving their wire order. Their interpretation remains after
     complete head validation, so field and framing error precedence is unchanged.
+    The last relevant field can stay as offsets into the validated head until
+    another directive needs the earlier value. A single decimal length of one
+    to eighteen digits fits a signed Int. That length, literal `chunked` and
+    literal `close` can be read in place. A bare `keep-alive` cannot request
+    closure or override HTTP/1.0. The complete index retains every field,
+    including these directives. Repeated lengths, comma lists, expectations
+    and ambiguous framing still go through the ordered general parser.
   - Buffered HTTP messages render their computed length directly, preserving the
     field order of replacing Content-Length while avoiding a transient header list.
     Authored framing is still validated before the body is collected.
