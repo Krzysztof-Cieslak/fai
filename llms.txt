@@ -297,7 +297,7 @@ shadows outer).
 
 **Reserved module names** (the standard library; do not define your own):
 `Prelude`, `List`, `Array`, `Option`, `Result`, `Dict`, `Set`, `HashDict`,
-`HashSet`, `PriorityQueue`, `Deque`, `String`, `Bytes`, `Int`, `Float`, `Char`, `Concurrency`, `Net`,
+`HashSet`, `PriorityQueue`, `Deque`, `Vector`, `String`, `Bytes`, `Int`, `Float`, `Char`, `Concurrency`, `Net`,
 `Async`, `Stream`, `Io`, `Headers`, `Url`, `Http`, `Tls`, and the date & time
 modules `Instant`, `Duration`, `LocalDate`, `LocalTime`, `LocalDateTime`,
 `Offset`, `OffsetDateTime`, `Period`, `DayOfWeek`, `Month`, `DateTimeFormat`. The
@@ -769,6 +769,9 @@ or `None`; the application decides when to run the task.
 `Deque.pushBack task pending` and `Deque.pushFront urgent pending` likewise
 store values. `Deque.map`, `filter`, and `foldl` run callbacks front to back;
 `foldr` runs them back to front. Each forwards the callback's effects.
+`Vector.update i f v` calls `f` exactly once when `i` is in bounds. A missing
+index returns `None` without invoking `f`. `Vector.init`, `map`, `filter`
+and `foldl` visit increasing indices; `foldr` visits decreasing indices.
 
 The capability interfaces (defined `public` in the prelude; shown here so you know
 their methods — each method's own capability appears as its effect):
@@ -1661,7 +1664,7 @@ function performs; plain arrows are pure. Collection functions are
 
 Types: `Option 'a` (`None` | `Some 'a`), `Result 'ok 'err` (`Ok 'ok` | `Err 'err`),
 `Dict 'k 'v`, `Set 'a`, `HashDict 'k 'v`, `HashSet 'a`, `PriorityQueue 'p 'a`,
-`Deque 'a`, `Runtime`; the opaque
+`Deque 'a`, `Vector 'a`, `Runtime`; the opaque
 concurrency handles `Task 'a`, `Channel 'a`, `Nursery`, and the opaque network
 handles `Listener`, `Connection`, `UdpSocket`. (`Bytes`, `String`, `Array`, `List`
 are built-in type constructors, also usable unqualified.)
@@ -1807,6 +1810,52 @@ any          : ('a -> Bool / 'e) -> Array 'a -> Bool / 'e
 partition    : ('a -> Bool / 'e) -> Array 'a -> Array 'a * Array 'a / 'e
 sortBy       : ('a -> 'a -> Int / 'e) -> Array 'a -> Array 'a / 'e   // unstable
 sort         : Array 'a -> Array 'a
+```
+
+### Vector — persistent indexed sequence `Vector 'a`
+
+Use a vector when you keep several versions of an indexed collection.
+`Vector.set 32 "blue" pixels` returns `Some updated` or `None` for an
+invalid index. The original remains available. `get`, `set`, `update`,
+`push`, and `pop` follow a logarithmic path in a 32-way tree; `length`
+is constant time. `pop` removes the last element, returning `None` on empty.
+`init` and `repeat` treat nonpositive lengths as zero.
+
+`slice start end v` uses clamped zero-based bounds `[start, end)` and returns
+empty for a reversed interval. Slices share complete subtrees. `splitAt`
+clamps the split position just like `take` and `drop`. `append` traverses
+the right input by leaf, sharing aligned blocks. Structural equality observes
+alignment and unused slots; compare `toArray` results for equality by contents.
+
+```
+empty     : Vector 'a
+singleton : 'a -> Vector 'a
+init      : Int -> (Int -> 'a / 'e) -> Vector 'a / 'e
+repeat    : Int -> 'a -> Vector 'a
+length    : Vector 'a -> Int
+isEmpty   : Vector 'a -> Bool
+get       : Int -> Vector 'a -> Option 'a
+head      : Vector 'a -> Option 'a
+last      : Vector 'a -> Option 'a
+set       : Int -> 'a -> Vector 'a -> Option (Vector 'a)
+update    : Int -> ('a -> 'a / 'e) -> Vector 'a -> Option (Vector 'a) / 'e
+push      : 'a -> Vector 'a -> Vector 'a
+pop       : Vector 'a -> Option ('a * Vector 'a)
+take      : Int -> Vector 'a -> Vector 'a
+drop      : Int -> Vector 'a -> Vector 'a
+slice     : Int -> Int -> Vector 'a -> Vector 'a
+splitAt   : Int -> Vector 'a -> Vector 'a * Vector 'a
+append    : Vector 'a -> Vector 'a -> Vector 'a
+concat    : Vector (Vector 'a) -> Vector 'a
+reverse   : Vector 'a -> Vector 'a
+fromList  : List 'a -> Vector 'a
+toList    : Vector 'a -> List 'a
+fromArray : Array 'a -> Vector 'a
+toArray   : Vector 'a -> Array 'a
+map       : ('a -> 'b / 'e) -> Vector 'a -> Vector 'b / 'e
+filter    : ('a -> Bool / 'e) -> Vector 'a -> Vector 'a / 'e
+foldl     : ('s -> 'a -> 's / 'e) -> 's -> Vector 'a -> 's / 'e
+foldr     : ('a -> 's -> 's / 'e) -> 's -> Vector 'a -> 's / 'e
 ```
 
 ### Option — `Option 'a`
@@ -2593,6 +2642,7 @@ list   : Arbitrary 'a -> Arbitrary (List 'a)
 array  : Arbitrary 'a -> Arbitrary (Array 'a)
 priorityQueue : Arbitrary 'p -> Arbitrary 'a -> Arbitrary (PriorityQueue 'p 'a)
 deque : Arbitrary 'a -> Arbitrary (Deque 'a)
+vector : Arbitrary 'a -> Arbitrary (Vector 'a)
 option : Arbitrary 'a -> Arbitrary (Option 'a)
 result : Arbitrary 'a -> Arbitrary 'e -> Arbitrary (Result 'a 'e)
 tuple2 : Arbitrary 'a -> Arbitrary 'b -> Arbitrary ('a * 'b)

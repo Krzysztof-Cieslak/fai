@@ -78,6 +78,60 @@ let rotate n q =
     | None -> -1
     | Some (x, rest) -> rotate (n - 1) (Deque.pushBack x rest)
 
+let grow n i v = if i >= n then v else grow n (i + 1) (Vector.push i v)
+
+let vector n = grow n 0 Vector.empty
+
+let indexed i v = Option.withDefault (-1) (Vector.get i v)
+
+let scan start i n v =
+  if i = n then n else if indexed i v = start + i then scan start (i + 1) n v else -1
+
+let overwrite n i v =
+  if i >= n then
+    scan 1 0 n v
+  else
+    match Vector.set i (i + 1) v with
+    | None -> -1
+    | Some next -> overwrite n (i + 1) next
+
+let sharedVector n =
+  let original = vector n
+  let k = n / 2
+  match Vector.set k 7000 original with
+  | Some updated -> indexed k updated + indexed k original
+  | None -> -1
+
+let cropped n =
+  let original = vector n
+  let window = Vector.slice 13 (n - 21) original
+  scan 13 0 (Vector.length window) window + indexed 0 original
+
+let twice n =
+  let original = vector n
+  let joined = Vector.append original original
+  Vector.length joined + indexed (n + 5) joined + indexed 4 original
+
+let removeLast n remaining v =
+  match Vector.pop v with
+  | None -> if remaining = 0 then n else -1
+  | Some (x, shorter) -> if x = remaining - 1 then removeLast n (remaining - 1) shorter else -1
+
+let refill n v =
+  if n = 0 then
+    indexed 32 v
+  else
+    match Vector.pop (Vector.push n v) with
+    | Some (x, rest) -> if x = n then refill (n - 1) rest else -1
+    | None -> -1
+
+let mappedVector n =
+  let flags = Vector.map (fun x -> x % 2 = 0) (vector n)
+  let verify i even = if i >= 0 && even = (i % 2 = 0) then i + 1 else -1
+  Vector.foldl verify 0 flags
+
+let reversed n = scan 0 0 n (Vector.reverse (Vector.reverse (vector n)))
+
 internal select : String -> Option (Int -> Int)
 let select name =
   match name with
@@ -91,4 +145,15 @@ let select name =
   | "dequeDrain" -> Some dequeue
   | "dequeMap" -> Some mapped
   | "dequeRotate" -> Some (fun n -> rotate n (deque 127))
+  | "vectorBuild" -> Some (fun n -> scan 0 0 n (vector n))
+  | "vectorInit" -> Some (fun n -> scan 0 0 n (Vector.init n identity))
+  | "vectorUpdate" -> Some (fun n -> overwrite n 0 (vector n))
+  | "vectorShared" -> Some sharedVector
+  | "vectorSlice" -> Some cropped
+  | "vectorAppend" -> Some twice
+  | "vectorDrain" -> Some (fun n -> removeLast n n (vector n))
+  | "vectorCycle" -> Some (fun n -> refill n (vector 1040))
+  | "vectorHeight" -> Some (fun n -> refill n (vector 1024))
+  | "vectorMap" -> Some mappedVector
+  | "vectorReverse" -> Some reversed
   | _ -> None

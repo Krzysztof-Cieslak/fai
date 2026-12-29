@@ -318,6 +318,11 @@ public deque : Arbitrary 'a -> Arbitrary (Deque 'a)
 let deque element = collection "Deque" Deque.fromList Deque.toList element
 example: (deque int).show (Deque.fromList [2, 1]) = "Deque.fromList [2, 1]"
 
+/// Generate and shrink vectors through their indexed contents.
+public vector : Arbitrary 'a -> Arbitrary (Vector 'a)
+let vector element = collection "Vector" Vector.fromList Vector.toList element
+example: (vector bool).show (Vector.fromList [true, false]) = "Vector.fromList [true, false]"
+
 /// Generates triples, shrinking each component in turn.
 public tuple3 : Arbitrary 'a -> Arbitrary 'b -> Arbitrary 'c -> Arbitrary ('a * 'b * 'c)
 let tuple3 a b c =

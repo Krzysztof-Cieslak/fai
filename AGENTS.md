@@ -88,7 +88,7 @@ table **and** the decision log in `docs/MEMORY.md`).
 | Operators | **Symbolic identifiers** with **F#-style precedence** (derived from the operator's symbols; no fixity declarations); written infix, named as `(op)`. Built-in operators are **std interface methods** — `Num` (`+ - * / %`), `Eq` (`= <>`), `Ord` (`< <= > >=`) — defined in `Prelude`; **user-defined operators** resolve like names (module-local + `Prelude`). `&&`/`\|\|` stay short-circuit sugar; `::` is the built-in `List` constructor. |
 | Comments | `//` line, `(* ... *)` block, `///` doc |
 | Misc syntax | `[1, 2, 3]` lists, `::` cons, `List 'a`; `[\| 1, 2, 3 \|]` array literals (`Array 'a`; expression-only, no array patterns); `\|>`, `>>`, `++`; `true`/`false`; `if/then/else`; 64-bit `Int`/`Float` |
-| Sequences | Two sequence types: the linked **`List`** (head/tail recursion, pattern matching, `::`/`[…]`) and the contiguous, growable **`Array`** (`Array 'a`, O(1) index, in-place update when unique — Vector-style semantics, an array name per the ML family, contiguous + Perceus rather than Haskell's ST/freeze or Elm's RRB tree). `Array` is a built-in `Con` (global like `List`, no import); its API mirrors `List` (collection-last) with safe total `get`/`set : … -> Option` plus partial `unsafeGet`/`unsafeSet` (out-of-bounds aborts like `/`). Built on a small set of Rust intrinsics (`Prim.array{WithCapacity,Length,Get,Set,Push,Repeat,Reverse}` and private ownership helpers), the rest pure Fai. A boxed element is one uniform slot word; **`Array Float` stores its elements as raw, inline `f64`s** (self-tagged at runtime, so generic construction needs no evidence) — concrete index loops read/write the raw slots with no per-element box, while a generic (type-variable element) access re-boxes at the boundary (the no-monomorphization ceiling). An unboxed `Array Int` is unnecessary (a small `Int` is already an inline immediate) |
+| Built-in sequences | The linked **`List`** supports head/tail recursion, pattern matching and `::`/`[…]`. The contiguous, growable **`Array`** (`Array 'a`) supports O(1) indexing and in-place update when unique. `Array` is a built-in `Con` (global like `List`, no import); its API mirrors `List` (collection-last) with safe total `get`/`set : … -> Option` plus partial `unsafeGet`/`unsafeSet` (out-of-bounds aborts like `/`). Built on a small set of Rust intrinsics (`Prim.array{WithCapacity,Length,Get,Set,Push,Repeat,Reverse}` and private ownership helpers), the rest pure Fai. A boxed element is one uniform slot word; **`Array Float` stores its elements as raw, inline `f64`s** (self-tagged at runtime, so generic construction needs no evidence) — concrete index loops read/write the raw slots with no per-element box, while a generic (type-variable element) access re-boxes at the boundary (the no-monomorphization ceiling). An unboxed `Array Int` is unnecessary (a small `Int` is already an inline immediate) |
 | Algebraic types | Discriminated unions (`type T = \| A \| B 'a`; the leading `\|` is optional — `type T = A \| B` is the same union, and `fai fmt` adds it — but a single nullary variant still needs it, else `type T = A` is an alias); transparent type aliases (`type Id = …`, acyclic). A `public opaque type` exports the name but not the definition (see Opacity) |
 | Tuples | **Structural**; values `(a, b)`, type `'a * 'b` (`*` binds tighter than `->`) |
 | Parameter patterns | A function, local function, lambda or method parameter can destructure an argument with a pattern that covers its whole type. Each parameter occupies one source argument position. An uncovered alternative is `FAI4001`. Use `match` for refutable cases. |
@@ -124,6 +124,7 @@ table **and** the decision log in `docs/MEMORY.md`).
 | Database access | The reserved standard module **`SqliteHost`** exposes an explicit SQLite capability over the bundled native engine. Optional **`sql`** and **`sqlite`** source packages provide common values, typed row decoding, scoped cursors and pinned transaction sessions. Database operations carry their capability effect; the default Runtime is extended explicitly by applications that need it. |
 | Priority queues | The reserved `PriorityQueue` standard module owns an opaque persistent min-heap. `Prelude` re-exports `PriorityQueue 'p 'a`. Queue operations order priorities alone; ties retain all entries with unspecified order. |
 | Double-ended queues | The reserved `Deque` standard module owns a persistent finger tree. `Prelude` re-exports `Deque 'a`. Both ends support inspection, insertion and removal. Reversal is constant time. |
+| Persistent vectors | The reserved `Vector` standard module owns an opaque 32-way indexed tree. `Prelude` re-exports `Vector 'a`. Indices are zero-based and `get`, `set` and `update` return `Option`. |
 
 ## 4. Language at a glance
 
@@ -150,6 +151,13 @@ overflow or digits on removal. Unique paths recycle these cells while retained
 versions keep their ends. `map`, `filter` and `foldl` follow front-to-back
 order, including on reversed values; `foldr` visits the back first. `Test.deque`
 and `forall` use front-to-back lists to generate and shrink valid trees.
+
+`Vector` uses five index bits per level and arrays of up to 32 entries.
+Detaching a child before updating it lets unique paths reuse their storage.
+Snapshots copy only affected paths. Slices clamp both bounds and include the
+start but exclude the end. They preserve complete subtrees and release excluded
+elements. Concatenation visits the right input by leaf and shares aligned
+blocks. `Test.vector` and `forall` build from lists so indices stay valid.
 
 Subset checks visit the existing tree or table directly. `List.drop` and
 `List.dropWhile` transfer a suffix without rebuilding its first link, including
@@ -990,7 +998,7 @@ fai/
 ├── samples/             # language by example (canonical, tested .fai tour)
 ├── std/                 # standard library: real .fai modules (grouped into subfolders), embedded at build time
 │   ├── core/            # auto-imported core: Prelude, Option, Result
-│   ├── collections/     # List, Array, Dict, Set, HashDict, HashSet, PriorityQueue, Deque
+│   ├── collections/     # List, Array, Vector, Deque, PriorityQueue, Dict, Set, HashDict, HashSet
 │   ├── primitives/      # Int, Float, Char, String, Bytes
 │   ├── networking/      # Net, Http, Tls, Url, Headers
 │   ├── concurrency/     # Concurrency, Async

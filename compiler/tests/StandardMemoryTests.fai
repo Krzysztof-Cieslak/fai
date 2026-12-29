@@ -52,7 +52,8 @@ let functions = group "function total" [
   ("TextCells", "width"),
   ("TextPairs", "contains isEmpty"),
   ("Url", "effectivePort fragment host isAlnumCode isAlphaCode isHttps isSome isUnreserved path popSegment port"),
-  ("Url", "query queryKeyEnd scheme schemeTail someNonEmpty userinfo validAuthorityBytes")
+  ("Url", "query queryKeyEnd scheme schemeTail someNonEmpty userinfo validAuthorityBytes"),
+  ("Vector", "clamp depth inside isEmpty length localIndex occupied slot span used")
 ]
 
 let initializers = group "initializer total" [
@@ -85,7 +86,8 @@ let initializers = group "initializer total" [
   ("SqliteHost", "native"),
   ("Stream", "empty"),
   ("TerminalHost", "native"),
-  ("Test", "alphabet bool char float floatAll goldenGamma hexDigits int pass string unit")
+  ("Test", "alphabet bool char float floatAll goldenGamma hexDigits int pass string unit"),
+  ("Vector", "empty")
 ]
 
 let traversals = group "function traversal" [
@@ -128,7 +130,8 @@ let conditional = [
   ("List.takeWhile", "function traversal uniqueSpine:2"),
   ("List.zip", "function total uniqueSpine:1 uniqueSpine:2"),
   ("Result.map", "function traversal uniqueCell:2"),
-  ("Result.mapError", "function traversal uniqueCell:2")
+  ("Result.mapError", "function traversal uniqueCell:2"),
+  ("Vector.fillFrom", "function total uniqueBuffer:3")
 ]
 
 let promises = List.concat [functions, initializers, traversals, conditional]

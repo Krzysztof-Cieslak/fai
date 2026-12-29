@@ -1,0 +1,560 @@
+module Vector
+
+// Five index bits per level, with at most 32 live slots per array. A
+// branch stores its length, the shift for one child, unused positions
+// before the first element of the first child, and the children. Only
+// the boundary paths can be short. The offset lets a slice share every
+// complete subtree even when it starts in the middle of a leaf.
+/// A persistent indexed sequence. A change to one element touches just
+/// its path through a 32-way tree. Compare `toArray` results for equality
+/// by contents: structural equality also considers alignment and padding.
+public opaque type Vector 'a =
+  | Empty
+  | Leaf Int (Array 'a)
+  | Branch Int Int Int (Array (Vector 'a))
+
+/// The empty vector.
+public empty : Vector 'a
+let empty = Empty
+
+let buffer x = Array.push x (Array.withCapacity 32)
+
+/// One element.
+public singleton : 'a -> Vector 'a
+let singleton x = Leaf 1 (buffer x)
+
+/// The number of elements in constant time.
+public length : Vector 'a -> Int
+let length v =
+  match v with
+  | Empty -> 0
+  | Leaf n _ -> n
+  | Branch n _ _ _ -> n
+
+/// True if the vector has no elements.
+public isEmpty : Vector 'a -> Bool
+let isEmpty v =
+  match v with
+  | Empty -> true
+  | _ -> false
+example: isEmpty empty
+example: length (singleton true) = 1
+
+let span shift = Int.shiftLeft 1 shift
+
+let slot shift pos = Int.shiftRightLogical pos shift
+
+// Child zero already starts at the visible left boundary. All later
+// children start at their regular multiples of 2^shift.
+let localIndex shift offset k i = if k = 0 then i else i + offset - Int.shiftLeft k shift
+
+let inside i v = i >= 0 && i < length v
+
+let at i v =
+  match v with
+  | Empty -> None
+  | Leaf _ xs -> Some (Array.unsafeGet i xs)
+  | Branch _ shift offset nodes ->
+    let k = slot shift (i + offset)
+    at (localIndex shift offset k i) (Array.unsafeGet k nodes)
+
+/// The element at a zero-based index, or None if it is out of bounds.
+public get : Int -> Vector 'a -> Option 'a
+let get i v = if inside i v then at i v else None
+example: get 0 empty = None
+example: get 1 (singleton 7) = None
+example: get (-1) (singleton 7) = None
+
+/// The first element, if present.
+public head : Vector 'a -> Option 'a
+let head v = at 0 v
+example: head (fromList ["first", "second"]) = Some "first"
+
+/// The last element, if present.
+public last : Vector 'a -> Option 'a
+let last v = at (length v - 1) v
+example: last empty = None
+
+// A pop keeps the small buffer for reuse. Surplus slots in a leaf
+// always refer to its first live element, so replacing that element
+// must update the surplus too. No discarded value is retained.
+let fillFrom i x xs =
+  if i >= Array.length xs then xs else fillFrom (i + 1) x (Array.unsafeSet i x xs)
+
+// Replace the slot with Empty before recursion. The old child then has
+// no owner in this path. A retained parent copies just its small buffer,
+// leaving the previous version (and all untouched siblings) intact.
+let put i x v =
+  match v with
+  | Empty -> Empty
+  | Leaf n xs ->
+    let changed = Array.unsafeSet i x xs
+    Leaf n (if i = 0 then fillFrom n x changed else changed)
+  | Branch n shift offset nodes ->
+    let k = slot shift (i + offset)
+    let child = Array.unsafeGet k nodes
+    let detached = Array.unsafeSet k Empty nodes
+    let updated = put (localIndex shift offset k i) x child
+    Branch n shift offset (Array.unsafeSet k updated detached)
+
+/// Replace an in-bounds element, returning None for an invalid index.
+public set : Int -> 'a -> Vector 'a -> Option (Vector 'a)
+let set i x v = if inside i v then Some (put i x v) else None
+example: set (-1) 0 (singleton 7) = None
+example: Option.map toList (set 0 9 (singleton 7)) = Some [9]
+
+/// Apply f exactly once at a valid index. An invalid index yields None
+/// without calling f.
+public update : Int -> ('a -> 'a / 'e) -> Vector 'a -> Option (Vector 'a) / 'e
+let update i f v =
+  match get i v with
+  | None -> None
+  | Some x -> Some (put i (f x) v)
+example: Option.map toList (update 1 (fun x -> x * 3) (fromList [1, 2])) = Some [1, 6]
+
+// A new sibling starts with a path of the required height. Decide
+// whether to keep the whole root before descending, so grow can consume
+// every node it opens. A previous pop can leave a slot ready to refill.
+let path shift count leaf =
+  if shift = 0 then leaf else Branch count shift 0 (buffer (path (shift - 5) count leaf))
+
+let write i x xs = if i = Array.length xs then Array.push x xs else Array.unsafeSet i x xs
+
+let grow x v =
+  match v with
+  | Empty -> singleton x
+  | Leaf n xs -> Leaf (n + 1) (write n x xs)
+  | Branch n shift offset nodes ->
+    let k = slot shift (n + offset)
+    if Int.and (n + offset) (span shift - 1) = 0 then
+      Branch (n + 1) shift offset (write k (path (shift - 5) 1 (singleton x)) nodes)
+    else
+      let child = Array.unsafeGet k nodes
+      let detached = Array.unsafeSet k Empty nodes
+      let updated = grow x child
+      Branch (n + 1) shift offset (Array.unsafeSet k updated detached)
+
+/// Add one element to the end.
+public push : 'a -> Vector 'a -> Vector 'a
+let push x v =
+  match v with
+  | Empty -> singleton x
+  | Leaf n _ -> if n = 32 then Branch 33 5 0 (Array.push (singleton x) (buffer v)) else grow x v
+  | Branch n shift offset _ ->
+    if slot shift (n + offset) = 32 then
+      Branch (n + 1) (shift + 5) offset (Array.push (path shift 1 (singleton x)) (buffer v))
+    else
+      grow x v
+example: last (push 4 (singleton 3)) = Some 4
+
+let clamp n count = if n < 0 then 0 else if n > count then count else n
+
+let copyRange xs i stop result =
+  if i >= stop then result else copyRange xs (i + 1) stop (Array.push (Array.unsafeGet i xs) result)
+
+let part a b xs =
+  if a = 0 && b = Array.length xs then xs else copyRange xs a b (Array.withCapacity 32)
+
+// Copy only boundary buffers. Keep single-child paths within a tree
+// to preserve its height. At the root they can be removed altogether.
+let select root a b v =
+  if a >= b then
+    Empty
+  else if a = 0 && b = length v then
+    if root then compact v else v
+  else
+    match v with
+    | Empty -> Empty
+    | Leaf _ xs -> Leaf (b - a) (part a b xs)
+    | Branch _ shift offset nodes ->
+      let first = slot shift (offset + a)
+      let final = slot shift (offset + b - 1)
+      let start = localIndex shift offset first a
+      let stop = localIndex shift offset final b
+      if first = final && root then
+        select true start stop (Array.unsafeGet first nodes)
+      else
+        let children = part first (final + 1) nodes
+        let trimmed =
+          if first = final then
+            trim 0 start stop children
+          else
+            let lo =
+              if start = 0 then
+                children
+              else
+                trim 0 start (length (Array.unsafeGet 0 children)) children
+            let k = final - first
+            if stop = length (Array.unsafeGet k lo) then lo else trim k 0 stop lo
+        let result = Branch (b - a) shift (Int.and (a + offset) (span shift - 1)) trimmed
+        if root then compact result else result
+
+let trim k start stop children =
+  let child = Array.unsafeGet k children
+  let detached = Array.unsafeSet k Empty children
+  let cropped = select false start stop child
+  Array.unsafeSet k cropped detached
+
+let used n shift offset = 1 + slot shift (n - 1 + offset)
+
+// A small slice can straddle a large boundary, for example the last
+// and first element of adjacent 1024-item blocks. Merge their children
+// whenever they fit one level down. Discard unused trailing slots too.
+let compact v =
+  match v with
+  | Branch n shift offset nodes ->
+    let count = used n shift offset
+    if count = 1 then
+      compact (Array.unsafeGet 0 nodes)
+    else if count > 2 || n > span shift then
+      v
+    else if shift = 5 then
+      Leaf n (toArray v)
+    else
+      let lower = shift - 5
+      let gap = Int.and offset (span lower - 1)
+      if used n lower gap > 32 then
+        v
+      else
+        let front = gather (Array.unsafeGet 0 nodes) (Array.withCapacity 32)
+        let both = gather (Array.unsafeGet 1 nodes) front
+        compact (Branch n lower gap both)
+  | _ -> v
+
+let gather node out =
+  match node with
+  | Branch n shift offset children -> copyRange children 0 (used n shift offset) out
+  | _ -> out
+
+/// A half-open range [start, end). Both bounds clamp to [0, length].
+/// An empty or reversed interval returns empty.
+public slice : Int -> Int -> Vector 'a -> Vector 'a
+let slice start end v =
+  let n = length v
+  select true (clamp start n) (clamp end n) v
+example: toList (slice 1 3 (fromList [1, 2, 3, 4])) = [2, 3]
+example: isEmpty (slice 3 1 (fromList [1, 2, 3, 4]))
+
+/// The first n elements, or fewer if the input is shorter.
+public take : Int -> Vector 'a -> Vector 'a
+let take n v = slice 0 n v
+
+/// All but the first n elements. A negative count removes nothing.
+public drop : Int -> Vector 'a -> Vector 'a
+let drop n v = slice n (length v) v
+
+/// Split at a clamped element count.
+public splitAt : Int -> Vector 'a -> Vector 'a * Vector 'a
+let splitAt n v = (take n v, drop n v)
+forall v i: match splitAt i v with
+| (a, b) -> toList (append a b) = toList v
+
+let shrink v =
+  match v with
+  | Empty -> Empty
+  | Leaf n xs ->
+    if n = 1 then
+      Empty
+    else
+      let first = Array.unsafeGet 0 xs
+      Leaf (n - 1) (Array.unsafeSet (n - 1) first xs)
+  | Branch n shift offset nodes ->
+    if n = 1 then
+      Empty
+    else
+      let k = slot shift (n - 1 + offset)
+      let child = Array.unsafeGet k nodes
+      let detached = Array.unsafeSet k Empty nodes
+      let updated = shrink child
+      Branch (n - 1) shift offset (Array.unsafeSet k updated detached)
+
+/// Remove the final element and return it with the shorter vector.
+public pop : Vector 'a -> Option ('a * Vector 'a)
+let pop v =
+  match last v with
+  | None -> None
+  | Some x -> Some (x, compact (shrink v))
+example: pop empty = None
+example: pop (singleton 9) = Some (9, empty)
+
+// Insert an entire leaf on an aligned boundary. A full root gains a
+// level; otherwise just the rightmost path needs new lengths. This
+// descent stops at the parent of a leaf, unlike single-element growth.
+let link count leaf v =
+  match v with
+  | Branch n shift offset nodes ->
+    let k = slot shift (n + offset)
+    if Int.and (n + offset) (span shift - 1) = 0 then
+      Branch (n + count) shift offset (write k (path (shift - 5) count leaf) nodes)
+    else
+      let child = Array.unsafeGet k nodes
+      let detached = Array.unsafeSet k Empty nodes
+      let updated = link count leaf child
+      Branch (n + count) shift offset (Array.unsafeSet k updated detached)
+  | _ -> leaf
+
+let attach count leaf v =
+  match v with
+  | Empty -> leaf
+  | Leaf n _ -> Branch (n + count) 5 0 (Array.push leaf (buffer v))
+  | Branch n shift offset _ ->
+    if slot shift (n + offset) = 32 then
+      Branch (n + count) (shift + 5) offset (Array.push (path shift count leaf) (buffer v))
+    else
+      link count leaf v
+
+let collect xs v n chunk =
+  match xs with
+  | [] -> attach n (Leaf n chunk) v
+  | x :: more ->
+    if n = 32 then
+      collect more (attach n (Leaf n chunk) v) 1 (buffer x)
+    else
+      collect more v (n + 1) (Array.push x chunk)
+
+/// Build a vector in list order, filling entire leaves at a time.
+public fromList : List 'a -> Vector 'a
+let fromList xs =
+  match xs with
+  | [] -> Empty
+  | x :: rest -> collect rest Empty 1 (buffer x)
+
+let depth n = if n <= 32 then 0 else 5 + depth (1 + (n - 1) / 32)
+
+let tabulate f shift start n =
+  if shift = 0 then
+    Leaf n (Array.init n (fun k -> f (start + k)))
+  else
+    let width = span shift
+    let count = 1 + slot shift (n - 1)
+    let subtree k =
+      let i = Int.shiftLeft k shift
+      tabulate f (shift - 5) (start + i) (if n - i < width then n - i else width)
+    Branch n shift 0 (Array.init count subtree)
+
+/// Build n elements in increasing index order. A nonpositive size is empty.
+public init : Int -> (Int -> 'a / 'e) -> Vector 'a / 'e
+let init n f = if n <= 0 then Empty else tabulate f (depth n) 0 n
+example: toList (init 4 (fun x -> x * x)) = [0, 1, 4, 9]
+
+/// Repeat a value n times. A nonpositive size is empty.
+public repeat : Int -> 'a -> Vector 'a
+let repeat n x = init n (fun _ -> x)
+example: toList (repeat 2 "ha") = ["ha", "ha"]
+example: isEmpty (repeat (-1) 1)
+
+let leftLoop f state xs n i =
+  if i >= n then state else leftLoop f (f state (Array.unsafeGet i xs)) xs n (i + 1)
+
+let rightLoop f state xs i =
+  if i < 0 then state else rightLoop f (f (Array.unsafeGet i xs) state) xs (i - 1)
+
+/// Visit elements in increasing index order.
+public foldl : ('s -> 'a -> 's / 'e) -> 's -> Vector 'a -> 's / 'e
+let foldl f state v =
+  match v with
+  | Empty -> state
+  | Leaf n xs -> leftLoop f state xs n 0
+  | Branch _ _ _ nodes -> Array.foldl (fun acc child -> foldl f acc child) state nodes
+example: foldl (fun s x -> 10 * s + x) 0 (fromList [1, 2, 3]) = 123
+
+/// Visit elements in decreasing index order.
+public foldr : ('a -> 's -> 's / 'e) -> 's -> Vector 'a -> 's / 'e
+let foldr f state v =
+  match v with
+  | Empty -> state
+  | Leaf n xs -> rightLoop f state xs (n - 1)
+  | Branch _ _ _ nodes -> Array.foldr (fun child acc -> foldr f acc child) state nodes
+example: foldr (fun x s -> 10 * s + x) 0 (fromList [1, 2, 3]) = 321
+
+/// A list in index order.
+public toList : Vector 'a -> List 'a
+let toList v = foldr (fun x xs -> x :: xs) [] v
+forall xs: toList (fromList xs) = xs
+forall xs i: toList (drop i (fromList xs)) = List.drop i xs
+forall xs i: toList (take i (fromList xs)) = List.take i xs
+forall xs i: get i (fromList xs) = Array.get i (Array.fromList xs)
+
+/// A contiguous array in index order.
+public toArray : Vector 'a -> Array 'a
+let toArray v =
+  match v with
+  | Empty -> Array.empty
+  | Leaf n xs -> part 0 n xs
+  | Branch n _ _ _ -> foldl (fun xs x -> Array.push x xs) (Array.withCapacity n) v
+
+/// Build a vector in array order.
+public fromArray : Array 'a -> Vector 'a
+let fromArray xs = init (Array.length xs) (fun i -> Array.unsafeGet i xs)
+forall xs: toArray (fromArray xs) = xs
+
+// Detach each child before descending. The new buffers may store a
+// different element type, while the old nodes can supply the result.
+let mapChildren f i nodes out =
+  if i = Array.length nodes then
+    out
+  else
+    let child = Array.unsafeGet i nodes
+    let more = Array.unsafeSet i Empty nodes
+    let next = map f child
+    mapChildren f (i + 1) more (Array.push next out)
+
+/// Apply f from index zero upward, retaining the tree shape.
+public map : ('a -> 'b / 'e) -> Vector 'a -> Vector 'b / 'e
+let map f v =
+  match v with
+  | Empty -> Empty
+  | Leaf n xs -> Leaf n (Array.init n (fun i -> f (Array.unsafeGet i xs)))
+  | Branch n shift offset nodes ->
+    Branch n shift offset (mapChildren f 0 nodes (Array.withCapacity (Array.length nodes)))
+forall xs: toList (map Int.toString (fromList xs)) = List.map Int.toString xs
+
+/// Keep matching elements in order.
+public filter : ('a -> Bool / 'e) -> Vector 'a -> Vector 'a / 'e
+let filter keep v = foldl (fun acc x -> if keep x then push x acc else acc) empty v
+example: toList (filter (fun x -> x > 2) (fromList [3, 1, 4])) = [3, 4]
+
+// Take the child out before reversing it. The child and its own
+// arrays can then be unique even while we hold the other siblings.
+let reverseChildren i nodes =
+  if i >= Array.length nodes then
+    nodes
+  else
+    let child = Array.unsafeGet i nodes
+    let detached = Array.unsafeSet i Empty nodes
+    let changed = reverse child
+    reverseChildren (i + 1) (Array.unsafeSet i changed detached)
+
+/// Reverse the elements. Each branch exchanges its two partial edges.
+public reverse : Vector 'a -> Vector 'a
+let reverse v =
+  match v with
+  | Empty -> Empty
+  | Leaf n xs -> Leaf n (Array.reverse (part 0 n xs))
+  | Branch n shift offset nodes ->
+    let gap = Int.and (0 - n - offset) (span shift - 1)
+    let active = part 0 (used n shift offset) nodes
+    Branch n shift gap (reverseChildren 0 (Array.reverse active))
+forall xs: toList (reverse (fromList xs)) = List.reverse xs
+
+let copyInto i count xs start dest =
+  if i = count then
+    dest
+  else
+    copyInto (i + 1) count xs start (write (start + i) (Array.unsafeGet i xs) dest)
+
+let extend count xs v =
+  match v with
+  | Empty -> Empty
+  | Leaf n ys -> Leaf (n + count) (copyInto 0 count xs n ys)
+  | Branch n shift offset nodes ->
+    let k = slot shift (n + offset - 1)
+    let child = Array.unsafeGet k nodes
+    let detached = Array.unsafeSet k Empty nodes
+    let updated = extend count xs child
+    Branch (n + count) shift offset (Array.unsafeSet k updated detached)
+
+let occupied v =
+  match v with
+  | Empty -> 0
+  | Leaf n _ -> Int.and n 31
+  | Branch n _ offset _ -> Int.and (n + offset) 31
+
+// An aligned leaf transfers directly. A misaligned leaf contributes a
+// prefix to the current block and any remainder starts the next block.
+let addLeaves v src =
+  match src with
+  | Empty -> v
+  | Branch _ _ _ nodes -> Array.foldl addLeaves v nodes
+  | Leaf n xs ->
+    let room = 32 - occupied v
+    if room = 32 then
+      attach n src v
+    else if n <= room then
+      extend n xs v
+    else
+      let extra = n - room
+      let full = extend room xs v
+      attach extra (Leaf extra (part room n xs)) full
+
+/// Concatenate two vectors, sharing aligned leaves of the right input.
+public append : Vector 'a -> Vector 'a -> Vector 'a
+let append a b = if isEmpty a then b else addLeaves a b
+forall xs ys: toList (append (fromList xs) (fromList ys)) = List.append xs ys
+
+/// Flatten a vector of vectors in index order.
+public concat : Vector (Vector 'a) -> Vector 'a
+let concat vs = foldl append empty vs
+example: toList (concat (fromList [singleton 1, empty, fromList [2, 3]])) = [1, 2, 3]
+
+// The tree's width, leading gap and end positions determine the
+// expected length of every child. Check unused slots separately.
+let padding xs i =
+  i = Array.length xs || (Array.unsafeGet i xs = Array.unsafeGet 0 xs && padding xs (i + 1))
+
+let validNode expected gap v =
+  match v with
+  | Empty -> false
+  | Leaf n xs ->
+    expected = 0 && n > 0 && n <= Array.length xs && Array.length xs <= 32 && padding xs n
+  | Branch n shift offset nodes ->
+    let count = used n shift offset
+    let width = span shift
+    let metadata =
+      shift = expected && shift >= 5 && shift <= 60 && n > 0 && offset = Int.and gap (width - 1)
+    metadata && count <= Array.length nodes && Array.length nodes <= 32 && validChildren nodes n offset shift count 0
+
+let validChildren nodes n offset shift count i =
+  if i = Array.length nodes then
+    true
+  else
+    let child = Array.unsafeGet i nodes
+    let valid =
+      if i >= count then
+        isEmpty child
+      else
+        let gap = if i = 0 then offset else 0
+        let stop = if i + 1 = count then n + offset - Int.shiftLeft i shift else span shift
+        length child = stop - gap && validNode (shift - 5) gap child
+    valid && validChildren nodes n offset shift count (i + 1)
+
+let valid v =
+  match v with
+  | Empty -> true
+  | Leaf _ _ -> validNode 0 0 v
+  | Branch n shift offset _ ->
+    let lowered =
+      if shift = 5 then n else used n (shift - 5) (Int.and offset (span (shift - 5) - 1))
+    used n shift offset >= 2 && lowered > 32 && validNode shift offset v
+
+let checkHistory commands v =
+  if not (valid v) then
+    false
+  else
+    match commands with
+    | [] -> true
+    | n :: rest ->
+      let key = Int.floorMod (n * 97) (length v + 1)
+      let next =
+        match Int.floorMod n 9 with
+        | 0 -> reverse v
+        | 1 -> drop key v
+        | 2 -> take key v
+        | 3 -> append v (init (Int.floorMod n 200) identity)
+        | 4 -> Option.withDefault v (set key n v)
+        | 5 ->
+          match pop v with
+          | None -> v
+          | Some (_, tail) -> tail
+        | 6 ->
+          let (a, b) = splitAt key v
+          append b a
+        | _ -> push n v
+      checkHistory rest next
+forall commands: checkHistory commands empty
+forall v x: match pop (push x v) with
+| None -> false
+| Some (lastItem, rest) -> lastItem = x && valid rest && toList rest = toList v
+forall v i x: match set i x v with
+| None -> i < 0 || i >= length v
+| Some next -> valid next && length next = length v && get i next = Some x

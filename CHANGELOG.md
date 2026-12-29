@@ -19,6 +19,10 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `Vector 'a` is a persistent indexed sequence. Updates and slices share
+  untouched subtrees, and `Test.vector` generates valid vectors. `Vector` is
+  now a reserved module name; rename application modules with that name.
+  Local types named `Vector` still shadow the Prelude alias.
 - `Deque 'a` provides a persistent double-ended queue with amortized
   constant-time pushes and pops, constant-time reversal and a `Test.deque`
   generator. Rename any application module named `Deque`, which is now reserved.

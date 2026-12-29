@@ -1,0 +1,225 @@
+module VectorTests
+
+let agrees v xs =
+  let size = Vector.length v = Array.length xs && Vector.isEmpty v = Array.isEmpty xs
+  let ends = Vector.head v = Array.head xs && Vector.last v = Array.last xs
+  let middle = Array.length xs / 2
+  size && ends && Vector.get middle v = Array.get middle xs && Vector.toArray v = xs && Array.fromList (Vector.toList v) = xs
+
+let subrange start stop xs = Array.drop start (Array.take stop xs)
+
+// Each branch keeps the current version alive until its successor has
+// been built. Later commands continue from the changed version.
+let walk commands v xs =
+  match commands with
+  | [] -> agrees v xs
+  | a :: more ->
+    let next t ys = agrees v xs && walk more t ys
+    let n = Array.length xs
+    let k = Int.floorMod (a * 37) (n + 5) - 2
+    let p = Int.floorMod (a * 137) (n + 5) - 2
+    match Int.floorMod a 16 with
+    | 0 -> next (Vector.slice k p v) (subrange k p xs)
+    | 1 -> next (Vector.take k v) (Array.take k xs)
+    | 2 -> next (Vector.drop k v) (Array.drop k xs)
+    | 3 ->
+      match (Vector.set k a v, Array.set k a xs) with
+      | (Some t, Some ys) -> next t ys
+      | (None, None) -> next v xs
+      | _ -> false
+    | 4 ->
+      match (Vector.pop v, Array.last xs) with
+      | (Some (x, t), Some y) -> x = y && next t (Array.take (n - 1) xs)
+      | (None, None) -> next v xs
+      | _ -> false
+    | 5 ->
+      let (left, right) = Vector.splitAt k v
+      next (Vector.append right left) (Array.append (Array.drop k xs) (Array.take k xs))
+    | 6 -> next (Vector.map (fun x -> x + 1) v) (Array.map (fun x -> x + 1) xs)
+    | 7 ->
+      let keep x = x % 3 <> 0
+      next (Vector.filter keep v) (Array.filter keep xs)
+    | 8 | 9 ->
+      let suffix = Array.range 0 (Int.floorMod a 110)
+      next (Vector.append v (Vector.fromArray suffix)) (Array.append xs suffix)
+    | 10 -> next (Vector.reverse v) (Array.reverse xs)
+    | 11 ->
+      match (Vector.update k (fun x -> x + 1) v, Array.get k xs) with
+      | (Some t, Some y) -> next t (Array.unsafeSet k (y + 1) xs)
+      | (None, None) -> next v xs
+      | _ -> false
+    | _ -> next (Vector.push a v) (Array.push a xs)
+
+let trace (seed, commands) =
+  let xs = Array.range 0 (Int.floorMod (seed * 97) 2200)
+  Expect.isTrue "a snapshot diverged from the array" (walk commands (Vector.fromArray xs) xs)
+
+let transition n _ =
+  let before = Vector.init n identity
+  let taller = Vector.push n before
+  let changed = Vector.set (n - 1) (-1) taller
+  match Vector.pop taller with
+  | None -> Expect.fail "lost the added item"
+  | Some (x, shorter) -> Expect.all [
+    Expect.equal Int.toString n x,
+    Expect.equal Int.toString (n + 1) (Vector.length taller),
+    Expect.isTrue "outside the old root" (Vector.get n before = None && Vector.get n taller = Some n),
+    Expect.isTrue "last leaf updated" (Option.andThen (Vector.get (n - 1)) changed = Some (-1)),
+    Expect.isTrue "previous and shorter roots" (Vector.last before = Some (n - 1) && Vector.last shorter = Vector.last before && Vector.length shorter = n),
+    Expect.isTrue "a new edge after shrinking" (Vector.last (Vector.push 42 shorter) = Some 42)
+  ]
+
+let corners _ =
+  let lo = -9223372036854775808
+  let hi = 9223372036854775807
+  let v = Vector.fromList [hi, lo, hi]
+  let (none, all) = Vector.splitAt lo v
+  let (whole, nothing) = Vector.splitAt hi v
+  Expect.all [
+    Expect.isTrue "negative and oversized counts" (Vector.isEmpty none && Vector.isEmpty nothing && whole = v && all = v),
+    Expect.isTrue "out of range access" (Vector.get lo v = None && Vector.get hi v = None && Vector.set lo 0 v = None && Vector.set hi 0 v = None),
+    Expect.isTrue "clamp before subtracting bounds" (Vector.slice lo hi v = v && Vector.isEmpty (Vector.slice hi lo v)),
+    Expect.isTrue "wide values survive shrinking" (Option.map (fun (x, rest) ->
+      (x, Vector.toList rest)) (Vector.pop v) = Some (hi, [hi, lo])),
+    Expect.isTrue "nonpositive initialization" (Vector.isEmpty (Vector.init lo identity) && Vector.isEmpty (Vector.repeat 0 hi))
+  ]
+
+let crossing _ =
+  let source = Vector.init 65537 identity
+  let tiny = Vector.slice 32767 32769 source
+  let shifted = Vector.slice 17 65529 source
+  let inner = Vector.slice 1003 32755 shifted
+  let (a, b) = Vector.splitAt 2051 inner
+  let joined = Vector.concat (Vector.fromList [Vector.empty, a, Vector.empty, b])
+  let grown = Vector.push 32772 joined
+  let expected = Array.range 1020 32773
+  Expect.all [
+    Expect.isTrue "two entries across a tall boundary" (Vector.toList tiny = [32767, 32768]),
+    Expect.isTrue "unaligned edges join in order" (agrees grown expected),
+    Expect.isTrue "reversing exchanges gaps" (agrees (Vector.reverse grown) (Array.reverse expected)),
+    Expect.isTrue "the retained source is unchanged" (Vector.get 32772 source = Some 32772 && Vector.length source = 65537)
+  ]
+
+let cutAndGrow _ =
+  let chunk = Vector.drop 15 (Vector.init 1024 identity)
+  let added = Vector.push 1024 chunk
+  let clipped = Vector.slice 4 998 (Vector.reverse added)
+  let joined = Vector.append clipped (Vector.fromList [26, 25, 24])
+  Expect.isTrue "offsets survive a carry and a reversed cut" (agrees joined (Array.reverse (Array.range 24 1021)))
+
+let floatSlots xs =
+  let original = Array.fromList xs
+  let v = Vector.fromArray original
+  let more = Vector.push (-0.0) v
+  let reversed = Vector.reverse more
+  let back = Option.map (fun (_, rest) -> Vector.toArray rest) (Vector.pop more)
+  Expect.isTrue "the leaf stores exact Float bits" (back = Some original && agrees reversed (Array.reverse (Array.push (-0.0) original)))
+
+let nested _ =
+  let fs = Vector.init 80 (fun i -> fun x -> x + i)
+  let values = Vector.map (fun f -> f 1) fs
+  let words = Vector.map Int.toString values
+  let pending = Vector.map (fun s -> if s = "32" then None else Some s) words
+  Expect.all [
+    Expect.isTrue "closure environments reach the callback" (agrees values (Array.range 1 81)),
+    Expect.isTrue "None is a real slot" (Vector.get 31 pending = Some None && Vector.get 32 pending = Some (Some "33")),
+    Expect.isTrue "an absent slot has no wrapper" (Vector.get 80 pending = None)
+  ]
+
+let generated v =
+  let kit = Test.vector Test.int
+  let visible next = agrees next (Vector.toArray next)
+  Expect.isTrue "the generator and shrinker build navigable paths" (visible v && List.all visible (kit.shrink v))
+
+// Count the actual blocks, then one array and one node per block.
+let blocks n =
+  if n <= 0 then
+    0
+  else if n <= 32 then
+    1
+  else
+    let count = (n + 31) / 32
+    count + blocks count
+
+let storage n stats = Expect.all [
+  RuntimeStats.count "one array and one node per block" (2 * blocks n) stats.allocations,
+  RuntimeStats.count "no intermediate owners" stats.allocations stats.peakLiveObjects,
+  RuntimeStats.count "no lost path ownership" 0 stats.arrayCopies
+]
+
+let unique mode ctx = RuntimeStats.measure ctx mode 32769 32769 (storage 32769)
+
+let sharing ctx =
+  RuntimeStats.measure ctx "vectorShared" 32769 (7000 + 16384) (fun stats -> Expect.all [
+    RuntimeStats.count "one changed buffer at each of four levels" 4 stats.arrayCopies,
+    RuntimeStats.count "copy only those arrays and nodes" (2 * blocks 32769 + 8) stats.allocations
+  ])
+
+let slicing ctx =
+  RuntimeStats.measure ctx "vectorSlice" 65537 (65537 - 34) (fun stats ->
+    Expect.isTrue "share complete interior subtrees" (stats.allocations <= 2 * blocks 65537 + 16))
+
+let joining ctx =
+  RuntimeStats.measure ctx "vectorAppend" 1024 2057 (fun stats ->
+    RuntimeStats.count "the second half shares its 32 leaves" (2 * blocks 1024 + 4) stats.allocations)
+
+let drain ctx =
+  RuntimeStats.measure ctx "vectorDrain" 32769 32769 (fun stats -> Expect.all [
+    RuntimeStats.count "one removal result per item" (2 * blocks 32769 + 32769) stats.allocations,
+    RuntimeStats.count "shrink in the live buffer" 0 stats.arrayCopies
+  ])
+
+let mapping ctx =
+  RuntimeStats.measure ctx "vectorMap" 32769 32769 (fun stats -> Expect.all [
+    RuntimeStats.count "only a result buffer per block" (3 * blocks 32769) stats.allocations,
+    Expect.isTrue "release input blocks during the traversal" (stats.peakLiveObjects <= 2 * blocks 32769 + 4)
+  ])
+
+let stable mode base cost =
+  RuntimeStats.bounded mode 64 8192 (fun _ ->
+    32) (fun n stats ->
+    RuntimeStats.count "end growth and pop result" (2 * blocks base + cost * n) stats.allocations)
+
+let concurrent ctx =
+  let jobs = Deque.fromList (List.range 0 67)
+  let inbox = PriorityQueue.fromList [(3, jobs), (1, Deque.reverse jobs)]
+  let queues = Vector.repeat 65 inbox
+  let change priority =
+    let add q = PriorityQueue.insert priority (Deque.pushFront priority jobs) q
+    Option.withDefault Vector.empty (Vector.update 32 add queues)
+  let read i v =
+    let next = Option.andThen PriorityQueue.peek (Vector.get i v)
+    Option.map (fun (p, q) -> (p, Deque.peekFront q)) next
+  let (a, b) = Async.parallel2 ctx.runtime.concurrency (fun _ -> change (-1)) (fun _ -> change 0)
+  let before = Some (1, Some 66)
+  Expect.all [
+    Expect.isTrue "the first branch owns its update" (read 32 a = Some (-1, Some (-1))),
+    Expect.isTrue "the second branch owns its update" (read 32 b = Some (0, Some 0)),
+    Expect.isTrue "the source and neighbors retain the shared heap" (read 32 queues = before && read 31 a = before && read 33 b = before)
+  ]
+
+tests : Test.Suite Test.Context { Concurrency, Env, ProcessHost.Process }
+let tests = Test.describe "persistent vector" [
+  Test.property "retain every snapshot during a mixed edit history" (Test.tuple2 Test.int (Test.list Test.int)) trace,
+  Test.property "Float arrays preserve zeros, infinities and NaN payloads" (Test.list Test.floatAll) floatSlots,
+  Test.property "generated values and shrinks preserve paths" (Test.vector Test.int) generated,
+  Test.test "grow and shrink across the first leaf" (transition 32),
+  Test.test "grow and shrink across 1,024 elements" (transition 1024),
+  Test.test "grow and shrink across 32,768 elements" (transition 32768),
+  Test.test "clamp full-width indices before arithmetic" corners,
+  Test.test "compact an unaligned slice across a tall boundary" crossing,
+  Test.test "regrow an incomplete first block across a height change" cutAndGrow,
+  Test.test "change element types across closures and nested options" nested,
+  Test.test "two tasks independently edit nested persistent collections" concurrent,
+  Test.test "growth creates only retained nodes and buffers" (unique "vectorBuild"),
+  Test.test "initialization fills leaves directly" (unique "vectorInit"),
+  Test.test "every unique indexed replacement reuses its path" (unique "vectorUpdate"),
+  Test.test "two reversals reuse the entire unique tree" (unique "vectorReverse"),
+  Test.test "a shared update copies just one path" sharing,
+  Test.test "a slice copies only its boundary paths" slicing,
+  Test.test "aligned concatenation preserves the source leaves" joining,
+  Test.test "a full drain allocates only the returned pairs" drain,
+  Test.test "a type-changing map can recycle nodes" mapping,
+  Test.test "refilling a shortened leaf keeps bounded storage" (stable "vectorCycle" 1040 1),
+  Test.test "oscillating across a full root keeps bounded storage" (stable "vectorHeight" 1024 7)
+]

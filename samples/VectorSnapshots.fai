@@ -1,0 +1,24 @@
+module VectorSnapshots
+
+/// Keep the earlier sketch available for undo.
+public paint : Int -> String -> Vector String -> Option (Vector String)
+let paint index color pixels = Vector.set index color pixels
+
+let blank = Vector.repeat 96 "white"
+
+let sketch = Option.withDefault blank (paint 32 "blue" blank)
+example: Vector.get 32 blank = Some "white"
+example: Vector.toList (Vector.slice 31 34 sketch) = ["white", "blue", "white"]
+example: paint 96 "red" sketch = None
+
+/// Insert a row at a clamped position, leaving both halves intact.
+public insertRow : Int -> Vector String -> Vector String -> Vector String
+let insertRow position row original =
+  let (before, after) = Vector.splitAt position original
+  Vector.concat (Vector.fromList [before, row, after])
+
+let extended = insertRow 32 (Vector.fromList ["red", "green"]) sketch
+example: Vector.length extended = 98
+example: Vector.toList (Vector.slice 32 35 extended) = ["red", "green", "blue"]
+example: Vector.last (Vector.push "black" extended) = Some "black"
+forall v: Vector.toList (Vector.reverse v) = List.reverse (Vector.toList v)
