@@ -129,6 +129,9 @@ let structural catalog overrides ty name args =
     else if id = Global.name "Deque" "Deque" && List.length args = 1 then
       // The finger widths determine both block depth and spare storage.
       Ok (Builtin "deque" args)
+    else if id = Global.name "Vector" "Vector" && List.length args = 1 then
+      // Leaf ranges and leading offsets depend on the whole path.
+      Ok (Builtin "vector" args)
     else if hidden && id.scope = "JsonDocument" then
       // Index positions, text boundaries and their owner are validated
       // together. A generator for any individual field cannot establish
@@ -211,8 +214,8 @@ let improve ty shape ranks =
   let proposed =
     match shape with
     | Builtin "result" (ok :: _) -> Dict.get ok ranks
-    | Builtin "list" _ | Builtin "array" _ | Builtin "option" _ | Builtin "priorityQueue" _ | Builtin "deque" _ | Custom _ ->
-      Some 0
+    | Builtin "list" _ | Builtin "array" _ | Builtin "option" _ | Custom _ -> Some 0
+    | Builtin "priorityQueue" _ | Builtin "deque" _ | Builtin "vector" _ -> Some 0
     | Union cases -> List.foldl minimum None (List.map (alternative ranks) cases)
     | _ -> maximum ranks (children shape) 0
   match proposed with

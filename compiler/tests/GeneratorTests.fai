@@ -149,6 +149,7 @@ let documentGenerator scope custom =
 
 // Check declaration identity and explicit overrides independently of
 // the representation. The synthetic payload has no generator of its own.
+// Rose has no nullary constructor: only the empty collection makes it finite.
 let collectionGenerator moduleName args helper _ =
   let shape scope =
     let id = Global.name scope moduleName
@@ -160,11 +161,22 @@ let collectionGenerator moduleName args helper _ =
       id = id,
       visibility = Ast.Public
     }
+    let recursive = {
+      arity = 0,
+      form = Algebra.Union [{ fields = [ty], name = Global.name "M" "Bloom" }],
+      hidden = false,
+      id = Global.name "M" "Rose",
+      visibility = Ast.Public
+    }
     let check catalog supplied expected =
       match ArbitraryGraph.build catalog supplied driver ty with
       | Err problem -> Expect.isTrue problem.message (expected = None && problem.code = "FAI6002")
-      | Ok graph -> Expect.isTrue scope (Dict.get ty graph.shapes = expected)
-    match Algebra.build (Dict.insert (Global.text id) declaration Algebra.defaults) with
+      | Ok graph ->
+        let reached = Dict.get rose graph.ranks
+        let childRank = if Dict.isEmpty supplied then Some 1 else None
+        Expect.isTrue scope (Dict.get ty graph.shapes = expected && Dict.get ty graph.ranks = Some 0 && reached = childRank)
+    let definitions = Dict.insert (Global.text id) declaration Algebra.defaults
+    match Algebra.build (Dict.insert "M.Rose" recursive definitions) with
     | Err _ -> Expect.fail "missing collection type"
     | Ok catalog ->
       let builtin = if scope = moduleName then Some (ArbitraryGraph.Builtin helper args) else None
@@ -236,11 +248,14 @@ let tests = Test.describe "property generators" [
   Test.test "use a recursive array generator" (fun _ -> recursiveSequence "Array" "recArray"),
   Test.test "generate priority queues through their entries" (collectionGenerator "PriorityQueue" [
     Poly.int,
-    Poly.bool
+    rose
   ] "priorityQueue"),
   Test.test "generate deques through real end operations" (collectionGenerator "Deque" [
-    Poly.int
+    rose
   ] "deque"),
+  Test.test "generate vectors through indexed contents" (collectionGenerator "Vector" [
+    rose
+  ] "vector"),
   Test.test "a scalar needs no recursive sequence generator" scalar,
   Test.test "custom generators supply user data" (fun _ ->
     Expect.isTrue "record and nominal shapes" (customType rose && customType (Poly.record {

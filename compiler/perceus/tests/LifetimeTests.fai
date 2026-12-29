@@ -266,6 +266,47 @@ let dequeOwner rt path temp =
     ]
   | _ -> Expect.fail "the inner pair lost its handle"
 
+vectorOwner : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let vectorOwner rt path temp =
+  let values = Vector.init 67 (fun i -> if i = 66 then Some temp else None)
+  match Vector.pop values with
+  | Some (Some handle, rest) ->
+    let ok = rt.fs.temporaryPath handle = Ok path
+    let gone = exists rt.fs path false
+    Expect.all [
+      Expect.isTrue "pop yielded the owner" ok,
+      gone,
+      Expect.equal Int.toString 66 (Vector.length rest)
+    ]
+  | _ -> Expect.fail "missing last element"
+
+vectorPadding : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let vectorPadding rt path temp =
+  let values = Vector.init 36 (fun i -> if i = 32 then Some temp else None)
+  match Vector.pop values with
+  | Some (None, rest) ->
+    let held = exists rt.fs path true
+    let changed = Vector.set 32 None rest
+    let gone = exists rt.fs path false
+    Expect.all [
+      held,
+      gone,
+      Expect.isTrue "the shortened leaf kept its neighbors" (Option.map Vector.length changed = Some 35)
+    ]
+  | _ -> Expect.fail "could not shorten the leaf"
+
+vectorSlice : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let vectorSlice rt path temp =
+  let values = Vector.init 4096 (fun i -> if i = 1022 || i = 3072 then Some temp else None)
+  let middle = Vector.slice 1023 3072 values
+  let gone = exists rt.fs path false
+  Expect.all [
+    gone,
+    Expect.equal Int.toString 2049 (Vector.length middle),
+    Expect.isTrue "the remaining elements contain no handles" (Vector.foldl (fun clear item ->
+      clear && Option.isNone item) true middle)
+  ]
+
 snapshot : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
 let snapshot rt path temp =
   let original = [| Some temp |]
@@ -764,6 +805,9 @@ let tests = Test.describe "last use of native resources" [
   Test.test "sorting retains the pivot through its last comparison and output slot" (withOwner pivot),
   Test.test "popping a priority queue releases the handle before the remaining heap" (withOwner priorityOwner),
   Test.test "deque spares release a removed handle while the rest stays live" (withOwner dequeOwner),
+  Test.test "vector pop removes the last owner from the shortened buffer" (withOwner vectorOwner),
+  Test.test "replacing the first item of a shortened vector leaf clears the spare slots" (withOwner vectorPadding),
+  Test.test "a vector slice releases both excluded edge values" (withOwner vectorSlice),
   Test.test "array reversal transfers each resource into its new position" (withOwner reversed),
   Test.test "array membership releases an element with its last owner" (withOwner membership),
   Test.test "List.dropWhile releases a skipped owner before advancing" (withOwner dropPrefix),

@@ -73,6 +73,22 @@ retired; IDs are not reused).
 
 ## Decision log
 
+- `Vector 'a` is a persistent 32-way radix tree built from ordinary Fai
+  values. Each branch stores the element count, child shift, leading gap
+  and child array. Complete inner children occupy regular powers of 32.
+  Slices trim just the two edges and collapse excess root levels, including
+  a short range spanning a large boundary. Reversal exchanges leading and
+  trailing gaps. Concatenation walks right-hand leaves and shares those
+  that align; other leaves fill a partial buffer before starting another.
+  Updating a path first replaces each selected child with `Empty`, then
+  descends with the detached owner. An alias keeps the original path alive.
+  Pop clears unused branch slots and replaces surplus leaf slots with the
+  first surviving item. A write to slot zero refreshes these references,
+  so padding never keeps a removed value alive. Callbacks see only the
+  logical elements. Shape and padding affect structural equality, so compare
+  `toArray` results for content equality. `forall` and `Test.vector` generate
+  and shrink through `fromList`.
+
 - `Deque 'a` adapts the padded finger tree in [Lorenzen, Leijen and
   Swierstra, §4.3](https://doi.org/10.1145/3607840) to both ends. An outer
   digit holds ordinary elements; inner digits hold perfect binary blocks of

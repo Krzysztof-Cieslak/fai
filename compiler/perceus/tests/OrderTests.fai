@@ -185,8 +185,46 @@ let dequeTrace =
     List.map (fun x -> x + 48) evens
   ]
 
+let vectorUpdates log =
+  let v = Vector.init 33 (fun i -> mark log i i)
+  let _ = Vector.init (-1) (fun i -> mark log 99 i)
+  let _ = Vector.update 33 (fun i -> mark log 99 i) v
+  let _ = Vector.update (-1) (fun i -> mark log 99 i) v
+  match Vector.update 32 (fun i -> mark log 33 (i + 10)) v with
+  | Some next -> Option.withDefault (-1) (Vector.last next)
+  | None -> -1
+
+let vectorTraversal log =
+  let part = Vector.slice 24 41 (Vector.init 65 identity)
+  match Vector.pop part with
+  | None -> -1
+  | Some (_, rest) ->
+    let mapped = Vector.map (fun x -> mark log x (x + 16)) (Vector.reverse rest)
+    let kept = Vector.filter (fun x -> mark log x (x % 2 = 0)) mapped
+    let add acc x = mark log (x + 16) (acc + x)
+    let subtract x acc = mark log (x + 32) (acc - x)
+    Vector.foldr subtract (Vector.foldl add 0 kept) kept
+
+let vectorTrace =
+  let evens = List.filter (fun x -> x % 2 = 0) (List.range 40 56)
+  List.concat [
+    List.reverse (List.range 24 40),
+    List.reverse (List.range 40 56),
+    List.reverse (List.map (fun x -> x + 16) evens),
+    List.map (fun x -> x + 32) evens
+  ]
+
+let vectorEdge log =
+  let input = Vector.slice 1000 1041 (Vector.init 1100 identity)
+  match Vector.pop (Vector.reverse input) with
+  | None -> -1
+  | Some (_, rest) -> Vector.length (Vector.map (fun i -> mark log i i) rest)
+
 tests : Test.Suite Test.Context { Concurrency }
 let tests = Test.describe "observable evaluation order" [
+  Test.test "mapping crosses an unaligned vector boundary and skips the spare slot" (observe vectorEdge 40 (List.reverse (List.range 1001 1041))),
+  Test.test "vector initialization and update call only valid indices" (observe vectorUpdates 42 (List.range 0 34)),
+  Test.test "vector callbacks visit exactly the visible slots of a reversed slice" (observe vectorTraversal 0 vectorTrace),
   Test.test "reversed deque callbacks cross both fingers and inner pairs in order" (observe dequeOrder 0 dequeTrace),
   Test.test "array partitions break equal-size ties to the right" partitionOrder,
   Test.test "an inconsistent comparator retains the heap fallback trace" heapOrder,

@@ -45,6 +45,7 @@ let resolve ctx name =
     "HashSet",
     "PriorityQueue",
     "Deque",
+    "Vector",
     "Path",
     "Instant",
     "Duration",
