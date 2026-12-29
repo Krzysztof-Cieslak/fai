@@ -190,6 +190,26 @@ let membership rt path temp =
     released
   ]
 
+reversed : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let reversed rt path temp =
+  let owners = [| Some temp, None |]
+  let reverse = Array.reverse owners
+  let replaced = Array.unsafeSet 0 None owners
+  let held = exists rt.fs path true
+  let last =
+    match Array.unsafeGet 1 reverse with
+    | Some owner -> rt.fs.temporaryPath owner = Ok path
+    | None -> false
+  let gone = exists rt.fs path false
+  Expect.all [
+    held,
+    Expect.isTrue "only the reversed array retained the resource" (last && replaced = [|
+      None,
+      None
+    |]),
+    gone
+  ]
+
 snapshot : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
 let snapshot rt path temp =
   let original = [| Some temp |]
@@ -685,6 +705,7 @@ let keepSuffix rt path temp =
 
 tests : Test.Suite Test.Context { Clock, Concurrency, FileSystem, Net, Tls }
 let tests = Test.describe "last use of native resources" [
+  Test.test "array reversal transfers each resource into its new position" (withOwner reversed),
   Test.test "array membership releases an element with its last owner" (withOwner membership),
   Test.test "List.dropWhile releases a skipped owner before advancing" (withOwner dropPrefix),
   Test.test "List.drop transfers the owner in the surviving suffix" (withOwner keepSuffix),

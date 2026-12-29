@@ -70,6 +70,13 @@ let store text check =
 let privateStore report =
   has (MemoryCost.UniqueBuffer 0 MemoryCost.BufferOwner) report && report.cost.total.unique.allocation = zero
 
+let reverseArray text check =
+  let path = Library.key "Array"
+  let library =
+    "module Array\npublic reverse : Array 'a -> Array 'a\nlet reverse xs = Prim.arrayReverse xs"
+  let base = FunctionalBackend.put path (Bytes.fromString library) (DataTests.source text)
+  inspect (FunctionalBackend.members ["M", path] base) check
+
 let helper caller =
   let input = DataTests.source ("let f xs = " ++ caller)
   let text =
@@ -276,6 +283,12 @@ let tests = Test.describe "memory bounds and evidence" [
   Test.test "a private Boolean buffer can avoid its copy" (fun _ ->
     array "let f xs = Array.map (fun x -> if x then false else true) xs" (fun report ->
       has (MemoryCost.UniqueBuffer 0 MemoryCost.BufferOwner) report && report.cost.total.unique.allocation = zero && report.cost.total.always.allocation = once)),
+  Test.test "a private Float reversal needs no temporary element boxes" (fun _ ->
+    reverseArray "f : Array Float -> Array Float\nlet f xs = Array.reverse xs" (fun report ->
+      privateStore report && report.cost.total.always.allocation = once && report.cost.total.always.stack = MemoryCost.Constant)),
+  Test.test "a retained reversal still needs a copy even with private inputs" (fun _ ->
+    reverseArray "let f xs = (Array.reverse xs, xs)" (fun report ->
+      report.cost.total.unique.allocation <> zero && not (privateStore report))),
   Test.test "a retained array cannot assume the copy disappears" (fun _ ->
     array "let f xs = (Array.map (fun x -> if x then false else true) xs, xs)" (fun report ->
       report.cost.total.unique.allocation <> zero && not (has (MemoryCost.UniqueBuffer 0 MemoryCost.BufferOwner) report))),

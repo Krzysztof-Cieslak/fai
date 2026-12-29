@@ -1,8 +1,8 @@
 //! `Array` runtime unit tests: the contiguous, growable buffer intrinsics.
 //!
-//! These exercise the five intrinsics directly — [`fai_array_with_capacity`],
+//! These exercise array operations directly — [`fai_array_with_capacity`],
 //! [`fai_array_length`], [`fai_array_get`], [`fai_array_set`], [`fai_array_push`]
-//! (and the borrowed readers) — plus the structural [`values_equal`]/
+//! and [`fai_array_reverse`] (and the borrowed readers) — plus the structural [`values_equal`]/
 //! [`values_compare`] branches and the drop child-scan. Every test holds the
 //! global [`lock`] and asserts reference-count balance (the live count returns to
 //! its start); the in-place/grow tests additionally pin the cumulative allocation
@@ -46,6 +46,109 @@ fn arr_get_int(a: Value, i: i64) -> i64 {
 fn len_of(a: Value) -> usize {
     // SAFETY: `a` is a boxed array.
     unsafe { array_len(a) }
+}
+
+#[test]
+fn reversal_skips_uninitialized_capacity_and_preserves_it_for_push() {
+    let _guard = lock();
+    let before = live_count();
+    let a = fai_array_with_capacity(imm_int(512));
+    let b = fai_array_push(fai_array_push(a, big()), imm_int(42));
+    reset_allocations();
+    let result = fai_array_push(fai_array_reverse(b), imm_int(7));
+    assert_eq!(result, a);
+    assert_eq!((allocations(), array_copies()), (0, 0));
+    assert_eq!(len_of(result), 3);
+    assert_eq!(arr_get_int(result, 0), 42);
+    assert_eq!(arr_get_int(result, 1), BIG);
+    assert_eq!(arr_get_int(result, 2), 7);
+    fai_drop(result);
+    assert_eq!(live_count(), before);
+}
+
+#[test]
+fn reversing_a_retained_empty_array_keeps_the_reservation() {
+    let _guard = lock();
+    let before = live_count();
+    let a = fai_array_with_capacity(imm_int(256));
+    reset_allocations();
+    let result = fai_array_reverse(fai_dup(a));
+    assert_eq!(result, a);
+    assert_eq!((allocations(), array_copies()), (0, 0));
+    fai_drop(a);
+    fai_drop(result);
+    assert_eq!(live_count(), before);
+}
+
+#[test]
+fn reversing_a_retained_singleton_does_not_acquire_its_element() {
+    let _guard = lock();
+    let before = live_count();
+    let value = big();
+    let a = arr_from(&[value]);
+    reset_allocations();
+    let result = fai_array_reverse(fai_dup(a));
+    assert_eq!(result, a);
+    assert_eq!((allocations(), array_copies()), (0, 0));
+    // SAFETY: the shared array still owns the live element.
+    assert_eq!(unsafe { rc_load(as_obj(value)) }, 1);
+    fai_drop(a);
+    fai_drop(result);
+    assert_eq!(live_count(), before);
+}
+
+#[test]
+fn reversal_copies_published_array_slots_and_preserves_duplicate_owners() {
+    let _guard = lock();
+    let before = live_count();
+    let value = big();
+    let a = arr_from(&[value, fai_dup(value), imm_int(42)]);
+    fai_mark_shared(a);
+    reset_allocations();
+    let result = fai_array_reverse(fai_dup(a));
+    assert_ne!(result, a);
+    assert_eq!((allocations(), array_copies()), (1, 1));
+    assert_eq!(arr_get_int(a, 0), BIG);
+    assert_eq!(arr_get_int(a, 2), 42);
+    fai_drop(a);
+    assert_eq!(arr_get_int(result, 0), 42);
+    assert_eq!(arr_get_int(result, 1), BIG);
+    assert_eq!(arr_get_int(result, 2), BIG);
+    fai_drop(result);
+    assert_eq!(live_count(), before);
+}
+
+#[test]
+fn reversing_raw_floats_preserves_signs_and_nan_payloads() {
+    let _guard = lock();
+    let before = live_count();
+    let nan = f64::from_bits(0xfff8_1234_5678_9abc);
+    let a = arr_from_floats(&[-0.0, 1.0, nan]);
+    reset_allocations();
+    let result = fai_array_reverse(a);
+    assert_eq!(result, a);
+    assert_eq!((allocations(), array_copies()), (0, 0));
+    assert_eq!(arr_get_float(result, 0).to_bits(), nan.to_bits());
+    assert_eq!(arr_get_float(result, 1), 1.0);
+    assert_eq!(arr_get_float(result, 2).to_bits(), (-0.0f64).to_bits());
+    fai_drop(result);
+    assert_eq!(live_count(), before);
+}
+
+#[test]
+fn reversing_a_shared_float_array_keeps_both_raw_layouts() {
+    let _guard = lock();
+    let before = live_count();
+    let a = arr_from_floats(&[0.0, -0.0]);
+    reset_allocations();
+    let result = fai_array_reverse(fai_dup(a));
+    assert_ne!(a, result);
+    assert_eq!((allocations(), array_copies()), (1, 1));
+    assert_eq!(arr_get_float(a, 0).to_bits(), 0);
+    assert_eq!(arr_get_float(result, 0).to_bits(), 1 << 63);
+    fai_drop(result);
+    fai_drop(a);
+    assert_eq!(live_count(), before);
 }
 
 #[test]

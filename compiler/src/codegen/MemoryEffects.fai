@@ -105,7 +105,7 @@ let primitive op =
     | "fai_path_valid_borrowed" | "fai_path_is_absolute_borrowed" | "fai_text_pairs_contains_borrowed" -> []
     | "fai_crypto_equal" | "fai_regex_probe_text" | "fai_regex_probe_bytes" -> release
     | "fai_text_width" -> effect MemoryCost.IntegerBox (consuming 1)
-    | "fai_array_set" | "fai_array_push" | "fai_array_unique" -> copy 1
+    | "fai_array_set" | "fai_array_push" | "fai_array_unique" | "fai_array_reverse" -> copy 1
     | "fai_string_byte_at_borrowed" | "fai_string_bytes_all_borrowed" | "fai_bytes_get_borrowed" | "fai_is_valid_char_code" ->
       release
     | "fai_int_to_float" | "fai_float_from_bits" | "fai_sqrt" ->

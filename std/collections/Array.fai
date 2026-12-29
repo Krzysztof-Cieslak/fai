@@ -178,12 +178,13 @@ example: sum empty = 0
 example: sum [| -9223372036854775808, -1 |] = 9223372036854775807
 forall xs: sum xs = foldl (fun acc x -> acc + x) 0 xs
 
-/// Reverse an array. The unique owner reverses in place by swapping ends.
+/// Reverse an array. A unique buffer reverses in place; a shared buffer
+/// of at least two elements is copied once.
 public reverse : Array 'a -> Array 'a
-let reverse xs = reverseSwap xs 0 (Prim.arrayLength xs - 1)
-
-let reverseSwap xs i j = if i >= j then xs else reverseSwap (swap i j xs) (i + 1) (j - 1)
+let reverse xs = Prim.arrayReverse xs
 example: toList (reverse (fromList [1, 2, 3])) = [3, 2, 1]
+example: reverse [| -0.0, 0.0 |] = [| 0.0, -0.0 |]
+forall values: toList (reverse values) = List.reverse (toList values)
 
 /// Swap elements `i` and `j` (in place when the array is unique).
 let swap i j xs =

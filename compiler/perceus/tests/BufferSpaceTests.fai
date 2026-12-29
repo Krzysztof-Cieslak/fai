@@ -8,6 +8,15 @@ let size n = 32768 * n
 
 let repeated name answer inspect = RuntimeStats.bounded name 12 12000 answer inspect
 
+let reversed name copies ctx =
+  let n = 4097
+  let check stats = Expect.all [
+    count "one array per retained order" (copies + 1) stats.allocations,
+    count "only the array buffers" ((copies + 1) * (32 + 8 * n)) stats.allocatedBytes,
+    count "one copy only if shared" copies stats.arrayCopies
+  ]
+  RuntimeStats.measure ctx name n ((copies + 1) * (n - 1)) check
+
 let membership name ctx =
   let compare hit miss = Expect.all [
     count "no new objects on a full scan" hit.allocations miss.allocations,
@@ -96,6 +105,8 @@ let headers name bytes =
 
 tests : Test.Suite Test.Context { Env, ProcessHost.Process }
 let tests = Test.describe "allocator backing after repeated operations" [
+  Test.test "first-class reversal transfers raw Float slots" (reversed "reversedFloats" 0),
+  Test.test "a retained Float reversal copies only the buffer" (reversed "retainedFloats" 1),
   Test.test "membership scans a shared Float array without boxing each slot" (membership "floatMembership"),
   Test.test "generic membership borrows raw Float slots" (membership "genericMembership"),
   Test.test "first-class membership borrows raw Float slots" (membership "indirectMembership"),

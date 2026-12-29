@@ -21,6 +21,9 @@ let keepOriginal xs =
   (Array.toList xs, Array.toList ys)
 example: keepOriginal [| 1, 2, 3 |] = ([1, 2, 3], [2, 3, 4])
 
+let bothOrders xs = (Array.reverse xs, xs)
+example: bothOrders [| -0.0, 1.5 |] = ([| 1.5, -0.0 |], [| -0.0, 1.5 |])
+
 /// Repeat one immutable value; nonpositive counts produce an empty array.
 public copies : Int -> 'a -> Array 'a
 let copies count value = Array.repeat count value

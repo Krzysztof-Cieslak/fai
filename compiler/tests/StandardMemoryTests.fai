@@ -97,6 +97,7 @@ let traversals = group "function traversal" [
 // Indices refer to the source parameters, starting at one. In particular
 // reverse needs exclusive links; map also has a separate callback cost.
 let conditional = [
+  ("Array.reverse", "function total uniqueBuffer:1"),
   ("Async.mapConcurrentInScope", "function traversal uniqueSpine:3"),
   ("Async.parallelInScope", "function traversal uniqueSpine:2"),
   ("HashDict.placeEntry", "function total uniqueBuffer:2"),

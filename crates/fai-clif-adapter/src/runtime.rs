@@ -239,6 +239,7 @@ pub(crate) fn functions() -> Addresses {
         fai_record_update,
         fai_array_with_capacity,
         fai_array_repeat,
+        fai_array_reverse,
         fai_allocation_size_panic,
         fai_benchmark_begin,
         fai_benchmark_end,
