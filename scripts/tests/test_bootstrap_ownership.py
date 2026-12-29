@@ -386,6 +386,39 @@ class BackendTests(unittest.TestCase):
         checked = ownership.project(self.entry, {})
         self.assertEqual(checked["blocks"][0]["paths"], [{"transfers": [0, 2], "drops": []}])
 
+    def descent(self):
+        self.scan()
+        self.entry.update(cursors=[], peeks=[[2, 0]], projections=[[2, False]], compactFields=[[2, "uniform"]])
+        self.block["steps"][0][3] = ["field", 2, 3]
+
+    def test_a_uniform_successor_can_use_its_own_borrowed_parameter(self):
+        self.descent()
+        checked = ownership.project(self.entry, {})
+        self.assertEqual(checked["blocks"][0]["paths"], [{"transfers": [0, 2], "drops": []}])
+
+    def test_a_surviving_unrelated_root_cannot_supply_a_borrowed_successor(self):
+        self.descent()
+        self.entry["parameters"].append(1)
+        self.entry["loans"].append(1)
+        self.entry["signature"].update(arguments=["word", "word"], borrowed=[True, True])
+        self.block["params"].append(1)
+        self.block["exit"] = ["recur", [0, 2]]
+        with self.assertRaisesRegex(ValueError, "own borrowed parameter"):
+            ownership.project(self.entry, {})
+
+    def test_lending_a_slot_does_not_authorize_a_consuming_loop_argument(self):
+        self.descent()
+        self.entry["signature"]["borrowed"] = [False]
+        self.entry["loans"] = [2]
+        with self.assertRaisesRegex(ValueError, "own borrowed parameter"):
+            ownership.project(self.entry, {})
+
+    def test_a_loop_successor_needs_explicit_uniform_layout_evidence(self):
+        self.descent()
+        self.entry["compactFields"] = []
+        with self.assertRaisesRegex(ValueError, "own borrowed parameter"):
+            ownership.project(self.entry, {})
+
     def test_a_list_head_cannot_become_a_borrowed_tail(self):
         self.scan()
         self.block["steps"][0][3][1] = 0

@@ -334,6 +334,7 @@ def slot_aliases(fn, types, blocks, loans, calls):
           and all(slot not in loans and root not in peeks and types[slot] == types[root] == "word"
                   for slot, root in peeks.items()), "invalid borrowed slot map")
     found = set()
+    direct = {}
     for block in blocks.values():
         check(peeks.keys().isdisjoint(block["params"]), "a block argument cannot introduce a slot loan")
         entered = block["params"] + block["inherited"]
@@ -367,12 +368,20 @@ def slot_aliases(fn, types, blocks, loans, calls):
                       "missing uniform slot or incorrect ultimate owner")
                 verify(reg)
                 found.add(reg)
+                if field and step[-1] is None and dict(fn.get("compactFields", [])).get(reg) == "uniform":
+                    direct[reg] = args[0]
             elif owner_width(types[reg]):
                 counts[reg] += 1
         exit = block["exit"]
         if exit[0] == "branch":
             verify(exit[1])
             check(peeks.keys().isdisjoint(block["yes"] + block["no"]), "branch releases a borrowed slot")
+        elif exit[0] == "recur":
+            for param, arg, lent in zip(fn["parameters"], exit[1], fn["signature"]["borrowed"], strict=True):
+                if arg in peeks:
+                    verify(arg)
+                    check(lent and param in loans and peeks[arg] == param and direct.get(arg) == param,
+                          "loop slot must descend from its own borrowed parameter")
         elif exit[0] != "trap":
             outgoing = exit[1:] if exit[0] == "return" else exit[-1]
             check(peeks.keys().isdisjoint(outgoing), "borrowed slot escaped its lifetime")
@@ -578,7 +587,8 @@ def project(fn, calls):
                 arg = exit[-1][i]
                 if loan:
                     param = fn["parameters"][i]
-                    check(arg == param or {arg, param} <= cursors, "loop changes a loan")
+                    descends = exit[0] == "recur" and dict(fn.get("peeks", [])).get(arg) == param
+                    check(arg == param or {arg, param} <= cursors or descends, "loop changes a loan")
                 else:
                     consumed.append(arg)
         elif exit[0] == "return":

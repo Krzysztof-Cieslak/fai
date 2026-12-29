@@ -85,3 +85,139 @@ let candidate def borrowed =
     accept root (chain fn def.id root result root 4 body)
   | { bindings = { op = Anf.Tag root _ | _ } :: _ | _ } :: _ -> accept root (lookup fn def.id root)
   | _ -> None
+
+// A branch may apply a callback or pass it to an unknown function.
+// The latter still acquires an owner on the branch taking that path.
+let callback fn borrowed =
+  let called binding =
+    match binding.op with
+    | Anf.Apply root args ->
+      if Dict.get root fn.counts = Some ValueShape.CheckHeader && not (List.member root args) then
+        [root]
+      else
+        []
+    | _ -> []
+  let once block =
+    match block.exit with
+    | Anf.Link _ _ | Anf.Recur _ -> false
+    | _ -> true
+  if List.all once fn.blocks then
+    let roots = List.concatMap (fun b -> List.concatMap called b.bindings) fn.blocks
+    match roots with
+    | [root] -> position root fn.arguments borrowed 0
+    | _ -> None
+  else
+    None
+
+// Every loop edge advances a single parameter to a direct field of
+// itself. The outer owner holds the entire chain, including any handles
+// in skipped alternatives. The next cursor cannot also escape through a call.
+let steps fn root index =
+  let projected table binding =
+    match binding.op with
+    | Anf.Field source _ _ ->
+      if source = root && Dict.member binding.id fn.projections && Dict.get binding.id fn.compactFields = Some ValueShape.Uniform then
+        Set.insert binding.id table
+      else
+        table
+    | _ -> table
+  let bindings = List.concatMap (fun b -> b.bindings) fn.blocks
+  let fields = List.foldl projected Set.empty bindings
+  let inspect state block =
+    match (state, block.exit) with
+    | (Some found, Anf.Recur args) ->
+      match List.head (List.drop index args) with
+      | Some next -> if Set.member next fields then Some (Dict.insert next root found) else None
+      | None -> None
+    | (_, Anf.Link _ _) -> None
+    | _ -> state
+  match List.foldl inspect (Some Dict.empty) fn.blocks with
+  | None -> Dict.empty
+  | Some found ->
+    let slot id = Dict.member id found
+    let separate id = id <> root && not (slot id)
+    let valid binding =
+      match binding.op with
+      | Anf.Field id _ _ | Anf.Tag id _ -> id = root || separate id
+      | op -> List.all separate (Anf.inputs op)
+    let edge block =
+      match block.exit with
+      | Anf.Recur args -> List.length (List.filter slot args) = 1 && not (List.member root args)
+      | ending -> List.all separate (Anf.operands ending)
+    if not (Dict.isEmpty found) && List.all valid bindings && List.all edge fn.blocks then
+      found
+    else
+      Dict.empty
+
+internal descent : Anf.Function -> Int -> Dict Int Int
+let descent fn index =
+  match (fn.blocks, List.head (List.drop index fn.arguments)) with
+  | ({ bindings = { op = Anf.Tag root _ | _ } :: _ | _ } :: _, Some param) ->
+    if param = root then steps fn root index else Dict.empty
+  | _ -> Dict.empty
+
+internal branching : Anf.Definition -> List Bool -> Option Int
+let branching def borrowed =
+  let fn = def.entry
+  let blocks = List.length fn.blocks
+  if blocks < 2 || blocks > 16 || Dict.size fn.repr > 80 || List.length fn.arguments > 6 || not (Dict.isEmpty def.lambdas && Dict.isEmpty def.generated) || Option.isSome def.scan || Option.isSome (Global.owner def.id) || Global.contract def.id || Option.isSome (Global.harness def.id) then
+    None
+  else
+    match callback fn borrowed with
+    | Some index -> Some index
+    | None ->
+      match fn.blocks with
+      | { bindings = { op = Anf.Tag root _ | _ } :: _ | _ } :: _ ->
+        match position root fn.arguments borrowed 0 with
+        | Some index ->
+          if Dict.get root fn.repr = Some Anf.Word && not (Dict.isEmpty (descent fn index)) then
+            Some index
+          else
+            None
+        | None -> None
+      | _ -> None
+
+// A closure already keeps its captures until it returns. A uniform
+// element belongs to its array in the same way that a uniform field
+// belongs to its record. The original owners cannot be updated in place
+// by an unrelated alias during this call.
+internal fromCapture : Anf.Function -> Int -> Bool
+let fromCapture fn id =
+  if List.isEmpty fn.captures then
+    false
+  else if List.member id fn.captures then
+    true
+  else if Dict.size fn.repr > 96 then
+    false
+  else
+    let extend table b =
+      let field base =
+        match Dict.get base table with
+        | Some depth -> if depth < 4 then Dict.insert b.id (depth + 1) table else table
+        | None -> table
+      match b.op with
+      | Anf.Native (DataOp.Get DataOp.Uniform _) [base, _] -> field base
+      | Anf.Field base _ _ -> if Dict.member b.id fn.projections then field base else table
+      | _ -> table
+    let start = Dict.fromList (List.map (fun id -> (id, 0)) fn.captures)
+    let visit table block = List.foldl extend table block.bindings
+    Dict.member id (List.foldl visit start fn.blocks)
+
+// A call from inside a closure can lend one of its captures for the
+// entire call. Use this fact only to decide whether another body is
+// worthwhile. Ownership insertion still proves the loan at every use.
+internal captured : Global.Name -> Int -> Anf.Definition -> Bool
+let captured target index def =
+  let inside fn =
+    let uses binding =
+      match binding.op with
+      | Anf.Direct name args ->
+        if name = target then
+          match List.head (List.drop index args) with
+          | Some id -> fromCapture fn id
+          | None -> false
+        else
+          false
+      | _ -> false
+    List.any (fun b -> List.any uses b.bindings) fn.blocks
+  List.any inside (Dict.values def.lambdas)

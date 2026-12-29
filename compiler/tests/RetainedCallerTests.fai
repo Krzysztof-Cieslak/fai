@@ -1,0 +1,126 @@
+module RetainedCallerTests
+
+let controls = { FunctionalOptimize.enabled with inline = false }
+
+let library =
+  "module C\npublic run : Bool -> (Int -> Int) -> Int -> Int\nlet run flag f x = if flag then f x else x\n"
+
+let closure = "let holder f = fun x -> run true f x\n"
+
+let consumer = "module M\nlet f g x = (C.run true g x, C.run false g x)"
+
+let caller = Global.name "M" "f"
+
+let target = Global.name "C" "run"
+
+let retained = RetainedCall.name target
+
+let start =
+  FunctionalBackend.empty 8192 |> FunctionalBackend.configure controls |> FunctionalBackend.members [
+    "C",
+    "M"
+  ] |> FunctionalBackend.put "M" (Bytes.fromString consumer)
+
+let compile body db =
+  let revision = FunctionalBackend.put "C" (Bytes.fromString (library ++ body)) db
+  FunctionalWorkspace.run ScalarWorkspace.Objects ["C", "M"] revision
+
+let calls result =
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf caller) result.db
+  let direct step =
+    match step with
+    | Owned.Eval { op = Anf.Direct name _ | _ } _ -> [name]
+    | _ -> []
+  match reply.result with
+  | Ok (FunctionalBackend.Function def) ->
+    List.concatMap (fun b -> List.concatMap direct b.steps) def.entry.blocks
+  | _ -> []
+
+let changed _ =
+  let initial = compile "" start
+  let on = compile closure initial.db
+  let alternate = "let holder f = fun x -> run false f x"
+  let still = compile alternate on.db
+  let removed = compile "" still.db
+  let key = FunctionalBackend.OwnershipOf caller
+  Expect.all [
+    Expect.isTrue "ordinary calls consume" (calls initial = [target, target]),
+    Expect.isTrue "a new entry changes the external caller" (calls on = [
+      retained,
+      target
+    ] && List.member key on.trace.runs),
+    Expect.isTrue "an unchanged convention stops before the caller" (calls still = calls on && not (List.member key still.trace.runs)),
+    Expect.isTrue "fresh and edited native programs agree" (still.output = (compile alternate start).output && on.output = (compile closure start).output && removed.output = initial.output),
+    Expect.isTrue "the last closure disappearing restores ordinary calls" (calls removed = calls initial && List.member key removed.trace.runs)
+  ]
+
+let holders n =
+  let code i = "let holder" ++ Int.toString i ++ " f = fun x -> run true f x\n"
+  String.join "" (List.map code (List.range 0 n))
+
+let tooMany _ =
+  let a = compile (holders 8) start
+  let b = compile (holders 9) a.db
+  let c = compile (holders 7) b.db
+  Expect.all [
+    Expect.isTrue "eight same-file callers qualify" (calls a = [retained, target]),
+    Expect.isTrue "a ninth caller keeps the original entry" (calls b = [
+      target,
+      target
+    ] && b.output = (compile (holders 9) start).output),
+    Expect.isTrue "reducing the caller set restores the loan" (calls c = calls a && c.output = (compile (holders 7) start).output)
+  ]
+
+let bad _ =
+  let initial = compile closure start
+  let error = "let holder f = fun x -> run true missing x"
+  let broken = compile error initial.db
+  let recovery = compile closure broken.db
+  let missing = compile "" recovery.db
+  Expect.all [
+    Expect.isTrue "a broken helper produces the same diagnostics" (not (List.isEmpty broken.output.diagnostics) && broken.output = (compile error start).output),
+    Expect.isTrue "repair restores the prior entry" (recovery.output = initial.output && calls recovery = [
+      retained,
+      target
+    ]),
+    Expect.isTrue "a later removal is still valid" (missing.output = (compile "" start).output && calls missing = [
+      target,
+      target
+    ])
+  ]
+
+let unaffected _ =
+  let other = "let make n = fun f -> run true f n\n"
+  let never = compile other start
+  let stored = compile (other ++ closure) never.db
+  let edit = other ++ "let holder f = fun x -> run true f (x + 1)"
+  let next = compile edit stored.db
+  Expect.all [
+    Expect.isTrue "the callback itself must have an owner" (calls never = [target, target]),
+    Expect.isTrue "other arguments can be computed" (calls stored = [
+      retained,
+      target
+    ] && calls next = calls stored),
+    Expect.isTrue "input arithmetic changes only the closure" (not (List.member (FunctionalBackend.OwnershipOf caller) next.trace.runs) && next.output = (compile edit start).output)
+  ]
+
+let unrelated _ =
+  let initial = compile (closure ++ "let other x = x + 1") start
+  let body = closure ++ "let other x = x + 42"
+  let updated = compile body initial.db
+  Expect.all [
+    Expect.isTrue "the other body changes its own native code" (updated.output <> initial.output && updated.output = (compile body start).output),
+    Expect.isTrue "the same references preserve the calling convention query" (calls updated = [
+      retained,
+      target
+    ] && not (List.member (FunctionalBackend.Convention target) updated.trace.runs))
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "external callers of a retained helper" [
+  Test.test "a different module depends only on the selected convention" changed,
+  Test.test "the caller budget is exact at eight references" tooMany,
+  Test.test "malformed callers recover with the same calling convention" bad,
+  Test.test "an unrelated edit with the same call graph stops before loan selection" unrelated,
+  Test.test "the owner of another capture cannot qualify the callback" unaffected
+]

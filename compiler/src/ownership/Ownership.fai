@@ -57,7 +57,7 @@ let binding callbacks parents ctx instruction future =
       | Some { retained = Some index | _ } ->
         match List.head (List.drop index args) with
         | Some root ->
-          if RetainedCall.held ctx.fn.projections parents ctx.loans after root 4 then
+          if RetainedCall.held ctx.fn.projections parents ctx.loans after root 4 || (callbacks && RetainedCall.fromCapture ctx.fn root) then
             { instruction with op = Anf.Direct (RetainedCall.name target) args }
           else
             instruction
@@ -149,15 +149,16 @@ let loan acc pair =
   | (id, true) -> Set.insert id acc
   | _ -> acc
 
-function : FunctionalOptimize.Options -> CallFacts.Table -> ClosureUse.Analysis -> Escape.Profiles -> Option Anf.Scan -> CallFacts.Signature -> Anf.Function -> Owned.Function
-let function options calls analysis profiles scan signature fn =
+function : FunctionalOptimize.Options -> CallFacts.Table -> ClosureUse.Analysis -> Escape.Profiles -> Option Anf.Scan -> Dict Int Int -> CallFacts.Signature -> Anf.Function -> Owned.Function
+let function options calls analysis profiles scan descendants signature fn =
   let pairs = List.zip fn.arguments signature.borrowed
   let parameters = List.foldl loan (Set.fromList fn.captures) pairs
   let cursors =
     match scan with
     | Some info -> if Set.member info.root parameters then info.cursors else Set.empty
     | None -> Set.empty
-  let loans = Set.union parameters cursors
+  let loans =
+    Dict.foldl (fun id _ acc -> Set.insert id acc) (Set.union parameters cursors) descendants
   let ctx = { calls = calls, cursors = cursors, fn = fn, loans = loans, signature = signature }
   let empty = { blocks = [], candidates = Dict.empty, inherited = Dict.empty }
   let parents =
@@ -178,7 +179,7 @@ let function options calls analysis profiles scan signature fn =
     cursors = cursors,
     loans = loans,
     original = fn,
-    peeks = Dict.empty,
+    peeks = descendants,
     signature = signature,
     tree = match scan with
     | Some { root, tree = true | _ } -> if Set.member root cursors then Some root else None
@@ -195,7 +196,7 @@ let lifted options calls analysis profiles _ fn =
     reuse = None,
     shape = fn.shape
   }
-  function options calls analysis profiles None sig fn
+  function options calls analysis profiles None Dict.empty sig fn
 
 internal insertWith : FunctionalOptimize.Options -> CallFacts.Table -> ClosureUse.Analysis -> Escape.Profiles -> Anf.Definition -> Result Owned.Definition String
 let insertWith options ordinary analysis profiles definition =
@@ -207,10 +208,14 @@ let insertWith options ordinary analysis profiles definition =
       Err "map loop requires a private source array"
     else
       let entry =
-        function options calls analysis profiles definition.scan signature definition.entry
-      let alternate =
-        Option.map (fun sig ->
-          function options calls analysis profiles None sig definition.entry) (CallFacts.partner signature)
+        function options calls analysis profiles definition.scan Dict.empty signature definition.entry
+      let retained sig =
+        let extra =
+          match signature.retained with
+          | Some i -> RetainedCall.descent definition.entry i
+          | None -> Dict.empty
+        function options calls analysis profiles None extra sig definition.entry
+      let alternate = Option.map retained (CallFacts.partner signature)
       let lambdas = Dict.map (lifted options calls analysis profiles) definition.lambdas
       Ok {
         alternate = alternate,

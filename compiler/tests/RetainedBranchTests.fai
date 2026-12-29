@@ -1,0 +1,175 @@
+module RetainedBranchTests
+
+let settings = { FunctionalOptimize.enabled with inline = false }
+
+let target = Global.name "M" "run"
+
+let extra = RetainedCall.name target
+
+let conditional =
+  "run : Bool -> (Int -> Int) -> Int -> Int\nlet run flag f x = if flag then f x else x\n"
+
+let wrapper = "let wrap f = fun x -> run true f x\n"
+
+let chain =
+  "type Steps = | Stop | Next (Int -> Int) Steps\nlet run path n =\n  match path with\n  | Stop -> n\n  | Next f tail -> run tail (f n)\n"
+
+let capture = "let wrap xs = fun n -> run xs n\n"
+
+let array =
+  "module Array\npublic unsafeGet : Int -> Array 'a -> 'a\nlet unsafeGet i xs = Prim.arrayGet xs i"
+
+let inspect options text name check =
+  let key = Library.key "Array"
+  let before = FunctionalBackend.put key (Bytes.fromString array) (DataTests.source text)
+  let db = FunctionalBackend.configure options (FunctionalBackend.members ["M", key] before)
+  let (_, response) = Query.get (FunctionalBackend.OwnershipOf (Global.name "M" name)) db
+  match response.result with
+  | Ok (FunctionalBackend.Function def) ->
+    match NativeBatch.emit def with
+    | Ok batch -> Expect.isTrue text (OwnershipVerify.check def = Ok () && check def batch)
+    | Err why -> Expect.fail why
+  | _ -> Expect.fail ("failed to compile " ++ text)
+
+let steps fn = List.concatMap (fun b -> b.steps) fn.blocks
+
+let calls fn =
+  let direct step =
+    match step with
+    | Owned.Eval { op = Anf.Direct name _ | _ } _ -> [name]
+    | _ -> []
+  List.concatMap direct (steps fn)
+
+let applications fn =
+  let kind step =
+    match step with
+    | Owned.Eval { op = Anf.Apply _ _ | _ } _ -> [false]
+    | Owned.Eval { op = Anf.ApplyBorrowed _ _ | _ } _ -> [true]
+    | _ -> []
+  List.concatMap kind (steps fn)
+
+let absent opts text = inspect opts text "run" (fun def _ -> Option.isNone def.alternate)
+
+let ordinaryAndRetained _ =
+  let check def batch =
+    match def.alternate with
+    | None -> false
+    | Some other ->
+      let name = (NativeLayout.direct extra other.signature).name
+      let expected = (NativeLayout.direct target def.entry.signature).name
+      let targets key =
+        match List.find (fun f -> f.signature.name = key) batch.functions with
+        | Some f -> ScalarCodeTests.calls f
+        | None -> []
+      def.entry.signature.retained = Some 1 && not (Set.member 1 def.entry.loans) && Set.member 1 other.loans && applications def.entry = [
+        false
+      ] && applications other = [
+        true
+      ] && List.member "fai_apply_one_borrowed" (targets name) && List.member "fai_apply_one" (targets expected) && List.member expected (targets (NativeLayout.wrapper target)) && not (List.member name (targets (NativeLayout.wrapper target)))
+  inspect settings (conditional ++ wrapper) "run" check
+
+let pass text =
+  let check def _ =
+    match Dict.values def.lambdas with
+    | [fn] -> calls fn = [extra] && not (List.member (Owned.Dup 0) (steps fn))
+    | _ -> false
+  inspect settings text "wrap" check
+
+let differentUses _ =
+  let text =
+    "type Holder = { send : (Int -> Int) -> Int }\nrun : Bool -> (Int -> Int) -> Holder -> Int\nlet run flag f other = if flag then f 42 else other.send f\nlet wrap f = fun op -> run true f op"
+  let passArg block =
+    let pass step =
+      match step with
+      | Owned.Eval { op = Anf.Apply _ [1] | _ } _ -> true
+      | _ -> false
+    List.any pass block.steps && List.member (Owned.Dup 1) block.steps && not (List.member (Owned.Drop 1) block.steps)
+  let check def _ =
+    match def.alternate with
+    | Some alt ->
+      List.any passArg alt.blocks && List.length (List.filter (fun s ->
+        s = Owned.Dup 1) (steps alt)) = 1 && List.member true (applications alt)
+    | None -> false
+  inspect settings text "run" check
+
+let selected _ =
+  let text = conditional ++ wrapper ++ "let twice f value = (run true f value, run false f value)"
+  inspect settings text "twice" (fun def _ -> calls def.entry = [extra, target])
+
+let advances _ =
+  let check def _ =
+    match def.alternate with
+    | None -> false
+    | Some alt ->
+      let valid block =
+        match block.exit with
+        | Anf.Recur [next, _] -> Dict.get next alt.peeks = Some 0 && Set.member next alt.loans
+        | _ -> false
+      def.entry.signature.retained = Some 0 && not (Set.member 0 def.entry.loans) && Set.member 0 alt.loans && List.any valid alt.blocks && applications alt = [
+        true
+      ] && not (List.member (Owned.Drop 0) (steps alt))
+  inspect settings (chain ++ capture) "run" check
+
+let rejectsWrongOwner _ =
+  let check def _ =
+    match def.alternate with
+    | None -> false
+    | Some alt ->
+      let move block =
+        match block.exit with
+        | Anf.Recur [_, n] -> { block with exit = Anf.Recur [1, n] }
+        | _ -> block
+      let corrupt = { def with alternate = Some { alt with blocks = List.map move alt.blocks } }
+      Result.isErr (OwnershipVerify.check corrupt) && Result.isErr (NativeBatch.emit corrupt)
+  inspect settings (chain ++ capture) "run" check
+
+let change _ =
+  let run text db =
+    let bytes = Bytes.fromString ("module M\n" ++ text)
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] (FunctionalBackend.put "M" bytes db)
+  let empty = FunctionalBackend.configure settings (DataTests.source "")
+  let ordinary = conditional ++ "let wrap f x = run true f x"
+  let held = conditional ++ wrapper
+  let still = conditional ++ "let wrap f = fun n -> run false f n"
+  let invalid = conditional ++ "let wrap f = fun n -> run true missing n"
+  let a = run ordinary empty
+  let b = run held a.db
+  let c = run still b.db
+  let bad = run invalid c.db
+  let back = run held bad.db
+  let gone = run ordinary back.db
+  let code info = Dict.get "M.run" info.output.objects
+  Expect.all [
+    Expect.isTrue "the new caller enables an entry" (Option.isSome (code a) && code a <> code b && b.output = (run held empty).output),
+    Expect.isTrue "an equivalent witness keeps the emitted entry cached" (c.output = (run still empty).output && code c = code b && not (List.member (FunctionalBackend.Emitted target) c.trace.runs)),
+    Expect.isTrue "a bad caller recovers without a stale convention" (not (List.isEmpty bad.output.diagnostics) && bad.output = (run invalid empty).output && back.output = b.output && gone.output = a.output)
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "retained conditional calls" [
+  Test.test "a conditional callback has independent borrowing and consuming entries" ordinaryAndRetained,
+  Test.test "a closure can lend its callback" (fun _ -> pass (conditional ++ wrapper)),
+  Test.test "a consuming branch obtains its own callback owner" differentUses,
+  Test.test "a later use permits the loan and a final use transfers" selected,
+  Test.test "a projected successor borrows the original chain across calls" advances,
+  Test.test "a captured chain selects the additional entry" (fun _ -> pass (chain ++ capture)),
+  Test.test "an element and its field belong to the same captured table" (fun _ ->
+    pass (chain ++ "type Box = { path : Steps, sibling : String }\nwrap : Array Box -> (Int -> Int)\nlet wrap xs = fun n -> run (Array.unsafeGet 0 xs).path n")),
+  Test.test "unrelated loop words cannot replace a loan" rejectsWrongOwner,
+  Test.test "a missing caller supplies no evidence" (fun _ -> absent settings conditional),
+  Test.test "a last use never justifies an additional body" (fun _ ->
+    absent settings (conditional ++ "let wrap f x = run true f x")),
+  Test.test "a closure argument does not borrow a different capture" (fun _ ->
+    absent settings (conditional ++ "let wrap n = fun f -> run true f n")),
+  Test.test "callbacks disabled keeps the consuming entry" (fun _ ->
+    absent { settings with callbacks = false } (conditional ++ wrapper)),
+  Test.test "borrowing disabled keeps the consuming entry" (fun _ ->
+    absent { settings with borrow = false } (conditional ++ wrapper)),
+  Test.test "a changed callback cannot be a loop invariant" (fun _ ->
+    absent settings "let run f g n = if n <= 0 then f n else run g f (n - 1)\nlet wrap f = fun g -> run f g 3"),
+  Test.test "a rebuilt successor is owned" (fun _ ->
+    absent settings "type Walk = | End | More (Int -> Int) Walk\nlet run xs n = match xs with | End -> n | More f tail -> run (More f tail) (f n)\nlet wrap xs = fun n -> run xs n"),
+  Test.test "a successor also used as a value requires an owner" (fun _ ->
+    absent settings "type Walk = | End | More (Walk -> Int) Walk\nlet run xs n = match xs with | End -> n | More f tail -> run tail (f tail)\nlet wrap xs = fun n -> run xs n"),
+  Test.test "a changing caller preserves the signature cutoff and error recovery" change
+]

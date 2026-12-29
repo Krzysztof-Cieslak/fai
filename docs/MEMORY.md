@@ -1377,14 +1377,21 @@ server:
 
 - **D100 Interprocedural borrowing.** Propagate borrowing through direct calls,
   including mutually recursive definitions and module boundaries. An unchanged tail
-  parameter may stay borrowed; a changing parameter must have an owner for the next
-  iteration. A changed borrowing summary invalidates affected callers.
+  parameter may stay borrowed; a changing parameter needs an owner covering the
+  next iteration. A changed borrowing summary invalidates affected callers.
   A small non-recursive reader can also expose a direct entry borrowing one
   additional parameter. A retained argument, capture or live ancestor through
   at most four uniform projections can supply that loan. Its availability is
   part of the calling convention. The ordinary entry remains responsible for
   last uses: projecting a field can release a native resource in a sibling
   before a subsequent effect. First-class calls keep that same entry.
+  For conditional callbacks and tail traversals, require a lowered same-file
+  closure that retains the input before emitting a second entry. A captured
+  array can own a uniform element and its projected fields. A changing
+  parameter in this entry may only advance to its own direct uniform field
+  on each self-tail edge. The caller owns the full chain through return.
+  The compiler and the independent ownership reader both check the relation
+  on every edge. A stored callback acquires an owner on the storing branch.
   Replacing direct calls
   with byte readers also preserves the caller's projection ownership facts
   so that an unrelated last-use resource cannot survive an extra effect.

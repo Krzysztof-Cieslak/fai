@@ -157,7 +157,7 @@ let optimize callbacks calls fn =
   else
     let ctx = { callbacks = callbacks, calls = calls, fn = fn }
     let visit state block = scan ctx block state block.steps
-    let result = List.foldl visit { budget = 64, peeks = Dict.empty } fn.blocks
+    let result = List.foldl visit { budget = 64, peeks = fn.peeks } fn.blocks
     if Dict.isEmpty result.peeks && Dict.isEmpty fn.original.projections then
       fn
     else
