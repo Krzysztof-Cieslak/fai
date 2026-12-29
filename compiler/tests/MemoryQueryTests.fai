@@ -202,6 +202,27 @@ let renamed _ =
   let actual r = ToolData.at ["parameter", "name"] (find "unknownCallback" r)
   Expect.isTrue right.output (actual left = Json.String "old" && actual right = Json.String "new" && ToolData.get "total" left.value = ToolData.get "total" right.value)
 
+let noStandard _ =
+  let command =
+    Json.toString (ToolWire.tagged "Memory" (ToolWire.object [
+      ("standard", Json.Boolean true),
+      ("compiler", compiler)
+    ]))
+  let user = "public f : Int -> Int\nlet f n = n"
+  let (db, cache, first) = request (sources user "") None command
+  let (_, _, edited) = request (put "A" (user ++ "\nlet g x = [x]") db) cache command
+  let zero = ToolWire.number 0
+  Expect.all [
+    Expect.isTrue first.output (first.ok && first = edited && ToolData.get "compiler" first.value = compiler),
+    Expect.isTrue "user exports are excluded" (ToolData.get "functions" first.value = Json.Array [||]),
+    Expect.isTrue "an empty inventory has no guarantees" (ToolData.get "summary" first.value = ToolWire.object [
+      ("functions", zero),
+      ("zero", zero),
+      ("conditionalZero", zero),
+      ("traversalOnlyZero", zero)
+    ])
+  ]
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "memory query presentation" [
   Test.test "position and resolved name share the same result" same,
@@ -219,5 +240,6 @@ let tests = Test.describe "memory query presentation" [
   Test.test "inlined allocations use the caller's source coordinates" inlined,
   Test.test "bound detailed output independently of the proof" cap,
   Test.test "hidden row offsets do not change argument numbers" offsets,
-  Test.test "refresh names while reusing a callback summary" renamed
+  Test.test "refresh names while reusing a callback summary" renamed,
+  Test.test "a standard inventory ignores public workspace functions across edits" noStandard
 ]

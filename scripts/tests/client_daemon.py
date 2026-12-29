@@ -219,6 +219,45 @@ let answer = 1 / 0
         assert self.compare("query", "memory", "Main.reverse", "--explain") == reverse
         assert self.pid() == pid
 
+    def standard_memory(self):
+        write(self.source, "module Main\npublic f : Int -> Int\nlet f n = n\n")
+        result = self.compare("query", "memory", "--std")
+        assert result["schemaVersion"] == 1
+        rows = result["functions"]
+        names = [row["target"]["path"] for row in rows]
+        assert names == sorted(set(names))
+        assert all(row["target"]["visibility"] == "public" and row["target"]["span"]["file"].startswith("<std>/")
+                   for row in rows)
+        assert {"List.reverse", "List.map", "Array.length", "Prelude.|>"} <= set(names)
+        assert not {"Main.f", "List.reverseOnto", "Prelude.defaultRuntime"}.intersection(names)
+        assert all("findings" not in row and "truncated" not in row for row in rows)
+
+        def zero(report, key):
+            return report[key]["allocation"] == {"kind": "zero", "maxObjects": 0}
+
+        counts = {"functions": len(rows), "zero": 0, "conditionalZero": 0, "traversalOnlyZero": 0}
+        for row in rows:
+            conditional = row["assuming"] or row
+            if zero(row, "total"):
+                counts["zero"] += 1
+            elif zero(conditional, "total"):
+                counts["conditionalZero"] += 1
+            elif zero(row, "traversal") or zero(conditional, "traversal"):
+                counts["traversalOnlyZero"] += 1
+        assert result["summary"] == counts
+        detail = json.loads(self.invoke("query", "memory", "--std", "--explain").stdout)
+        assert detail["summary"] == counts
+        single = json.loads(self.invoke("query", "memory", "List.reverse", "--explain").stdout)
+        assert detail["compiler"] == result["compiler"] == single["compiler"]
+        reverse = detail["functions"][names.index("List.reverse")]
+        assert reverse == {k: v for k, v in single.items() if k not in ("schemaVersion", "compiler", "entry")}
+        human = self.invoke("query", "memory", "--std", "--message-format=human").stdout.decode()
+        assert f"{len(rows)} public standard-library functions" in human
+        assert "List.reverse:" in human and "uniqueSpine(1)" in human
+        assert self.invoke("query", "memory", "List.map", "--std", code=2).stderr
+        write(self.source, "module Main\nlet broken = ?\n")
+        assert json.loads(self.invoke("query", "memory", "--std").stdout) == result
+
     def parallel(self):
         write(self.source, HELLO)
         self.env["FAI_DAEMON_TEST_HOLD_MS"] = "400"
@@ -485,7 +524,7 @@ let main r = r.console.writeLine (Int.toString (List.length (build 100000000 [])
         self.invoke("check", "--no-examples")
 
 
-CASES = ("revisions", "replacement", "memory_query", "parallel", "retire_workers", "large_report", "tap", "idle",
+CASES = ("revisions", "replacement", "memory_query", "standard_memory", "parallel", "retire_workers", "large_report", "tap", "idle",
          "duplex", "timeout", "streamed_test", "disconnect", "lost_run", "lost_test", "fallback",
          "memory_limit", "supervised")
 

@@ -113,6 +113,13 @@ let conflicts state values =
   let has name = Dict.member name state.args.options
   let present = not (List.isEmpty values)
   match state.command.name with
+  | "memory" ->
+    if present && has "std" then
+      Some "--std cannot be used with <TARGET>"
+    else if not present && not (has "std") then
+      Some "missing required argument <TARGET> or --std"
+    else
+      None
   | "build" | "run" ->
     if has "bin" && present then Some "--bin cannot be used with [PATH]" else None
   | "publish" ->

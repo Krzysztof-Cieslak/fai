@@ -54,7 +54,9 @@ let query args name target =
     | "api" -> [("module", target)]
     | "search" -> [("pattern", target)]
     | "dependents" -> [("target", target), ("transitive", switch args "transitive")]
-    | "memory" -> [("target", target), ("explain", switch args "explain")]
+    | "memory" ->
+      let selector = if flag args "std" then ("standard", Json.Boolean true) else ("target", target)
+      [selector, ("explain", switch args "explain")]
     | _ -> [("target", target)]
   field "Query" (request (named name) fields)
 

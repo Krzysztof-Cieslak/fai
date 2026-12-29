@@ -201,26 +201,37 @@ let reason explain item =
     ("span", IndexView.span item.source.file item.source.range)
   ] details)
 
-json : Report -> Json.Value
-let json report =
+let bounds report =
   let cost = report.cost
   let assuming =
     if List.isEmpty report.conditions then
       Json.Null
     else
       object [("total", usage cost.total.unique), ("traversal", usage cost.traversal.unique)]
-  object [
-    ("schemaVersion", number 1),
-    ("target", IndexView.symbol report.target),
-    ("compiler", report.compiler),
-    ("entry", text report.entry),
+  [
     ("total", usage cost.total.always),
     ("traversal", usage cost.traversal.always),
     ("conditions", ToolWire.array assumption report.conditions),
-    ("assuming", assuming),
-    ("findings", ToolWire.array (reason report.explain) report.findings),
-    ("truncated", Json.Boolean report.truncated)
+    ("assuming", assuming)
   ]
+
+let evidence report = [
+  ("findings", ToolWire.array (reason report.explain) report.findings),
+  ("truncated", Json.Boolean report.truncated)
+]
+
+json : Report -> Json.Value
+let json report =
+  object (List.concat [
+    [
+      ("schemaVersion", number 1),
+      ("target", IndexView.symbol report.target),
+      ("compiler", report.compiler),
+      ("entry", text report.entry)
+    ],
+    bounds report,
+    evidence report
+  ])
 
 let quantity value =
   match value with
@@ -263,13 +274,14 @@ let detail explain item =
       if source = "" then "" else "\n    " ++ String.join "\n    " (String.split "\n" source)
     heading ++ "\n    " ++ location item.source ++ "  " ++ via ++ snippet
 
+let build compiler =
+  "Fai " ++ ToolData.text "version" compiler ++ " · " ++ ToolData.text "target" compiler ++ " · build " ++ String.take 12 (ToolData.text "toolBuildId" compiler)
+
 human : Report -> String
 let human report =
   let target = report.target
   let name = IndexView.display target.item.key
   let heading = name ++ " : " ++ IndexView.ty target
-  let build =
-    "Fai " ++ ToolData.text "version" report.compiler ++ " · " ++ ToolData.text "target" report.compiler ++ " · build " ++ String.take 12 (ToolData.text "toolBuildId" report.compiler)
   let cost = report.cost
   let main = show (if report.entry = "initializer" then "Initializer" else "Direct call") cost.total
   let traversal =
@@ -292,7 +304,66 @@ let human report =
       [
         "Evidence\n" ++ String.join "\n" (List.append (List.map (detail report.explain) report.findings) more)
       ]
-  String.join "\n\n" (List.concat [[heading ++ "\n" ++ build, main], traversal, conditional, notes])
+  String.join "\n\n" (List.concat [
+    [heading ++ "\n" ++ build report.compiler, main],
+    traversal,
+    conditional,
+    notes
+  ])
 
 internal render : Bool -> Report -> String
 let render readable report = if readable then human report else Json.toPrettyString (json report)
+
+// Count each entry once, using its strongest proven zero bound. A traversal
+// omits calls through function values, even ones supplied by the library.
+let count (direct, owned, walk) report =
+  let zero usage = usage.allocation = MemoryCost.AtMost 0
+  let cost = report.cost
+  if zero cost.total.always then
+    (direct + 1, owned, walk)
+  else if zero cost.total.unique then
+    (direct, owned + 1, walk)
+  else if zero cost.traversal.always || zero cost.traversal.unique then
+    (direct, owned, walk + 1)
+  else
+    (direct, owned, walk)
+
+let line report =
+  let cost = report.cost
+  let pair total walk =
+    "total " ++ quantity total.allocation ++ ", traversal " ++ quantity walk.allocation
+  let owner (p, kind) =
+    let (name, _) = requirement (p, kind)
+    name ++ "(" ++ decimal p.index ++ ")"
+  let extra =
+    if List.isEmpty report.conditions then
+      ""
+    else
+      "; with " ++ String.join ", " (List.map owner report.conditions) ++ ": " ++ pair cost.total.unique cost.traversal.unique
+  IndexView.display report.target.item.key ++ ": " ++ pair cost.total.always cost.traversal.always ++ extra
+
+internal inventory : Bool -> Json.Value -> List Report -> String
+let inventory readable compiler reports =
+  let (direct, owned, walk) = List.foldl count (0, 0, 0) reports
+  let size = List.length reports
+  if readable then
+    let title = decimal size ++ " public standard-library functions · fresh heap objects per call"
+    let totals =
+      "Zero allocations: " ++ decimal direct ++ " unconditional, " ++ decimal owned ++ " conditional, " ++ decimal walk ++ " traversal only"
+    let row report = if report.explain then human report else line report
+    String.join "\n" (build compiler :: title :: totals :: "" :: List.map row reports)
+  else
+    let row report =
+      let details = if report.explain then evidence report else []
+      Json.toString (object (("target", IndexView.symbol report.target) :: List.append (bounds report) details))
+    JsonText.object [
+      ("schemaVersion", "1"),
+      ("compiler", Json.toString compiler),
+      ("summary", JsonText.object [
+        ("functions", decimal size),
+        ("zero", decimal direct),
+        ("conditionalZero", decimal owned),
+        ("traversalOnlyZero", decimal walk)
+      ]),
+      ("functions", JsonText.array (List.map row reports))
+    ]
