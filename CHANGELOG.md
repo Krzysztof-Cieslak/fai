@@ -5,7 +5,8 @@ standard library. It follows [Keep a Changelog](https://keepachangelog.com/en/1.
 with an optional **Highlights** section for major changes and upgrade guidance.
 Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-[Unreleased]: https://github.com/Krzysztof-Cieslak/fai/compare/v0.3.2...main
+[Unreleased]: https://github.com/Krzysztof-Cieslak/fai/compare/v0.3.3...main
+[0.3.3]: https://github.com/Krzysztof-Cieslak/fai/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/Krzysztof-Cieslak/fai/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Krzysztof-Cieslak/fai/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Krzysztof-Cieslak/fai/compare/v0.3.0-alpha...v0.3.0
@@ -15,6 +16,20 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 [0.0.1]: https://github.com/Krzysztof-Cieslak/fai/releases/tag/v0.0.1
 
 ## [Unreleased]
+
+## [0.3.3] - 2026-12-29
+
+### Highlights
+
+**Fai 0.3.3 fixes a resource lifetime bug in forwarding closures.** A helper
+that reads one field of a record could release another field too early.
+The compiler now keeps the argument alive through the call. It also avoids
+temporary allocations in common record lookups, pattern matches and HTTP
+request parsing.
+
+**Upgrading from 0.3.2:** Run `fai upgrade`. For a pinned project, run
+`fai toolchain pin 0.3.3`. Rebuild native applications to pick up the
+compiler fix and standard library changes.
 
 ### Changed
 
