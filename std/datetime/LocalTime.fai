@@ -66,19 +66,33 @@ public fromNanoOfDay : Int -> LocalTime
 let fromNanoOfDay n = MkLocalTime (Int.floorMod n nanosPerDay)
 example: nanoOfDay (fromNanoOfDay 5) = 5
 
+// The time fields in all three local representations already contain a
+// normalized, nonnegative count below one day.
+internal hourFromNanos : Int -> Int
+let hourFromNanos n = n / nanosPerHour
+
+internal minuteFromNanos : Int -> Int
+let minuteFromNanos n = n / nanosPerMinute % 60
+
+internal secondFromNanos : Int -> Int
+let secondFromNanos n = n / nanosPerSecond % 60
+
+internal nanoOfSecondFromNanos : Int -> Int
+let nanoOfSecondFromNanos n = n % nanosPerSecond
+
 /// The hour of the day, 0–23.
 public hour : LocalTime -> Int
-let hour t = Int.floorDiv (nanoOfDay t) nanosPerHour
+let hour t = hourFromNanos (nanoOfDay t)
 example: hour noon = 12
 
 /// The minute of the hour, 0–59.
 public minute : LocalTime -> Int
-let minute t = Int.floorMod (Int.floorDiv (nanoOfDay t) nanosPerMinute) 60
+let minute t = minuteFromNanos (nanoOfDay t)
 example: minute (Option.withDefault midnight (of 14 30 0)) = 30
 
 /// The second of the minute, 0–59.
 public second : LocalTime -> Int
-let second t = Int.floorMod (Int.floorDiv (nanoOfDay t) nanosPerSecond) 60
+let second t = secondFromNanos (nanoOfDay t)
 example: second (Option.withDefault midnight (of 14 30 15)) = 15
 
 /// The millisecond of the second, 0–999.
@@ -88,7 +102,7 @@ example: millisecond (Option.withDefault midnight (ofNano 0 0 0 123_000_000)) = 
 
 /// The nanosecond of the second, 0–999_999_999.
 public nanoOfSecond : LocalTime -> Int
-let nanoOfSecond t = Int.floorMod (nanoOfDay t) nanosPerSecond
+let nanoOfSecond t = nanoOfSecondFromNanos (nanoOfDay t)
 example: nanoOfSecond (Option.withDefault midnight (ofNano 0 0 0 42)) = 42
 
 /// The time `n` hours later, wrapping around midnight (`n` may be negative).

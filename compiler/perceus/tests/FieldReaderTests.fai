@@ -1,0 +1,73 @@
+module FieldReaderTests
+
+let cost cells bytes stats = Expect.all [
+  RuntimeStats.count "fresh objects" cells stats.allocations,
+  RuntimeStats.count "fresh bytes" bytes stats.allocatedBytes
+]
+
+let port ctx =
+  let check before after = Expect.all [
+    RuntimeStats.count "no additional objects for repeated reads" before.allocations after.allocations,
+    RuntimeStats.count "no additional bytes for repeated reads" before.allocatedBytes after.allocatedBytes
+  ]
+  RuntimeStats.measure ctx "httpsPort" 0 0 (fun before ->
+    RuntimeStats.measure ctx "httpsPort" 4097 (443 * 4097) (check before))
+
+let offset n = Option.withDefault Offset.zero (Offset.ofSeconds (n % 64801))
+
+let reading (day, nano, seconds) =
+  OffsetDateTime.of (LocalDateTime.of (LocalDate.fromEpochDay day) (LocalTime.fromNanoOfDay nano)) (offset seconds)
+
+let checkOrder (a, b) =
+  let x = reading a
+  let y = reading b
+  let expected = Instant.compare (OffsetDateTime.toInstant x) (OffsetDateTime.toInstant y)
+  Expect.all [
+    Expect.equal Int.toString expected (OffsetDateTime.compare x y),
+    Expect.isTrue "before by instant" (OffsetDateTime.isBefore x y = (expected < 0)),
+    Expect.isTrue "after by instant" (OffsetDateTime.isAfter x y = (expected > 0))
+  ]
+
+let fields (day, nano, seconds) =
+  let d = LocalDate.fromEpochDay day
+  let t = LocalTime.fromNanoOfDay nano
+  let dt = LocalDateTime.of d t
+  let od = OffsetDateTime.of dt (offset seconds)
+  let date = (LocalDate.year d, LocalDate.month d, LocalDate.day d, LocalDate.dayOfWeek d)
+  let time = (LocalTime.hour t, LocalTime.minute t, LocalTime.second t, LocalTime.nanoOfSecond t)
+  Expect.all [
+    Expect.isTrue "civil fields round-trip" (LocalDate.of (LocalDate.year d) (LocalDate.month d) (LocalDate.day d) = Some d),
+    Expect.isTrue "local date fields" (date = (LocalDateTime.year dt, LocalDateTime.month dt, LocalDateTime.day dt, LocalDateTime.dayOfWeek dt)),
+    Expect.isTrue "offset date fields" (date = (OffsetDateTime.year od, OffsetDateTime.month od, OffsetDateTime.day od, OffsetDateTime.dayOfWeek od)),
+    Expect.isTrue "local time fields" (time = (LocalDateTime.hour dt, LocalDateTime.minute dt, LocalDateTime.second dt, LocalDateTime.nanoOfSecond dt)),
+    Expect.isTrue "offset time fields" (time = (OffsetDateTime.hour od, OffsetDateTime.minute od, OffsetDateTime.second od, OffsetDateTime.nanoOfSecond od))
+  ]
+
+let triple = Test.tuple3 Test.int Test.int Test.int
+
+tests : Test.Suite Test.Context { Env, ProcessHost.Process }
+let tests = Test.describe "standard scalar readers" [
+  Test.test "abbreviations use permanent text" (fun ctx ->
+    RuntimeStats.measure ctx "calendarNames" 2 42 (cost 0 0)),
+  Test.test "all valid whole-hour offsets use permanent cells" (fun ctx ->
+    RuntimeStats.measure ctx "hourOffsets" (-18) 37 (cost 0 0)),
+  Test.test "calendar fields allocate only the input date" (fun ctx ->
+    RuntimeStats.measure ctx "civilFields" 11016 42 (cost 1 16)),
+  Test.test "local fields and instant comparisons allocate only their inputs" (fun ctx ->
+    RuntimeStats.measure ctx "localFields" 11016 42 (cost 5 120)),
+  Test.test "HTTPS scheme and port readers allocate only during parsing" port,
+  Test.test "rejecting a full-width invalid scalar needs no integer box" (fun ctx ->
+    RuntimeStats.measure ctx "invalidWideChar" 42 42 (cost 0 0)),
+  Test.property "accessors preserve wall-clock fields" triple fields,
+  Test.property "offset ordering agrees with explicit UTC conversion" (Test.tuple2 triple triple) checkOrder,
+  Test.test "offset comparison across midnight can be equal" (fun _ ->
+    checkOrder ((1, 0, 3600), (0, 82800000000000, 0))),
+  Test.test "UTC normalization can wrap below the minimum epoch day" (fun _ ->
+    checkOrder ((-9223372036854775808, 0, 64800), (0, 0, 0))),
+  Test.test "UTC normalization can wrap above the maximum epoch day" (fun _ ->
+    checkOrder ((9223372036854775807, 86399999999999, -64800), (0, 0, 0))),
+  Test.test "maximum epoch day and final nanosecond" (fun _ ->
+    fields (9223372036854775807, 86399999999999, -64800)),
+  Test.test "minimum epoch day and negative nanosecond" (fun _ ->
+    fields (-9223372036854775808, -1, 64800))
+]

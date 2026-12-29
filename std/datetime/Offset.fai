@@ -35,8 +35,49 @@ example: Option.map seconds (ofSeconds 64800) = Some 64800
 example: Option.map seconds (ofSeconds (0 - 64800)) = Some (0 - 64800)
 
 /// An offset of `h` whole hours from UTC, or `None` if out of range.
+// The complete domain fits in 37 permanent cells. Returning a literal
+// owner also avoids multiplying an unvalidated full-width input.
 public ofHours : Int -> Option Offset
-let ofHours h = if h < 0 - 18 || h > 18 then None else ofSeconds (h * 3600)
+let ofHours h =
+  match h with
+  | -18 -> Some (MkOffset (-64800))
+  | -17 -> Some (MkOffset (-61200))
+  | -16 -> Some (MkOffset (-57600))
+  | -15 -> Some (MkOffset (-54000))
+  | -14 -> Some (MkOffset (-50400))
+  | -13 -> Some (MkOffset (-46800))
+  | -12 -> Some (MkOffset (-43200))
+  | -11 -> Some (MkOffset (-39600))
+  | -10 -> Some (MkOffset (-36000))
+  | -9 -> Some (MkOffset (-32400))
+  | -8 -> Some (MkOffset (-28800))
+  | -7 -> Some (MkOffset (-25200))
+  | -6 -> Some (MkOffset (-21600))
+  | -5 -> Some (MkOffset (-18000))
+  | -4 -> Some (MkOffset (-14400))
+  | -3 -> Some (MkOffset (-10800))
+  | -2 -> Some (MkOffset (-7200))
+  | -1 -> Some (MkOffset (-3600))
+  | 0 -> Some (MkOffset 0)
+  | 1 -> Some (MkOffset 3600)
+  | 2 -> Some (MkOffset 7200)
+  | 3 -> Some (MkOffset 10800)
+  | 4 -> Some (MkOffset 14400)
+  | 5 -> Some (MkOffset 18000)
+  | 6 -> Some (MkOffset 21600)
+  | 7 -> Some (MkOffset 25200)
+  | 8 -> Some (MkOffset 28800)
+  | 9 -> Some (MkOffset 32400)
+  | 10 -> Some (MkOffset 36000)
+  | 11 -> Some (MkOffset 39600)
+  | 12 -> Some (MkOffset 43200)
+  | 13 -> Some (MkOffset 46800)
+  | 14 -> Some (MkOffset 50400)
+  | 15 -> Some (MkOffset 54000)
+  | 16 -> Some (MkOffset 57600)
+  | 17 -> Some (MkOffset 61200)
+  | 18 -> Some (MkOffset 64800)
+  | _ -> None
 example: Option.map seconds (ofHours 2) = Some 7200
 example: ofHours 4611686018427387904 = None
 example: ofHours (0 - 4611686018427387904) = None
@@ -44,6 +85,7 @@ example: ofHours (0 - 9223372036854775807 - 1) = None
 example: ofHours 9223372036854775807 = None
 example: ofHours 19 = None
 example: ofHours (0 - 19) = None
+example: List.all (fun h -> ofHours h = ofSeconds (h * 3600)) (List.range (-18) 19)
 
 /// An offset of `h` hours and `m` minutes (both with the offset's sign), or
 /// `None` if out of range. Hours must be in -18..18, minutes in -59..59, and

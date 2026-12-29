@@ -315,17 +315,27 @@ let orEmpty r =
 /// 443 for `https`), else `None`.
 public effectivePort : Url -> Option Int
 let effectivePort url =
-  match port url with
-  | Some p -> Some p
+  let explicit = port url
+  match explicit with
+  | Some _ -> explicit
   | None ->
-    let protocol = scheme url
-    if protocol = Some "http" then Some 80 else if protocol = Some "https" then Some 443 else None
+    match scheme url with
+    | Some "http" -> Some 80
+    | Some "https" -> Some 443
+    | _ -> None
 example: effectivePort (orEmpty (parse "https://a.test/")) = Some 443
+example: effectivePort (orEmpty (parse "https://a.test:0")) = Some 0
+example: effectivePort (orEmpty (parse "http://a.test")) = Some 80
+example: effectivePort (orEmpty (parse "ftp://a.test")) = None
 
 /// Whether the scheme is `https`.
 public isHttps : Url -> Bool
-let isHttps url = scheme url = Some "https"
+let isHttps url =
+  match scheme url with
+  | Some protocol -> protocol = "https"
+  | None -> false
 example: isHttps (orEmpty (parse "https://a.test/")) = true
+example: not (isHttps (orEmpty (parse "/relative")))
 
 /// The origin-form request target: the path (defaulting to `/`) plus `?query`. This
 /// is what goes on the HTTP request line.

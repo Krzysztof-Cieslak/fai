@@ -705,6 +705,10 @@ exact fractional-day result. A genuinely out-of-range final day count wraps with
 `LocalDate` decomposes epoch days into Gregorian eras before adding the epoch
 offset, and reduces days modulo seven before weekday adjustment. Calendar fields,
 weekdays, and ISO round trips therefore support every signed `Int` epoch day.
+Calendar readers select scalar fields directly from epoch days and normalized
+nanoseconds. `OffsetDateTime.compare` compares normalized UTC pairs and keeps
+the wrapping day arithmetic of `toInstant`. Short English calendar names and
+the 37 valid whole-hour offsets use permanent values.
 
 Native resource handles (tasks, channels, nurseries, sockets, file handles, and
 TLS sessions) compare and hash by their underlying resource identity. Aliases
