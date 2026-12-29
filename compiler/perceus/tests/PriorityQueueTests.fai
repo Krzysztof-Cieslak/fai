@@ -1,0 +1,101 @@
+module PriorityQueueTests
+
+let keys entries = List.map (fun (p, _) -> p) entries
+
+let popAll q acc =
+  match PriorityQueue.pop q with
+  | None -> List.reverse acc
+  | Some (p, x, rest) -> popAll rest ((p, x) :: acc)
+
+let check entries q =
+  let items = PriorityQueue.toList q
+  Expect.all [
+    Expect.equal Int.toString (List.length entries) (PriorityQueue.size q),
+    Expect.equal (Test.list Test.int).show (List.sort (keys entries)) (keys items),
+    Expect.isTrue "every entry survives with its value" (List.sort entries = List.sort items),
+    Expect.isTrue "peek and pop agree with the whole drain" (PriorityQueue.peek q = List.head items && popAll q [] = items)
+  ]
+
+let queues (first, second) =
+  let entries xs = List.map (fun x -> (x % 7, x)) xs
+  let a = entries first
+  let b = entries second
+  let left = PriorityQueue.fromList a
+  let right = List.foldl (fun q (p, x) -> PriorityQueue.insert p x q) PriorityQueue.empty b
+  let joined = PriorityQueue.merge left right
+  Expect.all [check (List.append a b) joined, check a left, check b right]
+
+let self _ =
+  let entries = [(2, "beta"), (1, "alpha"), (2, "another")]
+  let q = PriorityQueue.fromList entries
+  check (List.append entries entries) (PriorityQueue.merge q q)
+
+let doubling n q = if n <= 0 then q else doubling (n - 1) (PriorityQueue.merge q q)
+
+let large _ =
+  let half = doubling 62 (PriorityQueue.singleton 0 ())
+  let whole = PriorityQueue.merge half half
+  Expect.all [
+    Expect.equal Int.toString 4611686018427387904 (PriorityQueue.size half),
+    Expect.equal Int.toString 9223372036854775807 (PriorityQueue.size whole),
+    Expect.isTrue "the shared roots still contain an entry" (PriorityQueue.peek whole = Some (0, ()))
+  ]
+
+let functions _ =
+  let q = PriorityQueue.fromList [(1, (fun n -> n + 1)), (1, (fun n -> n + 2))]
+  match PriorityQueue.pop q with
+  | None -> Expect.fail "missing first function"
+  | Some (_, f, rest) ->
+    match PriorityQueue.peek rest with
+    | None -> Expect.fail "missing second function"
+    | Some (_, g) -> Expect.equal Int.toString 43 (f 20 + g 20)
+
+let shape q =
+  let values = PriorityQueue.toList q
+  Expect.isTrue "the synthesized generator respects priority and size" (keys values = List.sort (keys values) && PriorityQueue.size q = List.length values)
+
+let identities _ =
+  let q = PriorityQueue.singleton (-9223372036854775808) "one"
+  Expect.isTrue "empty is an identity" (PriorityQueue.merge q PriorityQueue.empty = q && PriorityQueue.merge PriorityQueue.empty q = q)
+
+let floats _ =
+  let a = Float.fromBits 0x7ff8000000000001
+  let b = Float.fromBits 0x7ff8000000000002
+  let q = PriorityQueue.fromList [(a, 1), (0.0, 2), (b, 3), (-0.0, 4)]
+  Expect.isTrue "bitwise order" (PriorityQueue.toList q = [(-0.0, 4), (0.0, 2), (a, 1), (b, 3)])
+
+let build ctx =
+  let count = RuntimeStats.count
+  let check n stats = Expect.all [
+    count "one new node per item" n stats.allocations,
+    count "each node holds six slots" (n * 56) stats.allocatedBytes,
+    count "only the heap stays live" n stats.peakLiveObjects
+  ]
+  RuntimeStats.measure ctx "priorityBuild" 1024 1024 (check 1024)
+
+let sharing ctx =
+  RuntimeStats.measure ctx "priorityShared" 1024 2049 (fun stats ->
+    Expect.isTrue "only the right spine and new item need storage" (stats.allocations > 1025 && stats.allocations <= 1035))
+
+let releases ctx =
+  RuntimeStats.measure ctx "priorityDrain" 1024 1024 (fun stats -> Expect.all [
+    RuntimeStats.count "one node and one pop result per item" 2048 stats.allocations,
+    RuntimeStats.count "no intermediate nodes in merge" (1024 * (56 + 32)) stats.allocatedBytes
+  ])
+
+tests : Test.Suite Test.Context { Env, ProcessHost.Process }
+let tests = Test.describe "persistent priority queue" [
+  Test.property "merges preserve priorities, duplicate entries and both snapshots" (Test.tuple2 (Test.list Test.int) (Test.list Test.int)) queues,
+  Test.property "generated queues have valid metadata and order" (Test.priorityQueue Test.int Test.bool) shape,
+  Test.test "empty inputs transfer their peer" identities,
+  Test.test "self-merge preserves multiplicities" self,
+  Test.test "size saturates for exponentially shared heaps" large,
+  Test.test "equal priorities do not compare functions" functions,
+  Test.test "Float priorities distinguish signed zero and NaN payloads" floats,
+  Test.test "a unique heap recycles its right spine" build,
+  Test.test "a retained heap copies only the right spine" sharing,
+  Test.test "a unique drain releases each consumed node" releases,
+  Test.test "a fixed heap stays bounded through pushes and pops" (RuntimeStats.bounded "priorityCycle" 32 8192 (fun _ ->
+    128) (fun n stats ->
+    RuntimeStats.count "one item and pop result per round" (128 + n * 2) stats.allocations))
+]

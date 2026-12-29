@@ -122,6 +122,7 @@ table **and** the decision log in `docs/MEMORY.md`).
 | Editor package restoration | `compiler/src/tooling/EditorSession.fai` coalesces manifest and lock changes during background preparation. Editor requests remain available, source overlays remain authoritative, and superseded generations cannot publish over newer metadata. Unsaved manifests receive syntax feedback without writing locks. `$/fai/projectStatus` exposes restoration state. |
 | Package model | **`docs/PACKAGES.md`** specifies Git repository + subdirectory identities, path-scoped release tags, explicit module imports, and per-root/platform locked graphs. **`compiler/src/tooling/PackageSearch.fai`** and **`PackageLocked.fai`** select and check dependency graphs. **`compiler/host/client`** holds metadata, source and lock models and supplies project snapshots across clients and dependency commands. Library/executable/test sources have explicit ownership, native symbols include package/scope identity, and shared/personal configurations retain independent warm contexts. Valid pins are retained; Git restoration and metadata edits obey locked/offline policy and compare-and-replace publication. |
 | Database access | The reserved standard module **`SqliteHost`** exposes an explicit SQLite capability over the bundled native engine. Optional **`sql`** and **`sqlite`** source packages provide common values, typed row decoding, scoped cursors and pinned transaction sessions. Database operations carry their capability effect; the default Runtime is extended explicitly by applications that need it. |
+| Priority queues | The reserved `PriorityQueue` standard module owns an opaque persistent min-heap. `Prelude` re-exports `PriorityQueue 'p 'a`. Queue operations order priorities alone; ties retain all entries with unspecified order. |
 
 ## 4. Language at a glance
 
@@ -135,6 +136,12 @@ publication, including a newly created personal override file.
 Ordered `Dict`/`Set` bulk operations join arbitrarily shrunken subtrees with the
 general weight-balanced join. Ordering, cached sizes, and balance hold at every
 node; the internal tree shape can change while logical contents remain identical.
+
+`PriorityQueue` uses a leftist heap. Each node caches size and the distance
+to its nearest empty subtree. Merge follows right spines, recycling unique
+nodes and preserving snapshots. Size saturates at the largest Int if repeated
+self-merges exceed it. `Test.priorityQueue` and `forall` generate entries
+through `fromList` so rank and order remain valid.
 
 Subset checks visit the existing tree or table directly. `List.drop` and
 `List.dropWhile` transfer a suffix without rebuilding its first link, including
@@ -975,7 +982,7 @@ fai/
 ├── samples/             # language by example (canonical, tested .fai tour)
 ├── std/                 # standard library: real .fai modules (grouped into subfolders), embedded at build time
 │   ├── core/            # auto-imported core: Prelude, Option, Result
-│   ├── collections/     # List, Array, Dict, Set, HashDict, HashSet
+│   ├── collections/     # List, Array, Dict, Set, HashDict, HashSet, PriorityQueue
 │   ├── primitives/      # Int, Float, Char, String, Bytes
 │   ├── networking/      # Net, Http, Tls, Url, Headers
 │   ├── concurrency/     # Concurrency, Async

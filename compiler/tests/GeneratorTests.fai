@@ -147,6 +147,33 @@ let documentGenerator scope custom =
       else
         Expect.isTrue "only a user type can generate its storage" (scope <> "JsonDocument" && Dict.member ty graph.helpers)
 
+// Check declaration identity and explicit overrides independently of
+// the representation. The synthetic payload has no generator of its own.
+let collectionGenerator moduleName args helper _ =
+  let shape scope =
+    let id = Global.name scope moduleName
+    let ty = Poly.Apply (Global.text id) args
+    let declaration = {
+      arity = List.length args,
+      form = Algebra.Union [{ fields = [Poly.atom "Bytes"], name = Global.name scope "Storage" }],
+      hidden = true,
+      id = id,
+      visibility = Ast.Public
+    }
+    let check catalog supplied expected =
+      match ArbitraryGraph.build catalog supplied driver ty with
+      | Err problem -> Expect.isTrue problem.message (expected = None && problem.code = "FAI6002")
+      | Ok graph -> Expect.isTrue scope (Dict.get ty graph.shapes = expected)
+    match Algebra.build (Dict.insert (Global.text id) declaration Algebra.defaults) with
+    | Err _ -> Expect.fail "missing collection type"
+    | Ok catalog ->
+      let builtin = if scope = moduleName then Some (ArbitraryGraph.Builtin helper args) else None
+      Expect.all [
+        check catalog Dict.empty builtin,
+        check catalog (entries ty) (Some (ArbitraryGraph.Custom customId))
+      ]
+  Expect.all [shape moduleName, shape ("M." ++ moduleName)]
+
 let refusal source code message =
   let (_, result) = fresh source
   match result.result with
@@ -207,6 +234,10 @@ let tests = Test.describe "property generators" [
     })))),
   Test.test "use a recursive list generator" (fun _ -> recursiveSequence "List" "recList"),
   Test.test "use a recursive array generator" (fun _ -> recursiveSequence "Array" "recArray"),
+  Test.test "generate priority queues through their entries" (collectionGenerator "PriorityQueue" [
+    Poly.int,
+    Poly.bool
+  ] "priorityQueue"),
   Test.test "a scalar needs no recursive sequence generator" scalar,
   Test.test "custom generators supply user data" (fun _ ->
     Expect.isTrue "record and nominal shapes" (customType rose && customType (Poly.record {

@@ -1,0 +1,135 @@
+module PriorityQueue
+
+/// A persistent min-priority queue. Priorities use structural order. Equal
+/// priorities keep every item, with no guarantee of insertion order. Values
+/// are never compared by queue operations.
+public opaque type PriorityQueue 'p 'a =
+  | Empty
+  | Node Int Int 'p 'a (PriorityQueue 'p 'a) (PriorityQueue 'p 'a)
+
+/// An empty queue.
+public empty : PriorityQueue 'p 'a
+let empty = Empty
+
+/// A queue holding one priority and value.
+public singleton : 'p -> 'a -> PriorityQueue 'p 'a
+let singleton priority value = Node 1 1 priority value Empty Empty
+
+/// True when there is no next item.
+public isEmpty : PriorityQueue 'p 'a -> Bool
+let isEmpty queue =
+  match queue with
+  | Empty -> true
+  | Node _ _ _ _ _ _ -> false
+example: isEmpty empty
+
+/// Number of entries, including duplicates, in O(1). Repeated self-merges
+/// can describe more than Int's maximum; in that case size saturates.
+public size : PriorityQueue 'p 'a -> Int
+let size queue =
+  match queue with
+  | Empty -> 0
+  | Node _ n _ _ _ _ -> n
+example: size (merge (singleton 1 "a") (singleton 1 "b")) = 2
+
+// The rank is the distance to the nearest empty child. The right
+// subtree always has the lesser rank, so only logarithmically many
+// nodes on the two right spines participate in a merge.
+let rank queue =
+  match queue with
+  | Empty -> 0
+  | Node r _ _ _ _ _ -> r
+
+let count a b = if a >= 9223372036854775807 - b then 9223372036854775807 else a + b + 1
+
+/// Combine two queues in O(log(n + m)). Both inputs may be shared.
+public merge : PriorityQueue 'p 'a -> PriorityQueue 'p 'a -> PriorityQueue 'p 'a
+let merge a b =
+  match a with
+  | Empty -> b
+  | Node _ _ p _ _ _ ->
+    match b with
+    | Empty -> a
+    | Node _ _ q _ _ _ -> if p <= q then mergeUnder a b else mergeUnder b a
+example: toList (merge (singleton 2 "write") (singleton 1 "read")) = [(1, "read"), (2, "write")]
+
+// Only unpack the chosen root. Its cell is available for reconstruction
+// across the recursive call, and the other heap transfers intact.
+let mergeUnder root other =
+  match root with
+  | Empty -> other
+  | Node _ _ p x left right ->
+    let rest = merge right other
+    let n = count (size left) (size rest)
+    let a = rank left
+    let b = rank rest
+    if a >= b then Node (b + 1) n p x left rest else Node (a + 1) n p x rest left
+
+/// Add one item, including when the priority is already present. O(log n).
+public insert : 'p -> 'a -> PriorityQueue 'p 'a -> PriorityQueue 'p 'a
+let insert priority value queue = merge (singleton priority value) queue
+example: size (insert 1 "b" (singleton 1 "a")) = 2
+
+/// Inspect a least-priority entry in O(1), or return None for an empty queue.
+public peek : PriorityQueue 'p 'a -> Option ('p * 'a)
+let peek queue =
+  match queue with
+  | Empty -> None
+  | Node _ _ p value _ _ -> Some (p, value)
+example: peek empty = None
+example: peek (insert 3 "later" (singleton 1 "first")) = Some (1, "first")
+
+/// Return a least priority, its value and the remaining queue in O(log n).
+public pop : PriorityQueue 'p 'a -> Option ('p * 'a * PriorityQueue 'p 'a)
+let pop queue =
+  match queue with
+  | Empty -> None
+  | Node _ _ p value left right -> Some (p, value, merge left right)
+example: pop empty = None
+example: pop (singleton 7 "task") = Some (7, "task", empty)
+
+// Merge adjacent heaps in rounds. The number of merges halves each
+// round while the maximum right-spine length grows by at most one.
+let pairs queues =
+  match queues with
+  | a :: b :: rest -> merge a b :: pairs rest
+  | _ -> queues
+
+let combine queues =
+  match queues with
+  | [] -> Empty
+  | [q] -> q
+  | _ -> combine (pairs queues)
+
+/// Build a queue in linear time from (priority, value) pairs.
+public fromList : List ('p * 'a) -> PriorityQueue 'p 'a
+let fromList entries = combine (List.map (fun (p, x) -> singleton p x) entries)
+example: peek (fromList [(3, "b"), (0, "a")]) = Some (0, "a")
+forall entries: size (fromList entries) = List.length entries
+
+/// Drain in the order obtained by repeated pop, in O(n log n) time.
+public toList : PriorityQueue 'p 'a -> List ('p * 'a)
+let toList queue =
+  match queue with
+  | Empty -> []
+  | Node _ _ p x left right -> (p, x) :: toList (merge left right)
+example: toList (fromList [(3, "c"), (1, "a"), (2, "b")]) = [(1, "a"), (2, "b"), (3, "c")]
+
+// Check the cached count, leftist rank and heap order at every node.
+let follows p child =
+  match child with
+  | Empty -> true
+  | Node _ _ q _ _ _ -> p <= q
+
+let valid queue =
+  match queue with
+  | Empty -> true
+  | Node height n p _ left right ->
+    rank left >= rank right && height = rank right + 1 && n = count (size left) (size right) && follows p left && follows p right && valid left && valid right
+forall a b: valid (merge (fromList a) (fromList b))
+forall queue p x: valid (insert p x queue)
+forall queue: match pop queue with
+| None -> isEmpty queue
+| Some (p, x, rest) -> valid rest && size rest + 1 = size queue && peek queue = Some (p, x)
+forall entries: List.map (fun (k, _) ->
+  k) (toList (fromList entries)) = List.sort (List.map (fun (k, _) -> k) entries)

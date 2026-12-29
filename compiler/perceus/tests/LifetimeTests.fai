@@ -227,6 +227,20 @@ let reversed rt path temp =
     gone
   ]
 
+priorityOwner : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let priorityOwner rt path temp =
+  let q = PriorityQueue.fromList [(2, None), (0, Some temp), (1, None)]
+  match PriorityQueue.pop q with
+  | Some (0, Some item, rest) ->
+    let valid = rt.fs.temporaryPath item = Ok path
+    let gone = exists rt.fs path false
+    Expect.all [
+      Expect.isTrue "the popped item owns the handle" valid,
+      gone,
+      Expect.isTrue "the remaining heap holds only its entries" (PriorityQueue.size rest = 2)
+    ]
+  | _ -> Expect.fail "the minimum was lost"
+
 snapshot : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
 let snapshot rt path temp =
   let original = [| Some temp |]
@@ -723,6 +737,7 @@ let keepSuffix rt path temp =
 tests : Test.Suite Test.Context { Clock, Concurrency, FileSystem, Net, Tls }
 let tests = Test.describe "last use of native resources" [
   Test.test "sorting retains the pivot through its last comparison and output slot" (withOwner pivot),
+  Test.test "popping a priority queue releases the handle before the remaining heap" (withOwner priorityOwner),
   Test.test "array reversal transfers each resource into its new position" (withOwner reversed),
   Test.test "array membership releases an element with its last owner" (withOwner membership),
   Test.test "List.dropWhile releases a skipped owner before advancing" (withOwner dropPrefix),

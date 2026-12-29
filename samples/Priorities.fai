@@ -1,0 +1,19 @@
+module Priorities
+
+/// The least priority runs first. A sequence number breaks ties explicitly.
+public schedule : List (Int * Int * String) -> PriorityQueue (Int * Int) String
+let schedule tasks =
+  PriorityQueue.fromList (List.map (fun (time, order, name) -> ((time, order), name)) tasks)
+
+let jobs = schedule [(9, 1, "report"), (5, 1, "fetch"), (5, 2, "parse")]
+example: PriorityQueue.peek jobs = Some ((5, 1), "fetch")
+example: match PriorityQueue.pop jobs with
+| None -> false
+| Some (_, name, remaining) ->
+  name = "fetch" && PriorityQueue.peek remaining = Some ((5, 2), "parse") && PriorityQueue.size jobs = 3
+
+/// Keep the original schedule available when adding a job.
+let urgent = PriorityQueue.insert (0, 1) "alarm" jobs
+example: PriorityQueue.peek urgent = Some ((0, 1), "alarm")
+example: PriorityQueue.size (PriorityQueue.merge urgent jobs) = 7
+forall q: PriorityQueue.size q = List.length (PriorityQueue.toList q)

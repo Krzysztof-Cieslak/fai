@@ -253,7 +253,8 @@ measurements can be examined in context.
 The standard library is written in Fai over native runtime primitives. The
 auto-imported `Prelude` provides `Option` and `Result` with their constructors,
 common functions, and operator and capability interfaces. It also re-exports
-opaque collection types such as `Dict`, `Set`, `HashDict`, and `HashSet`; their
+opaque collection types such as `Dict`, `Set`, `HashDict`, `HashSet`, and
+[`PriorityQueue`](samples/Priorities.fai); their
 constructors remain hidden. Operations are qualified: `List.map`, `Array.map`,
 `Dict.insert`, `String.split`, and `Int.toString`.
 

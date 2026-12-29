@@ -73,6 +73,16 @@ retired; IDs are not reused).
 
 ## Decision log
 
+- `PriorityQueue 'p 'a` uses a leftist min-heap. Merge compares root priorities
+  and unpacks the chosen root before recursing. A unique root can supply the
+  six-slot node on return. Cached rank is one plus the right rank, bounded by
+  the left rank plus one. Cached size includes duplicates and saturates at the
+  maximum Int for exponentially shared self-merges. `fromList` merges adjacent
+  heaps in rounds. Values need no ordering; a tuple priority can encode a
+  tie-breaker. As with `Dict`, structural equality observes representation.
+  Property generators build and shrink through logical entries. The query
+  engine retains its private heap because its first build uses an older SDK.
+
 - The compiler and launcher read checked application arguments. Both JIT
   and AOT expose only program arguments. Invalid native units return an error
   to checked readers and replacement characters to `Env.args`. Source snapshot

@@ -251,6 +251,7 @@ let select key =
     BufferSpace.select,
     FieldReaders.select,
     MapOwners.select,
+    Persistent.select,
     Rebuild.select,
     TextSpace.select
   ]

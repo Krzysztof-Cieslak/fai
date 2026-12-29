@@ -43,6 +43,7 @@ let resolve ctx name =
     "Set",
     "HashDict",
     "HashSet",
+    "PriorityQueue",
     "Path",
     "Instant",
     "Duration",
