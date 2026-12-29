@@ -102,9 +102,10 @@ let compact explain sites =
   let (_, found) = List.foldl add (Set.empty, []) sites
   List.reverse found
 
-let show view target params db id report =
+let describe view target params db id report =
   let explain = ToolData.get "explain" params = Json.Boolean true
-  let all = compact explain report.sites
+  let overview = ToolData.get "standard" params = Json.Boolean true && not explain
+  let all = if overview then [] else compact explain report.sites
   let unknown = List.filter blockers all
   let rest = List.filter (fun item -> not (blockers item)) all
   let selected = List.take 128 (List.append unknown rest)
@@ -124,7 +125,7 @@ let show view target params db id report =
     target = target,
     truncated = List.length all > List.length selected
   }
-  (next, true, MemoryReport.render (ToolData.get "human" params = Json.Boolean true) output)
+  (next, output)
 
 let unavailable target id reason = {
   arity = if target.item.function then 1 else 0,
@@ -132,26 +133,50 @@ let unavailable target id reason = {
   sites = [{ name = id, origin = -1, reason = reason, repeated = false, via = [] }]
 }
 
+let analyze view issues params db target =
+  let id = Global.qualified "" target.item.key
+  let render = describe view target params
+  let problem item =
+    item.path = target.file.meta.path && (IndexDocument.contains item.range.start target.item.span || IndexDocument.contains item.range.start target.item.signature)
+  match List.find problem issues with
+  | Some issue -> render db id (unavailable target id (MemoryCost.SourceError issue.code))
+  | None ->
+    let (next, answer) = Query.get (FunctionalBackend.MemoryOf id) db
+    match answer.result with
+    | Ok (FunctionalBackend.Memory report) -> render next id report
+    | Ok (FunctionalBackend.Rejected error) ->
+      render next id (unavailable target id (MemoryCost.SourceError error.reason.code))
+    | _ -> render next id (unavailable target id MemoryCost.Unsupported)
+
+// The index includes arrow-valued initializers. Use the analyzed entry to
+// distinguish them from direct calls, just as for a single-symbol query.
+let standard view issues params db =
+  let visit _ target (current, rows) =
+    let file = target.file
+    if file.meta.standard && target.item.visibility = "public" && target.item.function && Library.trusted file.doc.root file.meta.path && not (IndexView.contract target.item.key) then
+      let (next, report) = analyze view issues params current target
+      (next, if report.entry = "function" then report :: rows else rows)
+    else
+      (current, rows)
+  let (next, reversed) = Dict.foldl visit (db, []) view.definitions
+  (next, List.reverse reversed)
+
 internal run : IndexView.View -> List IndexCompletion.Issue -> Json.Value -> FunctionalBackend.Database -> FunctionalBackend.Database * Bool * String
 let run view issues params db =
-  let name = ToolData.text "target" params
-  match IndexQuery.resolve view name with
-  | None ->
-    let message =
-      "Expected a unique definition for '" ++ name ++ "'. Use Module.name or file:line:column."
-    let human = ToolData.get "human" params = Json.Boolean true
-    (db, false, if human then message else Json.toPrettyString (IndexQuery.failure message).output)
-  | Some target ->
-    let id = Global.qualified "" target.item.key
-    let render = show view target params
-    let problem item =
-      item.path = target.file.meta.path && (IndexDocument.contains item.range.start target.item.span || IndexDocument.contains item.range.start target.item.signature)
-    match List.find problem issues with
-    | Some issue -> render db id (unavailable target id (MemoryCost.SourceError issue.code))
+  let human = ToolData.get "human" params = Json.Boolean true
+  if ToolData.get "standard" params = Json.Boolean true then
+    let (next, reports) = standard view issues params db
+    (next, true, MemoryReport.inventory human (ToolData.get "compiler" params) reports)
+  else
+    let name = ToolData.text "target" params
+    match IndexQuery.resolve view name with
     | None ->
-      let (next, answer) = Query.get (FunctionalBackend.MemoryOf id) db
-      match answer.result with
-      | Ok (FunctionalBackend.Memory report) -> render next id report
-      | Ok (FunctionalBackend.Rejected error) ->
-        render next id (unavailable target id (MemoryCost.SourceError error.reason.code))
-      | _ -> render next id (unavailable target id MemoryCost.Unsupported)
+      let message =
+        "Expected a unique definition for '" ++ name ++ "'. Use Module.name or file:line:column."
+      (db, false, if human then
+        message
+      else
+        Json.toPrettyString (IndexQuery.failure message).output)
+    | Some target ->
+      let (next, report) = analyze view issues params db target
+      (next, true, MemoryReport.render human report)

@@ -155,7 +155,8 @@ let children name =
     symbol "callees" "Outbound call edges",
     command "search" "Hoogle-style search by type" (Required "PATTERN") "A type pattern" [],
     symbol "caps" "Capability footprint of a function",
-    command "memory" "Analyze heap allocation, reuse, and stack usage without running code" (Required "TARGET") "Symbol or `file:line:col`" [
+    command "memory" "Analyze heap allocation, reuse, and stack usage without running code" (Optional "TARGET") "Symbol or `file:line:col`; omit with --std" [
+      switch "std" "List all public functions in the installed standard library",
       switch "explain" "Include source locations and call paths for individual memory operations"
     ]
   ]
@@ -189,6 +190,8 @@ let usage path item =
       " <COMMAND>"
     else if item.name = "run" then
       " [PATH] [-- <ARGS>...]"
+    else if item.name = "memory" then
+      " (<TARGET> | --std)"
     else if item.argument = Empty then "" else " " ++ positional item.argument
   "Usage: " ++ String.join " " ("fai" :: path) ++ " [OPTIONS]" ++ suffix
 

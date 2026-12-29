@@ -188,17 +188,43 @@ let missing expected names =
   let absent = Set.difference (Set.fromList (Dict.keys expected)) (Set.fromList names)
   List.map (fun name -> Expect.fail ("Missing standard definition: " ++ name)) (Set.toList absent)
 
+let sameBounds name single row =
+  let same key = ToolData.get key row = ToolData.get key single
+  Expect.isTrue ("inventory disagrees with fai query memory " ++ name) (List.all same [
+    "target",
+    "total",
+    "traversal",
+    "conditions",
+    "assuming"
+  ])
+
 // Check each binding against the independent catalogue in one workspace.
 // Reusing the query database avoids rebuilding the library for every check.
-let inspect expected (db, cache, checks) name =
+let inspect expected inventory (db, cache, checks) name =
   let command =
     Json.toString (ToolWire.tagged "Memory" (ToolWire.object [("target", Json.String name)]))
   let (next, warm, response) =
     match cache with
     | None -> ProjectInspection.run Library.keys [command, registry] db None
     | Some prior -> ProjectInspection.repeat prior command db
-  let check = verify name (Dict.get name expected) (read response)
-  (next, warm, check :: checks)
+  let result = read response
+  let checked = verify name (Dict.get name expected) result :: checks
+  match Dict.get name inventory with
+  | None -> (next, warm, checked)
+  | Some row -> (next, warm, sameBounds name result row :: checked)
+
+let inventory run =
+  let command =
+    Json.toString (ToolWire.tagged "Memory" (ToolWire.object [("standard", Json.Boolean true)]))
+  let (db, cache, response) = ProjectInspection.run Library.keys [command, registry] run.db None
+  let rows = ToolData.list (ToolData.get "functions" (read response))
+  let name row = ToolData.string (ToolData.at ["target", "path"] row)
+  let signatures =
+    Dict.filter (fun _ s -> s.visibility = Ast.Public && s.arity > 0) run.output.signatures
+  let wanted = List.sort (List.map Global.text (Dict.keys signatures))
+  let found = List.map name rows
+  let check = Expect.equal (String.join "\n") wanted found
+  (db, cache, Dict.fromList (List.map (fun row -> (name row, row)) rows), check)
 
 let catalogue ctx =
   let options = NativeDriver.optimizations NativeDriver.Program "default"
@@ -212,8 +238,9 @@ let catalogue ctx =
     else
       let expected = Dict.fromList promises
       let names = List.map Global.text (Dict.keys run.output.signatures)
+      let (checked, cache, rows, coverage) = inventory run
       let (_, _, checks) =
-        List.foldl (inspect expected) (run.db, None, missing expected names) names
+        List.foldl (inspect expected rows) (checked, cache, coverage :: missing expected names) names
       Expect.all (List.reverse checks)
 
 // Exercise the comparisons with real reports from small changed definitions.

@@ -1120,7 +1120,17 @@ after the call, that release belongs to the caller.
 fai query memory List.reverse
 fai query memory List.map --message-format=human
 fai query memory src/App.fai:12:5 --explain
+fai query memory --std
 ```
+
+Use `--std` in place of a target for the installed standard library's public
+functions, including operators and excluding value initializers. The JSON
+response has `schemaVersion`, `compiler`, `summary` and `functions`, ordered
+by qualified name. `summary.functions` is the count; `zero`, `conditionalZero`
+and `traversalOnlyZero` count disjoint guarantees in that order of precedence.
+Each row has `target`, `total`, `traversal`, `conditions` and `assuming` as
+defined below. `--explain` adds `findings` and `truncated` per function.
+Use `--message-format=human` for a summary and one line per function.
 
 `total` includes called functions. `traversal` excludes work invoked through
 function values, so an unknown callback can leave useful information about

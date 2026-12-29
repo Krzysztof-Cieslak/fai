@@ -200,6 +200,36 @@ let tests = Test.describe "Fai command-line client" [
       "List.map",
       "--explain"
     ] ["command", "Query", "Memory", "explain"] JsonDecode.bool true),
+  Test.test "memory can select the installed standard functions" (fun _ ->
+    selected [
+      "query",
+      "memory",
+      "--std"
+    ] ["command", "Query", "Memory", "standard"] JsonDecode.bool true),
+  Test.test "the standard inventory accepts explanations" (fun _ ->
+    selected [
+      "query",
+      "memory",
+      "--explain",
+      "--std"
+    ] ["command", "Query", "Memory", "explain"] JsonDecode.bool true),
+  Test.test "the standard inventory excludes an explicit target" (fun _ -> usage [
+    "query",
+    "memory",
+    "--std",
+    "List.map"
+  ]),
+  Test.test "a target excludes the standard inventory" (fun _ -> usage [
+    "query",
+    "memory",
+    "List.map",
+    "--std"
+  ]),
+  Test.test "other queries reject the memory inventory flag" (fun _ -> usage [
+    "query",
+    "symbols",
+    "--std"
+  ]),
   Test.test "memory needs a target" (fun _ -> usage ["query", "memory", "--explain"]),
   Test.test "memory accepts only one target" (fun _ -> usage ["query", "memory", "A.f", "B.f"]),
   Test.test "explain belongs to memory queries" (fun _ -> usage [
