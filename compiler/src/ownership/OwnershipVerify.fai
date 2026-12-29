@@ -336,16 +336,28 @@ let edge ctx state dest args drops =
 
 let both left right = if Option.isSome left then left else right
 
-let validLoan cursors pair =
+// A changing loan can also be a direct uniform field of its original
+// borrowed parameter. The caller owns that parameter through every
+// iteration. An unrelated surviving loan is insufficient.
+let descends fn param arg =
+  let field step =
+    match step with
+    | Owned.Eval { id, op = Anf.Field base _ _ | _ } None -> id = arg && base = param
+    | _ -> false
+  Dict.get arg fn.peeks = Some param && Dict.get arg fn.original.compactFields = Some ValueShape.Uniform && List.any (fun block ->
+    List.any field block.steps) fn.blocks
+
+let validLoan fn allowFields pair =
   match pair with
-  | (true, (param, arg)) -> param = arg || (Set.member param cursors && Set.member arg cursors)
+  | (true, (param, arg)) ->
+    param = arg || (Set.member param fn.cursors && Set.member arg fn.cursors) || (allowFields && descends fn param arg)
   | _ -> true
 
-loop : Context -> List Int -> Bool
-let loop ctx args =
+loop : Context -> Bool -> List Int -> Bool
+let loop ctx allowFields args =
   let fn = ctx.fn.original
   let forwarded = List.zip ctx.fn.signature.borrowed (List.zip fn.arguments args)
-  reps fn.repr args = List.map Some fn.shape.inputs && List.all (validLoan ctx.fn.cursors) forwarded
+  reps fn.repr args = List.map Some fn.shape.inputs && List.all (validLoan ctx.fn allowFields) forwarded
 
 // Linking writes through a field address. Prove that every destination is
 // a distinct, unpublished compact cell, and that replacing its placeholder
@@ -432,12 +444,15 @@ let block ctx previous source =
     | Anf.Link holes args ->
       if not (links ctx source.steps holes args) then
         Some "invalid recursive construction destination"
-      else if loop ctx args then
+      else if loop ctx false args then
         finish ctx next Set.empty []
       else
         Some "invalid loop argument transfer"
     | Anf.Recur args ->
-      if loop ctx args then finish ctx next Set.empty [] else Some "invalid loop argument transfer"
+      if loop ctx true args then
+        finish ctx next Set.empty []
+      else
+        Some "invalid loop argument transfer"
     | Anf.Return id ->
       if Dict.get id ctx.fn.original.repr = Some ctx.fn.signature.shape.output then
         finish ctx next Set.empty []

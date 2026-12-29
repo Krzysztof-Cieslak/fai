@@ -1,5 +1,61 @@
 module BranchOwners
 
+internal type PathChoice =
+  | Finish
+  | Visit Io.Temporary PathChoice
+  | Skip PathChoice
+
+// At the end of the chain, check whether any other owner still holds
+// the skipped files. The only reference in a Visit belongs to the node.
+internal trace : FileSystem -> Path -> PathChoice -> Bool / { FileSystem }
+let trace fs path steps =
+  match steps with
+  | Finish -> Result.isOk (fs.metadata path)
+  | Visit _ tail -> trace fs path tail
+  | Skip tail -> trace fs path tail
+
+internal keep : FileSystem -> PathChoice -> (Path -> Bool / { FileSystem })
+let keep fs steps = fun path -> trace fs path steps
+
+internal type Entry = { path : PathChoice, title : String }
+
+internal table : FileSystem -> Array Entry -> (Int -> Path -> Bool / { FileSystem })
+let table fs items = fun index path -> trace fs path (Array.unsafeGet index items).path
+
+internal type Choice =
+  | Omit
+  | Call Bool
+  | Store
+  | Close
+
+internal dispatch : Concurrency -> Channel (Bool -> 'a / 'e) -> (Bool -> 'a / 'e) -> Choice -> Option 'a / { Concurrency | 'e }
+let dispatch c saved action choice =
+  match choice with
+  | Omit -> None
+  | Call flag -> Some (action flag)
+  | Store ->
+    let _ = c.send saved action
+    None
+  | Close ->
+    let _ = c.close saved
+    None
+
+internal dispatcher : Concurrency -> Channel (Bool -> 'a / 'e) -> (Bool -> 'a / 'e) -> (Choice -> Option 'a / { Concurrency | 'e })
+let dispatcher c saved action = fun choice -> dispatch c saved action choice
+
+// The application may return a function whose body observes the
+// destruction of the first closure's environment.
+internal apply : FileSystem -> Path -> Bool -> (Unit -> (Bool -> Test.Check / { FileSystem }) / { FileSystem }) -> Bool -> Test.Check / { FileSystem }
+let apply fs path enabled f expected =
+  if enabled then
+    f () expected
+  else
+    let present = Result.isOk (fs.metadata path)
+    Expect.isTrue "the unused callback must be released before looking up its file" (present = expected)
+
+internal applied : FileSystem -> Path -> (Unit -> (Bool -> Test.Check / { FileSystem }) / { FileSystem }) -> (Bool -> Test.Check / { FileSystem })
+let applied fs path f = fun enabled -> apply fs path enabled f true
+
 internal type BytesOwner = { data : Bytes, file : Io.Temporary }
 
 // The reader borrows the bytes; a final use of the record still

@@ -472,6 +472,115 @@ let lookupShared rt path temp =
     exists rt.fs path false
   ]
 
+let chain n steps = if n = 0 then steps else chain (n - 1) (BranchOwners.Skip steps)
+
+observedTail : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let observedTail rt path temp =
+  let steps = chain 4096 (BranchOwners.Visit temp (chain 4096 BranchOwners.Finish))
+  let before = BranchOwners.trace rt.fs path steps
+  let after = BranchOwners.trace rt.fs path steps
+  Expect.isTrue "the borrowed traversal retains the file while the consuming traversal releases it" (before && not after)
+
+capturedTail : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let capturedTail rt path temp =
+  let steps = chain 4096 (BranchOwners.Visit temp BranchOwners.Finish)
+  let read = BranchOwners.keep rt.fs steps
+  let first = read path
+  let second = read path
+  Expect.all [
+    Expect.isTrue "the closure owns the chain until the callback returns" (first && second),
+    exists rt.fs path false
+  ]
+
+storedTail : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let storedTail rt path temp =
+  let empty = { path = BranchOwners.Finish, title = "none" }
+  let full = { path = BranchOwners.Visit temp BranchOwners.Finish, title = "saved" }
+  let old = [| full, full |]
+  let read = BranchOwners.table rt.fs old
+  let fresh = Array.unsafeSet 1 empty (Array.unsafeSet 0 empty old)
+  let changed = (Array.unsafeGet 0 fresh).title = "none" && (Array.unsafeGet 1 fresh).title = "none"
+  let a = read 0 path
+  let b = read 1 path
+  Expect.all [
+    Expect.isTrue "the captured array keeps both original fields after replacement" (a && b && changed),
+    exists rt.fs path false
+  ]
+
+queuedCallback : Runtime -> Path -> Io.Temporary -> Test.Check / { Concurrency, FileSystem }
+let queuedCallback rt path temp =
+  let c = rt.concurrency
+  let saved = c.channel 1
+  let action = pausedReader rt (c.channel 1) (c.channel 1) temp
+  let run = BranchOwners.dispatcher c saved action
+  let ignored = run BranchOwners.Omit
+  let first = run (BranchOwners.Call false)
+  let stored = run BranchOwners.Store
+  let closed = run BranchOwners.Close
+  let kept = exists rt.fs path true
+  let last =
+    match c.recv saved with
+    | Some read -> read false = Ok path
+    | None -> false
+  Expect.all [
+    kept,
+    Expect.isTrue "a stored callback has its own owner after the dispatcher dies" (Option.isNone ignored && first = Some (Ok path) && Option.isNone stored && Option.isNone closed && last),
+    exists rt.fs path false
+  ]
+
+pendingCallback : Runtime -> Path -> Io.Temporary -> Nursery -> Test.Check / { Concurrency, FileSystem }
+let pendingCallback rt path temp nursery =
+  let c = rt.concurrency
+  let ready = c.channel 1
+  let action = pausedReader rt ready (c.channel 1) temp
+  let run = BranchOwners.dispatcher c (c.channel 1) action
+  let task = c.spawn nursery (fun _ -> run (BranchOwners.Call true))
+  let started = c.recv ready
+  let kept = exists rt.fs path true
+  let _ = c.cancel task
+  let result = c.await task
+  Expect.all [
+    kept,
+    Expect.isTrue "the conditional call retained its file through cancellation cleanup" (started = Some () && result = Some (Ok path)),
+    exists rt.fs path false
+  ]
+
+stoppedCallback : Runtime -> Path -> Io.Temporary -> Test.Check / { Concurrency, FileSystem }
+let stoppedCallback rt path temp = rt.concurrency.scope (pendingCallback rt path temp)
+
+prefixOwner : Runtime -> Path -> Io.Temporary -> Test.Check / { Concurrency, FileSystem }
+let prefixOwner rt path temp =
+  let c = rt.concurrency
+  let run = BranchOwners.dispatcher c (c.channel 1) (fun _ _ -> rt.fs.temporaryPath temp)
+  let partial = run (BranchOwners.Call false)
+  let kept = exists rt.fs path true
+  let value =
+    match partial with
+    | Some read -> read () = Ok path
+    | None -> false
+  Expect.all [kept, Expect.isTrue "the new partial owns its target" value, exists rt.fs path false]
+
+suffixOwner : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let suffixOwner rt path temp =
+  let read = observer rt.fs temp
+  let first = BranchOwners.apply rt.fs path true read true
+  let final = BranchOwners.apply rt.fs path true read false
+  Expect.all [first, final, exists rt.fs path false]
+
+unusedOwner : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let unusedOwner rt path temp =
+  let read = observer rt.fs temp
+  let first = BranchOwners.apply rt.fs path false read true
+  let final = BranchOwners.apply rt.fs path false read false
+  Expect.all [first, final, exists rt.fs path false]
+
+retainedSuffix : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let retainedSuffix rt path temp =
+  let read = BranchOwners.applied rt.fs path (observer rt.fs temp)
+  let omitted = read false
+  let checked = read true
+  Expect.all [omitted, checked, exists rt.fs path false]
+
 type OwnerFields = { files : List Io.Temporary, keep : List Io.Temporary, title : String }
 
 replaceOwners : Io.Temporary -> OwnerFields -> OwnerFields
@@ -542,6 +651,15 @@ tests : Test.Suite Test.Context { Clock, Concurrency, FileSystem, Net, Tls }
 let tests = Test.describe "last use of native resources" [
   Test.test "an inlined buffer check preserves the last record release" (withOwner (readerRelease false)),
   Test.test "a fused pattern search preserves the last record release" (withOwner (readerRelease true)),
+  Test.test "an unused callback releases before the next effect on last use" (withOwner unusedOwner),
+  Test.test "a retained callback survives a skipped invocation and the following call" (withOwner retainedSuffix),
+  Test.test "an advancing loan and a final traversal have different release points" (withOwner observedTail),
+  Test.test "a capture survives both traversals" (withOwner capturedTail),
+  Test.test "a record inside a captured array retains its old chain" (withOwner storedTail),
+  Test.test "a conditional transfer owns its callback through receipt" (withOwner queuedCallback),
+  Test.test "a conditional callback survives cancellation and cleanup" (withOwner stoppedCallback),
+  Test.test "a partially applied callback outlives the dispatcher's loan" (withOwner prefixOwner),
+  Test.test "a conditional over-application releases before its suffix on last use" (withOwner suffixOwner),
   Test.test "replacing a unique record field releases its previous resource" (recordOwners false),
   Test.test "a shared record keeps the previous field until the last reader" (recordOwners true),
   Test.test "the replacement and another field can refer to the same native owner" (withOwner repeatedOwner),

@@ -554,6 +554,10 @@ record or union parameter. The caller must retain the actual argument or a
 proven ancestor through the call. Both entries run through ownership insertion
 and verification. Escaping fields acquire references, and final uses, partial
 applications and first-class calls keep the original entry.
+Conditional callbacks and tail traversals can use the same mechanism when
+a same-file closure already retains the argument. Every changing loan must
+advance to a direct uniform field of that same parameter. The original owner
+survives the entire traversal.
 Folding a byte reader preserves the enclosing function's prior consumption
 of projected parameters, including the release of any sibling resources.
 

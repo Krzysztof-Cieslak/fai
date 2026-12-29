@@ -698,17 +698,60 @@ let singleEntry id sig index result =
   | Definitions _ -> Query.Done (Abi sig)
   | _ -> Query.Done result
 
+// Only lowered callers from the same source file can justify a copy.
+// A missing caller, including one rejected during an edit, supplies no
+// evidence. Lowering is independent of the chosen calling convention.
+capturedIn : Global.Name -> CallFacts.Signature -> Int -> List Global.Name -> Step
+let capturedIn target sig index callers =
+  match callers with
+  | [] -> Query.Done (Abi sig)
+  | name :: rest ->
+    Query.Demand (Lower name) (fun answer ->
+      match answer with
+      | Body def ->
+        if RetainedCall.captured target index def then
+          Query.Demand (Component target) (singleEntry target sig index)
+        else
+          capturedIn target sig index rest
+      | _ -> capturedIn target sig index rest)
+
+let sameFileCallers target sig index result =
+  match result with
+  | Edges _ references ->
+    let add name globals callers =
+      if name <> target && not (Global.contract name) && List.member target globals then
+        name :: callers
+      else
+        callers
+    let callers = if Dict.size references > 512 then [] else Dict.foldl add [] references
+    if List.length callers > 8 then Query.Done (Abi sig) else capturedIn target sig index callers
+  | _ -> Query.Done (Abi sig)
+
+// Depend on the resolved references and the relevant lowered callers.
+// Moving a definition or editing unrelated arithmetic leaves both intact.
+let callerFile target sig index result =
+  match semantic result with
+  | FunctionalQueries.Paths [path] ->
+    Query.Demand (References path) (sameFileCallers target sig index)
+  | _ -> Query.Done (Abi sig)
+
 let chooseEntry controls definition answer =
   match answer with
   | Borrowed loans ->
     let sig = CallFacts.signature controls definition loans
-    match RetainedCall.candidate definition loans with
-    | Some index ->
-      if Option.isNone sig.reuse then
-        Query.Demand (Component definition.id) (singleEntry definition.id sig index)
-      else
-        Query.Done (Abi sig)
-    | None -> Query.Done (Abi sig)
+    if Option.isSome sig.reuse then
+      Query.Done (Abi sig)
+    else
+      match RetainedCall.candidate definition loans with
+      | Some index -> Query.Demand (Component definition.id) (singleEntry definition.id sig index)
+      | None ->
+        if controls.callbacks then
+          match RetainedCall.branching definition loans with
+          | Some index ->
+            Query.Demand (Frontend (FunctionalQueries.Providers (Global.file definition.id.scope))) (callerFile definition.id sig index)
+          | None -> Query.Done (Abi sig)
+        else
+          Query.Done (Abi sig)
   | _ -> Query.Done answer
 
 let convention body options =

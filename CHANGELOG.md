@@ -30,6 +30,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Native code can group adjacent `Array Int` appends, update small uniform
   records directly and forward boxed integers between containers.
   Shared inputs keep their original contents.
+- A closure can lend a callback or a chain of records to a conditional
+  call or traversal. Last uses keep their original consuming entry.
 
 ## [0.3.2] - 2026-12-28
 
