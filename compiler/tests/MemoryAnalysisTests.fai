@@ -379,8 +379,6 @@ let tests = Test.describe "memory bounds and evidence" [
     Expect.isTrue "array and texts" ((native "arraySplit").allocation = MemoryCost.MayRepeat && (native "arraySplit").cells = zero)),
   Test.test "byte expansion builds a list and releases its source" (fun _ ->
     Expect.isTrue "one link per byte" ((native "bytesToList").cells = MemoryCost.MayRepeat && (native "bytesToList").deallocation = MemoryCost.MayFree)),
-  Test.test "unmodeled primitives cannot imply an allocation bound" (fun _ ->
-    Expect.isTrue "no native estimate" ((native "jsonDocumentParse") = MemoryCost.unknown)),
   Test.test "the borrowed JSON name check creates no Fai objects" (fun _ ->
     Expect.isTrue "the index and decoded text are borrowed" (native "jsonDocumentUnique" = MemoryCost.empty)),
   Test.test "text-pair emptiness borrows both table layouts" (fun _ ->

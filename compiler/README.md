@@ -778,6 +778,14 @@ results. `MemoryQuery` resolves evidence against the current source registry,
 including locations in helpers and the owners of generated loops. See the
 [public result schema](../docs/CLI.md#fai-query-memory-target---explain).
 
+`MemoryEffects` counts Fai result objects at authenticated native entries.
+Include possible error payloads, integer boxes and any wrapper that the
+selected calling convention actually constructs. Keep unrecognized calls
+unknown. A native operation that invokes a function value, such as cleanup,
+needs an explicit callback edge. For byte and text conversions, a borrowed
+full-range slice can retain a source buffer, and even an exclusive String
+can be a view. The `uniqueInlineString` condition excludes those views.
+
 Run `fai --no-local --frozen -C compiler test tests/StandardMemoryTests.fai`
 to check the standard library's zero-allocation guarantees. One named case
 loads the authenticated `std/` sources from the checkout, enumerates public

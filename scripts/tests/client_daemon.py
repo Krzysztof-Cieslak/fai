@@ -166,6 +166,9 @@ let twice xs = List.reverse (List.reverse xs)
 let mapped xs = List.reverse (List.map (fun x -> if x then false else true) xs)
 let fold xs = List.foldr (fun x acc -> if x then acc else true) false xs
 let answer = 1 / 0
+let alias bytes = (Bytes.slice 0 128 bytes, Bytes.toString bytes)
+let clean cc f = Wire.cleanup cc f
+let allocating cc x = Wire.cleanup cc (fun _ -> [x])
 """
         write(self.source, source)
         info = json.loads(self.invoke("build-info").stdout)
@@ -205,6 +208,17 @@ let answer = 1 / 0
         assert tree["traversal"]["stack"] == "mayGrow"
         length = self.compare("query", "memory", "Array.length")
         assert length["total"]["allocation"]["maxObjects"] == 0
+        cleanup = self.compare("query", "memory", "Main.clean")
+        assert cleanup["total"]["allocation"]["kind"] == "unknown"
+        assert cleanup["traversal"]["allocation"]["maxObjects"] == 0
+        assert any(row["kind"] == "unknownCallback" and row["parameter"]["name"] == "f"
+                   for row in cleanup["findings"]), cleanup
+        known = self.compare("query", "memory", "Main.allocating")
+        assert known["total"]["dataCells"]["maxObjects"] == 1, known
+        assert known["traversal"]["dataCells"]["maxObjects"] == 0
+        alias = self.compare("query", "memory", "Main.alias")
+        assert alias["assuming"] is None and any(row["kind"] == "retainedInput"
+                                                 for row in alias["findings"]), alias
         assert self.compare("query", "memory", "Main.answer")["entry"] == "initializer"
         assert self.compare("query", "memory", "Main.absent", code=1)["error"]
         assert self.invoke("query", "memory", code=2).stderr
@@ -247,6 +261,18 @@ let answer = 1 / 0
         assert result["summary"] == counts
         detail = json.loads(self.invoke("query", "memory", "--std", "--explain").stdout)
         assert detail["summary"] == counts
+        by_name = {r["target"]["path"]: r for r in detail["functions"]}
+        for name, kind in (("Bytes.toString", "uniqueBuffer"), ("Bytes.fromString", "uniqueInlineString")):
+            row = by_name[name]
+            assert row["total"]["allocation"]["maxObjects"] == 1, row
+            assert [c["kind"] for c in row["conditions"]] == [kind] and zero(row["assuming"], "total")
+        fields = by_name["Headers.fromList"]
+        assert fields["total"]["allocation"]["maxObjects"] == 1 and fields["total"]["dataCells"]["maxObjects"] == 0
+        assert any(site["kind"] == "nativeResult" and "fai_text_pairs_from_list" in site["message"]
+                   for site in fields["findings"]), fields
+        assert by_name["Headers.toList"]["total"]["dataCells"]["kind"] == "mayRepeat"
+        parts = by_name["Path.components"]["total"]
+        assert parts["allocation"]["kind"] == "mayRepeat" and parts["dataCells"]["maxObjects"] == 0
         single = json.loads(self.invoke("query", "memory", "List.reverse", "--explain").stdout)
         assert detail["compiler"] == result["compiler"] == single["compiler"]
         reverse = detail["functions"][names.index("List.reverse")]

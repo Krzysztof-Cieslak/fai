@@ -1,0 +1,108 @@
+module MemoryNativeTests
+
+// These bounds include the native entry's error path, its owned result,
+// and any boxes in the result. Caller-side conversions have separate costs.
+let fixed n cells release = {
+  allocation = MemoryCost.AtMost n,
+  cells = MemoryCost.AtMost cells,
+  deallocation = release,
+  stack = MemoryCost.Constant
+}
+
+let variable cells release = {
+  allocation = MemoryCost.MayRepeat,
+  cells = cells,
+  deallocation = release,
+  stack = MemoryCost.Constant
+}
+
+let check name expected actions =
+  match actions with
+  | [MemoryCost.Observe _ actual] -> Expect.isTrue name (actual = expected)
+  | _ -> Expect.fail ("missing operation: " ++ name)
+
+let primitive name expected _ =
+  match Primitive.lookup name with
+  | Some spec -> check name expected (MemoryEffects.primitive (FunctionInfo.Builtin spec))
+  | None -> Expect.fail ("missing primitive: " ++ name)
+
+let unknown _ =
+  let spec = { Primitive.concat with symbol = "fai_new_operation" }
+  check spec.symbol MemoryCost.unknown (MemoryEffects.primitive (FunctionInfo.Builtin spec))
+
+let bytes = String.join "\n" [
+  "module Bytes",
+  "public fromString : String -> Bytes\nlet fromString s = Prim.bytesFromString s",
+  "public toString : Bytes -> Option String\nlet toString b = if Prim.bytesIsUtf8 b then Some (Prim.bytesToString b) else None",
+  "public slice : Int -> Int -> Bytes -> Bytes\nlet slice lo hi b = Prim.bytesSlice lo hi b"
+]
+
+let inspect text predicate =
+  let path = Library.key "Bytes"
+  let base = FunctionalBackend.put path (Bytes.fromString bytes) (DataTests.source text)
+  let input = FunctionalBackend.members ["M", path] base
+  let (_, answer) = Query.get (FunctionalBackend.MemoryOf (Global.name "M" "f")) input
+  match answer.result with
+  | Ok (FunctionalBackend.Memory report) -> Expect.isTrue text (predicate report)
+  | Ok (FunctionalBackend.Rejected failure) -> Expect.fail (FunctionalReport.rejection failure)
+  | _ -> Expect.fail "no memory summary"
+
+let conditional required report =
+  let why = MemoryCost.UniqueBuffer 0 required
+  report.cost.total.always.allocation = MemoryCost.AtMost 1 && report.cost.total.unique.allocation = MemoryCost.AtMost 0 && List.any (fun site ->
+    site.reason = why) report.sites
+
+let retained report = List.any (fun site -> site.reason = MemoryCost.RetainedBuffer 0) report.sites
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "native memory bounds" [
+  Test.test "new primitives stay unknown" unknown,
+  Test.test "path operations wrap the output buffer in a status pair" (primitive "pathOperation" (fixed 2 1 MemoryCost.MayFree)),
+  Test.test "path components need an array and a buffer per part" (primitive "pathComponents" (variable (MemoryCost.AtMost 0) MemoryCost.MayFree)),
+  Test.test "grapheme storage needs no list cells" (primitive "textGraphemes" (variable (MemoryCost.AtMost 0) MemoryCost.MayFree)),
+  Test.test "text tables own the existing list" (primitive "textPairsFromList" (fixed 1 0 MemoryCost.NoneFreed)),
+  Test.test "indexed fields can materialize pairs and links" (primitive "textPairsToList" (variable MemoryCost.MayRepeat MemoryCost.MayFree)),
+  Test.test "field lookup may return a copied string in Some" (primitive "textPairsGet" (fixed 2 1 MemoryCost.NoneFreed)),
+  Test.test "bulk lookup borrows the table through list construction" (primitive "textPairsGetAll" (variable MemoryCost.MayRepeat MemoryCost.NoneFreed)),
+  Test.test "encoding borrowed pairs returns one buffer" (primitive "textPairsRenderList" (fixed 1 0 MemoryCost.NoneFreed)),
+  Test.test "encoding selected rows releases the mask" (primitive "textPairsRenderRows" (fixed 1 0 MemoryCost.MayFree)),
+  Test.test "indexed text builtins allocate a Result wrapper" (primitive "textPairsFromRanges" (fixed 2 1 MemoryCost.MayFree)),
+  Test.test "the indexed text register result transfers its payload" (fun _ ->
+    check "ranges" (fixed 1 0 MemoryCost.MayFree) (MemoryEffects.native DataOp.TextPairsParts)),
+  Test.test "JSON parsing returns an index, text, pair and Result" (primitive "jsonDocumentParse" (fixed 4 2 MemoryCost.MayFree)),
+  Test.test "JSON member copies own one binary buffer" (primitive "jsonDocumentCopyMembers" (fixed 1 0 MemoryCost.NoneFreed)),
+  Test.test "JSON encoding only borrows the graph" (primitive "jsonDocumentEncode" (fixed 1 0 MemoryCost.NoneFreed)),
+  Test.test "compilation can return a regex error with wide span offsets" (primitive "regexCompile" (fixed 5 2 MemoryCost.MayFree)),
+  Test.test "text matches materialize capture tuples" (primitive "regexFindText" (variable MemoryCost.MayRepeat MemoryCost.MayFree)),
+  Test.test "binary matches materialize capture tuples" (primitive "regexFindBytes" (variable MemoryCost.MayRepeat MemoryCost.MayFree)),
+  Test.test "capture names may each need a Some" (primitive "regexNames" (variable MemoryCost.MayRepeat MemoryCost.MayFree)),
+  Test.test "a byte index can carry two wide numbers" (primitive "regexByteIndex" (fixed 4 2 MemoryCost.MayFree)),
+  Test.test "the ordinary slice error owns text and two cells" (primitive "regexSlice" (fixed 3 2 MemoryCost.MayFree)),
+  Test.test "the slice register result omits the Result shell" (fun _ ->
+    check "slice" (fixed 2 1 MemoryCost.MayFree) (MemoryEffects.native DataOp.RegexSliceParts)),
+  Test.test "escaping a pattern constructs a string" (primitive "regexEscape" (fixed 1 0 MemoryCost.MayFree)),
+  Test.test "invalid codec options carry an error and message" (primitive "compressionCreate" (fixed 3 2 MemoryCost.MayFree)),
+  Test.test "codec steps include state, progress, errors and output" (primitive "compressionStep" (fixed 17 3 MemoryCost.MayFree)),
+  Test.test "a digest consumes its input and returns one buffer" (primitive "cryptoSha256" (fixed 1 0 MemoryCost.MayFree)),
+  Test.test "BLAKE3 returns a single digest" (primitive "cryptoBlake3" (fixed 1 0 MemoryCost.MayFree)),
+  Test.test "an HMAC result owns a single buffer" (primitive "cryptoHmacSha256" (fixed 1 0 MemoryCost.MayFree)),
+  Test.test "key derivation returns at most one buffer" (primitive "cryptoPbkdf2Sha256" (fixed 1 0 MemoryCost.MayFree)),
+  Test.test "password normalization owns one result string" (primitive "cryptoScramPassword" (fixed 1 0 MemoryCost.MayFree)),
+  Test.test "a user foreign symbol cannot acquire a native model by spelling" (fun _ ->
+    inspect "foreign \"fai_cleanup\" run : Int -> Int / { Clock }\nlet f n = run n" (fun r ->
+      r.cost.traversal.always.allocation = MemoryCost.Unknown && List.any (fun s ->
+        s.reason = MemoryCost.Foreign "fai_cleanup") r.sites)),
+  Test.test "a single byte owner can transfer storage after validation" (fun _ ->
+    inspect "let f b = Bytes.toString b" (conditional MemoryCost.BufferOwner)),
+  Test.test "a retained full-range slice can alias the decoded bytes" (fun _ ->
+    inspect "let f b = (Bytes.slice 0 4096 b, Bytes.toString b)" retained),
+  Test.test "retaining the bytes blocks a text transfer" (fun _ ->
+    inspect "let f b = (Bytes.toString b, b)" retained),
+  Test.test "text conversion is conditional on inline storage" (fun _ ->
+    inspect "let f text = Bytes.fromString text" (conditional MemoryCost.InlineString)),
+  Test.test "a string nested in an exclusive graph might still be a view" (fun _ ->
+    inspect "let f (a, _) = Bytes.fromString a" (fun r ->
+      r.cost.total.unique.allocation <> MemoryCost.AtMost 0)),
+  Test.test "retaining text blocks a byte transfer" (fun _ ->
+    inspect "let f text = (Bytes.fromString text, text)" retained)
+]

@@ -46,7 +46,11 @@ let exposed calls fn known step =
     else
       match op with
       | Anf.Field base _ _ | Anf.FieldAt base _ | Anf.Part base _ -> Set.insert base known
-      | Anf.Intrinsic _ _ | Anf.External _ _ | Anf.Native (DataOp.Get _ _ | DataOp.TakeSlot _ _) _ ->
+      | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_bytes_is_utf8_borrowed" | _ }) _ ->
+        // Validation returns a Boolean and never retains the source. In
+        // contrast, a clamped full-width slice acquires the original buffer.
+        known
+      | Anf.Intrinsic _ _ | Anf.External _ _ | Anf.Native (DataOp.Get _ _ | DataOp.TakeSlot _ _ | DataOp.Slice) _ ->
         List.foldl read known (CallFacts.inputs calls op)
       | _ -> known
   | _ -> known

@@ -46,6 +46,8 @@ let requirement (p, kind) =
   | MemoryCost.Root -> ("uniqueCell", label p ++ " must be uniquely owned and reusable.")
   | MemoryCost.BufferOwner ->
     ("uniqueBuffer", "The buffer of " ++ label p ++ " must have one local owner.")
+  | MemoryCost.InlineString ->
+    ("uniqueInlineString", label p ++ " must store its bytes inline and have one local owner. Substring views require a copy.")
   | MemoryCost.Graph ->
     ("uniqueGraph", "The data reachable from " ++ label p ++ " must be unshared and reusable, including between branches.")
 
@@ -109,6 +111,13 @@ let describe parameters why =
     ("conditionalCopy", "A private buffer avoids copying.", None, Dict.get i parameters)
   | MemoryCost.Update ->
     plain "recordUpdate" "A record update can copy shared or incompatible storage."
+  | MemoryCost.NativeResult name bound ->
+    let detail =
+      match bound with
+      | MemoryCost.AtMost 1 -> " can allocate one object for its result."
+      | MemoryCost.AtMost n -> " can allocate up to " ++ decimal n ++ " objects for its result."
+      | _ -> " can allocate storage for each output element."
+    plain "nativeResult" (name ++ detail)
   | MemoryCost.Native name ->
     plain "unknownPrimitive" ("No memory bound for primitive " ++ name ++ ".")
   | MemoryCost.Foreign name ->

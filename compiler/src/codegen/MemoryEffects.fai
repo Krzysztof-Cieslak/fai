@@ -65,6 +65,26 @@ let copy n = effect MemoryCost.BufferCopy (consuming n)
 internal field : List MemoryCost.Action
 let field = effect MemoryCost.FieldBox (objects 1)
 
+// Count the Fai values published by the native entry, including failure
+// results. Private vectors, scratch space and OS storage are outside this
+// accounting. Dedicated buffers and handles count only toward the total.
+let output name usage = effect (MemoryCost.NativeResult name usage.allocation) usage
+
+let result n cells = { (product n cells) with deallocation = MemoryCost.MayFree }
+
+let elements cells release = { MemoryCost.empty with
+  allocation = MemoryCost.MayRepeat,
+  cells = cells,
+  deallocation = release
+}
+
+// These operations have both a uniform Result and a raw tag/payload ABI.
+// A bad slice owns an error cell and a message (code 7, offsets -1).
+// Checked ranges return either one table or one error String.
+let slice boxed = output "regexSlice" (result (2 + boxed) (1 + boxed))
+
+let ranges boxed = output "textPairsFromRanges" (result (1 + boxed) boxed)
+
 internal native : DataOp.Code -> List MemoryCost.Action
 let native code =
   match code with
@@ -88,8 +108,46 @@ let native code =
   | DataOp.Repeat | DataOp.RepeatLeaf -> buffer 2
   | DataOp.AppendInt | DataOp.Substring | DataOp.Take | DataOp.Drop | DataOp.Slice | DataOp.SliceOwned | DataOp.TextSlice | DataOp.TextSliceOwned ->
     buffer 1
-  | DataOp.RegexSliceParts -> effect (MemoryCost.Native "regexSlice") MemoryCost.unknown
-  | DataOp.TextPairsParts -> effect (MemoryCost.Native "textPairs") MemoryCost.unknown
+  | DataOp.RegexSliceParts -> slice 0
+  | DataOp.TextPairsParts -> ranges 0
+
+let nativeOutput symbol =
+  let emit = output symbol
+  match symbol with
+  | "fai_path_operation" -> emit (result 2 1)
+  | "fai_path_components" | "fai_text_graphemes" ->
+    emit (elements (MemoryCost.AtMost 0) MemoryCost.MayFree)
+  | "fai_text_pairs_from_list" -> emit (objects 1)
+  | "fai_text_pairs_from_ranges" -> ranges 1
+  | "fai_text_pairs_to_list" -> emit (elements MemoryCost.MayRepeat MemoryCost.MayFree)
+  | "fai_text_pairs_get_borrowed" -> emit (product 2 1)
+  | "fai_text_pairs_get_all_borrowed" -> emit (elements MemoryCost.MayRepeat MemoryCost.NoneFreed)
+  | "fai_text_pairs_render_rows_borrowed" -> emit (consuming 1)
+  | "fai_text_pairs_render_list_borrowed" | "fai_json_document_copy_members_borrowed" | "fai_json_document_encode_borrowed" ->
+    emit (objects 1)
+  | "fai_json_document_parse_borrowed" ->
+    // A successful parse builds the index and text, a pair and the Result.
+    // The error's immediate offset and message fit within the same bound.
+    emit (result 4 2)
+  | "fai_crypto_sha256" | "fai_crypto_blake3" | "fai_crypto_hmac_sha256" | "fai_crypto_pbkdf2_sha256" | "fai_crypto_scram_password" | "fai_regex_escape" ->
+    emit (consuming 1)
+  | "fai_regex_slice_borrowed" -> slice 1
+  | "fai_regex_compile" ->
+    // Compilation errors can carry two full-width offsets and a String.
+    // Byte-index successes can box both the offset and the input length.
+    emit (result 5 2)
+  | "fai_regex_byte_index" -> emit (result 4 2)
+  | "fai_regex_find_text" | "fai_regex_find_bytes" | "fai_regex_names" ->
+    emit (elements MemoryCost.MayRepeat MemoryCost.MayFree)
+  | "fai_compression_create" ->
+    // Invalid creation options have fixed immediate error fields. A step
+    // can copy its snapshot, build output and progress buffers, and return
+    // a tuple, Some, error and message. Allow all ten numeric slots to box.
+    emit (result 3 2)
+  | "fai_compression_step" -> emit (result 17 3)
+  | "fai_net_peer" -> emit (result 3 2)
+  | "fai_tls_server_endpoint" -> emit (result 2 1)
+  | _ -> effect (MemoryCost.Native symbol) MemoryCost.unknown
 
 internal primitive : FunctionInfo.Intrinsic -> List MemoryCost.Action
 let primitive op =
@@ -128,4 +186,4 @@ let primitive op =
     }
     | "fai_array_with_capacity" | "fai_array_repeat" | "fai_bytes_slice" | "fai_bytes_concat_many" | "fai_bytes_from_list" | "fai_string_append_between" | "fai_to_upper" | "fai_to_lower" | "fai_trim" | "fai_string_take" | "fai_string_drop" | "fai_string_substring" | "fai_char_to_string" | "fai_float_to_string" | "fai_string_concat" | "fai_bytes_concat" | "fai_bytes_from_string" | "fai_bytes_to_string" | "fai_int_to_string" ->
       buffer 1
-    | _ -> effect (MemoryCost.Native spec.symbol) MemoryCost.unknown
+    | _ -> nativeOutput spec.symbol
