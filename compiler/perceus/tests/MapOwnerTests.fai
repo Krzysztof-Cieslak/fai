@@ -42,6 +42,15 @@ let floats (bits, shared) =
   else
     Expect.isTrue "generic callbacks preserve every Float payload" (equalBits 0 bits (Cells.same (Cells.named original)))
 
+let reverseBits (bits, shared) =
+  let original = Array.fromList (List.map Float.fromBits bits)
+  let expected = List.reverse bits
+  if shared then
+    let result = Array.reverse original
+    Expect.isTrue "all original and reversed Float bits survive" (equalBits 0 bits original && equalBits 0 expected result)
+  else
+    Expect.isTrue "reverse arbitrary Float payloads" (equalBits 0 expected (Array.reverse original))
+
 let applications i values named literal =
   match values with
   | [] -> i = Array.length named && i = Array.length literal
@@ -118,6 +127,7 @@ tests : Test.Suite Test.Context { Env, ProcessHost.Process }
 let tests = Test.describe "ownership of mapped array slots" [
   Test.property "full-width mapped integers wrap without mutating a shared source" (Test.tuple2 (Test.list words) Test.bool) wrapping,
   Test.property "generic Float maps preserve arbitrary bit patterns and aliases" (Test.tuple2 (Test.list words) Test.bool) floats,
+  Test.property "Float reversal preserves every bit and retained alias" (Test.tuple2 (Test.list words) Test.bool) reverseBits,
   Test.property "a map of a binary function retains the correct first argument" (Test.list words) partials,
   Test.property "a separately saved element survives a consuming map" (Test.list words) snapshots,
   Test.test "the minimum integer maps to one in a private array" (fun _ -> wrapping (edges, false)),

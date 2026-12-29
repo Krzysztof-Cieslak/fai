@@ -102,6 +102,7 @@ let lookup name =
   | "arraySet" -> owned "array_set" [array a, int, a] (array a)
   | "arrayPush" -> owned "array_push" [array a, a] (array a)
   | "arrayRepeat" -> owned "array_repeat" [int, a] (array a)
+  | "arrayReverse" -> owned "array_reverse" [array a] (array a)
   | "arrayUnique" -> owned "array_unique" [array a] (array a)
   | "intToString" -> owned "int_to_string" [int] text
   | "intToFloat" -> owned "int_to_float" [int] real

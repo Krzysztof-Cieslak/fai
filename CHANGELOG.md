@@ -54,6 +54,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   comparison without copying the two buffers.
 - `RegexEngine.isMatchText` and `isMatchBytes` skip the temporary match
   vector and use fixed results for successful checks and request errors.
+- `Array.reverse` moves raw slots without per-element boxes, including for
+  Float arrays. Private arrays reverse in place; a shared array needs at most
+  one copy.
 
 ## [0.3.3] - 2026-12-29
 

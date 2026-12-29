@@ -110,7 +110,7 @@ let evaluate ctx binding token =
     | Anf.Direct target args ->
       call ctx target (List.map (MemoryInputs.forward ctx.inputs) args) payment
     | Anf.Apply callee args | Anf.ApplyBorrowed callee args -> apply ctx id callee args
-    | Anf.Native DataOp.Unique [array] | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_array_unique" | _ }) [array] -> [
+    | Anf.Native DataOp.Unique [array] | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_array_unique" | _ }) [array] | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_array_reverse" | _ }) [array] -> [
       MemoryCost.CopyBuffer (arg array) 1
     ]
     | Anf.Native (DataOp.SetAt kind _) [array, _, item] -> overwrite ctx array kind item

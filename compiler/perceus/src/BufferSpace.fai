@@ -19,6 +19,19 @@ let boolLoop n total =
 
 let booleans n = boolLoop n 0
 
+let measuredInput n = Array.init n (fun i -> Int.toFloat i)
+
+let ends xs =
+  let n = Array.length xs
+  Float.toInt (Array.unsafeGet 0 xs) - Float.toInt (Array.unsafeGet (n - 1) xs)
+
+let reversed n = ends (Cells.unary Array.reverse (measuredInput n))
+
+let retainedReverse n =
+  let original = measuredInput n
+  let result = Array.reverse original
+  ends result - ends original
+
 // Both branches construct the same shared array and boxed search value.
 // Only the miss needs to examine all the raw Float slots.
 let membership n =
@@ -217,6 +230,8 @@ let select name =
   match name with
   | "shared" -> Some shared
   | "booleans" -> Some booleans
+  | "reversedFloats" -> Some reversed
+  | "retainedFloats" -> Some retainedReverse
   | "floatMembership" -> Some membership
   | "rawMembership" -> Some rawMembership
   | "genericMembership" -> Some search

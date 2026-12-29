@@ -2744,6 +2744,27 @@ pub extern "C" fn fai_array_unique(arr: Value) -> Value {
     }
 }
 
+/// Reverse the initialized slots, consuming the input. A retained array
+/// of length zero or one already has the requested order.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_array_reverse(arr: Value) -> Value {
+    // SAFETY: the primitive consumes a live array with an initialized prefix.
+    let len = unsafe { array_len(arr) };
+    if len < 2 {
+        return arr;
+    }
+    let owned = fai_array_unique(arr);
+    // SAFETY: the ownership gate returns a private array with the same length.
+    // Its aligned prefix consists of exactly `len` initialized words. Moving
+    // the words neither acquires nor releases a child and preserves raw Float
+    // bits. Spare capacity lies outside this slice.
+    unsafe {
+        let start = as_obj(owned).add(ARRAY_ELEMS_OFFSET).cast::<Value>();
+        std::slice::from_raw_parts_mut(start, len).reverse();
+    }
+    owned
+}
+
 /// Moves one element out of a uniquely owned array, borrowing the buffer. The
 /// compiler restores that slot before the buffer can be observed or shared.
 /// The empty slot is drop-safe, including if execution stops inside the callback.

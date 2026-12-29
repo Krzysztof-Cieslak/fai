@@ -1864,13 +1864,14 @@ server:
      `Dict`/`Set` keys. A boxed element is one uniform slot word; **`Array Float`
     stores its elements as raw, inline `f64`s** (D133, the array peer of D113/#86 —
     an unboxed `Array Int` is unnecessary, a small `Int` being an inline immediate).
-  - **Five intrinsics, the rest pure Fai.** `Prim.array{WithCapacity,Length,Get,
-    Set,Push}` (the first *polymorphic* builtins, quantified over the element type
-    and instantiated per use); `length`/`get` borrow the array, `set`/`push`
+  - **Array storage primitives.** The original `Prim.array{WithCapacity,Length,
+    Get,Set,Push}` were the first *polymorphic* builtins, quantified over the
+    element type and instantiated per use. `length`/`get` borrow the array, `set`/`push`
     mutate in place when unique and copy when shared (the `fai_record_update`
-    model), growing by doubling. Everything else — `empty`/`init`/`map`/`filter`/
-    `foldl`/`foldr`/`reverse`/`append`/`zip`/`sort`/… — is `std/collections/Array.fai` in Fai,
-    collection-last like `List`. Unknown-size combinators (`filter`/`partition`/…)
+    model), growing by doubling. Bulk `repeat` and `reverse` operate directly on
+    slots. `std/collections/Array.fai` implements combinators including `init`,
+    `map`, folds and sorting in Fai, collection-last like `List`.
+    Unknown-size combinators (`filter`/`partition`/…)
     are single-pass `push`-builders (one predicate call per element, effect-correct).
     `withCapacity` consumes its capacity integer, including a boxed value, and
     clamps negative capacities to zero. Capacity and growth are checked against
@@ -2294,6 +2295,11 @@ server:
     Generated membership loops carry numeric needles in the same scalar
     representation as the final element after all fused stages. A direct
     scan of an abstract array can compare its slot under the buffer owner.
+  - **Reversal.** A reversal permutes the initialized words in a private
+    buffer. It uses the same ownership check and shared-copy path as an
+    owned map, retaining all child references and exact Float bits. Empty
+    and singleton arrays can pass through unchanged, including aliases;
+    the returned buffer is therefore not unconditionally private.
   - **Runtime.** `scan_push` treats a float array as a leaf; `fai_array_get`/
     `get_borrowed` re-box a raw slot; `fai_array_set`/`push` store raw bits (freeing
     the transient value box) and self-tag, copying raw slots (no per-element dup) on a
