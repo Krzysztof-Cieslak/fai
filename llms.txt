@@ -2132,6 +2132,9 @@ toBits   : Float -> Int
 
 ### Char — `Char` (a Unicode scalar value)
 
+`Char.fromCode` rejects full-width input outside 0..0x10FFFF before the
+native scalar check. Surrogates also return `None`.
+
 ```
 toString : Char -> String
 toCode   : Char -> Int
@@ -2139,6 +2142,10 @@ fromCode : Int -> Option Char                          // None if not a scalar v
 ```
 
 ### Date & time (`std/datetime/`) — NodaTime-style, nanosecond, opaque
+
+Read fields directly from a date-time. These accessors avoid intermediate
+date and time values. `OffsetDateTime.compare` normalizes both readings to
+UTC, while its field accessors still report the local calendar and clock.
 
 Distinct value types, each opaque and built through its module; `Prelude`
 re-exports the type names so signatures read unqualified. Operations are
@@ -2241,6 +2248,8 @@ Deferred: IANA time zones / `ZonedDateTime` with DST rules (this is offset-only)
   key match), `encodeComponent`/`decodeComponent` (percent-encoding).
   A path reference preserves its optional scheme and query. For example,
   `Url.query` distinguishes `None` for `/p` from `Some ""` for `/p?`.
+  `Url.isHttps` and `Url.effectivePort` inspect the stored components
+  directly. An explicit port, including zero, takes precedence over defaults.
   Encoding leaves ASCII letters, digits and `-._~` unchanged and emits
   uppercase `%XX` escapes for all other UTF-8 bytes in a linear scan.
   Decoding preserves literal Unicode, malformed percent escapes, and `+`.

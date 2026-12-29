@@ -2824,6 +2824,12 @@ server:
     Hinnant's algorithm), first splitting eras with floor division before adding
     epoch/January offsets to bounded remainders. Its inner divisions then use
     non-negative operands. Weekdays reduce modulo seven before adding their offset.
+    Field readers select a scalar within that calculation. Local and offset
+    date-times share the same day and time kernels, avoiding intermediate
+    date and time cells. Instant comparisons normalize each UTC pair before
+    comparing the days and then the within-day remainders. Whole-hour
+    offsets select permanent cells; the complete table occupies 592 bytes
+    of compact cells before code and alignment.
     A shared `Int.floorDiv`/`Int.floorMod` (also
     added) handles the genuinely-signed normalization of nanosecond-of-day and offset.
     Time-unit additions split whole days and bounded remainders before multiplying,

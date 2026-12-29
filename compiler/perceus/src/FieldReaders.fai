@@ -1,0 +1,74 @@
+module FieldReaders
+
+let names n =
+  match Month.fromInt n with
+  | None -> -1
+  | Some month ->
+    match DayOfWeek.fromInt n with
+    | None -> -1
+    | Some day ->
+      if DayOfWeek.toShortString day = "Tue" && Month.toShortString month = "Feb" then 42 else -1
+
+let hours h =
+  if h > 18 then
+    0
+  else
+    match Offset.ofHours h with
+    | None -> -1
+    | Some off -> if Offset.seconds off = 3600 * h then 1 + hours (h + 1) else -1
+
+let civil n =
+  let d = LocalDate.fromEpochDay n
+  if LocalDate.year d = 2000 && LocalDate.month d = 2 && LocalDate.monthOfYear d = Month.February && LocalDate.day d = 29 && LocalDate.dayOfYear d = 60 && LocalDate.lengthOfYear d = 366 && LocalDate.lengthOfMonth d = 29 then
+    42
+  else
+    -1
+
+let localFields dt =
+  LocalDateTime.year dt = 2000 && LocalDateTime.month dt = 2 && LocalDateTime.day dt = 29 && LocalDateTime.dayOfWeek dt = DayOfWeek.Tuesday && LocalDateTime.hour dt = 1 && LocalDateTime.minute dt = 2 && LocalDateTime.second dt = 3 && LocalDateTime.nanoOfSecond dt = 4
+
+let offsetFields dt =
+  OffsetDateTime.year dt = 2000 && OffsetDateTime.month dt = 2 && OffsetDateTime.day dt = 29 && OffsetDateTime.dayOfWeek dt = DayOfWeek.Tuesday && OffsetDateTime.hour dt = 1 && OffsetDateTime.minute dt = 2 && OffsetDateTime.second dt = 3 && OffsetDateTime.nanoOfSecond dt = 4
+
+let dateTime n =
+  let date = LocalDate.fromEpochDay n
+  let time = LocalTime.fromNanoOfDay 3723000000004
+  let dt = LocalDateTime.of date time
+  let east = Option.withDefault Offset.zero (Offset.ofHours 2)
+  let a = OffsetDateTime.of dt east
+  let b = OffsetDateTime.of dt Offset.zero
+  if localFields dt && offsetFields a && OffsetDateTime.compare a b < 0 && OffsetDateTime.isBefore a b && OffsetDateTime.isAfter b a then
+    42
+  else
+    -1
+
+let ports n url total =
+  if n <= 0 then
+    total
+  else if Url.isHttps url then
+    match Url.effectivePort url with
+    | None -> -1
+    | Some p -> ports (n - 1) url (total + p)
+  else
+    -1
+
+let https n =
+  match Url.parse "https://example.org/p?q" with
+  | Ok url -> ports n url 0
+  | Err _ -> -1
+
+let invalidChar n =
+  match Char.fromCode (9223372036854775807 - n) with
+  | None -> n
+  | Some _ -> -1
+
+internal select : String -> Option (Int -> Int)
+let select name =
+  match name with
+  | "calendarNames" -> Some names
+  | "hourOffsets" -> Some hours
+  | "civilFields" -> Some civil
+  | "localFields" -> Some dateTime
+  | "httpsPort" -> Some https
+  | "invalidWideChar" -> Some invalidChar
+  | _ -> None

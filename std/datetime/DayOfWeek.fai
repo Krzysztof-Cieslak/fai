@@ -58,9 +58,18 @@ example: toString Sunday = "Sunday"
 
 /// The three-letter abbreviation of the day (`"Mon"` … `"Sun"`).
 public toShortString : DayOfWeek -> String
-let toShortString d = String.take 3 (toString d)
+let toShortString d =
+  match d with
+  | Monday -> "Mon"
+  | Tuesday -> "Tue"
+  | Wednesday -> "Wed"
+  | Thursday -> "Thu"
+  | Friday -> "Fri"
+  | Saturday -> "Sat"
+  | Sunday -> "Sun"
 example: toShortString Monday = "Mon"
 example: toShortString Wednesday = "Wed"
+forall d: toShortString d = String.take 3 (toString d)
 
 /// The day `n` days after `d`, wrapping through the week. `n` may be negative.
 public plus : Int -> DayOfWeek -> DayOfWeek

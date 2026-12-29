@@ -24,11 +24,16 @@ let epochDayOf year month day =
   let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
   era * 146097 + doe - 719468
 
-// civil-from-days: the (year, month, day) for an epoch-day number (the inverse of
-// `epochDayOf`). Apply the epoch offset to a bounded remainder, never to the
-// full day count; the era and resulting year fit for every signed epoch day.
-civilOf : Int -> (Int * Int * Int)
-let civilOf epochDay =
+type Part =
+  | YearPart
+  | MonthPart
+  | DayPart
+  | MonthLength
+
+// Apply the epoch offset to the bounded remainder. Select the scalar
+// while the year and month are still available as locals.
+civilOf : Part -> Int -> Int
+let civilOf part epochDay =
   let shiftedRemainder = Int.floorMod epochDay 146097 + 719468
   let era = Int.floorDiv epochDay 146097 + shiftedRemainder / 146097
   let doe = shiftedRemainder % 146097
@@ -36,9 +41,26 @@ let civilOf epochDay =
   let y = yoe + era * 400
   let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
   let mp = (5 * doy + 2) / 153
-  let d = doy - (153 * mp + 2) / 5 + 1
   let m = if mp < 10 then mp + 3 else mp - 9
-  (if m <= 2 then y + 1 else y, m, d)
+  let year = if m <= 2 then y + 1 else y
+  match part with
+  | YearPart -> year
+  | MonthPart -> m
+  | DayPart -> doy - (153 * mp + 2) / 5 + 1
+  | MonthLength -> daysInMonth year m
+
+internal yearFromEpochDay : Int -> Int
+let yearFromEpochDay day = civilOf YearPart day
+
+internal monthFromEpochDay : Int -> Int
+let monthFromEpochDay day = civilOf MonthPart day
+
+internal dayFromEpochDay : Int -> Int
+let dayFromEpochDay day = civilOf DayPart day
+
+internal weekdayFromEpochDay : Int -> DayOfWeek
+let weekdayFromEpochDay day =
+  Option.withDefault DayOfWeek.Thursday (DayOfWeek.fromInt ((Int.floorMod day 7 + 3) % 7 + 1))
 
 /// Whether `year` is a leap year in the proleptic Gregorian calendar.
 public isLeapYear : Int -> Bool
@@ -51,10 +73,13 @@ example: isLeapYear 2000
 /// The number of days in `month` (1–12) of `year` (28–31).
 public daysInMonth : Int -> Int -> Int
 let daysInMonth year month =
-  Option.withDefault 30 (Option.map (Month.length (isLeapYear year)) (Month.fromInt month))
+  match Month.fromInt month with
+  | None -> 30
+  | Some m -> Month.length (isLeapYear year) m
 example: daysInMonth 2020 2 = 29
 example: daysInMonth 2021 2 = 28
 example: daysInMonth 2021 1 = 31
+example: daysInMonth 2024 0 = 30 && daysInMonth 2024 13 = 30
 
 /// A date from a year, month (1–12), and day (1–31), or `None` if the month or
 /// day is out of range for that year.
@@ -93,24 +118,18 @@ example: toEpochDay (fromEpochDay 0) = 0
 
 /// The (possibly negative or large) year.
 public year : LocalDate -> Int
-let year d =
-  match civilOf (toEpochDay d) with
-  | (y, _, _) -> y
+let year d = yearFromEpochDay (toEpochDay d)
 example: year (fromEpochDay 0) = 1970
 example: year (fromEpochDay 10957) = 2000
 
 /// The month of the year, 1 (January) – 12 (December).
 public month : LocalDate -> Int
-let month d =
-  match civilOf (toEpochDay d) with
-  | (_, m, _) -> m
+let month d = monthFromEpochDay (toEpochDay d)
 example: month (fromEpochDay 0) = 1
 
 /// The day of the month, 1–31.
 public day : LocalDate -> Int
-let day d =
-  match civilOf (toEpochDay d) with
-  | (_, _, dd) -> dd
+let day d = dayFromEpochDay (toEpochDay d)
 example: day (fromEpochDay 0) = 1
 
 /// The month as a `Month` value (for matching or naming).
@@ -120,8 +139,7 @@ example: monthOfYear (fromEpochDay 0) = Month.January
 
 /// The day of the week.
 public dayOfWeek : LocalDate -> DayOfWeek
-let dayOfWeek d =
-  Option.withDefault DayOfWeek.Thursday (DayOfWeek.fromInt ((Int.floorMod (toEpochDay d) 7 + 3) % 7 + 1))
+let dayOfWeek d = weekdayFromEpochDay (toEpochDay d)
 example: dayOfWeek (fromEpochDay 0) = DayOfWeek.Thursday
 example: dayOfWeek (fromEpochDay 3) = DayOfWeek.Sunday
 example: dayOfWeek (fromEpochDay 9223372036854775807) = DayOfWeek.Thursday
@@ -140,7 +158,8 @@ example: lengthOfYear (fromEpochDay 0) = 365
 
 /// The number of days in this date's month (28–31).
 public lengthOfMonth : LocalDate -> Int
-let lengthOfMonth d = daysInMonth (year d) (month d)
+let lengthOfMonth d = civilOf MonthLength (toEpochDay d)
+forall ed: lengthOfMonth (fromEpochDay ed) = daysInMonth (yearFromEpochDay ed) (monthFromEpochDay ed)
 example: lengthOfMonth (fromEpochDay 0) = 31
 
 /// The date `n` days later (`n` may be negative).

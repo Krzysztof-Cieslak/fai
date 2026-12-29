@@ -18,17 +18,19 @@ example: length empty = 0
 
 /// Whether `b` has no bytes.
 public isEmpty : Bytes -> Bool
-let isEmpty b = Prim.bytesLength b = 0
+let isEmpty b = length b = 0
 example: isEmpty empty
 example: isEmpty (fromList [1]) = false
 
 /// The byte at index `i` (0–255), or `None` when `i` is out of bounds.
 public get : Int -> Bytes -> Option Int
-let get i b =
-  if i >= 0 then if i < Prim.bytesLength b then Some (Prim.bytesGet b i) else None else None
+let get i b = if i < 0 || i >= length b then None else Some (unsafeGet i b)
 example: get 1 (fromList [10, 20, 30]) = Some 20
 example: get 5 (fromList [1]) = None
 example: get 0 empty = None
+example: get 0 (fromList [255]) = Some 255
+example: get (-9223372036854775808) (fromList [1]) = None
+example: get 9223372036854775807 (fromList [1]) = None
 
 /// The byte at index `i`, aborting if it is out of bounds. For loops whose index
 /// is in range by construction; prefer `get` for an untrusted index.

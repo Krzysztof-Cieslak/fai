@@ -84,42 +84,42 @@ example: nanoOfDay (fromEpochDayAndNanoOfDay 0 500) = 500
 
 /// The year.
 public year : LocalDateTime -> Int
-let year dt = LocalDate.year (date dt)
+let year dt = LocalDate.yearFromEpochDay (epochDay dt)
 example: year (fromEpochDayAndNanoOfDay 0 0) = 1970
 
 /// The month of the year, 1–12.
 public month : LocalDateTime -> Int
-let month dt = LocalDate.month (date dt)
+let month dt = LocalDate.monthFromEpochDay (epochDay dt)
 example: month (fromEpochDayAndNanoOfDay 0 0) = 1
 
 /// The day of the month, 1–31.
 public day : LocalDateTime -> Int
-let day dt = LocalDate.day (date dt)
+let day dt = LocalDate.dayFromEpochDay (epochDay dt)
 example: day (fromEpochDayAndNanoOfDay 0 0) = 1
 
 /// The hour of the day, 0–23.
 public hour : LocalDateTime -> Int
-let hour dt = LocalTime.hour (time dt)
+let hour dt = LocalTime.hourFromNanos (nanoOfDay dt)
 example: hour (fromEpochDayAndNanoOfDay 0 (12 * 3_600_000_000_000)) = 12
 
 /// The minute of the hour, 0–59.
 public minute : LocalDateTime -> Int
-let minute dt = LocalTime.minute (time dt)
+let minute dt = LocalTime.minuteFromNanos (nanoOfDay dt)
 example: minute (fromEpochDayAndNanoOfDay 0 0) = 0
 
 /// The second of the minute, 0–59.
 public second : LocalDateTime -> Int
-let second dt = LocalTime.second (time dt)
+let second dt = LocalTime.secondFromNanos (nanoOfDay dt)
 example: second (fromEpochDayAndNanoOfDay 0 0) = 0
 
 /// The nanosecond of the second, 0–999_999_999.
 public nanoOfSecond : LocalDateTime -> Int
-let nanoOfSecond dt = LocalTime.nanoOfSecond (time dt)
+let nanoOfSecond dt = LocalTime.nanoOfSecondFromNanos (nanoOfDay dt)
 example: nanoOfSecond (fromEpochDayAndNanoOfDay 0 42) = 42
 
 /// The day of the week.
 public dayOfWeek : LocalDateTime -> DayOfWeek
-let dayOfWeek dt = LocalDate.dayOfWeek (date dt)
+let dayOfWeek dt = LocalDate.weekdayFromEpochDay (epochDay dt)
 example: dayOfWeek (fromEpochDayAndNanoOfDay 0 0) = DayOfWeek.Thursday
 
 /// The date-time `n` nanoseconds later, carrying into the date as needed.

@@ -249,6 +249,7 @@ let select key =
   | _ -> further key [
     FixedSpace.select,
     BufferSpace.select,
+    FieldReaders.select,
     MapOwners.select,
     Rebuild.select,
     TextSpace.select

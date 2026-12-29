@@ -17,8 +17,16 @@ example: toCode 'A' = 65
 /// The character at a code point, or `None` if it is not a Unicode scalar value
 /// (out of range, or a surrogate).
 public fromCode : Int -> Option Char
-let fromCode n = if Prim.isValidCharCode n then Some (Prim.charFromCode n) else None
+let fromCode n =
+  // Reject wide inputs before the primitive call needs a uniform argument.
+  if n < 0 || n > 0x10ffff then
+    None
+  else if Prim.isValidCharCode n then Some (Prim.charFromCode n) else None
 example: fromCode 97 = Some 'a'
 example: fromCode 55296 = None
 example: fromCode (0 - 1) = None
+example: fromCode 0x10ffff = Some '\u{10ffff}'
+example: fromCode 0x110000 = None
+example: fromCode 9223372036854775807 = None
+example: fromCode (-9223372036854775808) = None
 forall c: fromCode (toCode c) = Some c

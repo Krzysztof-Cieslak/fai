@@ -78,9 +78,23 @@ example: toString December = "December"
 
 /// The three-letter abbreviation of the month (`"Jan"` … `"Dec"`).
 public toShortString : Month -> String
-let toShortString m = String.take 3 (toString m)
+let toShortString m =
+  match m with
+  | January -> "Jan"
+  | February -> "Feb"
+  | March -> "Mar"
+  | April -> "Apr"
+  | May -> "May"
+  | June -> "Jun"
+  | July -> "Jul"
+  | August -> "Aug"
+  | September -> "Sep"
+  | October -> "Oct"
+  | November -> "Nov"
+  | December -> "Dec"
 example: toShortString January = "Jan"
 example: toShortString September = "Sep"
+forall m: toShortString m = String.take 3 (toString m)
 
 /// The number of days in the month, given whether the year is a leap year (which
 /// only affects February: `29` in a leap year, `28` otherwise).

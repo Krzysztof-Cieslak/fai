@@ -66,48 +66,63 @@ example: toInstant (withOffset (Option.withDefault Offset.zero (Offset.ofHours 5
 
 /// The local year.
 public year : OffsetDateTime -> Int
-let year odt = LocalDateTime.year (localDateTime odt)
+let year (MkOffsetDateTime ed _ _) = LocalDate.yearFromEpochDay ed
 example: year (of (LocalDateTime.fromEpochDayAndNanoOfDay 0 0) Offset.zero) = 1970
 
 /// The local month, 1–12.
 public month : OffsetDateTime -> Int
-let month odt = LocalDateTime.month (localDateTime odt)
+let month (MkOffsetDateTime ed _ _) = LocalDate.monthFromEpochDay ed
 example: month (of (LocalDateTime.fromEpochDayAndNanoOfDay 0 0) Offset.zero) = 1
 
 /// The local day of the month, 1–31.
 public day : OffsetDateTime -> Int
-let day odt = LocalDateTime.day (localDateTime odt)
+let day (MkOffsetDateTime ed _ _) = LocalDate.dayFromEpochDay ed
 example: day (of (LocalDateTime.fromEpochDayAndNanoOfDay 0 0) Offset.zero) = 1
 
 /// The local hour, 0–23.
 public hour : OffsetDateTime -> Int
-let hour odt = LocalDateTime.hour (localDateTime odt)
+let hour (MkOffsetDateTime _ nanos _) = LocalTime.hourFromNanos nanos
 example: hour (of (LocalDateTime.fromEpochDayAndNanoOfDay 0 0) Offset.zero) = 0
 
 /// The local minute, 0–59.
 public minute : OffsetDateTime -> Int
-let minute odt = LocalDateTime.minute (localDateTime odt)
+let minute (MkOffsetDateTime _ nanos _) = LocalTime.minuteFromNanos nanos
 example: minute (of (LocalDateTime.fromEpochDayAndNanoOfDay 0 0) Offset.zero) = 0
 
 /// The local second, 0–59.
 public second : OffsetDateTime -> Int
-let second odt = LocalDateTime.second (localDateTime odt)
+let second (MkOffsetDateTime _ nanos _) = LocalTime.secondFromNanos nanos
 example: second (of (LocalDateTime.fromEpochDayAndNanoOfDay 0 0) Offset.zero) = 0
 
 /// The local nanosecond of the second, 0–999_999_999.
 public nanoOfSecond : OffsetDateTime -> Int
-let nanoOfSecond odt = LocalDateTime.nanoOfSecond (localDateTime odt)
+let nanoOfSecond (MkOffsetDateTime _ nanos _) = LocalTime.nanoOfSecondFromNanos nanos
 example: nanoOfSecond (of (LocalDateTime.fromEpochDayAndNanoOfDay 0 42) Offset.zero) = 42
 
 /// The local day of the week.
 public dayOfWeek : OffsetDateTime -> DayOfWeek
-let dayOfWeek odt = LocalDateTime.dayOfWeek (localDateTime odt)
+let dayOfWeek (MkOffsetDateTime ed _ _) = LocalDate.weekdayFromEpochDay ed
 example: dayOfWeek (of (LocalDateTime.fromEpochDayAndNanoOfDay 0 0) Offset.zero) = DayOfWeek.Thursday
 
 /// Three-way comparison by the instant each denotes (so two readings of the same
 /// moment at different offsets compare equal).
 public compare : OffsetDateTime -> OffsetDateTime -> Int
-let compare a b = Instant.compare (toInstant a) (toInstant b)
+let compare (MkOffsetDateTime dayA nanosA offsetA) (MkOffsetDateTime dayB nanosB offsetB) =
+  // Normalize the UTC pairs exactly as toInstant does. Folding the full
+  // epoch day into a nanosecond total would overflow for distant dates.
+  let perDay = 86_400_000_000_000
+  let a = nanosA - Offset.seconds offsetA * nanosPerSecond
+  let b = nanosB - Offset.seconds offsetB * nanosPerSecond
+  let left = dayA + Int.floorDiv a perDay
+  let right = dayB + Int.floorDiv b perDay
+  if left < right then
+    -1
+  else if left > right then
+    1
+  else
+    let timeA = Int.floorMod a perDay
+    let timeB = Int.floorMod b perDay
+    if timeA < timeB then -1 else if timeA > timeB then 1 else 0
 example: compare (ofInstant Offset.zero Instant.epoch) (ofInstant Offset.zero (Instant.fromUnixTimeSeconds 1)) < 0
 
 /// Whether `a`'s instant is strictly before `b`'s.

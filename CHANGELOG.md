@@ -33,6 +33,10 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   shared inputs. `Set.isSubset` and `HashSet.isSubset` check membership
   without building key lists. `List.sum` and `Array.sum` keep a full-width
   integer accumulator even when passed as function values.
+- Calendar field reads and offset date-time comparisons avoid temporary
+  dates, times and instants. Short names and whole-hour offsets use permanent
+  values. URL scheme and port queries avoid boxing options, and character
+  and byte checks reject out-of-range integers before boxing.
 
 ## [0.3.3] - 2026-12-29
 
