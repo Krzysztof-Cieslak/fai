@@ -20,27 +20,53 @@ pub(crate) fn encode(path: &OsStr) -> Vec<u8> {
     }
 }
 
+// Native validity concerns whole units, not Unicode well-formedness.
+// In particular, Windows paths may contain unpaired surrogates.
+fn valid_units(bytes: &[u8]) -> bool {
+    #[cfg(unix)]
+    {
+        !bytes.contains(&0)
+    }
+    #[cfg(windows)]
+    {
+        bytes.len().is_multiple_of(2) && bytes.chunks_exact(2).all(|unit| unit != [0, 0])
+    }
+}
+
+/// Validate a borrowed native spelling without constructing a path or copying it.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_path_valid_borrowed(value: Value) -> Value {
+    // SAFETY: the caller retains the typed Bytes argument throughout this call.
+    crate::from_bool(valid_units(unsafe { crate::bytes_bytes(value) }))
+}
+
+/// Inspect a borrowed path using the same platform rules as path resolution.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_path_is_absolute_borrowed(value: Value) -> Value {
+    // SAFETY: the caller retains the typed Bytes argument throughout this call.
+    let bytes = unsafe { crate::bytes_bytes(value) };
+    #[cfg(unix)]
+    let absolute = bytes.first() == Some(&b'/') && valid_units(bytes);
+    #[cfg(windows)]
+    let absolute = decode(bytes).is_ok_and(|p| p.is_absolute());
+    crate::from_bool(absolute)
+}
+
 /// Decode native units without a lossy Unicode conversion, rejecting NULs.
 pub(crate) fn decode(bytes: &[u8]) -> Result<PathBuf, i64> {
+    if !valid_units(bytes) {
+        return Err(2);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
-        if bytes.contains(&0) {
-            return Err(2);
-        }
         Ok(OsString::from_vec(bytes.to_vec()).into())
     }
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStringExt;
-        if !bytes.len().is_multiple_of(2) {
-            return Err(2);
-        }
         let units: Vec<_> =
             bytes.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
-        if units.contains(&0) {
-            return Err(2);
-        }
         Ok(OsString::from_wide(&units).into())
     }
 }
@@ -228,6 +254,78 @@ mod tests {
     fn op(code: i64, a: &str, b: &str) -> Result<PathBuf, i64> {
         operation(code, &encode(OsStr::new(a)), &encode(OsStr::new(b))).and_then(|b| decode(&b))
     }
+
+    #[track_caller]
+    fn check_spelling(bytes: &[u8], valid: bool, absolute: bool) {
+        let _guard = crate::tests::lock();
+        let before = crate::live_count();
+        let value = crate::make_bytes(bytes);
+        crate::reset_allocations();
+        assert_eq!(fai_path_valid_borrowed(value), crate::from_bool(valid));
+        assert_eq!(fai_path_is_absolute_borrowed(value), crate::from_bool(absolute));
+        assert_eq!(crate::allocations(), 0);
+        // SAFETY: both readers borrow the live byte buffer.
+        assert_eq!(unsafe { crate::bytes_bytes(value) }, bytes);
+        crate::fai_drop(value);
+        assert_eq!(crate::live_count(), before);
+    }
+
+    #[test]
+    fn empty_spelling_is_valid_and_relative() {
+        check_spelling(&[], true, false);
+    }
+
+    #[test]
+    fn nul_in_a_rooted_spelling_invalidates_the_path() {
+        check_spelling(&encode(OsStr::new("C:/before\0after")), false, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rooted_non_unicode_spelling_borrows_its_bytes() {
+        check_spelling(b"/\xff/after", true, true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_windows_drive_is_a_relative_unix_spelling() {
+        check_spelling(b"C:/file", true, false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_prefix_alone_is_relative() {
+        check_spelling(&encode(OsStr::new("C:file")), true, false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn root_without_drive_is_relative() {
+        check_spelling(&encode(OsStr::new(r"\file")), true, false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unc_share_is_absolute() {
+        check_spelling(&encode(OsStr::new(r"\\server\share\file")), true, true);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_with_unpaired_surrogate_is_absolute() {
+        let mut bytes = encode(OsStr::new(r"C:\"));
+        bytes.extend_from_slice(&0xd800_u16.to_le_bytes());
+        check_spelling(&bytes, true, true);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn partial_native_unit_invalidates_a_rooted_spelling() {
+        let mut bytes = encode(OsStr::new(r"C:\"));
+        bytes.push(b'x');
+        check_spelling(&bytes, false, false);
+    }
+
     #[test]
     fn empty_is_distinct_from_dot() {
         assert_eq!(op(10, "", ""), Ok(PathBuf::new()));

@@ -6381,7 +6381,9 @@ pub use json_document::{
     fai_json_document_copy_members_borrowed, fai_json_document_encode_borrowed,
     fai_json_document_parse_borrowed, fai_json_document_unique_borrowed,
 };
-pub use path::{fai_path_components, fai_path_operation};
+pub use path::{
+    fai_path_components, fai_path_is_absolute_borrowed, fai_path_operation, fai_path_valid_borrowed,
+};
 pub use regex_engine::{
     fai_regex_byte_index, fai_regex_compile, fai_regex_escape, fai_regex_find_bytes,
     fai_regex_find_text, fai_regex_names, fai_regex_slice, fai_regex_slice_borrowed,
@@ -6389,10 +6391,11 @@ pub use regex_engine::{
     fai_regex_test_text,
 };
 pub use text_pairs::{
-    fai_text_pairs_from_list, fai_text_pairs_from_ranges, fai_text_pairs_from_ranges_parts,
-    fai_text_pairs_get, fai_text_pairs_get_all, fai_text_pairs_get_all_borrowed,
-    fai_text_pairs_get_borrowed, fai_text_pairs_is_empty, fai_text_pairs_is_empty_borrowed,
-    fai_text_pairs_render_list, fai_text_pairs_render_list_borrowed, fai_text_pairs_render_rows,
+    fai_text_pairs_contains_borrowed, fai_text_pairs_from_list, fai_text_pairs_from_ranges,
+    fai_text_pairs_from_ranges_parts, fai_text_pairs_get, fai_text_pairs_get_all,
+    fai_text_pairs_get_all_borrowed, fai_text_pairs_get_borrowed, fai_text_pairs_is_empty,
+    fai_text_pairs_is_empty_borrowed, fai_text_pairs_render_list,
+    fai_text_pairs_render_list_borrowed, fai_text_pairs_render_rows,
     fai_text_pairs_render_rows_borrowed, fai_text_pairs_to_list,
 };
 
@@ -6407,7 +6410,7 @@ pub use process::{
 pub use scheduler::fai_cleanup;
 pub use terminal::{
     fai_terminal_close, fai_terminal_open, fai_terminal_poll, fai_terminal_size,
-    fai_terminal_write, fai_text_graphemes, fai_text_width,
+    fai_terminal_write, fai_text_graphemes, fai_text_width, fai_text_width_raw,
 };
 /// The TLS engine (sans-I/O rustls) backing the `Tls` capability.
 mod tls;

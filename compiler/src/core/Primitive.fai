@@ -85,6 +85,8 @@ let lookup name =
   | "not" -> owned "not" [Poly.bool] Poly.bool
   | "stringConcat" -> Some concat
   | "pathOperation" -> owned "path_operation" [int, bytes, bytes] (Poly.Apply "*" [int, bytes])
+  | "pathValid" -> read "path_valid" [bytes] Poly.bool
+  | "pathIsAbsolute" -> read "path_is_absolute" [bytes] Poly.bool
   | "pathComponents" -> owned "path_components" [bytes] (array bytes)
   | "cryptoSha256" -> owned "crypto_sha256" [bytes] bytes
   | "cryptoBlake3" -> owned "crypto_blake3" [bytes] bytes
@@ -202,6 +204,7 @@ let lookup name =
   | "textPairsToList" -> owned "text_pairs_to_list" [pairs] fields
   | "textPairsGet" -> read "text_pairs_get" [pairs, text] (option text)
   | "textPairsGetAll" -> read "text_pairs_get_all" [pairs, text] (Poly.list text)
+  | "textPairsContains" -> read "text_pairs_contains" [pairs, text] Poly.bool
   | "textPairsIsEmpty" -> read "text_pairs_is_empty" [pairs] Poly.bool
   | "textPairsRenderList" -> read "text_pairs_render_list" [text, text, text, text, fields] bytes
   | "textPairsRenderRows" -> call "text_pairs_render_rows_borrowed" [

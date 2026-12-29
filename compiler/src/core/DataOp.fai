@@ -69,6 +69,7 @@ internal type Code =
   | RepeatLeaf
   | TextSlice
   | TextSliceOwned
+  | TextWidth
 
 // These native entries transfer an owned payload separately from its tag.
 // The layout walk and instruction selection must agree on this boundary.
@@ -109,7 +110,7 @@ let borrowed op =
     false,
     false
   ]
-  | Take | Drop | Push _ | PushImmediate _ | PushReserved _ _ | Repeat | RepeatLeaf | TextPairsParts -> [
+  | Take | Drop | Push _ | PushImmediate _ | PushReserved _ _ | Repeat | RepeatLeaf | TextPairsParts | TextWidth -> [
     false,
     false
   ]

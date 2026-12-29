@@ -5,13 +5,52 @@ let cost cells bytes stats = Expect.all [
   RuntimeStats.count "fresh bytes" bytes stats.allocatedBytes
 ]
 
-let port ctx =
+let reads name amount ctx =
   let check before after = Expect.all [
     RuntimeStats.count "no additional objects for repeated reads" before.allocations after.allocations,
     RuntimeStats.count "no additional bytes for repeated reads" before.allocatedBytes after.allocatedBytes
   ]
-  RuntimeStats.measure ctx "httpsPort" 0 0 (fun before ->
-    RuntimeStats.measure ctx "httpsPort" 4097 (443 * 4097) (check before))
+  RuntimeStats.measure ctx name 0 0 (fun before ->
+    RuntimeStats.measure ctx name 4097 (amount * 4097) (check before))
+
+let nativePaths (xs, text) =
+  let bytes = Bytes.fromList xs
+  let valid =
+    if Path.nativeEncoding = "windows" then
+      let unit i = Bytes.unsafeGet i bytes <> 0 || Bytes.unsafeGet (i + 1) bytes <> 0
+      Bytes.length bytes % 2 = 0 && List.all (fun j ->
+        unit (2 * j)) (List.range 0 (Bytes.length bytes / 2))
+    else
+      not (List.member 0 (Bytes.toList bytes))
+  let parsed = Path.fromNativeBytes bytes
+  let raw = Result.map Path.toNativeBytes parsed
+  let classified path = (Path.isAbsolute path, Path.isRelative path)
+  let fromText = Path.fromString text
+  let replay =
+    match fromText with
+    | Ok path -> Path.fromNativeBytes (Path.toNativeBytes path)
+    | Err why -> Err why
+  Expect.all [
+    Expect.isTrue "native validity concerns complete, nonzero units" (raw = (if valid then
+      Ok bytes
+    else
+      Err Path.InvalidPath)),
+    Expect.isTrue "native and text spellings agree" (Result.map classified fromText = Result.map classified replay),
+    Expect.isTrue "the original bytes remain available" (Bytes.fromList xs = bytes)
+  ]
+
+let predicates (left, right) =
+  let a = Bytes.fromString left
+  let b = Bytes.fromString right
+  let headers = Headers.fromList [(left, "first"), (right, "second")]
+  let query = String.toUpper left
+  Expect.all [
+    Expect.isTrue "equality accepts aliases" (Crypto.equal a a),
+    Expect.isTrue "binary equality agrees with structural equality" (Crypto.equal a b = (a = b)),
+    Expect.isTrue "lowercase matching agrees with lookup" (Headers.contains query headers = Option.isSome (Headers.get query headers)),
+    Expect.equal Int.toString (TextCells.width true left) (Cells.binary TextCells.width true left),
+    Expect.equal Int.toString (TextCells.width false right) (Cells.binary TextCells.width false right)
+  ]
 
 let offset n = Option.withDefault Offset.zero (Offset.ofSeconds (n % 64801))
 
@@ -111,7 +150,11 @@ let tests = Test.describe "standard scalar readers" [
     RuntimeStats.measure ctx "civilFields" 11016 42 (cost 1 16)),
   Test.test "local fields and instant comparisons allocate only their inputs" (fun ctx ->
     RuntimeStats.measure ctx "localFields" 11016 42 (cost 5 120)),
-  Test.test "HTTPS scheme and port readers allocate only during parsing" port,
+  Test.test "HTTPS scheme and port readers allocate only during parsing" (reads "httpsPort" 443),
+  Test.test "native path validation and classification retain the input spelling" (reads "pathReads" 1),
+  Test.test "header presence checks never materialize a value" (reads "headerReads" 1),
+  Test.property "native paths preserve exact units and reject incomplete input" (Test.tuple2 (Test.list Test.int) Test.string) nativePaths,
+  Test.property "borrowed string and byte inputs retain their original contents" (Test.tuple2 Test.string Test.string) predicates,
   Test.test "rejecting a full-width invalid scalar needs no integer box" (fun ctx ->
     RuntimeStats.measure ctx "invalidWideChar" 42 42 (cost 0 0)),
   Test.property "accessors preserve wall-clock fields" triple fields,

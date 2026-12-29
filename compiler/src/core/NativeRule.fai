@@ -26,6 +26,7 @@ let shape op =
   | DataOp.FindBytes _ -> sig [v, v, i, i] i
   | DataOp.SpanBytes -> sig [v, i, i, v] i
   | DataOp.TextByte -> sig [v, i] i
+  | DataOp.TextWidth -> sig [v, v] i
   | DataOp.TextEnd -> sig [v, i, i] i
   | DataOp.TextClass -> sig [v, i, i, i, i] v
   | DataOp.UnsignedPower _ _ _ -> sig [i] i
@@ -126,6 +127,7 @@ let primitive results typed head spec =
   | "fai_bytes_find_utf8_borrowed" -> Some (DataOp.FindBytes true)
   | "fai_bytes_span_borrowed" -> Some DataOp.SpanBytes
   | "fai_string_byte_at_borrowed" -> Some DataOp.TextByte
+  | "fai_text_width" -> Some DataOp.TextWidth
   | "fai_string_byte_end_borrowed" -> Some DataOp.TextEnd
   | "fai_string_bytes_all_borrowed" -> Some DataOp.TextClass
   | "fai_array_with_capacity" -> Some DataOp.Reserve

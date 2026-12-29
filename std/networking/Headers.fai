@@ -48,11 +48,12 @@ example: getAll "set-cookie" (fromList [("Set-Cookie", "a"), ("set-cookie", "b")
 
 /// Whether a field named `name` is present (matched case-insensitively).
 public contains : String -> Headers -> Bool
-let contains name headers =
-  match get name headers with
-  | Some value -> true
-  | None -> false
+let contains name headers = TextPairs.contains name headers
 example: contains "x" (fromList [("X", "1")]) = true
+example: contains "HOST" (fromList [("Host", ""), ("host", "b")])
+example: contains "K" (fromList [("K", "Kelvin")])
+example: not (contains "οσ" (fromList [("ΟΣ", "final sigma")]))
+forall name fields: contains name (fromList fields) = Option.isSome (get name (fromList fields))
 
 /// Whether there are no fields.
 public isEmpty : Headers -> Bool

@@ -20,6 +20,9 @@ let get lower table = Prim.textPairsGet table lower
 internal getAll : String -> Table -> List String
 let getAll lower table = Prim.textPairsGetAll table lower
 
+internal contains : String -> Table -> Bool
+let contains name table = Prim.textPairsContains table name
+
 internal isEmpty : Table -> Bool
 let isEmpty table = Prim.textPairsIsEmpty table
 

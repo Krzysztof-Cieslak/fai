@@ -570,6 +570,16 @@ decision numbers. The compiler in this repository is maintained in Fai.
   names; diagnostic display escapes them. Lexical operations are pure and
   platform-native, equality is spelling-based, and resolution takes an explicit
   absolute base without reading a process or per-drive working directory.
+  Validation checks native units before conversion, retaining the `Bytes`
+  owner on success. Absolute-path queries borrow the bytes. Windows uses the
+  platform parser for root semantics, including drive-relative spellings.
+
+- A header presence test reads the names from either table representation
+  and returns an immediate Boolean. ASCII names compare in place. Non-ASCII
+  fields and queries keep full, context-sensitive lowercase mappings with
+  native scratch. The byte equality primitive retains its operands through
+  the existing constant-time comparison. Display widths travel as raw Ints
+  until a uniform boundary requires boxing.
 
 - Kind inference does not inspect declarations for argument-free type references:
   there are no parameter slots to classify. This avoids recursively rescanning

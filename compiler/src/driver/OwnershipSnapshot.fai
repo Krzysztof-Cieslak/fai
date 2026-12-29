@@ -83,6 +83,7 @@ let native value =
   | DataOp.FindBytes utf8 -> tag "findBytes" [bool utf8]
   | DataOp.SpanBytes -> tag "spanBytes" []
   | DataOp.TextByte -> tag "textByte" []
+  | DataOp.TextWidth -> tag "textWidth" []
   | DataOp.TextEnd -> tag "textEnd" []
   | DataOp.TextClass -> tag "textClass" []
   | DataOp.UnsignedPower divide shift policy -> tag "unsignedPower" [

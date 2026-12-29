@@ -331,18 +331,39 @@ pub extern "C" fn fai_text_graphemes(value: Value) -> Value {
 /// Measure display width with an explicit East Asian ambiguous-width choice.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_text_width(wide: Value, value: Value) -> Value {
+    crate::fai_box_int(fai_text_width_raw(wide, value))
+}
+
+/// Consume the arguments and return the signed display width in a register.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_text_width_raw(wide: Value, value: Value) -> i64 {
     let wide_value = crate::unbox_int(wide) != 0;
     // SAFETY: the primitive accepts an owned String.
     let text = unsafe { crate::string_str(value) };
     let width = if wide_value { text.width_cjk() } else { text.width() };
     crate::fai_drop(wide);
     crate::fai_drop(value);
-    crate::fai_box_int(width as i64)
+    width as i64
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_cell_width_consumes_its_text_and_matches_the_uniform_entry() {
+        let _guard = crate::tests::lock();
+        let initial = crate::live_count();
+        let value = crate::make_str("A·👩‍💻");
+        let other = crate::fai_dup(value);
+        let wide = crate::from_bool(true);
+        let uniform = fai_text_width(wide, value);
+        crate::reset_allocations();
+        assert_eq!(fai_text_width_raw(wide, other), crate::unbox_int(uniform));
+        assert_eq!(crate::allocations(), 0);
+        crate::fai_drop(uniform);
+        assert_eq!(crate::live_count(), initial);
+    }
 
     #[test]
     fn zero_poll_timeout_is_rejected() {

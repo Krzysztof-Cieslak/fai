@@ -66,9 +66,12 @@ pub extern "C" fn fai_crypto_pbkdf2_sha256(
 /// Constant-time contents comparison for equal-length buffers.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_crypto_equal(a: Value, b: Value) -> Value {
-    let a = take_bytes(a);
-    let b = take_bytes(b);
-    crate::from_bool(bool::from(a.ct_eq(&b)))
+    // SAFETY: both typed Bytes owners remain live through the comparison,
+    // including when the arguments are aliases of the same immutable buffer.
+    let equal = unsafe { crate::bytes_bytes(a).ct_eq(crate::bytes_bytes(b)) };
+    crate::fai_drop(a);
+    crate::fai_drop(b);
+    crate::from_bool(bool::from(equal))
 }
 
 /// PostgreSQL's SASLprep password rule, including raw fallback on prohibited text.
@@ -107,6 +110,32 @@ pub extern "C" fn fai_crypto_random(count: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equality_consumes_both_aliases_after_reading() {
+        let _guard = crate::tests::lock();
+        let initial = crate::live_count();
+        let value = crate::make_bytes(&[0, 255, 3]);
+        let alias = crate::fai_dup(value);
+        crate::reset_allocations();
+        assert_eq!(fai_crypto_equal(value, alias), crate::from_bool(true));
+        assert_eq!(crate::allocations(), 0);
+        assert_eq!(crate::live_count(), initial);
+    }
+
+    #[test]
+    fn equality_leaves_an_independent_owner_intact() {
+        let _guard = crate::tests::lock();
+        let initial = crate::live_count();
+        let value = crate::make_bytes(b"abc");
+        let answer = fai_crypto_equal(crate::fai_dup(value), crate::make_bytes(b"abd"));
+        assert_eq!(answer, crate::from_bool(false));
+        // SAFETY: the extra reference was consumed, and the original is live.
+        assert_eq!(unsafe { crate::bytes_bytes(value) }, b"abc");
+        crate::fai_drop(value);
+        assert_eq!(crate::live_count(), initial);
+    }
+
     #[test]
     fn entropy_consumes_the_tagged_count_and_returns_owned_bytes() {
         let _guard = crate::tests::lock();
