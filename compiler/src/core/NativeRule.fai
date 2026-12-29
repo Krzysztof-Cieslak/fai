@@ -71,6 +71,8 @@ let hashInput boxed ty =
 
 // Only resolved private primitives can enter this path. Their ordinary
 // prelude declarations keep the uniform ABI for all unapplied uses.
+// A numeric or byte wrapper entered through a first-class bridge uses
+// the same raw operation in its body as a saturated caller.
 internal primitive : Bool -> FunctionInfo.Typed -> Int -> Primitive.Spec -> Option DataOp.Code
 let primitive results typed head spec =
   match spec.symbol with
@@ -78,6 +80,20 @@ let primitive results typed head spec =
     match Option.andThen (Poly.split 1) (Dict.get head typed.types) with
     | Some ([ty], _, _) -> Some (DataOp.Hash (hashInput typed.layouts.boxed ty))
     | _ -> None
+  | "fai_int_and" -> Some (DataOp.Bits "and")
+  | "fai_int_or" -> Some (DataOp.Bits "or")
+  | "fai_int_xor" -> Some (DataOp.Bits "xor")
+  | "fai_int_complement" -> Some (DataOp.Bits "complement")
+  | "fai_int_shl" -> Some (DataOp.Bits "shiftLeft")
+  | "fai_int_shr" -> Some (DataOp.Bits "shiftRight")
+  | "fai_int_shr_logical" -> Some (DataOp.Bits "shiftRightLogical")
+  | "fai_int_to_float" -> Some DataOp.ToFloat
+  | "fai_float_to_int" -> Some DataOp.ToInt
+  | "fai_float_from_bits" -> Some DataOp.FromBits
+  | "fai_float_to_bits" -> Some DataOp.ToBits
+  | "fai_sqrt" -> Some DataOp.SquareRoot
+  | "fai_bytes_length_borrowed" -> Some DataOp.ByteLength
+  | "fai_bytes_get_borrowed" -> Some (DataOp.ByteAt DataOp.Checked)
   | "fai_bytes_find_borrowed" -> Some (DataOp.FindBytes false)
   | "fai_bytes_find_utf8_borrowed" -> Some (DataOp.FindBytes true)
   | "fai_bytes_span_borrowed" -> Some DataOp.SpanBytes

@@ -62,6 +62,10 @@ let invalidChar n =
   | None -> n
   | Some _ -> -1
 
+let highBit n = Cells.binary Int.shiftRightLogical (-9223372036854775808 + n) 63
+
+let squareRoot n = Float.toInt (Cells.unary Float.sqrt (Int.toFloat n))
+
 internal select : String -> Option (Int -> Int)
 let select name =
   match name with
@@ -71,4 +75,6 @@ let select name =
   | "localFields" -> Some dateTime
   | "httpsPort" -> Some https
   | "invalidWideChar" -> Some invalidChar
+  | "indirectShift" -> Some highBit
+  | "indirectRoot" -> Some squareRoot
   | _ -> None

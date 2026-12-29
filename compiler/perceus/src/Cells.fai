@@ -74,6 +74,14 @@ let applyEach f xs = Array.map f xs
 internal callSum : ('a -> Int) -> 'a -> Int
 let callSum f xs = f xs
 
+// Keep the uniform call boundary observable to clients measuring a
+// standard function that would otherwise be lowered at the call site.
+internal unary : ('a -> 'b) -> 'a -> 'b
+let unary f x = f x
+
+internal binary : ('a -> 'b -> 'c) -> 'a -> 'b -> 'c
+let binary f x y = f x y
+
 let first x _ = x
 
 internal namedPartial : Array Int -> Array (Int -> Int)

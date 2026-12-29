@@ -45,8 +45,51 @@ let fields (day, nano, seconds) =
 
 let triple = Test.tuple3 Test.int Test.int Test.int
 
+let bits (a, b) =
+  let x = Float.toBits a
+  let y = Float.toBits b
+  let same direct op = Expect.equal Int.toString direct (Cells.binary op x y)
+  Expect.all [
+    Expect.context "and" (same (Int.and x y) Int.and),
+    Expect.context "or" (same (Int.or x y) Int.or),
+    Expect.context "xor" (same (Int.xor x y) Int.xor),
+    Expect.context "left shift" (same (Int.shiftLeft x y) Int.shiftLeft),
+    Expect.context "signed right shift" (same (Int.shiftRight x y) Int.shiftRight),
+    Expect.context "unsigned right shift" (same (Int.shiftRightLogical x y) Int.shiftRightLogical),
+    Expect.equal Int.toString (Int.complement x) (Cells.unary Int.complement x),
+    Expect.equal Int.toString (Float.toBits (Int.toFloat x)) (Float.toBits (Cells.unary Int.toFloat x))
+  ]
+
+let real x =
+  let word = Float.toBits x
+  Expect.all [
+    Expect.equal Int.toString word (Cells.unary Float.toBits x),
+    Expect.equal Int.toString word (Float.toBits (Cells.unary Float.fromBits word)),
+    Expect.equal Int.toString (Float.toInt x) (Cells.unary Float.toInt x),
+    Expect.equal Int.toString (Float.toBits (Float.sqrt x)) (Float.toBits (Cells.unary Float.sqrt x))
+  ]
+
+let byteReads _ =
+  let values = List.range 0 256
+  let bytes = Bytes.fromList values
+  let read i = Cells.binary Bytes.unsafeGet i bytes = i && Cells.binary Bytes.get i bytes = Some i
+  Expect.all [
+    Expect.equal Int.toString 256 (Cells.unary Bytes.length bytes),
+    Expect.isTrue "every byte is read unsigned" (List.all read values),
+    Expect.isTrue "a negative index is rejected" (Cells.binary Bytes.get (-9223372036854775808) bytes = None),
+    Expect.isTrue "an oversized index is rejected" (Cells.binary Bytes.get 9223372036854775807 bytes = None),
+    Expect.equal (Test.list Test.int).show values (Bytes.toList bytes)
+  ]
+
 tests : Test.Suite Test.Context { Env, ProcessHost.Process }
 let tests = Test.describe "standard scalar readers" [
+  Test.test "an indirect shift boxes its wide input only at the call boundary" (fun ctx ->
+    RuntimeStats.measure ctx "indirectShift" 42 1 (cost 1 32)),
+  Test.test "an indirect square root boxes just the argument and result" (fun ctx ->
+    RuntimeStats.measure ctx "indirectRoot" 81 9 (cost 2 64)),
+  Test.property "integer operations preserve all bits through function values" (Test.tuple2 Test.floatAll Test.floatAll) bits,
+  Test.property "floating operations agree through function values" Test.floatAll real,
+  Test.test "byte readers retain the input and zero-extend every value" byteReads,
   Test.test "abbreviations use permanent text" (fun ctx ->
     RuntimeStats.measure ctx "calendarNames" 2 42 (cost 0 0)),
   Test.test "all valid whole-hour offsets use permanent cells" (fun ctx ->

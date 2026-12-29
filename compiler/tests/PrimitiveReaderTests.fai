@@ -1,0 +1,55 @@
+module PrimitiveReaderTests
+
+// Inspect the wrapper entry itself. A saturated call in another file can
+// already bypass it, so such a caller cannot detect internal boxing.
+let operations options scope source =
+  let path = Library.key scope
+  let text = "module " ++ scope ++ "\nlet read " ++ source
+  let base = FunctionalBackend.configure options (FunctionalBackend.empty 2048)
+  let db =
+    FunctionalBackend.put path (Bytes.fromString text) (FunctionalBackend.members [path] base)
+  let (_, answer) = Query.get (FunctionalBackend.Lower (Global.name scope "read")) db
+  match answer.result with
+  | Ok (FunctionalBackend.Body body) ->
+    List.concatMap (fun b -> List.map (fun binding -> binding.op) b.bindings) body.entry.blocks
+  | _ -> []
+
+let check scope source op inputs =
+  let enabled = FunctionalOptimize.enabled
+  let on = operations enabled scope source
+  let off = operations { enabled with native = false } scope source
+  let uniform node =
+    match node with
+    | Anf.Intrinsic (FunctionInfo.Builtin _) _ -> true
+    | _ -> false
+  Expect.all [
+    Expect.isTrue source (on = [Anf.Native op inputs]),
+    Expect.isTrue "the disabled path retains the uniform primitive" (List.any uniform off)
+  ]
+
+let binary name op = check "Int" ("a b = Prim." ++ name ++ " a b") (DataOp.Bits op) [0, 1]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "native primitive readers" [
+  Test.test "bitwise and" (fun _ -> binary "intAnd" "and"),
+  Test.test "bitwise or" (fun _ -> binary "intOr" "or"),
+  Test.test "bitwise xor" (fun _ -> binary "intXor" "xor"),
+  Test.test "shift left" (fun _ -> binary "intShiftLeft" "shiftLeft"),
+  Test.test "signed shift right" (fun _ -> binary "intShiftRight" "shiftRight"),
+  Test.test "unsigned shift right" (fun _ -> binary "intShiftRightLogical" "shiftRightLogical"),
+  Test.test "bitwise complement" (fun _ -> check "Int" "a = Prim.intComplement a" (DataOp.Bits "complement") [
+    0
+  ]),
+  Test.test "integer to float" (fun _ -> check "Int" "n = Prim.intToFloat n" DataOp.ToFloat [0]),
+  Test.test "float to integer" (fun _ -> check "Float" "x = Prim.floatToInt x" DataOp.ToInt [0]),
+  Test.test "square root" (fun _ -> check "Float" "x = Prim.sqrt x" DataOp.SquareRoot [0]),
+  Test.test "read float bits" (fun _ -> check "Float" "x = Prim.floatToBits x" DataOp.ToBits [0]),
+  Test.test "interpret float bits" (fun _ -> check "Float" "n = Prim.floatFromBits n" DataOp.FromBits [
+    0
+  ]),
+  Test.test "byte count" (fun _ -> check "Bytes" "b = Prim.bytesLength b" DataOp.ByteLength [0]),
+  Test.test "byte load retains the primitive's buffer-first argument order" (fun _ -> check "Bytes" "i b = Prim.bytesGet b i" (DataOp.ByteAt DataOp.Checked) [
+    1,
+    0
+  ])
+]

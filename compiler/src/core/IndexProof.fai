@@ -180,10 +180,20 @@ let step ctx state binding =
       id
     ])
   | Anf.Native (DataOp.ByteAt _) [bytes, id] ->
-    access e proof state binding (Bounds.ByteLength bytes) id (fun p -> Anf.Native (DataOp.ByteAt p) [
-      bytes,
-      id
-    ])
+    let read =
+      access e proof state binding (Bounds.ByteLength bytes) id (fun p -> Anf.Native (DataOp.ByteAt p) [
+        bytes,
+        id
+      ])
+    // The load zero-extends the byte. Only spend graph space on its
+    // range if this result crosses a uniform boundary. The offset and
+    // buffer length can still be full-width integers.
+    if Set.member binding.id e.raw then
+      let value = index e binding.id
+      let lower = Bounds.constrain (Bounds.Literal 0) value 0 read.facts
+      { read with facts = Bounds.constrain value (Bounds.Literal 255) 0 lower }
+    else
+      read
   | Anf.Native (DataOp.SetAt elem _) [array, id, value] ->
     access e proof state binding (length e array) id (fun p -> Anf.Native (DataOp.SetAt elem p) [
       array,

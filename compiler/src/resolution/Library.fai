@@ -16,7 +16,7 @@ let modules = [
   item "collections" "List" "d88cc43a67e7a4e75dfedd281321e87b3a646ed8a0ac2d931edaa7a23632f397",
   item "primitives" "Int" "c42a92aec5615b9cd051cf66d500b0f757e29e19eac613e7cff071701ebdbc72",
   item "primitives" "Float" "e1d0224afa6820b5e649cb9d5658be57f96a94d4d30f331699fb3870c941c0b3",
-  item "primitives" "Char" "a24b0239c1de3469eead5c9185f24488b5d3c4b57c767409c6c7b9f162f4e8ff",
+  item "primitives" "Char" "6f79db4c6de9bb75ccc922c2ffc68a8b62ff4e75d47120e50854e941b79fc8b7",
   item "primitives" "String" "f850dfe10a0998618160f8a2345a1ef1bb2094b95cb5518cfc124b372521b244",
   item "primitives" "Bytes" "6e2c938091d3bcd46991e71c878a23730f2b57c88d989fcd3933b9dce6f7966f",
   item "core" "Option" "36903c92852777289b9d1b63104b5e420db7baa662ab2388e1df4e2d82692f1d",

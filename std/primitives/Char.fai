@@ -19,7 +19,9 @@ example: toCode 'A' = 65
 public fromCode : Int -> Option Char
 let fromCode n =
   // Reject wide inputs before the primitive call needs a uniform argument.
-  if n < 0 || n > 0x10ffff then
+  if n < 0 then
+    None
+  else if n > 0x10ffff then
     None
   else if Prim.isValidCharCode n then Some (Prim.charFromCode n) else None
 example: fromCode 97 = Some 'a'

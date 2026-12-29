@@ -37,6 +37,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   dates, times and instants. Short names and whole-hour offsets use permanent
   values. URL scheme and port queries avoid boxing options, and character
   and byte checks reject out-of-range integers before boxing.
+- Integer bit operations, numeric conversions, square roots and byte readers
+  avoid extra boxing inside standard-library functions passed as values.
+  The compiler also recognizes that a loaded byte always fits an immediate.
 
 ## [0.3.3] - 2026-12-29
 
