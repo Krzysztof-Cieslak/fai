@@ -29,7 +29,7 @@ let key name = "\0standard:" ++ name
 internal standard : List Module
 let standard = List.append modules [
   item "collections" "Dict" "42cc2330b8f93711b50b2351a0e857985d80f7c7d1502a99654579e7dba34feb",
-  item "collections" "Set" "e7bc3e3eb43ee121272b4ca25fc5fa272f0a906dca5d0670753196da34979cd0",
+  item "collections" "Set" "864b78b5b0b6ef86806f91de745b670460f7951cb0bb1b9004fb995ac4e0345a",
   item "collections" "HashDict" "20465dbe166aa11987cc95617fec04f1d8f5e7e9da9b89ceb1ded7a5a8e2e365",
   item "collections" "HashSet" "293dece14eaa569735d6b7e7c34983b5de6ff0f95a30e680bcb1b9f191214306",
   item "io" "Path" "0a8e7c58355230ee57858c7398509e513344d91d7447bdb18ec5c9731809cafd",

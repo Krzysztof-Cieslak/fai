@@ -83,7 +83,7 @@ let traversals = group "function traversal" [
   ("Option", "andThen getOrElse map"),
   ("Prelude", "|>"),
   ("Result", "getOrElse"),
-  ("Set", "foldl foldr fromList"),
+  ("Set", "all foldl foldr fromList"),
   ("Test", "firstFailing")
 ]
 

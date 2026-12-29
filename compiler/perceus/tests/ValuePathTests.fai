@@ -105,6 +105,19 @@ let floatSubset _ =
     Expect.isTrue "hashed subset recognizes equal NaN payloads" (HashSet.isSubset hashed (HashSet.fromList same))
   ]
 
+let orderedSubset (values, pivot) =
+  let asc = List.sort (pivot :: values)
+  let original = Set.fromList asc
+  let reversed = Set.fromList (List.reverse asc)
+  let larger = Set.insert 0 reversed
+  let missing = Set.remove pivot larger
+  Expect.all [
+    Expect.isTrue "equal keys in different trees" (Set.isSubset original reversed && Set.isSubset reversed original),
+    Expect.isTrue "a superset may have a different root" (Set.isSubset original larger),
+    Expect.isTrue "other keys cannot replace the missing pivot" (not (Set.isSubset original missing)),
+    Expect.equal (Test.list integer).show (Set.toList original) (Set.toList reversed)
+  ]
+
 type Record = { contents : List String, count : Int, label : String }
 
 replace : String -> Record -> Record
@@ -134,6 +147,7 @@ let tests = Test.describe "native readers and value transfers" [
   Test.property "indirect sums preserve all 64 bits and shared inputs" (Test.list integer) indirectSums,
   Test.test "subset checks skip empty hash slots after growth and deletion" sparseSubset,
   Test.test "subset checks preserve structural Float equality" floatSubset,
+  Test.property "ordered subsets depend only on the keys" (Test.tuple2 (Test.list integer) integer) orderedSubset,
   Test.property "binary prefixes and suffixes preserve overlapping matches" (Test.tuple4 Test.int Test.int (Test.list Test.int) (Test.list Test.int)) contents,
   Test.property "full-width starts and dynamic UTF-8 needles obey byte offsets" (Test.tuple3 Test.string Test.string integer) dynamic,
   Test.test "an inverted range has no empty match" (fun _ ->
