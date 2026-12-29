@@ -1,0 +1,371 @@
+module MemoryAnalysisTests
+
+let subject = Global.name "M" "f"
+
+let key = FunctionalBackend.MemoryOf subject
+
+let zero = MemoryCost.AtMost 0
+
+let once = MemoryCost.AtMost 1
+
+let reasons report = List.map (fun site -> site.reason) report.sites
+
+let has why report = List.member why (reasons report)
+
+inspect : FunctionalBackend.Database -> (MemoryCost.Report -> Bool) -> Test.Check
+let inspect db check =
+  let (_, answer) = Query.get key db
+  match answer.result with
+  | Ok (FunctionalBackend.Memory report) -> Expect.isTrue "unexpected memory summary" (check report)
+  | Ok (FunctionalBackend.Rejected problem) -> Expect.fail (FunctionalReport.rejection problem)
+  | Ok (FunctionalBackend.Failed detail) -> Expect.fail detail
+  | _ -> Expect.fail "missing memory summary"
+
+let source text check = inspect (DataTests.source text) check
+
+let reverse = "let f acc xs = match xs with | [] -> acc | x :: rest -> f (x :: acc) rest"
+
+let map = "let f op xs = match xs with | [] -> [] | x :: rest -> op x :: f op rest"
+
+let step text = "let f xs = match xs with | [] -> [] | x :: rest -> " ++ text
+
+let noReuse _ =
+  let controls = { FunctionalOptimize.enabled with reuse = false }
+  inspect (FunctionalBackend.configure controls (DataTests.source reverse)) (fun report ->
+    report.cost.total.unique.allocation = MemoryCost.MayRepeat && has (MemoryCost.FreshCell 24) report && has MemoryCost.TailLoop report)
+
+let noLoop _ =
+  let controls = { FunctionalOptimize.enabled with loops = false }
+  inspect (FunctionalBackend.configure controls (DataTests.source reverse)) (fun report ->
+    report.cost.total.always.stack = MemoryCost.MayGrow && has MemoryCost.RecursiveCall report)
+
+let called op =
+  "let walk op xs = match xs with | [] -> [] | x :: rest -> op x :: walk op rest\nlet f xs = walk " ++ op ++ " xs"
+
+let captured =
+  "let walk op xs = match xs with | [] -> [] | x :: rest -> op x :: walk op rest\nlet flip fn xs = walk (fun x -> fn x) xs\n"
+
+let partial = "let invoke fn x = fn x\nlet choose op x = if x then op false else true\n"
+
+let stored =
+  "type Large = | Large Float Float Float Float Float Float Float Float Float\n" ++ "type Small = | Small Bool Bool Bool Bool Bool Bool Bool Bool Bool\n" ++ "let f (Large a _ _ _ _ _ _ _ b) = Small (a = b) true true true true true true true true"
+
+let tree = "type Tree = | Leaf | Node Tree Bool Tree\n"
+
+let rebuild name =
+  "let " ++ name ++ " t = match t with | Leaf -> Leaf | Node a b c -> Node (" ++ name ++ " a) (if b then false else true) (" ++ name ++ " c)"
+
+let array text check =
+  let db = PipelineTests.initial FunctionalOptimize.enabled
+  let input = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+  inspect (FunctionalBackend.members ["M", Library.key "Array"] input) check
+
+let store text check =
+  let number = Library.key "Array"
+  let library =
+    "module Array\npublic unsafeSet : Int -> 'a -> Array 'a -> Array 'a\nlet unsafeSet i v xs = Prim.arraySet xs i v"
+  let base = FunctionalBackend.put number (Bytes.fromString library) (DataTests.source text)
+  inspect (FunctionalBackend.members ["M", number] base) check
+
+let privateStore report =
+  has (MemoryCost.UniqueBuffer 0 MemoryCost.BufferOwner) report && report.cost.total.unique.allocation = zero
+
+let helper caller =
+  let input = DataTests.source ("let f xs = " ++ caller)
+  let text =
+    "module R\npublic rev : List Bool -> List Bool\nlet rev xs = loop [] xs\nlet loop acc xs = match xs with | [] -> acc | x :: rest -> loop (x :: acc) rest"
+  let tail =
+    "\npublic tail : List Bool -> List Bool\nlet tail xs = match xs with | [] -> [] | _ :: rest -> rest"
+  let next = FunctionalBackend.put "R" (Bytes.fromString (text ++ tail)) input
+  FunctionalBackend.members ["M", "R"] next
+
+let native name =
+  match Primitive.lookup name with
+  | Some spec ->
+    match MemoryEffects.primitive (FunctionInfo.Builtin spec) with
+    | [MemoryCost.Observe _ usage] -> usage
+    | _ -> MemoryCost.unknown
+  | None -> MemoryCost.unknown
+
+let conditional report =
+  report.cost.total.always.allocation = MemoryCost.MayRepeat && report.cost.total.unique.allocation = zero && report.cost.total.always.stack = MemoryCost.Constant
+
+let change body db =
+  FunctionalBackend.put "R" (Bytes.fromString ("module R\npublic use : Bool -> List Bool\nlet use x = " ++ body)) db
+
+let edits _ =
+  let base = FunctionalBackend.members ["M", "R"] (DataTests.source "let f x = R.use x")
+  let run body db = Query.get key (change body db)
+  let (one, original) = run "[x]" base
+  let (two, same) = run "[x]" one
+  let (three, changed) = run "[x, x]" two
+  let (four, invalid) = run "bad" three
+  let (_, repaired) = run "[x]" four
+  let (_, clean) = run "[x, x]" base
+  let (_, broken) = run "bad" base
+  Expect.all [
+    Expect.isTrue "unchanged request is warm" (List.isEmpty same.trace.runs && original.result = same.result),
+    Expect.isTrue "body changes reach a caller with the same type" (changed.result = clean.result && changed.result <> original.result),
+    Expect.isTrue "failed edit never returns the last analysis" (broken.result = invalid.result && broken.result <> changed.result),
+    Expect.isTrue "repair agrees with clean evaluation" (repaired.result = original.result)
+  ]
+
+let cutoff _ =
+  let base = FunctionalBackend.members ["M", "R"] (DataTests.source "let f x = R.use x")
+  let (one, original) = Query.get key (change "[x] // old" base)
+  let (_, next) = Query.get key (change "\n  [x] // moved" one)
+  Expect.isTrue "location changes leave the memory proof warm" (original.result = next.result && not (List.member key next.trace.runs))
+
+let chain request n =
+  match request with
+  | MemoryGraph.Complete result ->
+    Expect.isTrue "an incomplete graph must retain an explanation" (has MemoryCost.Limit result && result.cost.total.always.allocation = MemoryCost.Unknown)
+  | MemoryGraph.Read _ resume ->
+    if n > 256 then
+      Expect.fail "call graph expansion did not terminate"
+    else
+      let target = Global.name "Large" (Int.toString n)
+      let region = {
+        actions = [(0, MemoryCost.Direct (target, -1) [] MemoryCost.Absent false)],
+        id = 0,
+        next = [],
+        repeats = false
+      }
+      let body = {
+        entry = 0,
+        regions = [region],
+        result = MemoryCost.Unproven,
+        shape = { inputs = [], output = Anf.Raw }
+      }
+      chain (resume (Some (Dict.singleton (-1) body))) (n + 1)
+
+let manyCells seed =
+  let n = 1 + Int.and seed 15
+  let items = List.map (fun _ -> "x") (List.range 0 n)
+  let text = "let f x = [" ++ String.join ", " items ++ "]"
+  source text (fun report ->
+    report.cost.total.always.cells = MemoryCost.AtMost n && report.cost.total.always.allocation = MemoryCost.AtMost n)
+
+let precise _ =
+  let db = FunctionalBackend.members ["M", "R"] (DataTests.source "let f x = R.add x")
+  let withValue n = putHelper n db
+  let (a, first) = Query.get key (withValue 1)
+  let (_, next) = Query.get key (putHelper 2 a)
+  let (_, fresh) = Query.get key (withValue 2)
+  let changed = FunctionalBackend.MemoryBodyOf (Global.name "R" "add")
+  Expect.isTrue "an unchanged cost can cut off a real body edit" (first.result = next.result && next.result = fresh.result && List.member changed next.trace.runs && not (List.member key next.trace.runs))
+
+let putHelper n db =
+  FunctionalBackend.put "R" (Bytes.fromString ("module R\npublic add : Int -> Int\nlet add x = x + " ++ Int.toString n)) db
+
+let warmed _ =
+  let db = DataTests.source reverse
+  let before = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db
+  let (changed, _) = Query.get key before.db
+  let after = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] changed
+  let ordinary request =
+    match request with
+    | FunctionalBackend.MemoryOf _ | FunctionalBackend.MemoryBodyOf _ -> false
+    | _ -> true
+  Expect.isTrue "ordinary builds do not request analysis; querying preserves object bytes" (List.all ordinary before.trace.runs && List.isEmpty after.trace.runs && before.output = after.output)
+
+let overflow _ =
+  let high = { MemoryCost.empty with allocation = MemoryCost.AtMost 9223372036854775807 }
+  let edge = MemoryCost.fixed high
+  let unit = MemoryCost.fixed MemoryCost.cell
+  let sum = MemoryCost.add edge unit
+  Expect.isTrue "overflow can never wrap into a finite upper bound" (sum.total.always.allocation = MemoryCost.Overflow && sum.total.always.cells = once && (MemoryCost.alternative edge unit).total.always.allocation = high.allocation)
+
+let frameText _ =
+  let text = "module M\nlet f n = String.length (Int.toString n)"
+  let number = Library.key "Int"
+  let string = Library.key "String"
+  let base = FunctionalBackend.members [number, string, "M"] (DataTests.source "")
+  let a =
+    FunctionalBackend.put number (Bytes.fromString "module Int\npublic toString : Int -> String\nlet toString n = Prim.intToString n") base
+  let b =
+    FunctionalBackend.put string (Bytes.fromString "module String\npublic length : String -> Int\nlet length s = Prim.stringLength s") a
+  let input = FunctionalBackend.put "M" (Bytes.fromString text) b
+  let disabled = FunctionalBackend.configure { FunctionalOptimize.enabled with stack = false } input
+  Expect.all [
+    inspect input (fun report ->
+      has MemoryCost.FrameText report && report.cost.total.always.allocation = zero),
+    inspect disabled (fun report ->
+      not (has MemoryCost.FrameText report) && report.cost.total.always.allocation = once)
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "memory bounds and evidence" [
+  Test.test "scalar operations need no storage" (fun _ ->
+    source "let f n = n + 1" (fun report -> report.cost = MemoryCost.zero)),
+  Test.test "a unique spine is sufficient for reversal" (fun _ ->
+    source reverse (fun report ->
+      conditional report && report.cost.total.unique.deallocation = MemoryCost.NoneFreed && has (MemoryCost.UniqueCell 1 24 MemoryCost.Spine) report)),
+  Test.test "the traversal and callback retain independent bounds" (fun _ ->
+    source map (fun report ->
+      report.cost.total.always.allocation = MemoryCost.Unknown && report.cost.traversal.unique.allocation = zero && report.cost.traversal.always.stack = MemoryCost.Constant && has (MemoryCost.Callback 0) report)),
+  Test.test "a known nonallocating callback discharges the callback cost" (fun _ ->
+    source (called "(fun x -> x)") conditional),
+  Test.test "a named callback accounts for its uniform bridge" (fun _ ->
+    source ("let inc n = n + 1\n" ++ called "inc") (fun report ->
+      has MemoryCost.Bridge report && report.cost.total.unique.allocation = MemoryCost.MayRepeat && report.cost.traversal.unique.allocation = zero)),
+  Test.test "a constructor callback creates a separate payload cell" (fun _ ->
+    source ("type Wrapper = | Wrap Bool\n" ++ called "Wrap") (fun report ->
+      has (MemoryCost.Applied (Global.name "M" "Wrap")) report && has (MemoryCost.FreshCell 16) report && report.cost.total.unique.allocation = MemoryCost.MayRepeat && report.cost.traversal.unique.cells = zero)),
+  Test.test "a known partial application can supply the callback" (fun _ ->
+    source ("let choose flag x = if flag then x else false\n" ++ called "(choose true)") (fun report ->
+      has (MemoryCost.Applied (Global.name "M" "choose")) report && report.cost.total.unique.allocation <> MemoryCost.Unknown)),
+  Test.test "a captured function still identifies the source parameter" (fun _ ->
+    source (captured ++ "let f xs op = flip op xs") (fun report ->
+      has (MemoryCost.Callback 1) report && report.cost.total.always.allocation = MemoryCost.Unknown)),
+  Test.test "a closure can forward a known function through another call" (fun _ ->
+    source (captured ++ "let f xs = flip (fun x -> if x then false else true) xs") conditional),
+  Test.test "the saved argument of a partial can itself be a callback" (fun _ ->
+    source (partial ++ "let f b fn = invoke (choose fn) b") (fun report ->
+      has (MemoryCost.Callback 1) report && report.cost.total.always.allocation = MemoryCost.Unknown)),
+  Test.test "a captured input never implies exclusive ownership inside a callback" (fun _ ->
+    source ("let rev acc xs = match xs with | [] -> acc | x :: t -> rev (x :: acc) t\nlet call op = op true\nlet f xs = call (fun _ -> rev [] xs)") (fun report ->
+      report.cost.total.unique.allocation = MemoryCost.MayRepeat)),
+  Test.test "a recursive callback grows only the total stack" (fun _ ->
+    source "let apply fn x = fn x\nlet f x = if x then [] else true :: apply f true" (fun report ->
+      report.cost.total.always.stack = MemoryCost.MayGrow && report.cost.traversal.always.stack = MemoryCost.Constant && report.cost.traversal.always.cells = once)),
+  Test.test "a captured environment kept in a stack slot has no heap charge" (fun _ ->
+    source "let invoke fn b = fn b\nlet f x = invoke (fun b -> if b then x else false) true" (fun report ->
+      has MemoryCost.StackClosure report && report.cost.total.always.allocation = zero)),
+  Test.test "a returned closure body is not invoked by its construction" (fun _ ->
+    source "let f flag = fun x -> if flag then [x] else []" (fun report ->
+      report.cost.total.always.allocation = once && report.cost.total.always.cells = zero)),
+  Test.test "one Float crossing a generic slot allocates separately" (fun _ ->
+    source "let f x = [x + 1.0]" (fun report ->
+      has MemoryCost.FloatBox report && report.cost.total.always.allocation = MemoryCost.AtMost 2 && report.cost.total.always.cells = once)),
+  Test.test "a callback constructing a singleton repeats that allocation" (fun _ ->
+    source (called "(fun x -> [x])") (fun report ->
+      report.cost.total.unique.allocation = MemoryCost.MayRepeat && report.cost.traversal.unique.allocation = zero && List.any (fun site ->
+        site.reason = MemoryCost.FreshCell 24 && site.repeated) report.sites)),
+  Test.test "one additional list cell is allocated on every nonempty step" (fun _ ->
+    source (step "[x] :: f rest") (fun report ->
+      report.cost.total.unique.cells = MemoryCost.MayRepeat && has (MemoryCost.FreshCell 24) report && has (MemoryCost.UniqueCell 0 24 MemoryCost.Spine) report)),
+  Test.test "a full-width Int result can box despite spine reuse" (fun _ ->
+    source (step "(x + 1) :: f rest") (fun report ->
+      report.cost.total.unique.cells = zero && report.cost.total.unique.allocation = MemoryCost.MayRepeat && has MemoryCost.IntegerBox report)),
+  Test.test "a rejected link releases the unused storage" (fun _ ->
+    source (step "if x then x :: f rest else f rest") (fun report ->
+      report.cost.total.unique.deallocation = MemoryCost.MayFree && has MemoryCost.DiscardedStorage report)),
+  Test.test "mutually exclusive allocations take the maximum" (fun _ ->
+    source "let f c x = if c then [x] else [x, x]" (fun report ->
+      report.cost.total.always.allocation = MemoryCost.AtMost 2)),
+  Test.test "a loop exit can allocate once" (fun _ ->
+    source "let f n x = if n <= 0 then [x] else f (n - 1) x" (fun report ->
+      report.cost.total.always.allocation = once && report.cost.total.always.stack = MemoryCost.Constant)),
+  Test.test "a non-tail call can grow the stack" (fun _ ->
+    source "type T = | End | Node T T\nlet f t = match t with | End -> End | Node a b -> Node (f a) (f b)" (fun report ->
+      report.cost.total.always.stack = MemoryCost.MayGrow && has MemoryCost.RecursiveCall report)),
+  Test.test "reuse through both children requires an unshared graph" (fun _ ->
+    source (tree ++ rebuild "f") (fun report ->
+      has (MemoryCost.UniqueCell 0 32 MemoryCost.Graph) report && report.cost.total.unique.cells = zero && report.cost.total.always.stack = MemoryCost.MayGrow)),
+  Test.test "a leaf field cannot alias the left child of a wider node" (fun _ ->
+    source "type Tree = | Leaf Bool | Node Tree Tree\nlet f t = match t with | Leaf b -> Leaf (if b then false else true) | Node a c -> Node (f a) (f c)" (fun report ->
+      has (MemoryCost.UniqueCell 0 24 MemoryCost.Graph) report && report.cost.total.unique.allocation = zero)),
+  Test.test "a retained child cannot spend its parent ownership twice" (fun _ ->
+    source (tree ++ rebuild "go" ++ "\nlet f t = match t with | Leaf -> (Leaf, Leaf) | Node a _ _ -> (go a, a)") (fun report ->
+      report.cost.total.unique.cells = MemoryCost.MayRepeat)),
+  Test.test "a generated pure array loop carries its own costs" (fun _ ->
+    array "let f n = Array.sum (Array.map (fun i -> i + 1) (Array.range 0 n))" (fun report ->
+      report.cost.total.always.allocation = zero && report.cost.total.always.stack = MemoryCost.Constant)),
+  Test.test "a private Boolean buffer can avoid its copy" (fun _ ->
+    array "let f xs = Array.map (fun x -> if x then false else true) xs" (fun report ->
+      has (MemoryCost.UniqueBuffer 0 MemoryCost.BufferOwner) report && report.cost.total.unique.allocation = zero && report.cost.total.always.allocation = once)),
+  Test.test "a retained array cannot assume the copy disappears" (fun _ ->
+    array "let f xs = (Array.map (fun x -> if x then false else true) xs, xs)" (fun report ->
+      report.cost.total.unique.allocation <> zero && not (has (MemoryCost.UniqueBuffer 0 MemoryCost.BufferOwner) report))),
+  Test.test "writing a Boolean needs at most one array copy" (fun _ ->
+    store "let f xs = Array.unsafeSet 0 true xs" (fun report ->
+      privateStore report && report.cost.total.always.allocation = once)),
+  Test.test "a store preserves the independent full-width integer box" (fun _ ->
+    store "let f xs x = Array.unsafeSet 0 (x + 1) xs" (fun report ->
+      report.cost.total.unique.allocation = once && has MemoryCost.IntegerBox report)),
+  Test.test "only a shared Float array needs the fallback box" (fun _ ->
+    store "let f xs = Array.unsafeSet 0 0.5 xs" (fun report ->
+      privateStore report && report.cost.total.always.allocation = MemoryCost.AtMost 2 && has MemoryCost.FallbackBox report)),
+  Test.test "successive stores use the private buffer from the first write" (fun _ ->
+    store "let f xs = Array.unsafeSet 1 true (Array.unsafeSet 0 false xs)" (fun report ->
+      privateStore report && report.cost.total.always.allocation = once)),
+  Test.test "a retained array snapshot can force another copy" (fun _ ->
+    store "let f xs =\n  let ys = Array.unsafeSet 0 true xs\n  (ys, Array.unsafeSet 1 false ys)" (fun report ->
+      report.cost.total.unique.allocation <> zero)),
+  Test.test "loop stores preserve local array ownership" (fun _ ->
+    store "let f xs n = if n <= 0 then xs else f (Array.unsafeSet 0 0.5 xs) (n - 1)" (fun report ->
+      privateStore report && report.cost.total.always.allocation = MemoryCost.MayRepeat)),
+  Test.test "a combined tail cycle uses bounded stack" (fun _ ->
+    source "let f n = if n = 0 then true else other (n - 1)\nlet other n = if n = 0 then false else f (n - 1)" (fun report ->
+      report.cost.total.always.stack = MemoryCost.Constant && has MemoryCost.MutualLoop report)),
+  Test.test "a captured escaping closure has its own allocation" (fun _ ->
+    source "let f flag = fun y -> if flag then y else false" (fun report ->
+      report.cost.total.always.allocation = once && has (MemoryCost.HeapClosure 56) report)),
+  Test.test "a changing callback has no single assumed target" (fun _ ->
+    source "let loop first second n = if n <= 0 then first true else loop second first (n - 1)\nlet f n op = loop (fun x -> x) op n" (fun report ->
+      report.cost.total.always.allocation = MemoryCost.Unknown)),
+  Test.test "a foreign entry remains unresolved" (fun _ ->
+    source "foreign \"external\" work : Int -> Int / { Clock }\nlet f n = work n" (fun report ->
+      report.cost.total.always.allocation = MemoryCost.Unknown && has (MemoryCost.Foreign "external") report)),
+  Test.test "a closed constant can use permanent storage" (fun _ ->
+    source "let f _ = [true]" (fun report ->
+      has MemoryCost.Permanent report && report.cost.total.always.allocation = zero)),
+  Test.test "decimal format uses the native decision about frame storage" frameText,
+  Test.test "forward an input precondition through a separate module" (fun _ ->
+    inspect (helper "R.rev xs") (fun report ->
+      conditional report && has (MemoryCost.UniqueCell 0 24 MemoryCost.Spine) report)),
+  Test.test "retaining a list prevents a uniqueness guarantee at its call" (fun _ ->
+    inspect (helper "(R.rev xs, xs)") (fun report ->
+      report.cost.total.unique.allocation = MemoryCost.MayRepeat && has (MemoryCost.RetainedCell 0 24) report)),
+  Test.test "a unique head alone cannot establish a unique spine" (fun _ ->
+    inspect (helper "R.rev (true :: xs)") (fun report ->
+      report.cost.total.unique.allocation = MemoryCost.MayRepeat)),
+  Test.test "an alias returned by a borrowing call blocks a spine proof" (fun _ ->
+    inspect (helper "\n  let saved = R.tail xs\n  (R.rev xs, saved)") (fun report ->
+      report.cost.total.unique.allocation = MemoryCost.MayRepeat)),
+  Test.test "a completed reversal hands off an exclusive spine" (fun _ ->
+    inspect (helper "R.rev (R.rev xs)") conditional),
+  Test.test "a borrowed suffix from a completed reversal invalidates its handoff" (fun _ ->
+    inspect (helper "\n  let ys = R.rev xs\n  let tail = R.tail ys\n  (R.rev ys, tail)") (fun report ->
+      report.cost.total.unique.allocation = MemoryCost.MayRepeat)),
+  Test.test "a retained intermediate cannot hand off its storage" (fun _ ->
+    inspect (helper "\n  let ys = R.rev xs\n  (R.rev ys, ys)") (fun report ->
+      report.cost.total.unique.allocation = MemoryCost.MayRepeat)),
+  Test.test "a borrowed tail alone is not proof of a private result" (fun _ ->
+    inspect (helper "R.rev (R.tail xs)") (fun report ->
+      report.cost.total.always.allocation = MemoryCost.MayRepeat)),
+  Test.test "a shared seed at the end of a rebuilt spine can still force copies" (fun _ ->
+    source ("let loop acc xs = match xs with | [] -> acc | x :: rest -> loop (x :: acc) rest\nlet f xs ys = (loop [] (loop ys xs), ys)") (fun report ->
+      report.cost.total.unique.allocation = MemoryCost.MayRepeat)),
+  Test.test "a permanent list is never a private accumulator" (fun _ ->
+    source ("let loop acc xs = match xs with | [] -> acc | x :: rest -> loop (x :: acc) rest\nlet f xs = loop [] (loop [true] xs)") (fun report ->
+      report.cost.total.unique.allocation = MemoryCost.MayRepeat && has MemoryCost.Permanent report)),
+  Test.test "a projected tail retained through reversal blocks a spine proof" (fun _ ->
+    inspect (helper "match xs with | [] -> ([], []) | _ :: rest -> (R.rev xs, rest)") (fun report ->
+      report.cost.total.unique.allocation = MemoryCost.MayRepeat)),
+  Test.test "same arity with unequal physical sizes needs fresh storage" (fun _ ->
+    source stored (fun report ->
+      report.cost.total.unique.cells = once && has (MemoryCost.LayoutMismatch 104 80) report)),
+  Test.test "different widths in one union use the actual selected cell" (fun _ ->
+    source "type T = | A Bool | B Bool Bool\nlet f t = match t with | A x -> A x | B x y -> B y x" (fun report ->
+      has (MemoryCost.UniqueCell 0 16 MemoryCost.Root) report && has (MemoryCost.UniqueCell 0 24 MemoryCost.Root) report && report.cost.total.unique.allocation = zero)),
+  Test.test "disable reuse independently of loops" noReuse,
+  Test.test "disable loops independently of reuse" noLoop,
+  Test.test "compare edits and recovery against clean analyses" edits,
+  Test.test "source movement preserves cost summaries" cutoff,
+  Test.test "unchanged helper cost leaves its callers warm" precise,
+  Test.test "ordinary object requests are independent" warmed,
+  Test.test "limit expansion of long call graphs" (fun _ ->
+    chain (MemoryGraph.analyze subject 0) 0),
+  Test.test "a bound cannot overflow while adding callees" overflow,
+  Test.test "splitting text into a list creates one link per piece" (fun _ ->
+    Expect.isTrue "repeated links" ((native "split").cells = MemoryCost.MayRepeat)),
+  Test.test "splitting into an array needs pieces but no list links" (fun _ ->
+    Expect.isTrue "array and texts" ((native "arraySplit").allocation = MemoryCost.MayRepeat && (native "arraySplit").cells = zero)),
+  Test.test "byte expansion builds a list and releases its source" (fun _ ->
+    Expect.isTrue "one link per byte" ((native "bytesToList").cells = MemoryCost.MayRepeat && (native "bytesToList").deallocation = MemoryCost.MayFree)),
+  Test.test "unmodeled primitives cannot imply an allocation bound" (fun _ ->
+    Expect.isTrue "no native estimate" ((native "jsonDocumentParse") = MemoryCost.unknown)),
+  Test.property "dynamic list literals charge every constructed cell" Test.int manyCells
+]

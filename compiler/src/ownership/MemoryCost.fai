@@ -1,0 +1,225 @@
+module MemoryCost
+
+// Bounds count requests for Fai heap objects during one invocation. A finite
+// upper bound says nothing about the minimum, or about peak live storage.
+internal type Bound =
+  | AtMost Int
+  | MayRepeat
+  | Overflow
+  | Unknown
+
+internal type Release =
+  | NoneFreed
+  | MayFree
+  | UnknownRelease
+
+internal type Depth =
+  | Constant
+  | MayGrow
+  | UnknownDepth
+
+internal type Usage = { allocation : Bound, cells : Bound, deallocation : Release, stack : Depth }
+
+// Keep the fallback as well as the result under the reported assumptions.
+// In particular a caller retaining an alias must use the former.
+internal type Bounds = { always : Usage, unique : Usage }
+
+// The traversal includes its direct helpers, without work performed through
+// function values. An unresolved callback does not erase its caller's facts.
+internal type Cost = { total : Bounds, traversal : Bounds }
+
+internal empty : Usage
+let empty = { allocation = AtMost 0, cells = AtMost 0, deallocation = NoneFreed, stack = Constant }
+
+internal unknown : Usage
+let unknown = {
+  allocation = Unknown,
+  cells = Unknown,
+  deallocation = UnknownRelease,
+  stack = UnknownDepth
+}
+
+internal fixed : Usage -> Cost
+let fixed usage =
+  let bounds = { always = usage, unique = usage }
+  { total = bounds, traversal = bounds }
+
+internal zero : Cost
+let zero = fixed empty
+
+internal callback : Cost -> Cost
+let callback cost = { cost with traversal = zero.traversal }
+
+internal cell : Usage
+let cell = { empty with allocation = AtMost 1, cells = AtMost 1 }
+
+internal conditional : Usage -> Cost
+let conditional usage =
+  let bounds = { always = usage, unique = empty }
+  { total = bounds, traversal = bounds }
+
+// Saturating a numeric bound would turn an overflow into a false guarantee.
+let combine sequential x y =
+  match (x, y) with
+  | (Unknown, _) | (_, Unknown) -> Unknown
+  | (MayRepeat, _) | (_, MayRepeat) -> MayRepeat
+  | (Overflow, _) | (_, Overflow) -> Overflow
+  | (AtMost a, AtMost b) ->
+    if not sequential then
+      AtMost (if a > b then a else b)
+    else if a > 9223372036854775807 - b then Overflow else AtMost (a + b)
+
+let usage sequential a b = {
+  allocation = combine sequential a.allocation b.allocation,
+  cells = combine sequential a.cells b.cells,
+  deallocation = if a.deallocation > b.deallocation then a.deallocation else b.deallocation,
+  stack = if a.stack = MayGrow || b.stack = MayGrow then
+    MayGrow
+  else if a.stack = UnknownDepth || b.stack = UnknownDepth then UnknownDepth else Constant
+}
+
+let bounds sequential a b = {
+  always = usage sequential a.always b.always,
+  unique = usage sequential a.unique b.unique
+}
+
+internal add : Cost -> Cost -> Cost
+let add a b = {
+  total = bounds true a.total b.total,
+  traversal = bounds true a.traversal b.traversal
+}
+
+internal alternative : Cost -> Cost -> Cost
+let alternative a b = {
+  total = bounds false a.total b.total,
+  traversal = bounds false a.traversal b.traversal
+}
+
+let many bound =
+  match bound with
+  | AtMost 0 | Unknown -> bound
+  | _ -> MayRepeat
+
+let iterate item = { item with allocation = many item.allocation, cells = many item.cells }
+
+let repeated item = { always = iterate item.always, unique = iterate item.unique }
+
+internal repeat : Cost -> Cost
+let repeat cost = { total = repeated cost.total, traversal = repeated cost.traversal }
+
+internal type Requirement =
+  | Root
+  | Spine
+  | BufferOwner
+  | Graph
+
+// Source slots, like the ownership IR, survive whitespace edits. Resolve
+// them in the caller's current source registry only when rendering.
+internal type Reason =
+  | FreshCell Int
+  | RecycledCell Int
+  | UniqueCell Int Int Requirement
+  | RetainedCell Int Int
+  | UncertainCell Int
+  | LayoutMismatch Int Int
+  | Permanent
+  | Released
+  | DiscardedStorage
+  | IntegerBox
+  | FloatBox
+  | Materialize Int
+  | FieldBox
+  | StackClosure
+  | HeapClosure Int
+  | HeapPartial Int
+  | FrameText
+  | Buffer
+  | BufferCopy
+  | PrivateBuffer
+  | RetainedBuffer Int
+  | SplitList
+  | SplitArray
+  | ByteList
+  | PrefixLoop
+  | FallbackBox
+  | UniqueBuffer Int Requirement
+  | Update
+  | Native String
+  | Foreign String
+  | Callback Int
+  | Applied Global.Name
+  | Bridge
+  | TailLoop
+  | LinkedLoop
+  | MutualLoop
+  | RecursiveCall
+  | SourceError String
+  | CountOverflow
+  | Unsupported
+  | Limit
+
+internal type Site = {
+  name : Global.Name,
+  origin : Int,
+  reason : Reason,
+  repeated : Bool,
+  via : List Global.Name
+}
+
+internal type Report = { arity : Int, cost : Cost, sites : List Site }
+
+// A lifted body has a nonnegative local index. The two negative entries
+// denote the ordinary and retained direct calling conventions respectively.
+internal type Key = Global.Name * Int
+
+// A linked list builder can terminate in [] or in its incoming accumulator.
+// Record which arguments a direct caller actually supplies as [].
+internal type Producer = { empty : Set Int, name : Global.Name }
+
+internal type SpineResult =
+  | Unproven
+  | Private
+  | Onto Int
+  | Forward Producer
+
+internal type Argument =
+  | Formal Int
+  | Retained Int
+  | Descendant Int
+  | Callable Key Int (List Argument) (List Argument)
+  | Constructor Global.Name Int Int Int
+  | Intrinsic Global.Name FunctionInfo.Intrinsic Int
+  | Produced Producer
+  | Fresh
+  | Other
+
+// Preserve a function's identity inside one environment or argument prefix.
+// Captures never supply exclusive storage. Erase a nested environment so a
+// recursive call building a new closure cannot grow its context indefinitely.
+internal held : Argument -> Argument
+let held arg =
+  match arg with
+  | Formal i | Retained i -> Retained i
+  | Callable key arity saved _ -> Callable key arity (List.map (fun _ -> Other) saved) []
+  | Constructor _ _ _ _ | Intrinsic _ _ _ -> arg
+  | _ -> Other
+
+internal type Storage =
+  | Absent
+  | Incoming
+  | Credit Argument Int Bool
+
+internal type Action =
+  | Observe Reason Usage
+  | Construct Int Storage
+  | Replace Argument Int
+  | CopyBuffer Argument Int
+  | ReversePrefix Argument
+  | Direct Key (List Argument) Storage Bool
+  | Invoke Argument (List Argument)
+
+internal type Region = { actions : List (Int * Action), id : Int, next : List Int, repeats : Bool }
+
+internal type Body = { entry : Int, regions : List Region, result : SpineResult, shape : Anf.Shape }
+
+internal type Definition = Dict Int Body

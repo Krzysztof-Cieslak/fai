@@ -1,0 +1,425 @@
+module MemoryGraph
+
+// Resolve function values at their uses, including partial applications.
+// Arguments are a finite description of the callee's context, never a
+// recursively nested representation of the caller's heap.
+type Instance = {
+  arguments : List MemoryCost.Argument,
+  key : MemoryCost.Key,
+  storage : MemoryCost.Storage,
+  uniform : Bool
+}
+
+type Edge = { callback : Bool, jump : Bool, target : Instance }
+
+type Region = {
+  calls : List Edge,
+  cost : MemoryCost.Cost,
+  id : Int,
+  next : List Int,
+  producers : List (Int * MemoryCost.Producer),
+  repeats : Bool,
+  sites : List (Int * MemoryCost.Reason)
+}
+
+type Frame = {
+  entry : Int,
+  regions : List Region,
+  result : MemoryCost.SpineResult,
+  via : List Global.Name
+}
+
+type Frames = Dict Instance Frame
+
+internal type Request =
+  | Read Global.Name (Option MemoryCost.Definition -> Request)
+  | Complete MemoryCost.Report
+
+let fixed usage = MemoryCost.fixed usage
+
+let uncertain = fixed MemoryCost.unknown
+
+let resolve instance arg =
+  let actual i = Option.withDefault MemoryCost.Other (List.head (List.drop i instance.arguments))
+  match arg with
+  | MemoryCost.Formal i -> actual i
+  | MemoryCost.Retained i ->
+    match actual i with
+    | MemoryCost.Formal position | MemoryCost.Retained position -> MemoryCost.Retained position
+    | (MemoryCost.Callable _ _ _ _ | MemoryCost.Constructor _ _ _ _ | MemoryCost.Intrinsic _ _ _) as target ->
+      target
+    | _ -> MemoryCost.Other
+  | MemoryCost.Descendant i ->
+    match actual i with
+    | MemoryCost.Formal position | MemoryCost.Descendant position -> MemoryCost.Descendant position
+    | _ -> MemoryCost.Other
+  | MemoryCost.Callable key arity saved env ->
+    let bind value = MemoryCost.held (resolve instance value)
+    MemoryCost.Callable key arity (List.map bind saved) (List.map bind env)
+  | _ -> arg
+
+let payment instance storage =
+  match storage with
+  | MemoryCost.Incoming -> instance.storage
+  | MemoryCost.Credit arg bytes spine -> MemoryCost.Credit (resolve instance arg) bytes spine
+  | MemoryCost.Absent -> storage
+
+let construct size token =
+  let fresh = fixed MemoryCost.cell
+  match token with
+  | MemoryCost.Absent -> (MemoryCost.FreshCell size, fresh)
+  | MemoryCost.Credit arg bytes spine ->
+    if bytes = 0 then
+      (MemoryCost.UncertainCell size, fixed { MemoryCost.cell with
+        deallocation = MemoryCost.MayFree
+      })
+    else if bytes <> size then
+      (MemoryCost.LayoutMismatch bytes size, fixed { MemoryCost.cell with
+        deallocation = MemoryCost.MayFree
+      })
+    else
+      match arg with
+      | MemoryCost.Formal i ->
+        let requirement = if spine then MemoryCost.Spine else MemoryCost.Root
+        (MemoryCost.UniqueCell i size requirement, MemoryCost.conditional MemoryCost.cell)
+      | MemoryCost.Descendant i ->
+        (MemoryCost.UniqueCell i size MemoryCost.Graph, MemoryCost.conditional MemoryCost.cell)
+      | MemoryCost.Retained i -> (MemoryCost.RetainedCell i size, fresh)
+      | MemoryCost.Fresh ->
+        if spine then
+          (MemoryCost.UncertainCell size, fresh)
+        else
+          (MemoryCost.RecycledCell size, MemoryCost.zero)
+      | _ -> (MemoryCost.UncertainCell size, fresh)
+  | _ -> (MemoryCost.Unsupported, uncertain)
+
+let replace arg bytes =
+  // A closed product of up to eight fields has the same physical size even
+  // when a replacement changes its scalar bitmap. The old field can die.
+  let drop = fixed MemoryEffects.released
+  if bytes >= 16 && bytes <= 72 then
+    let (why, cost) = construct bytes (MemoryCost.Credit arg bytes false)
+    (why, MemoryCost.add cost drop)
+  else
+    (MemoryCost.Update, MemoryCost.add (fixed MemoryCost.cell) drop)
+
+let buffer arg count =
+  let cost = { (MemoryEffects.objects count) with deallocation = MemoryCost.MayFree }
+  match arg with
+  | MemoryCost.Formal i ->
+    (MemoryCost.UniqueBuffer i MemoryCost.BufferOwner, MemoryCost.conditional cost)
+  | MemoryCost.Descendant i ->
+    (MemoryCost.UniqueBuffer i MemoryCost.Graph, MemoryCost.conditional cost)
+  | MemoryCost.Fresh -> (MemoryCost.PrivateBuffer, MemoryCost.zero)
+  | MemoryCost.Retained i -> (MemoryCost.RetainedBuffer i, fixed cost)
+  | _ -> (MemoryCost.BufferCopy, fixed cost)
+
+let note region site (why, cost) = { region with
+  cost = MemoryCost.add region.cost cost,
+  sites = (site, why) :: region.sites
+}
+
+let link region key args storage callback jump =
+  let target = { arguments = args, key = key, storage = storage, uniform = callback }
+  let edge = { callback = callback, jump = jump, target = target }
+  { region with calls = edge :: region.calls }
+
+let invoke region site source args =
+  let missing i = note region site (MemoryCost.Callback i, MemoryCost.callback uncertain)
+  let partial count =
+    let cost =
+      MemoryCost.callback (fixed { (MemoryEffects.objects 1) with
+        deallocation = MemoryCost.MayFree
+      })
+    note region site (MemoryCost.HeapPartial (40 + 8 * count), cost)
+  let known name =
+    note region site (MemoryCost.Applied name, MemoryCost.callback (fixed MemoryEffects.released))
+  match source with
+  | MemoryCost.Callable ((name, _) as key) arity saved env ->
+    let count = List.length saved + List.length args
+    if count = arity then
+      link (known name) key (List.concat [saved, args, env]) MemoryCost.Absent true false
+    else if count < arity then partial count else missing (-1)
+  | MemoryCost.Constructor name arity saved bytes ->
+    let count = saved + List.length args
+    if count = arity then
+      note (known name) site (MemoryCost.FreshCell bytes, MemoryCost.callback (fixed MemoryCost.cell))
+    else if count < arity then partial count else missing (-1)
+  | MemoryCost.Intrinsic name op saved ->
+    let count = saved + List.length args
+    let arity = FunctionInfo.arity op
+    let add acc item =
+      match item with
+      | MemoryCost.Observe why usage -> note acc site (why, MemoryCost.callback (fixed usage))
+      | _ -> missing (-1)
+    if count = arity then
+      List.foldl add (known name) (MemoryEffects.primitive op)
+    else if count < arity then partial count else missing (-1)
+  | MemoryCost.Formal i | MemoryCost.Retained i -> missing i
+  | _ -> missing (-1)
+
+let action instance region (site, op) =
+  let argument = resolve instance
+  match op with
+  | MemoryCost.Observe why usage -> note region site (why, fixed usage)
+  | MemoryCost.Construct size token ->
+    let available = payment instance token
+    match (size, available) with
+    | (24, MemoryCost.Credit (MemoryCost.Produced source) 24 true) -> { region with
+      producers = (site, source) :: region.producers
+    }
+    | _ -> note region site (construct size available)
+  | MemoryCost.Replace owner bytes -> note region site (replace (argument owner) bytes)
+  | MemoryCost.CopyBuffer owner count ->
+    let (reason, cost) = buffer (argument owner) count
+    let written = note region site (reason, cost)
+    if count = 2 && reason <> MemoryCost.PrivateBuffer then
+      note written site (MemoryCost.FallbackBox, MemoryCost.zero)
+    else
+      written
+  | MemoryCost.ReversePrefix xs ->
+    let (why, charge) = construct 24 (MemoryCost.Credit (argument xs) 24 true)
+    let scan = note region site (MemoryCost.PrefixLoop, fixed MemoryEffects.released)
+    note scan site (why, MemoryCost.repeat charge)
+  | MemoryCost.Direct key args token jump ->
+    link region key (List.map argument args) (payment instance token) false jump
+  | MemoryCost.Invoke callee args -> invoke region site (argument callee) (List.map argument args)
+
+region : Instance -> MemoryCost.Region -> Region
+let region instance original =
+  let start = {
+    calls = [],
+    cost = MemoryCost.zero,
+    id = original.id,
+    next = original.next,
+    producers = [],
+    repeats = original.repeats,
+    sites = []
+  }
+  let result = List.foldl (action instance) start original.actions
+  { result with calls = List.reverse result.calls, sites = List.reverse result.sites }
+
+// A first-class named function goes through a uniform bridge. A lifted
+// lambda's own body already includes its conversions.
+frame : Instance -> List Global.Name -> MemoryCost.Body -> Frame
+let frame instance via body =
+  let (_, index) = instance.key
+  let bridge item =
+    if instance.uniform && index = -1 && item.id = body.entry then
+      let usage = MemoryEffects.bridge body.shape
+      if usage.allocation = MemoryCost.AtMost 0 then
+        { item with cost = MemoryCost.add item.cost (fixed usage) }
+      else
+        note item (-1) (MemoryCost.Bridge, fixed usage)
+    else
+      item
+  let prepare item = bridge (region instance item)
+  { entry = body.entry, regions = List.map prepare body.regions, result = body.result, via = via }
+
+let calls item = List.concatMap (fun row -> row.calls) item.regions
+
+let name instance =
+  let (id, _) = instance.key
+  id
+
+let targets item = List.map (fun edge -> edge.target) (calls item)
+
+let at table key = Dict.getOr uncertain key table
+
+// Successors precede predecessors in the condensation graph. Charge a
+// single alternative at a branch and add work on the way to that choice.
+let calculate members known item =
+  let edge cost call =
+    if Set.member call.target members then
+      cost
+    else
+      let extra = at known call.target
+      MemoryCost.add cost (if call.callback then MemoryCost.callback extra else extra)
+  let next ready row =
+    let work = List.foldl edge row.cost row.calls
+    let total = if row.repeats then MemoryCost.repeat work else work
+    let choose cost id = MemoryCost.alternative cost (at ready id)
+    let after = List.foldl choose MemoryCost.zero row.next
+    Dict.insert row.id (MemoryCost.add total after) ready
+  at (List.foldl next Dict.empty item.regions) item.entry
+
+let owner id = Option.withDefault id (Global.owner id)
+
+let site item instance repeated (origin, reason) =
+  let id = name instance
+  let via = if List.head item.via = Some (owner id) then List.tail item.via else item.via
+  { name = id, origin = origin, reason = reason, repeated = repeated, via = via }
+
+let component frames group =
+  let members = Set.fromList group
+  let entries =
+    List.concatMap (fun key ->
+      match Dict.get key frames with
+      | None -> []
+      | Some item -> [(key, item)]) group
+  let internalEdge edge = Set.member edge.target members
+  let inside (_, item) = List.filter internalEdge (calls item)
+  let links = List.concatMap inside entries
+  let cycle =
+    if List.isEmpty links then
+      None
+    else if List.any (fun edge -> not edge.jump) links then
+      Some MemoryCost.RecursiveCall
+    else
+      Some MemoryCost.MutualLoop
+  {
+    callbacks = List.any (fun edge -> edge.callback) links,
+    cycle = cycle,
+    entries = entries,
+    members = members
+  }
+
+let groups frames =
+  let graph = Dict.map (fun _ item -> targets item) frames
+  List.map (component frames) (Components.ordered graph)
+
+let aggregate known group =
+  let combine cost (_, item) = MemoryCost.alternative cost (calculate group.members known item)
+  let amount = List.foldl combine MemoryCost.zero group.entries
+  let total =
+    match group.cycle with
+    | Some reason ->
+      let stack =
+        if reason = MemoryCost.RecursiveCall then MemoryCost.MayGrow else MemoryCost.Constant
+      MemoryCost.add (MemoryCost.repeat amount) (fixed { MemoryCost.empty with stack = stack })
+    | None -> amount
+  Set.foldl (fun key table -> Dict.insert key total table) known group.members
+
+// Walk in caller-first order. An allocation in a helper or lambda can
+// repeat even when its own control flow contains no cycle.
+let evidence group (seen, found) =
+  let collect (loops, sites) (key, item) =
+    let repeated = Option.isSome group.cycle || Set.member key loops
+    let rows (prior, acc) row =
+      let many = repeated || row.repeats
+      let mark targets edge = Set.insert edge.target targets
+      let next = if many then List.foldl mark prior row.calls else prior
+      let add rest pair = site item key many pair :: rest
+      (next, List.foldl add acc row.sites)
+    let (next, items) = List.foldl rows (loops, sites) (List.reverse item.regions)
+    match group.cycle with
+    | Some reason -> (next, site item key true (-1, reason) :: items)
+    | None -> (next, items)
+  List.foldl collect (seen, found) group.entries
+
+// A function-value call can close a cycle. Removing its cost alone would
+// still attribute the recursive stack and repetition to the traversal.
+let direct _ frame =
+  let remove row = { row with calls = List.filter (fun edge -> not edge.callback) row.calls }
+  { frame with regions = List.map remove frame.regions }
+
+let measure root clusters = at (List.foldl aggregate Dict.empty clusters) root
+
+// All reachable definitions are now available. Follow forwarding entries
+// only as far as the graph extends, rejecting cycles and unknown producers.
+let privateSpine results remaining source =
+  if remaining <= 0 then
+    false
+  else
+    match Dict.get source.name results with
+    | Some MemoryCost.Private -> true
+    | Some (MemoryCost.Onto i) -> Set.member i source.empty
+    | Some (MemoryCost.Forward other) -> privateSpine results (remaining - 1) other
+    | _ -> false
+
+let storage frames =
+  let remember instance item results =
+    let (id, index) = instance.key
+    if index = -1 then Dict.insert id item.result results else results
+  let results = Dict.foldl remember Dict.empty frames
+  let charge row (site, source) =
+    if privateSpine results (Dict.size results) source then
+      note row site (MemoryCost.RecycledCell 24, MemoryCost.zero)
+    else
+      note row site (MemoryCost.UncertainCell 24, fixed MemoryCost.cell)
+  let apply row = List.foldl charge row row.producers
+  Dict.map (fun _ frame -> { frame with regions = List.map apply frame.regions }) frames
+
+let complete root explored =
+  let frames = storage explored
+  let clusters = groups frames
+  let (_, reversed) = List.foldr evidence (Set.empty, []) clusters
+  let sites = List.reverse reversed
+  let amount = measure root clusters
+  let cost =
+    if List.any (fun group -> group.callbacks) clusters then
+      let traversal = measure root (groups (Dict.map direct frames))
+      { amount with traversal = traversal.traversal }
+    else
+      amount
+  let large usage = usage.allocation = MemoryCost.Overflow || usage.cells = MemoryCost.Overflow
+  let overflow bounds = large bounds.always || large bounds.unique
+  let found =
+    if overflow cost.total || overflow cost.traversal then
+      {
+        name = name root,
+        origin = -1,
+        reason = MemoryCost.CountOverflow,
+        repeated = false,
+        via = []
+      } :: sites
+    else
+      sites
+  Complete { arity = List.length root.arguments, cost = cost, sites = found }
+
+let blocked reason via = {
+  entry = 0,
+  regions = [
+    {
+      calls = [],
+      cost = uncertain,
+      id = 0,
+      next = [],
+      producers = [],
+      repeats = false,
+      sites = [(-1, reason)]
+    }
+  ],
+  result = MemoryCost.Unproven,
+  via = via
+}
+
+// Limit the number of distinct argument environments and the total amount
+// of expanded IR independently. Missing bodies remain visible at the edge.
+visit : Instance -> Frames -> Int -> List (Instance * List Global.Name) -> Request
+let visit root frames work pending =
+  match pending with
+  | [] -> complete root frames
+  | (key, via) :: rest ->
+    if Dict.member key frames then
+      visit root frames work rest
+    else if Dict.size frames >= 192 || work >= 32768 then
+      let waiting = Dict.insert key (blocked MemoryCost.Limit via) frames
+      complete root waiting
+    else
+      let accept definition =
+        let (_, index) = key.key
+        let selected = Option.andThen (Dict.get index) definition
+        let item =
+          match selected with
+          | None -> blocked MemoryCost.Unsupported via
+          | Some body -> frame key via body
+        let next = Dict.insert key item frames
+        let count =
+          List.foldl (fun n row ->
+            n + 1 + List.length row.sites + List.length row.calls + List.length row.producers) work item.regions
+        let parent = owner (name key)
+        let path = if List.head via = Some parent then via else parent :: via
+        let children = List.map (fun edge -> (edge.target, path)) (calls item)
+        visit root next count (List.append children rest)
+      Read (name key) accept
+
+internal analyze : Global.Name -> Int -> Request
+let analyze id count =
+  let root = {
+    arguments = List.map MemoryCost.Formal (List.range 0 count),
+    key = (id, -1),
+    storage = MemoryCost.Absent,
+    uniform = false
+  }
+  visit root Dict.empty 0 [(root, [])]

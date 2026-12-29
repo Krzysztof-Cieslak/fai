@@ -1009,8 +1009,8 @@ I/O, DNS) run on a separate pool sized up to `FAI_BLOCKING_THREADS` (default 512
 `fai query <subcommand>` is the **read-only** code-intelligence surface for
 agents. Shared behavior:
 
-- **Output is JSON by default.** The global `--message-format=human` selects the
-  human renderer, which currently also prints JSON for query results.
+- **Output is JSON by default.** `--message-format=human` produces a text
+  report for `memory`. Other query commands print JSON in either mode.
 - **Addressing:** name path (`Module.name`) or `file:line:col` (§3).
 - **Best-effort:** partial results are returned even when the workspace has
   errors.
@@ -1104,6 +1104,119 @@ $ fai query caps App.greetUser
   "capabilities": [ { "name": "console", "type": "Console", "origin": "parameter", "via": [] } ] }
 ```
 
+### `fai query memory <target> [--explain]`
+
+Inspect one definition by name or by a position within its declaration.
+The compiler analyzes the selected installation's optimized ownership program.
+It does not execute the definition, evaluate examples, link a program, or load
+application libraries. A value binding reports the work of its initializer.
+For a function, the boundary is one direct invocation with arguments already
+evaluated and no storage supplied by a caller. Query a caller to see how it
+passes actual arguments, reusable storage and callbacks.
+
+```sh
+fai query memory List.reverse
+fai query memory List.map --message-format=human
+fai query memory src/App.fai:12:5 --explain
+```
+
+`total` includes called functions. `traversal` excludes work invoked through
+function values, so an unknown callback can leave useful information about
+the code around it. Inlined operations count where they execute, with evidence
+at the call site. The compiler can follow known named functions, lambdas,
+partial applications and callbacks captured by a closure. A native
+operation without a cost model, an unresolved callback, a source error or an
+analysis limit can leave some bounds `unknown`. Consult `findings` for the
+reason. A partial result succeeds (exit 0); a missing or ambiguous definition
+returns an `error` and exit 1. Invalid command syntax returns exit 2.
+
+`conditions` describe the ownership needed at entry for the additional
+`assuming` bounds. For example, `List.reverse` can allocate a new cell at
+each step with a shared input. With a uniquely owned, reusable **spine** it
+needs zero fresh cells and constant stack. Every cons cell must be exclusive;
+elements can still be shared. Retaining a tail, capturing the list in a
+closure, or using a permanent list can invalidate this condition.
+`uniqueCell` concerns just the root cell. `uniqueBuffer` requires one
+local owner of the buffer. `uniqueGraph` requires exclusive, reusable
+storage throughout the reachable data, including across sibling subtrees.
+The unconditional bounds remain valid even when the conditions fail.
+For updates, the storage must have one local owner; an immortal value or
+a buffer marked for sharing across tasks can still require a copy.
+
+```jsonc
+{
+  "schemaVersion": 1,
+  "target": SymbolRef,
+  "compiler": { "version": string, "target": string, "toolBuildId": string },
+  "entry": "function" | "initializer",
+  "total": Usage, "traversal": Usage,
+  "conditions": [ { "kind": "uniqueSpine" | "uniqueCell" | "uniqueBuffer" | "uniqueGraph",
+                    "parameter": Parameter, "message": string } ],
+  "assuming": { "total": Usage, "traversal": Usage } | null,
+  "findings": [ { "kind": string, "message": string, "symbol": string,
+                  "parameter": Parameter | null, "bytes": int | null,
+                  "inLoop": bool, "span": Span, "via": [string]?, "source": string? } ],
+  "truncated": bool
+}
+Usage = { "allocation": Bound, "dataCells": Bound,
+          "deallocation": "none" | "possible" | "unknown",
+          "stack": "constant" | "mayGrow" | "unknown" }
+Bound = { "kind": "zero" | "bounded" | "mayRepeat" | "unknown", "maxObjects": int | null }
+Parameter = { "index": int, "name": string }
+```
+
+- `allocation` counts requests for Fai heap objects, including pooled requests,
+  boxes and escaping closures. `dataCells` tracks constructor, tuple and record
+  storage separately. A successful reset and reuse needs no fresh object.
+  `zero` and `bounded` supply a numeric upper bound, including returned objects.
+  `mayRepeat` indicates a possible cost on a loop or recursive path, including
+  inside a native operation such as `String.split`. It makes no claim about
+  the number of iterations. `unknown` means a proof is missing.
+  Both use `null` for `maxObjects`.
+- Deallocation concerns possible final releases. `stack` describes growth of
+  Fai call frames with input size. It does not estimate frame sizes. The
+  accounting excludes driver work, allocator backing, host scratch storage,
+  and process RSS. Results can change with the compiler and target.
+- Parameter indices start at one; a destructured argument may have an empty
+  name. `assuming` is `null` when there are no conditions.
+- By default, findings use one representative site per distinct reason.
+  `--explain` shows individual sites, one `via` path of callers, and a `source`
+  excerpt (empty for definition-wide facts or beyond 512 UTF-8 bytes).
+  `bytes` is the physical size of an individual cell or stack slot when known.
+  `inLoop` includes calls reached through loops and recursion. Findings are
+  capped at 128; `truncated` indicates omission. The cap on displayed sites
+  leaves the bounds and all their conditions intact.
+
+Use `kind` to interpret a finding. A `freshCell` requires a fresh object
+**when that operation executes**. `conditionalReuse`, `conditionalCopy`,
+`retainedInput`, `unprovenReuse` and `layoutMismatch` explain storage
+choices. `integerBox`, `fieldBox`, `fallbackBox`, `conversion` and
+`callingConvention` can explain why reusing all the data cells still
+allows other allocations.
+`unknownCallback`, `unknownPrimitive`, `foreignCall`, `sourceError`,
+`unavailable`, `analysisLimit` and `boundOverflow` identify missing bounds.
+Allow for additional kinds as the compiler gains new optimizations.
+
+For example, `fai query memory List.map` leaves the total allocation
+`unknown` because its argument `f` can allocate. With a `uniqueSpine`
+condition, `assuming.traversal.allocation.maxObjects` is `0`. Querying a
+function that supplies a concrete `f` can refine the total. A retained
+suffix can defeat reuse even if the list was private at entry:
+
+```fai
+let keepTail xs =
+  let saved = List.tail xs
+  (List.reverse xs, saved)
+```
+
+Here the reversal may copy the suffix. `--explain` shows the call path
+through `List.reverse` and the constructor site in its helper.
+
+These are conservative upper bounds. For example, the compiler may lose
+track of ownership at a join or inside a nested closure. A nonzero upper
+bound alone does not establish that a particular run allocates. Look for
+`unprovenReuse` and `retainedInput` before changing the implementation.
+
 ---
 
 ## 9. Recipes (agent workflows)
@@ -1116,6 +1229,8 @@ $ fai query caps App.greetUser
 - **Discover an API by shape:** `fai query search "List 'a -> Option 'a"`.
 - **Audit effects:** `fai query caps <entrypoint>` to see exactly which
   capabilities a code path can reach.
+- **Investigate allocations:** `fai query memory <symbol> --explain` to see
+  which operations can allocate and which ownership conditions permit reuse.
 - **Navigate:** `fai query def <symbol>` / `fai query refs <symbol>`.
 - **Tight TDD loop:** edit → `fai test --match <Module>` (JIT, streamed
   per-contract results).

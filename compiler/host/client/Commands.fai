@@ -104,7 +104,18 @@ let format context worker args files =
         | Ok _ -> Ok (reply.worker, rendered)
 
 let query context worker operation =
-  let request = WorkspacePipe.inspect context.view operation
+  let selected =
+    match ClientOutput.branch operation with
+    | ("Memory", params) ->
+      let compiler = ToolWire.object [
+        ("version", Json.String Build.version),
+        ("target", Json.String context.kit.target),
+        ("toolBuildId", Json.String context.kit.identity)
+      ]
+      let format = ToolData.replace "human" (Json.Boolean (not context.options.json)) params
+      ToolWire.tagged "Memory" (ToolData.replace "compiler" compiler format)
+    | _ -> operation
+  let request = WorkspacePipe.inspect context.view selected
   match command context worker request with
   | Err error -> Err error
   | Ok reply ->

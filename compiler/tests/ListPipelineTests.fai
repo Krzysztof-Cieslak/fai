@@ -67,8 +67,21 @@ let nested _ =
     ] && List.length (loop first) = 1 && List.isEmpty first.output.diagnostics)
   | _ -> Expect.fail "missing nested sequence"
 
+let memory text check =
+  let db = (run text enabled initial).db
+  let (_, answer) = Query.get (FunctionalBackend.MemoryOf (Global.name "M" "f")) db
+  match answer.result with
+  | Ok (FunctionalBackend.Memory report) -> Expect.isTrue text (check report.cost.total)
+  | _ -> Expect.fail "missing memory analysis for the generated traversal"
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "compiler list pipelines" [
+  Test.test "a generated Boolean map needs only the original unique spine" (fun _ ->
+    memory "let f xs = List.map (fun x -> if x then false else true) xs" (fun cost ->
+      cost.unique.allocation = MemoryCost.AtMost 0 && cost.always.allocation = MemoryCost.MayRepeat)),
+  Test.test "a generated integer map can still box a changed value" (fun _ ->
+    memory "let f xs = List.map (fun x -> x + 1) xs" (fun cost ->
+      cost.unique.cells = MemoryCost.AtMost 0 && cost.unique.allocation = MemoryCost.MayRepeat)),
   Test.test "a parameter map calls its generated entry directly" parameter,
   Test.test "an inlined caller cannot lose a helper's generated builder" nested,
   Test.test "range map emits a direct builder" changed,

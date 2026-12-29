@@ -107,6 +107,7 @@ internal type Builder = {
   current : Label,
   errors : List String,
   generated : Dict Global.Name Function,
+  inlinedAt : Option Int,
   labels : Int,
   next : Int,
   projections : Dict Int Bool,
@@ -351,6 +352,7 @@ let begin args =
     current = { id = 0, params = params },
     errors = [],
     generated = Dict.empty,
+    inlinedAt = None,
     labels = 1,
     next = next,
     projections = Dict.empty,
@@ -389,7 +391,7 @@ let branch test yes no builder = finish (Branch test yes.id no.id) builder
 internal add : Int -> Rep -> Operator -> Builder -> Int * Builder
 let add origin kind op builder =
   let id = builder.next
-  let expression = { id = id, op = op, origin = origin }
+  let expression = { id = id, op = op, origin = Option.withDefault origin builder.inlinedAt }
   (id, { builder with
     bindings = expression :: builder.bindings,
     next = id + 1,

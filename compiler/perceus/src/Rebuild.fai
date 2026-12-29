@@ -49,6 +49,12 @@ let shared f n =
   let changed = f input
   check changed + List.sum input
 
+// The root remains uniquely owned. The loan to tail creates an
+// independent owner of the suffix before reversal starts.
+let savedTail input =
+  let suffix = List.tail input
+  check (List.reverse input) + List.sum suffix
+
 type Row = { index : Int, visible : Bool }
 
 rows : Int -> List Row
@@ -165,6 +171,7 @@ let select name =
   | "sharedKeep" -> Some (fun n -> shared keep n)
   | "reverse" -> Some (fun n -> unique reverse n)
   | "sharedReverse" -> Some (fun n -> shared reverse n)
+  | "savedTail" -> Some (fun n -> savedTail (build n []))
   | "smart" -> Some (fun n -> unique smart n)
   | "sharedSmart" -> Some (fun n -> shared smart n)
   | "standard" -> Some (fun n -> unique standard n)

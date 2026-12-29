@@ -762,6 +762,22 @@ compares its shape against the visible schemes, including repeated variables
 and open records. CLI and editor projections run in the compiler workspace.
 The host attaches native URIs and source text to the requested locations.
 
+`fai query memory` resolves a definition from this view and requests its
+`MemoryOf` result. `MemoryBodyOf` projects verified ownership operations and
+native representation decisions onto a control-flow graph. The projection
+keeps expression slots independent of source coordinates. `MemoryGraph`
+follows calls with actual callback and storage arguments, accounts for
+uniform bridges, and groups recursive calls and loops before combining
+path bounds. It retains one level of captured callback identities. Private
+list results can flow to a later traversal when all links and the terminator
+are accounted for. A body exceeding 8,192 blocks and ownership steps or a graph
+exploration reaching 192 call contexts or 32,768 regions, sites and edges
+produces an explicit `analysisLimit` at the affected entry. Calls left
+unexplored contribute unknown costs. Only the memory query requests these
+results. `MemoryQuery` resolves evidence against the current source registry,
+including locations in helpers and the owners of generated loops. See the
+[public result schema](../docs/CLI.md#fai-query-memory-target---explain).
+
 Identical requests share an immutable workspace view. A changed callee
 can therefore update its caller's inferred types even when that caller's
 source bytes stayed identical. Comments can move positions independently of

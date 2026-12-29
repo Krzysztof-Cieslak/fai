@@ -1,0 +1,298 @@
+module MemoryReport
+
+// The public report uses source parameters and names. Compiler-generated
+// loops and retained entries share their declaring function's source sites.
+internal type Parameter = { index : Int, name : String }
+
+internal type Finding = {
+  bytes : Option Int,
+  expression : Bool,
+  kind : String,
+  message : String,
+  parameter : Option Parameter,
+  repeated : Bool,
+  source : IndexView.Site,
+  symbol : String,
+  via : List String
+}
+
+internal type Report = {
+  compiler : Json.Value,
+  conditions : List (Parameter * MemoryCost.Requirement),
+  cost : MemoryCost.Cost,
+  entry : String,
+  explain : Bool,
+  findings : List Finding,
+  target : IndexView.Binding,
+  truncated : Bool
+}
+
+let text = Json.String
+
+let number = ToolWire.number
+
+let object = ToolWire.object
+
+let decimal = Int.toString
+
+let display id = IndexView.display (Global.text (Option.withDefault id (Global.owner id)))
+
+let label p = if p.name = "" then "argument " ++ decimal p.index else p.name
+
+let requirement (p, kind) =
+  match kind with
+  | MemoryCost.Spine ->
+    ("uniqueSpine", "Every cons cell in " ++ label p ++ " must be uniquely owned and reusable.")
+  | MemoryCost.Root -> ("uniqueCell", label p ++ " must be uniquely owned and reusable.")
+  | MemoryCost.BufferOwner ->
+    ("uniqueBuffer", "The buffer of " ++ label p ++ " must have one local owner.")
+  | MemoryCost.Graph ->
+    ("uniqueGraph", "The data reachable from " ++ label p ++ " must be unshared and reusable, including between branches.")
+
+let condition item =
+  let (_, message) = requirement item
+  message
+
+let plain kind message = (kind, message, None, None)
+
+let size kind n message = (kind, message, Some n, None)
+
+let retained parameters index bytes object =
+  let parameter = Dict.get index parameters
+  let name = Option.withDefault "the input" (Option.map label parameter)
+  let message = "Retaining or borrowing " ++ name ++ " can force " ++ object ++ "."
+  ("retainedInput", message, bytes, parameter)
+
+let describe parameters why =
+  match why with
+  | MemoryCost.FreshCell n ->
+    size "freshCell" n "Constructs a new data cell without reusable storage."
+  | MemoryCost.RecycledCell n -> size "recycledCell" n "Reuses a private cell of the same size."
+  | MemoryCost.UniqueCell i n _ ->
+    ("conditionalReuse", "Reuses storage when the input is uniquely owned.", Some n, Dict.get i parameters)
+  | MemoryCost.RetainedCell i n -> retained parameters i (Some n) "a fresh cell"
+  | MemoryCost.RetainedBuffer i -> retained parameters i None "a buffer copy"
+  | MemoryCost.UncertainCell n ->
+    size "unprovenReuse" n "Storage reuse depends on ownership or layout that could not be established."
+  | MemoryCost.LayoutMismatch old n ->
+    size "layoutMismatch" n ("The available " ++ decimal old ++ " B cell has a different physical size.")
+  | MemoryCost.Permanent -> plain "staticStorage" "Uses permanent storage."
+  | MemoryCost.Released -> plain "release" "Releasing an owner can free storage."
+  | MemoryCost.DiscardedStorage ->
+    plain "discardedStorage" "A branch discards unused reusable storage."
+  | MemoryCost.IntegerBox ->
+    size "integerBox" 32 "An Int outside the signed 63-bit range needs a box."
+  | MemoryCost.FloatBox -> size "floatBox" 32 "A Float crosses a uniform value boundary."
+  | MemoryCost.Materialize n ->
+    let amount = if n = 1 then "one object" else decimal n ++ " objects"
+    plain "conversion" ("Converting between register and uniform values can allocate up to " ++ amount ++ ".")
+  | MemoryCost.FieldBox -> size "fieldBox" 32 "A generic read can box a raw Float slot."
+  | MemoryCost.StackClosure ->
+    plain "stackClosure" "A confined function value fits in the current stack frame."
+  | MemoryCost.HeapClosure n -> size "heapClosure" n "The closure receives a heap environment."
+  | MemoryCost.HeapPartial n ->
+    size "heapPartial" n "A partial application stores its arguments on the heap."
+  | MemoryCost.FrameText -> size "stackText" 96 "Temporary decimal text uses a stack slot."
+  | MemoryCost.Buffer -> plain "buffer" "A buffer operation can allocate storage."
+  | MemoryCost.BufferCopy -> plain "bufferCopy" "Growth, layout or sharing can require new storage."
+  | MemoryCost.PrivateBuffer ->
+    plain "privateBuffer" "The preceding operation supplies a private buffer."
+  | MemoryCost.SplitList -> size "splitList" 24 "Each piece can need text storage and a list cell."
+  | MemoryCost.SplitArray ->
+    plain "splitArray" "Splitting creates an array and can allocate text storage per piece."
+  | MemoryCost.ByteList ->
+    size "byteList" 24 "Converting bytes to a list creates one cons cell per byte."
+  | MemoryCost.PrefixLoop -> plain "prefixLoop" "The native loop reverses one list link at a time."
+  | MemoryCost.FallbackBox ->
+    size "fallbackBox" 32 "The shared-array fallback also boxes the new Float."
+  | MemoryCost.UniqueBuffer i _ ->
+    ("conditionalCopy", "A private buffer avoids copying.", None, Dict.get i parameters)
+  | MemoryCost.Update ->
+    plain "recordUpdate" "A record update can copy shared or incompatible storage."
+  | MemoryCost.Native name ->
+    plain "unknownPrimitive" ("No memory bound for primitive " ++ name ++ ".")
+  | MemoryCost.Foreign name ->
+    plain "foreignCall" ("The external call to " ++ name ++ " has unknown costs.")
+  | MemoryCost.Callback i ->
+    let p = Dict.get i parameters
+    let callee = Option.withDefault "a function value" (Option.map label p)
+    ("unknownCallback", "The cost of invoking " ++ callee ++ " is unknown.", None, p)
+  | MemoryCost.Applied name ->
+    plain "knownCallback" ("Includes the callback from " ++ display name ++ ".")
+  | MemoryCost.Bridge ->
+    plain "callingConvention" "The first-class entry can box arguments or results."
+  | MemoryCost.TailLoop -> plain "tailLoop" "Self recursion reuses the current frame."
+  | MemoryCost.LinkedLoop ->
+    plain "constructorLoop" "Construction continues through a loop with a destination slot."
+  | MemoryCost.MutualLoop -> plain "mutualLoop" "The recursive group uses jumps within one frame."
+  | MemoryCost.RecursiveCall -> plain "recursiveCall" "A recursive call can add a stack frame."
+  | MemoryCost.SourceError code ->
+    plain "sourceError" ("The compiler could not verify this definition (" ++ code ++ ").")
+  | MemoryCost.Unsupported -> plain "unavailable" "No verified body is available for this call."
+  | MemoryCost.CountOverflow ->
+    plain "boundOverflow" "The computed upper bound exceeds the signed 64-bit result range."
+  | MemoryCost.Limit -> plain "analysisLimit" "The analysis reached its work limit."
+
+internal finding : Dict Int Parameter -> IndexView.Site -> MemoryCost.Site -> Finding
+let finding parameters source site =
+  let (kind, message, bytes, parameter) = describe parameters site.reason
+  {
+    bytes = bytes,
+    expression = site.origin >= 0,
+    kind = kind,
+    message = message,
+    parameter = parameter,
+    repeated = site.repeated,
+    source = source,
+    symbol = display site.name,
+    via = List.map display (List.reverse site.via)
+  }
+
+let bound value =
+  let (kind, maximum) =
+    match value with
+    | MemoryCost.AtMost n -> (if n = 0 then "zero" else "bounded", number n)
+    | MemoryCost.MayRepeat -> ("mayRepeat", Json.Null)
+    | MemoryCost.Overflow | MemoryCost.Unknown -> ("unknown", Json.Null)
+  object [("kind", text kind), ("maxObjects", maximum)]
+
+let stack value =
+  match value with
+  | MemoryCost.Constant -> "constant"
+  | MemoryCost.MayGrow -> "mayGrow"
+  | MemoryCost.UnknownDepth -> "unknown"
+
+let release value =
+  match value with
+  | MemoryCost.NoneFreed -> "none"
+  | MemoryCost.MayFree -> "possible"
+  | MemoryCost.UnknownRelease -> "unknown"
+
+let usage item = object [
+  ("allocation", bound item.allocation),
+  ("dataCells", bound item.cells),
+  ("deallocation", text (release item.deallocation)),
+  ("stack", text (stack item.stack))
+]
+
+let parameter p = object [("index", number p.index), ("name", text p.name)]
+
+let assumption (p, kind) =
+  let (key, message) = requirement (p, kind)
+  object [("kind", text key), ("parameter", parameter p), ("message", text message)]
+
+let preview item =
+  let site = item.source
+  if not item.expression || IndexDocument.width site.range > 512 then
+    ""
+  else
+    IndexDocument.text site.file.doc site.range
+
+let reason explain item =
+  let details =
+    if explain then [("via", ToolWire.array text item.via), ("source", text (preview item))] else []
+  object (List.append [
+    ("kind", text item.kind),
+    ("symbol", text item.symbol),
+    ("message", text item.message),
+    ("parameter", ToolWire.option parameter item.parameter),
+    ("bytes", ToolWire.option number item.bytes),
+    ("inLoop", Json.Boolean item.repeated),
+    ("span", IndexView.span item.source.file item.source.range)
+  ] details)
+
+json : Report -> Json.Value
+let json report =
+  let cost = report.cost
+  let assuming =
+    if List.isEmpty report.conditions then
+      Json.Null
+    else
+      object [("total", usage cost.total.unique), ("traversal", usage cost.traversal.unique)]
+  object [
+    ("schemaVersion", number 1),
+    ("target", IndexView.symbol report.target),
+    ("compiler", report.compiler),
+    ("entry", text report.entry),
+    ("total", usage cost.total.always),
+    ("traversal", usage cost.traversal.always),
+    ("conditions", ToolWire.array assumption report.conditions),
+    ("assuming", assuming),
+    ("findings", ToolWire.array (reason report.explain) report.findings),
+    ("truncated", Json.Boolean report.truncated)
+  ]
+
+let quantity value =
+  match value with
+  | MemoryCost.AtMost 0 -> "zero"
+  | MemoryCost.AtMost n -> "at most " ++ decimal n
+  | MemoryCost.MayRepeat -> "may repeat"
+  | MemoryCost.Overflow | MemoryCost.Unknown -> "unknown"
+
+let under render always unique =
+  if always = unique then
+    render always
+  else
+    render always ++ "; " ++ render unique ++ " under the conditions below"
+
+let show title bounds =
+  let value = bounds.always
+  let depth = if value.stack = MemoryCost.MayGrow then "may grow" else stack value.stack
+  String.join "\n" [
+    title,
+    "  Heap allocations   " ++ under quantity value.allocation bounds.unique.allocation,
+    "  Data cells         " ++ under quantity value.cells bounds.unique.cells,
+    "  Deallocation       " ++ under release value.deallocation bounds.unique.deallocation,
+    "  Stack              " ++ depth
+  ]
+
+let location site =
+  let pos = SourceLines.at site.range.start site.file.doc.lines
+  site.file.meta.label ++ ":" ++ decimal pos.line ++ ":" ++ decimal pos.column
+
+let detail explain item =
+  let storage = Option.withDefault "" (Option.map (fun n -> " (" ++ decimal n ++ " B)") item.bytes)
+  let loop = if item.repeated then " [in loop]" else ""
+  let heading = "  " ++ item.message ++ storage ++ loop
+  if not explain then
+    heading
+  else
+    let via = String.join " -> " (List.append item.via [item.symbol])
+    let source = preview item
+    let snippet =
+      if source = "" then "" else "\n    " ++ String.join "\n    " (String.split "\n" source)
+    heading ++ "\n    " ++ location item.source ++ "  " ++ via ++ snippet
+
+human : Report -> String
+let human report =
+  let target = report.target
+  let name = IndexView.display target.item.key
+  let heading = name ++ " : " ++ IndexView.ty target
+  let build =
+    "Fai " ++ ToolData.text "version" report.compiler ++ " · " ++ ToolData.text "target" report.compiler ++ " · build " ++ String.take 12 (ToolData.text "toolBuildId" report.compiler)
+  let cost = report.cost
+  let main = show (if report.entry = "initializer" then "Initializer" else "Direct call") cost.total
+  let traversal =
+    if cost.traversal = cost.total then
+      []
+    else
+      [show "Traversal excluding function-value calls" cost.traversal]
+  let conditional =
+    if List.isEmpty report.conditions then
+      []
+    else
+      let requirements =
+        String.join "\n" (List.map (fun p -> "  " ++ condition p) report.conditions)
+      ["Conditions for reuse\n" ++ requirements]
+  let more = if report.truncated then ["  Additional findings omitted."] else []
+  let notes =
+    if List.isEmpty report.findings then
+      []
+    else
+      [
+        "Evidence\n" ++ String.join "\n" (List.append (List.map (detail report.explain) report.findings) more)
+      ]
+  String.join "\n\n" (List.concat [[heading ++ "\n" ++ build, main], traversal, conditional, notes])
+
+internal render : Bool -> Report -> String
+let render readable report = if readable then human report else Json.toPrettyString (json report)

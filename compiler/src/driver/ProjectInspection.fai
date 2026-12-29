@@ -98,13 +98,15 @@ let prepare paths descriptor detail db prior =
 
 let failed db reason = (db, None, SourceDriver.failure reason)
 
-let rendered db cache result =
+let response db cache ok output =
   let reply = JsonText.object [
     ("schemaVersion", "1"),
-    ("ok", JsonText.boolean result.ok),
-    ("rendered", JsonText.string (Json.toPrettyString result.output))
+    ("ok", JsonText.boolean ok),
+    ("rendered", JsonText.string output)
   ]
   (db, Some cache, reply)
+
+let rendered db cache result = response db cache result.ok (Json.toPrettyString result.output)
 
 // Detailed standard-library occurrences are only needed for outgoing edges
 // of an embedded declaration. Ordinary API queries use compact summaries.
@@ -123,7 +125,10 @@ let cli paths descriptor db cache kind params =
   match result with
   | Err reason -> failed next reason
   | Ok ready ->
-    if kind = "Search" then
+    if kind = "Memory" then
+      let (analyzed, ok, output) = MemoryQuery.run ready.view ready.issues params next
+      response analyzed ready ok output
+    else if kind = "Search" then
       let run = FunctionalWorkspace.run ScalarWorkspace.Check paths next
       let (searched, matches) = ProjectReply.ranked (ToolData.text "pattern" params) run
       rendered searched.db ready (IndexQuery.run ready.view kind params matches)

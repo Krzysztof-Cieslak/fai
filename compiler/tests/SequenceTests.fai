@@ -56,6 +56,16 @@ let reversal source expected =
     List.any reversed ops = expected && residual <> expected && Dict.isEmpty def.generated
   inspect (compile source initial) verify
 
+let prefixCosts _ =
+  let db = (compile (prefix "n" "xs") initial).db
+  let (_, reply) = Query.get (FunctionalBackend.MemoryOf name) db
+  match reply.result with
+  | Ok (FunctionalBackend.Memory report) ->
+    let total = report.cost.total
+    let reasons = List.map (fun s -> s.reason) report.sites
+    Expect.isTrue "the native traversal reuses each exclusive link" (total.always.cells = MemoryCost.MayRepeat && total.unique.cells = MemoryCost.AtMost 0 && List.member MemoryCost.PrefixLoop reasons && List.member (MemoryCost.UniqueCell 1 24 MemoryCost.Spine) reasons)
+  | _ -> Expect.fail "missing memory result for a prefix reversal"
+
 let divided _ =
   let text = "let f n = List.foldl (fun a b -> a / b) n [1,2]"
   let division op =
@@ -187,6 +197,7 @@ let staged _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "ordered folds and list fusion" [
+  Test.test "prefix reversal preserves the conditional spine bound" prefixCosts,
   Test.test "identical prefix operands use one ownership-aware reversal" (fun _ ->
     reversal (prefix "n" "xs") true),
   Test.test "a different list keeps both original operations" (fun _ ->

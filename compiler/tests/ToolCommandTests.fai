@@ -181,6 +181,33 @@ let tests = Test.describe "Fai command-line client" [
   ] ["global", "targets"] (JsonDecode.list JsonDecode.string) ["a", "b"]),
   Test.test "query defaults to JSON" (fun _ ->
     selected ["query", "symbols"] ["global", "message_format"] JsonDecode.string "Json"),
+  Test.test "memory accepts a definition position" (fun _ ->
+    selected [
+      "query",
+      "memory",
+      "src/A.fai:2:7"
+    ] ["command", "Query", "Memory", "target"] JsonDecode.string "src/A.fai:2:7"),
+  Test.test "memory summarizes by default" (fun _ ->
+    selected [
+      "query",
+      "memory",
+      "List.map"
+    ] ["command", "Query", "Memory", "explain"] JsonDecode.bool false),
+  Test.test "memory explanations are explicit" (fun _ ->
+    selected [
+      "query",
+      "memory",
+      "List.map",
+      "--explain"
+    ] ["command", "Query", "Memory", "explain"] JsonDecode.bool true),
+  Test.test "memory needs a target" (fun _ -> usage ["query", "memory", "--explain"]),
+  Test.test "memory accepts only one target" (fun _ -> usage ["query", "memory", "A.f", "B.f"]),
+  Test.test "explain belongs to memory queries" (fun _ -> usage [
+    "query",
+    "caps",
+    "A.f",
+    "--explain"
+  ]),
   Test.test "query output can be explicitly human" (fun _ ->
     selected [
       "query",
