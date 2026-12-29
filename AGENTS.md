@@ -557,7 +557,9 @@ applications and first-class calls keep the original entry.
 Conditional callbacks and tail traversals can use the same mechanism when
 a same-file closure already retains the argument. Every changing loan must
 advance to a direct uniform field of that same parameter. The original owner
-survives the entire traversal.
+survives the entire traversal. A forwarding closure can inline a larger
+private helper only within its lifted body. Its incoming argument must be
+resource-free or transferred intact into a fresh record for an immediate call.
 Folding a byte reader preserves the enclosing function's prior consumption
 of projected parameters, including the release of any sibling resources.
 

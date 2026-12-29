@@ -1,0 +1,106 @@
+module ForwardingLifetimeTests
+
+type Box = { file : Io.Temporary, path : Path }
+
+type Input = { argument : Box, context : String }
+
+short : Int -> (Path -> Bool / { FileSystem }) -> Box -> Bool / { FileSystem }
+let short key check box = if key = 0 then check box.path else false
+
+let small key check = fun value -> short key check value
+
+one : (Path -> Bool / { FileSystem }) -> Box -> Bool / { FileSystem }
+let one check box = check box.path
+
+single : FileSystem -> Box -> Bool / { FileSystem }
+let single fs box =
+  let check path = Result.isOk (fs.metadata path)
+  let apply value = one check value
+  apply box
+
+observe : Int -> (Path -> Bool / { FileSystem }) -> Box -> Bool / { FileSystem }
+let observe key check box =
+  let path = box.path
+  if key = 0 then check path else if key < 0 then false else if key = 7 then check path else true
+
+let reader key check = fun value -> observe key check value
+
+transfer : String -> (Input -> Bool / { FileSystem }) -> Box -> Bool / { FileSystem }
+let transfer context check box =
+  let input = { argument = box, context = context }
+  match check input with
+  | true -> if context = "" then false else String.length context > 1
+  | false -> false
+
+let sender input check = fun value -> transfer input check value
+
+run : (FileSystem -> Box -> Bool / { FileSystem }) -> Test.Context -> Test.Check / { FileSystem }
+let run use ctx =
+  let fs = ctx.runtime.fs
+  match fs.createTemporary ctx.tempRoot false with
+  | Err e -> Test.error (FileSystem.errorToString e)
+  | Ok file ->
+    match fs.temporaryPath file with
+    | Err e -> Test.error (FileSystem.errorToString e)
+    | Ok path ->
+      let before = Result.isOk (fs.metadata path)
+      let seen = use fs { file = file, path = path }
+      let gone =
+        match fs.metadata path with
+        | Err e -> e.kind = FileSystem.NotFound
+        | Ok _ -> false
+      Expect.all [
+        Expect.isTrue "the file existed at entry" before,
+        Expect.isTrue "the call lost the file while reading a sibling" seen,
+        Expect.isTrue "the last owner must release on return" gone
+      ]
+
+shortCall : FileSystem -> Box -> Bool / { FileSystem }
+let shortCall fs box =
+  let read = small 0 (fun path -> Result.isOk (fs.metadata path))
+  read box
+
+longCall : FileSystem -> Box -> Bool / { FileSystem }
+let longCall fs box =
+  let read = reader 7 (fun path -> Result.isOk (fs.metadata path))
+  read box
+
+handOff : FileSystem -> Box -> Bool / { FileSystem }
+let handOff fs box =
+  let check input =
+    input.context = "saved" && fs.temporaryPath input.argument.file = Ok input.argument.path
+  let read = sender "saved" check
+  read box
+
+type Saved = { file : Option Io.Temporary, path : Path }
+
+query : Int -> (Path -> Bool / { FileSystem }) -> Saved -> Bool / { FileSystem }
+let query key check saved =
+  let path = saved.path
+  if key = 0 then check path else if key < 0 then false else if key = 7 then check path else true
+
+let indirect key check saved = query key check saved
+
+// The earlier call borrows a fresh record. Only the second call receives
+// that parameter from a capture, even though both dispatch to query.
+let prepare file path read after =
+  let early = indirect 0 read { file = Some file, path = path }
+  let check = if early then after else read
+  let other = { file = None, path = path }
+  fun key -> query key check other
+
+separate : FileSystem -> Box -> Bool / { FileSystem }
+let separate fs box =
+  let read path = Result.isOk (fs.metadata path)
+  let after path = Result.isErr (fs.metadata path)
+  let later = prepare box.file box.path read after
+  later 0
+
+tests : Test.Suite Test.Context { FileSystem }
+let tests = Test.describe "a returning closure forwards its argument" [
+  Test.test "a sibling of a borrowed path survives a small helper" (run shortCall),
+  Test.test "a local closure with one capture keeps the borrowed record" (run single),
+  Test.test "a sibling of a borrowed path survives a branching helper" (run longCall),
+  Test.test "a helper called during setup cannot borrow from the later closure" (run separate),
+  Test.test "a transferred envelope keeps its contents alive" (run handOff)
+]

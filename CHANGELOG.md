@@ -33,6 +33,12 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A closure can lend a callback or a chain of records to a conditional
   call or traversal. Last uses keep their original consuming entry.
 
+### Fixed
+
+- A forwarding closure could release a resource too early when a small
+  helper read another field from its argument. The compiler now keeps
+  the helper call when it cannot prove the argument's lifetime.
+
 ## [0.3.2] - 2026-12-28
 
 ### Highlights

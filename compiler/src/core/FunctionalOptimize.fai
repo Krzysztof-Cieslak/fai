@@ -173,6 +173,162 @@ let flat pattern =
   | Functional.Pattern _ Functional.Any | Functional.Pattern _ (Functional.Bind _) -> true
   | _ -> false
 
+// A returned closure can consist entirely of one saturated call which
+// forwards its argument and a set of distinct captures. The captures
+// already belong to this closure for the whole execution of the helper.
+internal type Adapter = { incoming : Int, site : Int, target : Global.Name }
+
+internal adapterTarget : FunctionInfo.Typed -> Option Adapter
+let adapterTarget typed =
+  let body = typed.body
+  let read site = Dict.get (bare body site) body.nodes
+  let site =
+    match read body.root with
+    | Some (Functional.Sequence _ last) -> bare body last
+    | _ -> bare body body.root
+  let local site =
+    match read site with
+    | Some (Functional.Local id) -> [id]
+    | _ -> []
+  let unique name =
+    let use _ node count = if node = Functional.Reference name then count + 1 else count
+    Dict.foldl use 0 body.nodes = 1
+  match read site with
+  | Some (Functional.Lambda [Functional.Pattern _ (Functional.Bind argument)] inner) ->
+    match read inner with
+    | Some (Functional.Application head args) ->
+      let size = List.length args
+      match direct body head with
+      | Some name ->
+        match Dict.get name typed.targets with
+        | Some (FunctionInfo.Function sig) ->
+          if name.scope = body.id.scope && name <> body.id && sig.visibility = Ast.Private && size = sig.arity && size >= 3 && size <= 6 && Dict.size body.nodes <= 64 then
+            let ids = List.concatMap local args
+            if Set.size (Set.fromList ids) = size && unique name then
+              let positions = List.zip ids (List.range 0 size)
+              Option.map (fun (_, index) -> {
+                incoming = index,
+                site = site,
+                target = name
+              }) (List.find (fun (id, _) -> id = argument) positions)
+            else
+              None
+          else
+            None
+        | _ -> None
+      | None -> None
+    | _ -> None
+  | _ -> None
+
+// A field read can discard a resource in a sibling. In a direct call the
+// original parameter may instead be on loan until return. Expand a
+// resource-bearing input only when it transfers intact to a fresh record
+// passed immediately to a captured callback. No operation can observe the
+// record before that call, and neither local can be used again.
+let packedInput body captured root =
+  let read site = Dict.get (bare body site) body.nodes
+  let once id =
+    let count _ node n = if node = Functional.Local id then n + 1 else n
+    Dict.foldl count 0 body.nodes = 1
+  let field (_, site) =
+    match read site with
+    | Some (Functional.Local id) -> id = root || List.member id captured
+    | Some (Functional.Constant _) | Some (Functional.ListValue []) -> true
+    | _ -> false
+  let carries (_, site) = read site = Some (Functional.Local root)
+  let applied name site =
+    match read site with
+    | Some (Functional.Application head [arg]) ->
+      match (read head, read arg) with
+      | (Some (Functional.Local f), Some (Functional.Local input)) ->
+        List.member f captured && input = name
+      | _ -> false
+    | _ -> false
+  match read body.root with
+  | Some (Functional.Sequence [{ body = value, pattern = Functional.Pattern _ (Functional.Bind name) }] tail) ->
+    match read value with
+    | Some (Functional.Record fields) ->
+      let use =
+        match read tail with
+        | Some (Functional.Match site _) -> applied name site
+        | _ -> applied name tail
+      use && List.all field fields && List.length (List.filter carries fields) = 1 && once root && once name
+    | _ -> false
+  | _ -> false
+
+let stableInput typed captured index =
+  let sig = typed.signature
+  match Poly.split sig.arity sig.scheme with
+  | None -> false
+  | Some (args, _, _) ->
+    match (List.head (List.drop index args), List.head (List.drop index typed.body.parameters)) with
+    | (Some ty, Some (Functional.Pattern _ (Functional.Bind name))) ->
+      Anf.resourceFree ty || packedInput typed.body captured name
+    | _ -> false
+
+// An ordinary small helper can also read a field of the incoming value.
+// The lifetime check is independent of the extra copy budget, visibility
+// and number of other calls to this definition.
+internal liftedHelpers : Functional.Body -> FreeVariables.Lambda -> Helpers -> Helpers
+let liftedHelpers body fn helpers =
+  let read site = Dict.get (bare body site) body.nodes
+  let check argument target args =
+    match Dict.get target helpers with
+    | None -> helpers
+    | Some helper ->
+      let arity = helper.signature.arity
+      let pairs = List.zip (List.take arity args) helper.body.parameters
+      let held (site, parameter) =
+        match (read site, parameter) with
+        | (Some (Functional.Local id), Functional.Pattern _ (Functional.Bind slot)) ->
+          if List.member id fn.captures then [slot] else []
+        | _ -> []
+      let captures = List.concatMap held pairs
+      let stable ((site, _), i) =
+        read site <> Some (Functional.Local argument) || stableInput helper captures i
+      if List.length pairs < arity || List.all stable (List.zip pairs (List.range 0 arity)) then
+        helpers
+      else
+        Dict.remove target helpers
+  if Dict.isEmpty helpers then
+    helpers
+  else
+    match (fn.parameters, read fn.body) with
+    | ([Functional.Pattern _ (Functional.Bind argument)], Some (Functional.Application head args)) ->
+      match direct body head with
+      | Some name -> check argument name args
+      | None -> helpers
+    | _ -> helpers
+
+// The existing budget pays for every copied node. Keep nested closures
+// separate and reject uncertain arguments before requesting dependencies.
+internal adapterBody : Int -> FunctionInfo.Typed -> Option FunctionInfo.Typed
+let adapterBody incoming typed =
+  let sig = typed.signature
+  let bound pair =
+    match pair with
+    | (Functional.Pattern _ (Functional.Bind id), position) ->
+      if position = incoming then [] else [id]
+    | _ -> []
+  let slots = List.zip typed.body.parameters (List.range 0 sig.arity)
+  let captured = List.concatMap bound slots
+  let invokes op =
+    match op with
+    | Functional.Application head _ ->
+      match Dict.get (bare typed.body head) typed.body.nodes with
+      | Some (Functional.Local id) -> List.member id captured
+      | _ -> false
+    | _ -> false
+  let size = Dict.size typed.body.nodes
+  if size <= 16 || size > 80 || sig.visibility <> Ast.Private || sig.arity < 3 || sig.arity > 6 || Dict.member typed.body.id typed.targets then
+    None
+  else
+    let nodes = Dict.values typed.body.nodes
+    if stableInput typed captured incoming && List.any invokes nodes && List.all simple nodes && List.all callable (Dict.values typed.targets) && List.isEmpty (OffsetEvidence.keys sig.scheme) then
+      Some typed
+    else
+      None
+
 // A function-valued initializer can disappear at a single-argument call
 // only when constructing it performs no work observable before the actual.
 // Stage bodies still execute in order, even when the next stage ignores its

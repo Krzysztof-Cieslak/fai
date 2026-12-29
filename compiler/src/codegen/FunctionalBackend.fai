@@ -49,6 +49,7 @@ internal type Key =
   | Launcher Global.Name
   | ProgramLauncher Global.Name Global.Name Bool
   | Reachable Global.Name
+  | Adapter Global.Name Int
 
 internal type Value =
   | Semantic FunctionalQueries.Value
@@ -143,24 +144,24 @@ let references value =
 
 // A signature can cut an inference cycle without cutting native recursion.
 // Check the full reference component before copying a non-leaf helper.
-let nonrecursive typed graph =
+let nonrecursive finish typed graph =
   match graph with
-  | Definitions [_] -> Query.Done (Helper (Some typed))
-  | _ -> Query.Done (Helper None)
+  | Definitions [_] -> finish (Helper (Some typed))
+  | _ -> finish (Helper None)
 
-let eligible value =
+let eligible select finish value =
   match semantic value with
   | FunctionalQueries.Checked typed ->
-    match FunctionalOptimize.eligible typed with
-    | None -> Query.Done (Helper None)
+    match select typed with
+    | None -> finish (Helper None)
     | Some candidate ->
       if not (List.isEmpty (TestSite.discarded candidate)) then
-        Query.Done (Helper None)
+        finish (Helper None)
       else if FunctionalOptimize.leaf candidate then
-        Query.Done (Helper (Some candidate))
+        finish (Helper (Some candidate))
       else
-        Query.Demand (SourceComponent typed.body.id) (nonrecursive candidate)
-  | _ -> Query.Done (Helper None)
+        Query.Demand (SourceComponent typed.body.id) (nonrecursive finish candidate)
+  | _ -> finish (Helper None)
 
 let wrapper value =
   match semantic value with
@@ -176,7 +177,7 @@ let producer answer =
   match semantic answer with
   | FunctionalQueries.Checked typed ->
     if OrderedFold.eligible typed && List.isEmpty (TestSite.discarded typed) then
-      Query.Demand (SourceComponent typed.body.id) (nonrecursive typed)
+      Query.Demand (SourceComponent typed.body.id) (nonrecursive Query.Done typed)
     else
       Query.Done (Helper None)
   | _ -> Query.Done (Helper None)
@@ -272,10 +273,23 @@ let bytePredicate result =
 
 let emitBody controls helpers typed factories literals scalar =
   let family = ScalarVariants.prepare typed scalar
-  let emit totals known scan =
-    match FunctionalLower.family controls helpers factories literals known totals scan family with
+  let compile totals known scan adapter =
+    match FunctionalLower.family controls helpers factories literals known totals scan adapter family with
     | Ok definition -> Query.Done (Body definition)
     | Err why -> rejected typed.body.id why
+  let emit totals known scan =
+    let finish = compile totals known scan
+    let expand = controls.inline && controls.aggregateHelpers && controls.callbacks
+    match (if expand then FunctionalOptimize.adapterTarget family.caller else None) with
+    | None -> finish None
+    | Some plan ->
+      if Dict.member plan.target helpers then
+        finish None
+      else
+        Query.Demand (Adapter plan.target plan.incoming) (fun answer ->
+          match answer with
+          | HelpersOf local -> finish (Some (plan.site, local))
+          | _ -> rejected typed.body.id "missing forwarding dependencies")
   let predicate totals known =
     match ByteScan.candidate controls family.caller with
     | None -> emit totals known None
@@ -399,6 +413,17 @@ let gatherHelpers id result options =
   | (FunctionalQueries.Checked typed, Options controls) ->
     helpers controls (candidates controls typed) (Set.singleton id) Dict.empty
   | _ -> Query.Done (Helper None)
+
+// The forwarding proof belongs to one lifted function. A helper reached
+// transitively during closure construction has no such capture guarantee.
+// Keep the approved body and its transitive dependencies in a separate table.
+let adapterHelpers name incoming options =
+  match options with
+  | Options controls ->
+    let select = FunctionalOptimize.adapterBody incoming
+    let finish = admit controls name [] (Set.singleton name) Dict.empty
+    Query.Demand (Frontend (FunctionalQueries.Represented name)) (eligible select finish)
+  | _ -> Query.Done (HelpersOf Dict.empty)
 
 let lower id result options =
   match (semantic result, options) with
@@ -884,7 +909,9 @@ let evaluate key =
     paths (fun entries -> Query.Done (Components (Components.groups entries))) files Dict.empty
   | SourceComponent id -> Query.Demand (SourceGroups (Global.file id.scope)) (component id)
   | CallGroups members -> edges members Dict.empty
-  | Eligible id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) eligible
+  | Eligible id ->
+    Query.Demand (Frontend (FunctionalQueries.Represented id)) (eligible FunctionalOptimize.eligible Query.Done)
+  | Adapter id index -> Query.Demand Lowering (adapterHelpers id index)
   | ElementTotal id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) elementTotal
   | Wrapper id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) wrapper
   | BytePredicate id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) bytePredicate
