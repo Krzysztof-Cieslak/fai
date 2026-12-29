@@ -32,6 +32,7 @@ let standard = List.append modules [
   item "collections" "Set" "864b78b5b0b6ef86806f91de745b670460f7951cb0bb1b9004fb995ac4e0345a",
   item "collections" "HashDict" "20465dbe166aa11987cc95617fec04f1d8f5e7e9da9b89ceb1ded7a5a8e2e365",
   item "collections" "HashSet" "293dece14eaa569735d6b7e7c34983b5de6ff0f95a30e680bcb1b9f191214306",
+  item "collections" "PriorityQueue" "18062779755f5c968fd7e827ac950af714f061a6bd0a0c0ffb0555e0950ac798",
   item "io" "Path" "b62d000596d11c67ca31db974e981657846cf82e458e3d5b15158e26ebf03726",
   item "io" "Io" "764c92dea4d3cc1e94066fba4e5e4530a3d0f31dba36bc111c1e760c47abab00",
   item "concurrency" "Concurrency" "dc759ac1953067a733030b2ade6b2cabc0bf81504d03a6702ed9db72cabd3500",
@@ -42,7 +43,7 @@ let standard = List.append modules [
   item "io" "ProcessHost" "7e2730c26711f64209ed13bc3cc47e72e95b5a926c3028daaa716866a951cdc2",
   item "primitives" "Crypto" "6f71469bb0a380fbf7f061b7c68475a3aabbba658e708a95316651d8efdac3cb",
   item "networking" "Wire" "59b6a97ed92771475e3f618faf10a96846a7db1c8dcf15cd2f4f4d7258160de0",
-  item "core" "Prelude" "475bddf466e8743ed84e52701e6c6bf248010e9795981cbbe531702bedca52bf",
+  item "core" "Prelude" "c79045cc2386556f0b4cd79f405efb42682c171763bf42644910e9c36a2ac52c",
   item "datetime" "Instant" "7e5c6b579c288f1c1c6c442e8c688f83d83a685648d0bddd9d2edcd2e72e5e9c",
   item "datetime" "Duration" "3f2f6f81e58688e00ce23cdcf3a3e7a112bd34c40bf8cc8c5b25267e7bc41116",
   item "datetime" "DayOfWeek" "a6a373b1a8b3034efa789d8d0dac12664f906e488e1d80fac24fe4cfbf9234d8",
@@ -58,7 +59,7 @@ let standard = List.append modules [
   item "io" "Stream" "f8acff6d04315c1e1cc4cf05541545001529389b6d355476ba3defa2f28b9490",
   item "primitives" "TextPairs" "10770f1096244df5ed75b6111ebd619bbd45bab93fc0cc0e0a5f9fe37b940ec9",
   item "primitives" "RegexEngine" "513d2604f21b7f749dd413a09427fb582551e475d37c2eb0e84605b9cc67b95f",
-  item "testing" "Test" "159f6e753983ce588549fe4194a0f272bd6db2a2b61b1fb1d1302e65b8d87558",
+  item "testing" "Test" "c01c8c923d8a736300dcd3879c394afb2ea7fa71a3b048edb2e2c3b68bb025a2",
   item "testing" "Expect" "67dfd8fe51e3f6489eeab0660721ffbc5d8f6f7a7b3018f439d07f0ba5b09633"
 ]
 

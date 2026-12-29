@@ -1,0 +1,39 @@
+module Persistent
+
+let buildHeap i n queue =
+  if i >= n then queue else buildHeap (i + 1) n (PriorityQueue.insert i i queue)
+
+let heap n = buildHeap 0 n PriorityQueue.empty
+
+let heapSize n = PriorityQueue.size (heap n)
+
+let sharedHeap n =
+  let original = heap n
+  let extended = PriorityQueue.insert n n original
+  PriorityQueue.size extended + PriorityQueue.size original
+
+let drain expected queue =
+  match PriorityQueue.pop queue with
+  | None -> expected
+  | Some (p, value, rest) -> if p = expected && value = p then drain (expected + 1) rest else -1
+
+let ordered n = drain 0 (heap n)
+
+let cycle n queue =
+  if n <= 0 then
+    PriorityQueue.size queue
+  else
+    match PriorityQueue.pop (PriorityQueue.insert (-1) n queue) with
+    | Some (-1, x, rest) -> if x = n then cycle (n - 1) rest else -1
+    | _ -> -1
+
+let repeated n = cycle n (heap 128)
+
+internal select : String -> Option (Int -> Int)
+let select name =
+  match name with
+  | "priorityBuild" -> Some heapSize
+  | "priorityShared" -> Some sharedHeap
+  | "priorityDrain" -> Some ordered
+  | "priorityCycle" -> Some repeated
+  | _ -> None

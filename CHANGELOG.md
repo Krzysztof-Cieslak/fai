@@ -19,6 +19,10 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `PriorityQueue 'p 'a` is a persistent min-priority queue with logarithmic
+  insert, merge and pop, constant-time peek and size, and a `Test.priorityQueue`
+  generator. `PriorityQueue` is now a reserved standard module name; rename
+  any application module with that name.
 - `fai query memory <target>` reports static heap and stack bounds, storage
   reuse conditions and unresolved costs without executing the program.
   Use `--explain` for source locations and call paths, or

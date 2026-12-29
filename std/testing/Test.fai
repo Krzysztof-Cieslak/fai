@@ -294,6 +294,25 @@ let tuple2 a b =
   { gen = g, show = sho, shrink = sh }
 example: (tuple2 int bool).show (1, true) = "(1, true)"
 
+// Draw and shrink logical entries through the constructor so internal
+// shapes and cached counts remain valid. Split the budget even for
+// nested occurrences inside a recursive data type.
+collection : String -> (List 'a -> 'c) -> ('c -> List 'a) -> Arbitrary 'a -> Arbitrary 'c
+let collection name build entries element =
+  let items = recList element
+  let generate size seed =
+    let (xs, next) = items.gen size seed
+    (build xs, next)
+  let shrink value = List.map build (items.shrink (entries value))
+  let show value = name ++ ".fromList " ++ items.show (entries value)
+  { gen = generate, show = show, shrink = shrink }
+
+/// Generate queues and shrink their entries while maintaining heap order.
+public priorityQueue : Arbitrary 'p -> Arbitrary 'a -> Arbitrary (PriorityQueue 'p 'a)
+let priorityQueue priorities values =
+  collection "PriorityQueue" PriorityQueue.fromList PriorityQueue.toList (tuple2 priorities values)
+example: (priorityQueue int bool).show (PriorityQueue.singleton 1 true) = "PriorityQueue.fromList [(1, true)]"
+
 /// Generates triples, shrinking each component in turn.
 public tuple3 : Arbitrary 'a -> Arbitrary 'b -> Arbitrary 'c -> Arbitrary ('a * 'b * 'c)
 let tuple3 a b c =

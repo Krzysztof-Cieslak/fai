@@ -122,6 +122,10 @@ let structural catalog overrides ty name args =
     // Generate, shrink and render its logical ordered pairs through the SDK.
     if id = Global.name "TextPairs" "Table" && List.isEmpty args then
       Ok (Custom textPairs)
+    else if id = Global.name "PriorityQueue" "PriorityQueue" && List.length args = 2 then
+      // Generate logical entries. Arbitrary children and cached ranks
+      // cannot satisfy the heap invariants independently.
+      Ok (Builtin "priorityQueue" args)
     else if hidden && id.scope = "JsonDocument" then
       // Index positions, text boundaries and their owner are validated
       // together. A generator for any individual field cannot establish
@@ -204,7 +208,8 @@ let improve ty shape ranks =
   let proposed =
     match shape with
     | Builtin "result" (ok :: _) -> Dict.get ok ranks
-    | Builtin "list" _ | Builtin "array" _ | Builtin "option" _ | Custom _ -> Some 0
+    | Builtin "list" _ | Builtin "array" _ | Builtin "option" _ | Builtin "priorityQueue" _ | Custom _ ->
+      Some 0
     | Union cases -> List.foldl minimum None (List.map (alternative ranks) cases)
     | _ -> maximum ranks (children shape) 0
   match proposed with

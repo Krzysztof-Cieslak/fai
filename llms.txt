@@ -297,7 +297,7 @@ shadows outer).
 
 **Reserved module names** (the standard library; do not define your own):
 `Prelude`, `List`, `Array`, `Option`, `Result`, `Dict`, `Set`, `HashDict`,
-`HashSet`, `String`, `Bytes`, `Int`, `Float`, `Char`, `Concurrency`, `Net`,
+`HashSet`, `PriorityQueue`, `String`, `Bytes`, `Int`, `Float`, `Char`, `Concurrency`, `Net`,
 `Async`, `Stream`, `Io`, `Headers`, `Url`, `Http`, `Tls`, and the date & time
 modules `Instant`, `Duration`, `LocalDate`, `LocalTime`, `LocalDateTime`,
 `Offset`, `OffsetDateTime`, `Period`, `DayOfWeek`, `Month`, `DateTimeFormat`. The
@@ -763,6 +763,9 @@ initializer once and share its result across local calls.
 Collection callbacks obey their written arrows too. `HashDict.updateOr` takes a
 pure updater and invokes it exactly once on the existing value or the default;
 `HashDict.updateOr 0 (fun count -> count + 1) key counts` increments a histogram.
+`PriorityQueue.insert (deadline, order) task queue` stores a task without
+invoking it. `PriorityQueue.pop queue` returns `Some (priority, task, rest)`
+or `None`; the application decides when to run the task.
 
 The capability interfaces (defined `public` in the prelude; shown here so you know
 their methods — each method's own capability appears as its effect):
@@ -1654,7 +1657,8 @@ function performs; plain arrows are pure. Collection functions are
 ### Prelude (auto-imported, unqualified)
 
 Types: `Option 'a` (`None` | `Some 'a`), `Result 'ok 'err` (`Ok 'ok` | `Err 'err`),
-`Dict 'k 'v`, `Set 'a`, `HashDict 'k 'v`, `HashSet 'a`, `Runtime`; the opaque
+`Dict 'k 'v`, `Set 'a`, `HashDict 'k 'v`, `HashSet 'a`, `PriorityQueue 'p 'a`,
+`Runtime`; the opaque
 concurrency handles `Task 'a`, `Channel 'a`, `Nursery`, and the opaque network
 handles `Listener`, `Connection`, `UdpSocket`. (`Bytes`, `String`, `Array`, `List`
 are built-in type constructors, also usable unqualified.)
@@ -1942,6 +1946,29 @@ union       : HashSet 'a -> HashSet 'a -> HashSet 'a
 intersection: HashSet 'a -> HashSet 'a -> HashSet 'a
 difference  : HashSet 'a -> HashSet 'a -> HashSet 'a
 isSubset    : HashSet 'a -> HashSet 'a -> Bool
+```
+
+### PriorityQueue — persistent min-priority queue
+
+The smallest priority comes first. Priorities use structural ordering; queue
+operations never compare values. Duplicate priorities survive, in unspecified
+tie order. Use a pair such as `(time, sequenceNumber)` to break ties.
+`peek`, `size` and `isEmpty` take constant time; `insert`, `merge` and `pop`
+take logarithmic time. `fromList` is linear; `toList` drains in priority order.
+`size` saturates at the largest Int for exponentially shared self-merges.
+Like `Dict`, `=` compares the internal tree shape as well as its contents.
+
+```
+empty     : PriorityQueue 'p 'a
+singleton : 'p -> 'a -> PriorityQueue 'p 'a
+isEmpty   : PriorityQueue 'p 'a -> Bool
+size      : PriorityQueue 'p 'a -> Int
+insert    : 'p -> 'a -> PriorityQueue 'p 'a -> PriorityQueue 'p 'a
+peek      : PriorityQueue 'p 'a -> Option ('p * 'a)
+pop       : PriorityQueue 'p 'a -> Option ('p * 'a * PriorityQueue 'p 'a)
+merge     : PriorityQueue 'p 'a -> PriorityQueue 'p 'a -> PriorityQueue 'p 'a
+fromList  : List ('p * 'a) -> PriorityQueue 'p 'a
+toList    : PriorityQueue 'p 'a -> List ('p * 'a)
 ```
 
 ### String — `String` (UTF-8; character-indexed operations)
@@ -2528,6 +2555,7 @@ int : Arbitrary Int      bool : Arbitrary Bool      float : Arbitrary Float
 char : Arbitrary Char    string : Arbitrary String  unit : Arbitrary Unit
 list   : Arbitrary 'a -> Arbitrary (List 'a)
 array  : Arbitrary 'a -> Arbitrary (Array 'a)
+priorityQueue : Arbitrary 'p -> Arbitrary 'a -> Arbitrary (PriorityQueue 'p 'a)
 option : Arbitrary 'a -> Arbitrary (Option 'a)
 result : Arbitrary 'a -> Arbitrary 'e -> Arbitrary (Result 'a 'e)
 tuple2 : Arbitrary 'a -> Arbitrary 'b -> Arbitrary ('a * 'b)
