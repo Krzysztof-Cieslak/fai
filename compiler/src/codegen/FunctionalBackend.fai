@@ -50,6 +50,8 @@ internal type Key =
   | ProgramLauncher Global.Name Global.Name Bool
   | Reachable Global.Name
   | Adapter Global.Name Int
+  | MemoryBodyOf Global.Name
+  | MemoryOf Global.Name
 
 internal type Value =
   | Semantic FunctionalQueries.Value
@@ -79,6 +81,8 @@ internal type Value =
   | InvalidEntry ProgramEntry.Error
   | Rejected Functional.Problem
   | Failed String
+  | MemoryBody MemoryCost.Definition
+  | Memory MemoryCost.Report
 
 internal type Database = Query.Database Input Key Setting Value
 
@@ -894,6 +898,57 @@ let reachable pending visited =
         | Definitions ids -> reachable (List.append ids rest) (Set.insert first visited)
         | _ -> Query.Done result)
 
+// Only the memory query reads these projections. A helper edit that leaves
+// the same cost operations and call edges cuts off before its callers.
+let memoryGroup def inputs answer =
+  let finish jumps = Query.Done (MemoryBody (MemoryBody.analyze def inputs jumps))
+  match answer with
+  | Definitions (_ :: _ :: _ as members) ->
+    if List.length members <= 4 then
+      Query.Demand (Object def.id) (fun result ->
+        match result with
+        | Native batch -> finish (MemoryBody.jumps def.calls members batch)
+        | _ -> finish Set.empty)
+    else
+      finish Set.empty
+  | _ -> finish Set.empty
+
+let memoryInputs analyze result =
+  match semantic result with
+  | FunctionalQueries.Checked typed ->
+    match Poly.split typed.signature.arity typed.signature.scheme with
+    | Some (inputs, _, _) -> analyze inputs
+    | None -> analyze []
+  | _ -> analyze []
+
+let memoryBody id answer =
+  match answer with
+  | Function def ->
+    let analyze inputs = Query.Demand (Component id) (memoryGroup def inputs)
+    if Option.isSome (Global.owner id) then
+      analyze []
+    else
+      Query.Demand (Frontend (FunctionalQueries.Represented id)) (memoryInputs analyze)
+  | _ -> Query.Done answer
+
+memory : MemoryGraph.Request -> Step
+let memory request =
+  match request with
+  | MemoryGraph.Complete report -> Query.Done (Memory report)
+  | MemoryGraph.Read id resume ->
+    Query.Demand (MemoryBodyOf id) (fun result ->
+      match result with
+      | MemoryBody body -> memory (resume (Some body))
+      | _ -> memory (resume None))
+
+let beginMemory id answer =
+  match answer with
+  | MemoryBody definition ->
+    match Dict.get (-1) definition with
+    | Some fn -> memory (MemoryGraph.analyze id (List.length fn.shape.inputs))
+    | None -> failed "missing direct entry for memory analysis"
+  | _ -> Query.Done answer
+
 evaluate : Key -> Step
 let evaluate key =
   match key with
@@ -959,6 +1014,8 @@ let evaluate key =
     entry main (fun start ->
       entry runtime (fun builder -> startup (ProgramEntry.emit automatic start builder)))
   | Reachable id -> reachable [id] Set.empty
+  | MemoryBodyOf id -> Query.Demand (OwnershipOf id) (memoryBody id)
+  | MemoryOf id -> Query.Demand (MemoryBodyOf id) (beginMemory id)
 
 internal configure : FunctionalOptimize.Options -> Database -> Database
 let configure options db = Query.set Controls (Configuration options) db

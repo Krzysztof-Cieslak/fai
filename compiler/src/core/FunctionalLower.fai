@@ -151,7 +151,7 @@ let reference ctx names site name builder =
       match constant with
       | Some helper ->
         if FunctionalOptimize.constantType sig then
-          inlineBody ctx helper [] first
+          inlineBody ctx site helper [] first
         else if ctx.self then
           match Dict.get name ctx.methods.entries with
           | Some slots -> dictionary site slots { first with
@@ -215,14 +215,23 @@ let helperContext ctx helper = { ctx with
   typed = helper
 }
 
-inlineBody : Context -> FunctionInfo.Typed -> List Int -> Build -> Int * Build
-let inlineBody ctx helper args builder =
+// Expression numbers are local to a definition. While lowering a helper
+// into its caller, keep the outermost call's source slot on emitted operations.
+atCall : Int -> Build -> Build
+let atCall site builder =
+  if Option.isSome builder.inlinedAt then builder else { builder with inlinedAt = Some site }
+
+resume : Build -> ('a * Build) -> 'a * Build
+let resume builder (value, next) = (value, { next with inlinedAt = builder.inlinedAt })
+
+inlineBody : Context -> Int -> FunctionInfo.Typed -> List Int -> Build -> Int * Build
+let inlineBody ctx site helper args builder =
   let inline = helperContext ctx helper
-  let charged = { builder with budget = builder.budget - Dict.size helper.body.nodes }
+  let charged = { (atCall site builder) with budget = builder.budget - Dict.size helper.body.nodes }
   let (locals, first) =
     MatchLower.parameters (matching inline) Dict.empty helper.body.parameters args charged
   let (result, last) = returnedValue inline locals helper.body.root first
-  Anf.coerce helper.body.root inline.shape.output result last
+  resume builder (Anf.coerce helper.body.root inline.shape.output result last)
 
 direct : Context -> EnvMap -> Int -> Int -> Global.Name -> FunctionInfo.Target -> List Int -> Build -> Int * Build
 let direct ctx names site reference name target args builder =
@@ -254,7 +263,7 @@ let direct ctx names site reference name target args builder =
       Anf.coerce site shape.output result done
     else
       match helperFor ctx name next.budget with
-      | Some helper -> inlineBody ctx helper inputs next
+      | Some helper -> inlineBody ctx site helper inputs next
       | None -> Anf.add site shape.output (Anf.Direct name inputs) next
   | FunctionInfo.Missing problem -> Anf.error problem.message builder
 
@@ -348,8 +357,8 @@ let strictItems ctx names site source builder =
     let (inputs, a) = values ctx names args [] builder
     let (adapted, b) = Anf.adapt site nested.shape.inputs inputs a
     let (locals, c) =
-      MatchLower.parameters (matching nested) Dict.empty helper.body.parameters adapted b
-    items nested locals helper.body.root c
+      MatchLower.parameters (matching nested) Dict.empty helper.body.parameters adapted (atCall site b)
+    resume builder (items nested locals helper.body.root c)
 
 let knownCallback ctx id =
   match FunctionalOptimize.direct ctx.typed.body id with
@@ -436,16 +445,17 @@ let applicationBody loop ctx names site head args builder =
         options = { ctx.options with dictionaries = false },
         self = false
       }
-      let actuals = values restricted names args []
+      let actuals state =
+        resume state (values restricted names args [] { state with inlinedAt = builder.inlinedAt })
       let finish = deliver ctx (Yield join rep) site
-      let done = dispatch restricted names actuals finish selected.choice first
+      let done = dispatch site restricted names actuals finish selected.choice first
       (Option.withDefault (-1) (List.head join.params), Anf.enter join done)
 
 // Factory parameters and the selected method's captures are visible only
 // in the receiver's frame. Its arguments are evaluated in the caller's
 // frame after the tests and initializers on that path have completed.
-dispatch : Context -> EnvMap -> (Build -> List Int * Build) -> (Int -> Build -> Build) -> DictionaryChoice.Choice -> Build -> Build
-let dispatch ctx names actuals finish choice builder =
+dispatch : Int -> Context -> EnvMap -> (Build -> List Int * Build) -> (Int -> Build -> Build) -> DictionaryChoice.Choice -> Build -> Build
+let dispatch site ctx names actuals finish choice builder =
   match choice with
   | DictionaryChoice.Method params body ->
     let (args, a) = actuals builder
@@ -454,14 +464,14 @@ let dispatch ctx names actuals finish choice builder =
     finish result c
   | DictionaryChoice.Bind statements inner ->
     let (bound, next) = bindings ctx names statements builder
-    dispatch ctx bound actuals finish inner next
+    dispatch site ctx bound actuals finish inner next
   | DictionaryChoice.Select test yes no ->
     let (condition, a) = value ctx names test builder
     let (left, b) = Anf.reserve [] a
     let (right, c) = Anf.reserve [] b
     let d = Anf.branch condition left right c
-    let e = dispatch ctx names actuals finish yes (Anf.enter left d)
-    dispatch ctx names actuals finish no (Anf.enter right e)
+    let e = dispatch site ctx names actuals finish yes (Anf.enter left d)
+    dispatch site ctx names actuals finish no (Anf.enter right e)
   | DictionaryChoice.Factory typed args inner ->
     let (inputs, a) = values ctx names args [] builder
     let factory = { ctx with
@@ -475,8 +485,9 @@ let dispatch ctx names actuals finish choice builder =
       typed = typed
     }
     let (bound, b) =
-      MatchLower.parameters (matching factory) Dict.empty typed.body.parameters inputs a
-    dispatch factory bound actuals finish inner b
+      MatchLower.parameters (matching factory) Dict.empty typed.body.parameters inputs (atCall site a)
+    let done = dispatch site factory bound actuals finish inner b
+    { done with inlinedAt = builder.inlinedAt }
 
 stages : Context -> Int -> List FunctionalOptimize.Stage -> Int -> Build -> Int * Build
 let stages ctx site pending input builder =
@@ -504,7 +515,7 @@ let applyValue ctx names site head name args builder =
     | Some steps ->
       let charged = { builder with budget = builder.budget - cost }
       let (input, ready) = value ctx names argument charged
-      stages (helperContext ctx helper) site steps input ready
+      resume builder (stages (helperContext ctx helper) site steps input (atCall site ready))
   | _ -> indirect ctx names site head args builder
 
 // A product written as the sole argument of a Result constructor can
@@ -1111,8 +1122,9 @@ let optional ctx names dest input recipe builder =
       let nested = helperContext ctx fn
       let (inputs, next) = Anf.adapt input nested.shape.inputs actual first
       let (bound, ready) =
-        MatchLower.parameters (matching nested) Dict.empty fn.body.parameters inputs next
-      produce nested bound routes recipe.path ready
+        MatchLower.parameters (matching nested) Dict.empty fn.body.parameters inputs (atCall input next)
+      let done = produce nested bound routes recipe.path ready
+      { done with inlinedAt = builder.inlinedAt }
   let d = into ctx names dest selected.absent (Anf.enter absent c)
   let locals = Dict.union (Dict.fromList (List.zip slots present.params)) names
   into ctx locals dest selected.present.body (Anf.enter present d)
@@ -1535,7 +1547,7 @@ internal repeated : FunctionalOptimize.Options -> FunctionInfo.Typed -> MapItera
 let repeated options typed loop helpers step =
   let ctx = context options helpers Dict.empty Dict.empty Dict.empty Set.empty typed
   let transition failure item builder =
-    inlineBody { ctx with failure = failure } step [item] builder
+    inlineBody { ctx with failure = failure } typed.body.root step [item] builder
   let definition pair =
     let (entry, generated) = pair
     {

@@ -287,6 +287,7 @@ for its installation command and changelog.
 | `fai fmt [path]` | Apply the canonical format; `--check` to verify without editing. |
 | `fai lsp` | Start the language server. |
 | `fai query <q>` | Read-only code intelligence: definitions, references, types, APIs, and more. |
+| `fai query memory <target> [--explain]` | Inspect static allocation and stack bounds, reuse conditions, and source evidence. |
 | `fai daemon <cmd>` | Manage the per-workspace daemon. |
 
 Use `--message-format=json` for structured diagnostics and command results;

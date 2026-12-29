@@ -1,0 +1,157 @@
+module MemoryQuery
+
+// Keep source coordinates out of the backend memos. A comment edit can
+// move every reported operation without changing a single memory bound.
+type Files = Dict String Functional.Module
+
+let owner id = Option.withDefault id (Global.owner id)
+
+let load (db, files) path =
+  let key = FunctionalBackend.Frontend (FunctionalQueries.File path)
+  let (next, result) = Query.get key db
+  match result.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Collected file)) ->
+    (next, Dict.insert path file files)
+  | _ -> (next, files)
+
+let binding view id = Dict.get (Global.text (owner id)) view.definitions
+
+let filesFor view target db sites =
+  let add paths site =
+    match binding view site.name with
+    | Some found -> Set.insert found.file.meta.path paths
+    | None -> paths
+  let paths = List.foldl add (Set.singleton target.file.meta.path) sites
+  Set.foldl (fun path state -> load state path) (db, Dict.empty) paths
+
+let range files file site =
+  match Dict.get file.meta.path files with
+  | Some source ->
+    match Dict.get (owner site.name) source.locations with
+    | Some locations ->
+      match Dict.get site.origin locations.positions with
+      | Some span -> Some { end = span.finish, start = span.start }
+      | None -> None
+    | None -> None
+  | None -> None
+
+let locate view target files parameters site =
+  let selected = Option.withDefault target (binding view site.name)
+  let location =
+    // Scalar specializations use expression numbers from their private
+    // template, which do not belong to the definition hosting the variant.
+    if site.origin < 0 || String.contains site.name.binding "$loop$-" then
+      None
+    else
+      range files selected.file site
+  let place = { file = selected.file, range = Option.withDefault selected.item.name location }
+  MemoryReport.finding parameters place (if Option.isSome location then
+    site
+  else
+    { site with origin = -1 })
+
+let parameterName sites pattern =
+  match pattern with
+  | Functional.Pattern _ (Functional.Bind slot) | Functional.Pattern _ (Functional.As _ slot) ->
+    Dict.getOr "" slot sites.locals
+  | _ -> ""
+
+// Direct entries can have leading row-offset arguments. Only the source
+// argument positions are meaningful to callers.
+parameters : Files -> IndexView.Binding -> Global.Name -> Int -> Dict Int MemoryReport.Parameter
+let parameters files target id arity =
+  match Dict.get target.file.meta.path files with
+  | None -> Dict.empty
+  | Some file ->
+    match (Dict.get id file.bodies, Dict.get id file.locations) with
+    | (Some body, Some sites) ->
+      let offset = arity - List.length body.parameters
+      let argument (i, pattern) =
+        (i, { index = 1 + i - offset, name = parameterName sites pattern })
+      Dict.fromList (List.map argument (List.zip (List.range offset arity) body.parameters))
+    | _ -> Dict.empty
+
+let conditions parameters sites =
+  let add known site =
+    match site.reason with
+    | MemoryCost.UniqueCell i _ requirement | MemoryCost.UniqueBuffer i requirement ->
+      let prior = Dict.getOr MemoryCost.Root i known
+      Dict.insert i (if prior > requirement then prior else requirement) known
+    | _ -> known
+  let include (i, requirement) =
+    match Dict.get i parameters with
+    | Some p -> [(p, requirement)]
+    | None -> []
+  let required = List.foldl add Dict.empty sites
+  let resolved = List.concatMap include (Dict.toList required)
+  // Never publish a bound with only a subset of its preconditions.
+  if List.length resolved = Dict.size required then resolved else []
+
+let blockers site =
+  match site.reason with
+  | MemoryCost.Limit | MemoryCost.CountOverflow | MemoryCost.Unsupported | MemoryCost.Callback _ | MemoryCost.Foreign _ | MemoryCost.Native _ | MemoryCost.SourceError _ ->
+    true
+  | _ -> false
+
+let compact explain sites =
+  let add (seen, acc) site =
+    let key = (site.reason, if explain then Some (owner site.name, site.repeated) else None)
+    if explain && site.origin >= 0 then
+      (seen, site :: acc)
+    else if Set.member key seen then (seen, acc) else (Set.insert key seen, site :: acc)
+  let (_, found) = List.foldl add (Set.empty, []) sites
+  List.reverse found
+
+let show view target params db id report =
+  let explain = ToolData.get "explain" params = Json.Boolean true
+  let all = compact explain report.sites
+  let unknown = List.filter blockers all
+  let rest = List.filter (fun item -> not (blockers item)) all
+  let selected = List.take 128 (List.append unknown rest)
+  let (next, files) = filesFor view target db selected
+  let args = parameters files target id report.arity
+  let entry = if report.arity = 0 && not target.item.native then "initializer" else "function"
+  let required = conditions args report.sites
+  let visible bounds =
+    if List.isEmpty required then { bounds with unique = bounds.always } else bounds
+  let output = {
+    compiler = ToolData.get "compiler" params,
+    conditions = required,
+    cost = { total = visible report.cost.total, traversal = visible report.cost.traversal },
+    entry = entry,
+    explain = explain,
+    findings = List.map (locate view target files args) selected,
+    target = target,
+    truncated = List.length all > List.length selected
+  }
+  (next, true, MemoryReport.render (ToolData.get "human" params = Json.Boolean true) output)
+
+let unavailable target id reason = {
+  arity = if target.item.function then 1 else 0,
+  cost = MemoryCost.fixed MemoryCost.unknown,
+  sites = [{ name = id, origin = -1, reason = reason, repeated = false, via = [] }]
+}
+
+internal run : IndexView.View -> List IndexCompletion.Issue -> Json.Value -> FunctionalBackend.Database -> FunctionalBackend.Database * Bool * String
+let run view issues params db =
+  let name = ToolData.text "target" params
+  match IndexQuery.resolve view name with
+  | None ->
+    let message =
+      "Expected a unique definition for '" ++ name ++ "'. Use Module.name or file:line:column."
+    let human = ToolData.get "human" params = Json.Boolean true
+    (db, false, if human then message else Json.toPrettyString (IndexQuery.failure message).output)
+  | Some target ->
+    let id = Global.qualified "" target.item.key
+    let render = show view target params
+    let problem item =
+      item.path = target.file.meta.path && (IndexDocument.contains item.range.start target.item.span || IndexDocument.contains item.range.start target.item.signature)
+    match List.find problem issues with
+    | Some issue -> render db id (unavailable target id (MemoryCost.SourceError issue.code))
+    | None ->
+      let (next, answer) = Query.get (FunctionalBackend.MemoryOf id) db
+      match answer.result with
+      | Ok (FunctionalBackend.Memory report) -> render next id report
+      | Ok (FunctionalBackend.Rejected error) ->
+        render next id (unavailable target id (MemoryCost.SourceError error.reason.code))
+      | _ -> render next id (unavailable target id MemoryCost.Unsupported)

@@ -1,0 +1,126 @@
+module MemoryEffects
+
+// Account for the Fai objects crossing a representation boundary. The
+// runtime can satisfy a request from its pool; that still counts as one.
+internal objects : Int -> MemoryCost.Usage
+let objects n = { MemoryCost.empty with allocation = MemoryCost.AtMost n }
+
+internal released : MemoryCost.Usage
+let released = { MemoryCost.empty with deallocation = MemoryCost.MayFree }
+
+let consuming n = { (objects n) with deallocation = MemoryCost.MayFree }
+
+let product n count = { (objects n) with cells = MemoryCost.AtMost count }
+
+let effect reason usage = [MemoryCost.Observe reason usage]
+
+internal release : List MemoryCost.Action
+let release = effect MemoryCost.Released released
+
+internal cellBytes : Int -> Int -> Int -> Int
+let cellBytes tag width mask =
+  let compact = tag >= 0 && tag <= 2047 && width > 0 && width <= 15 && mask >= 0 && mask <= 255
+  (if compact then 8 else 32) + 8 * width
+
+// NativeOps.wrap can construct both an aggregate and its enclosing Result,
+// or a full-width integer and its cursor/state pair.
+internal wrap : Anf.Rep -> List MemoryCost.Action
+let wrap rep =
+  match rep with
+  | Anf.Word -> []
+  | Anf.Raw -> effect MemoryCost.IntegerBox (objects 1)
+  | Anf.Real -> effect MemoryCost.FloatBox (objects 1)
+  | Anf.Split _ _ -> effect (MemoryCost.Materialize 2) (product 2 2)
+  | Anf.IntState -> effect (MemoryCost.Materialize 2) (product 2 1)
+  | _ -> effect (MemoryCost.Materialize 1) MemoryCost.cell
+
+// Generic product slots can require fresh Float boxes when read. Unpacking
+// a split result can additionally consume the stored payload aggregate.
+let readBoxes rep =
+  match rep with
+  | Anf.Spread n | Anf.Fields n -> n
+  | Anf.Split a b -> if a > b then a else b
+  | _ -> 0
+
+internal unwrap : Anf.Rep -> List MemoryCost.Action
+let unwrap rep =
+  let n = readBoxes rep
+  if n > 0 then
+    effect (MemoryCost.Materialize n) (consuming n)
+  else if Anf.special rep then release else []
+
+internal bridge : Anf.Shape -> MemoryCost.Usage
+let bridge shape =
+  let result =
+    match wrap shape.output with
+    | [MemoryCost.Observe _ usage] -> usage
+    | _ -> MemoryCost.empty
+  let inputs = consuming (List.sum (List.map readBoxes shape.inputs))
+  (MemoryCost.add (MemoryCost.fixed result) (MemoryCost.fixed inputs)).total.always
+
+let buffer n = effect MemoryCost.Buffer (consuming n)
+
+let copy n = effect MemoryCost.BufferCopy (consuming n)
+
+internal field : List MemoryCost.Action
+let field = effect MemoryCost.FieldBox (objects 1)
+
+internal native : DataOp.Code -> List MemoryCost.Action
+let native code =
+  match code with
+  | DataOp.Length | DataOp.ByteLength | DataOp.TextLength | DataOp.ImmediateCompare _ | DataOp.Structural _ _ | DataOp.RawOrder | DataOp.Hash _ | DataOp.FindBytes _ | DataOp.SpanBytes | DataOp.TextByte | DataOp.TextEnd | DataOp.TextClass | DataOp.UnsignedPower _ _ _ | DataOp.ByteAt _ | DataOp.CheckCapacity | DataOp.Bits _ | DataOp.ToInt | DataOp.ToFloat | DataOp.SquareRoot | DataOp.FromBits | DataOp.ToBits | DataOp.PayloadInt | DataOp.PayloadBit -> []
+  | DataOp.TagInteger DataOp.Checked -> wrap Anf.Raw
+  | DataOp.TagInteger _ -> []
+  | DataOp.Get DataOp.Dynamic _ | DataOp.TakeSlot DataOp.Dynamic _ -> field
+  | DataOp.Get _ _ -> []
+  | DataOp.TakeSlot DataOp.Integer _ -> release
+  | DataOp.TakeSlot _ _ -> []
+  | DataOp.PutSlot DataOp.Integer _ | DataOp.PushReserved DataOp.Integer _ -> wrap Anf.Raw
+  | DataOp.PutSlot DataOp.Dynamic _ | DataOp.PushReserved DataOp.Dynamic _ -> release
+  | DataOp.PutSlot _ _ | DataOp.PushReserved _ _ -> []
+  | DataOp.SetAt _ _ | DataOp.Push _ | DataOp.PushImmediate _ -> copy 2
+  | DataOp.Unique -> copy 1
+  | DataOp.StoreProduct _ _ -> effect MemoryCost.BufferCopy { (consuming 2) with
+    cells = MemoryCost.AtMost 1
+  }
+  | DataOp.Reserve | DataOp.ShowInt -> effect MemoryCost.Buffer (objects 1)
+  | DataOp.Repeat | DataOp.RepeatLeaf -> buffer 2
+  | DataOp.AppendInt | DataOp.Substring | DataOp.Take | DataOp.Drop | DataOp.Slice | DataOp.SliceOwned | DataOp.TextSlice | DataOp.TextSliceOwned ->
+    buffer 1
+  | DataOp.RegexSliceParts -> effect (MemoryCost.Native "regexSlice") MemoryCost.unknown
+  | DataOp.TextPairsParts -> effect (MemoryCost.Native "textPairs") MemoryCost.unknown
+
+internal primitive : FunctionInfo.Intrinsic -> List MemoryCost.Action
+let primitive op =
+  match op with
+  | FunctionInfo.Identity | FunctionInfo.Not -> []
+  | FunctionInfo.Const | FunctionInfo.Compare | FunctionInfo.Write -> release
+  | FunctionInfo.ShowInt -> buffer 1
+  | FunctionInfo.Builtin spec ->
+    match spec.symbol with
+    | "fai_not" | "fai_compare_borrowed" | "fai_hash_borrowed" | "fai_equal_borrowed" | "fai_string_length_borrowed" | "fai_string_contains_borrowed" | "fai_bytes_is_utf8_borrowed" | "fai_array_length_borrowed" | "fai_char_to_code" | "fai_char_from_code" -> []
+    | "fai_array_get_borrowed" -> field
+    | "fai_array_set" | "fai_array_push" | "fai_array_unique" -> copy 1
+    | "fai_string_byte_at_borrowed" | "fai_string_bytes_all_borrowed" | "fai_bytes_get_borrowed" | "fai_is_valid_char_code" ->
+      release
+    | "fai_int_to_float" | "fai_float_from_bits" | "fai_sqrt" ->
+      effect MemoryCost.FloatBox (consuming 1)
+    | "fai_float_to_int" | "fai_float_to_bits" | "fai_int_and" | "fai_int_or" | "fai_int_xor" | "fai_int_complement" | "fai_int_shl" | "fai_int_shr" | "fai_int_shr_logical" | "fai_string_byte_end_borrowed" | "fai_bytes_find_borrowed" | "fai_bytes_find_utf8_borrowed" | "fai_bytes_span_borrowed" ->
+      effect MemoryCost.IntegerBox (consuming 1)
+    | "fai_string_find_borrowed" | "fai_bytes_length_borrowed" ->
+      effect MemoryCost.IntegerBox (objects 1)
+    | "fai_array_join_borrowed" | "fai_string_join_borrowed" -> effect MemoryCost.Buffer (objects 1)
+    | "fai_string_split_borrowed" -> effect MemoryCost.SplitList { MemoryCost.empty with
+      allocation = MemoryCost.MayRepeat,
+      cells = MemoryCost.MayRepeat
+    }
+    | "fai_array_split_borrowed" -> effect MemoryCost.SplitArray { MemoryCost.empty with
+      allocation = MemoryCost.MayRepeat
+    }
+    | "fai_bytes_to_list" -> effect MemoryCost.ByteList { released with
+      allocation = MemoryCost.MayRepeat,
+      cells = MemoryCost.MayRepeat
+    }
+    | "fai_array_with_capacity" | "fai_array_repeat" | "fai_bytes_slice" | "fai_bytes_concat_many" | "fai_bytes_from_list" | "fai_string_append_between" | "fai_to_upper" | "fai_to_lower" | "fai_trim" | "fai_string_take" | "fai_string_drop" | "fai_string_substring" | "fai_char_to_string" | "fai_float_to_string" | "fai_string_concat" | "fai_bytes_concat" | "fai_bytes_from_string" | "fai_bytes_to_string" | "fai_int_to_string" ->
+      buffer 1
+    | _ -> effect (MemoryCost.Native spec.symbol) MemoryCost.unknown

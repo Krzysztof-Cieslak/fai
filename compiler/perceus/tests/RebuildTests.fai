@@ -138,6 +138,8 @@ let tests = Test.describe "rebuilding persistent structures" [
   Test.test "doubling each element recycles its link" (spine "twice" "sharedTwice" 50 50 4600),
   Test.test "a filter retaining every element can reuse every link" (spine "keep" "sharedKeep" 50 50 2325),
   Test.test "reverse reuses each transferred link and changes the first value" (spine "reverse" "sharedReverse" 50 50 51325),
+  Test.test "a borrowed tail forces a copy of just the shared suffix" (fun ctx ->
+    RuntimeStats.measure ctx "savedTail" 50 (51325 + sum 50 - 1) (cost 99 (24 * 99))),
   Test.test "a small user constructor preserves reuse at the recursive call" (spine "smart" "sharedSmart" 50 50 3375),
   Test.test "a standard map returns exactly the changed list" (spine "standard" "sharedStandard" 50 50 3375),
   Test.test "a double constructor allocates one additional link per element" (spine "stutter" "sharedStutter" 50 100 3650),

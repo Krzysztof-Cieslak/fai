@@ -154,7 +154,10 @@ let children name =
     symbol "callers" "Inbound call edges",
     symbol "callees" "Outbound call edges",
     command "search" "Hoogle-style search by type" (Required "PATTERN") "A type pattern" [],
-    symbol "caps" "Capability footprint of a function"
+    symbol "caps" "Capability footprint of a function",
+    command "memory" "Analyze heap allocation, reuse, and stack usage without running code" (Required "TARGET") "Symbol or `file:line:col`" [
+      switch "explain" "Include source locations and call paths for individual memory operations"
+    ]
   ]
   | _ -> []
 

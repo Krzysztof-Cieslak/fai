@@ -151,6 +151,74 @@ class Daemon(Project):
         assert b"stopped" in self.stop()
         assert b"no daemon running" in self.stop()
 
+    def memory_query(self):
+        source = """module Main
+
+let transform f xs = List.map f xs
+let reverse xs = List.reverse xs
+let shared xs = (List.reverse xs, xs)
+let suffix xs =
+  let saved = List.tail xs
+  (List.reverse xs, saved)
+let nested xs = List.map (fun x -> [x]) xs
+let flip xs = List.map (fun x -> if x then false else true) xs
+let twice xs = List.reverse (List.reverse xs)
+let mapped xs = List.reverse (List.map (fun x -> if x then false else true) xs)
+let fold xs = List.foldr (fun x acc -> if x then acc else true) false xs
+let answer = 1 / 0
+"""
+        write(self.source, source)
+        info = json.loads(self.invoke("build-info").stdout)
+        reverse = self.compare("query", "memory", "Main.reverse", "--explain")
+        assert reverse["schemaVersion"] == 1 and reverse["target"]["path"] == "Main.reverse"
+        assert reverse["compiler"] == {key: info[key] for key in ("version", "target", "toolBuildId")}
+        assert reverse["total"]["allocation"]["kind"] == "mayRepeat", reverse
+        assert reverse["assuming"]["total"]["allocation"] == {"kind": "zero", "maxObjects": 0}
+        assert reverse["conditions"][0]["parameter"] == {"index": 1, "name": "xs"}
+        assert reverse["total"]["stack"] == "constant"
+        assert self.compare("query", "memory", "Main.fai:4:5", "--explain") == reverse
+        shared = self.compare("query", "memory", "Main.shared")
+        assert any(row["kind"] == "retainedInput" and row["parameter"]["name"] == "xs"
+                   for row in shared["findings"]), shared
+        suffix = self.compare("query", "memory", "Main.suffix")
+        assert suffix["assuming"] is None and suffix["total"]["allocation"]["kind"] == "mayRepeat"
+        callback = self.compare("query", "memory", "Main.transform")
+        assert callback["total"]["allocation"]["kind"] == "unknown", callback
+        assert callback["assuming"]["traversal"]["allocation"]["maxObjects"] == 0
+        assert callback["traversal"]["stack"] == "constant"
+        nested = self.compare("query", "memory", "Main.nested")
+        assert nested["total"]["allocation"]["kind"] == "mayRepeat", nested
+        flip = self.compare("query", "memory", "Main.flip")
+        assert flip["assuming"]["total"]["allocation"]["maxObjects"] == 0, flip
+        twice = self.compare("query", "memory", "Main.twice")
+        assert twice["assuming"]["total"]["allocation"]["maxObjects"] == 0, twice
+        mapped = self.compare("query", "memory", "Main.mapped")
+        assert mapped["assuming"]["total"]["allocation"]["maxObjects"] == 0, mapped
+        fold = self.compare("query", "memory", "Main.fold")
+        assert fold["assuming"]["total"]["allocation"]["maxObjects"] == 0, fold
+        generic = self.compare("query", "memory", "List.foldr")
+        assert any(row["kind"] == "unknownCallback" and row["parameter"]["name"] == "f"
+                   for row in generic["findings"]), generic
+        tree = self.compare("query", "memory", "Dict.map")
+        assert tree["conditions"][0]["kind"] == "uniqueGraph", tree
+        assert tree["assuming"]["traversal"]["dataCells"]["maxObjects"] == 0
+        assert tree["traversal"]["stack"] == "mayGrow"
+        length = self.compare("query", "memory", "Array.length")
+        assert length["total"]["allocation"]["maxObjects"] == 0
+        assert self.compare("query", "memory", "Main.answer")["entry"] == "initializer"
+        assert self.compare("query", "memory", "Main.absent", code=1)["error"]
+        assert self.invoke("query", "memory", code=2).stderr
+        human = self.invoke("query", "memory", "List.singletons", "--message-format=human", "--explain")
+        assert b"List.singletons" in human.stdout and b"24 B" in human.stdout and b"[x]" in human.stdout
+        assert self.source.read_text(encoding="utf-8") == source
+        pid = self.pid()
+        write(self.source, source.replace("let reverse xs = List.reverse xs", "let reverse xs = [xs]"))
+        edited = self.compare("query", "memory", "Main.reverse")
+        assert edited["total"]["allocation"]["maxObjects"] == 1 and not edited["conditions"]
+        write(self.source, source)
+        assert self.compare("query", "memory", "Main.reverse", "--explain") == reverse
+        assert self.pid() == pid
+
     def parallel(self):
         write(self.source, HELLO)
         self.env["FAI_DAEMON_TEST_HOLD_MS"] = "400"
@@ -417,7 +485,7 @@ let main r = r.console.writeLine (Int.toString (List.length (build 100000000 [])
         self.invoke("check", "--no-examples")
 
 
-CASES = ("revisions", "replacement", "parallel", "retire_workers", "large_report", "tap", "idle",
+CASES = ("revisions", "replacement", "memory_query", "parallel", "retire_workers", "large_report", "tap", "idle",
          "duplex", "timeout", "streamed_test", "disconnect", "lost_run", "lost_test", "fallback",
          "memory_limit", "supervised")
 

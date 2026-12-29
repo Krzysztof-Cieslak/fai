@@ -1,0 +1,292 @@
+module MemoryBody
+
+// A compact, position-independent description of one verified entry. Drop
+// irrelevant arithmetic and keep the actual scheduling of costs and calls.
+type Context = {
+  calls : CallFacts.Table,
+  decimals : Set Int,
+  fn : Owned.Function,
+  inputs : MemoryInputs.Inputs,
+  jumps : Set Global.Name,
+  partners : Dict Global.Name Global.Name,
+  permanent : Set Int,
+  traps : Set Int
+}
+
+let notice why = [MemoryCost.Observe why MemoryCost.empty]
+
+let heap why = [MemoryCost.Observe why (MemoryEffects.objects 1)]
+
+let release id ctx = if Set.member id ctx.inputs.constants then [] else MemoryEffects.release
+
+let field ctx base id =
+  let fn = ctx.fn.original
+  if Set.member base ctx.inputs.spines || Dict.get id fn.repr = Some Anf.Real || Dict.member id fn.compactFields || Dict.member id fn.projections || Set.member id ctx.fn.loans then
+    []
+  else
+    MemoryEffects.field
+
+let call ctx target args payment =
+  let (key, jump) =
+    match Dict.get target ctx.partners with
+    | Some original -> ((original, -2), false)
+    | None -> ((target, -1), Set.member target ctx.jumps)
+  [MemoryCost.Direct key args payment jump]
+
+let apply ctx id callee args =
+  let arg = MemoryInputs.forward ctx.inputs
+  let target = arg callee
+  let count = List.length args
+  match Dict.get id ctx.fn.closures with
+  | Some ClosureUse.Stack -> notice MemoryCost.StackClosure
+  | Some ClosureUse.Heap -> heap (MemoryCost.HeapPartial (40 + 8 * count))
+  | _ ->
+    match target with
+    | MemoryCost.Callable _ arity saved _ ->
+      if count + List.length saved < arity then
+        let allocation = heap (MemoryCost.HeapPartial (40 + 8 * (count + List.length saved)))
+        if List.isEmpty saved then allocation else List.append allocation MemoryEffects.release
+      else
+        [MemoryCost.Invoke target (List.map arg args)]
+    | _ -> [MemoryCost.Invoke target (List.map arg args)]
+
+let integer ctx value =
+  match Dict.get value ctx.inputs.ops with
+  | Some (Anf.Literal n) ->
+    if Bounds.tagged Bounds.empty (Bounds.Literal n) then [] else MemoryEffects.wrap Anf.Raw
+  | _ -> MemoryEffects.wrap Anf.Raw
+
+// The Float fallback boxes the incoming value for the runtime. In contrast
+// a wide Int still needs a box when the write succeeds in place.
+let overwrite ctx array kind item =
+  let count = if kind = DataOp.FloatSlot then 2 else 1
+  let copy = MemoryCost.CopyBuffer (MemoryInputs.argument ctx.inputs array) count
+  let boxed = if kind = DataOp.Integer then integer ctx item else []
+  let drops =
+    if kind = DataOp.FloatSlot || (kind = DataOp.Uniform && Dict.get array ctx.fn.original.counts = Some ValueShape.LeafArray) then
+      []
+    else
+      MemoryEffects.release
+  copy :: List.append boxed drops
+
+evaluate : Context -> Anf.Binding -> Option Owned.Token -> List MemoryCost.Action
+let evaluate ctx binding token =
+  let id = binding.id
+  let source = ctx.fn.original
+  let arg = MemoryInputs.argument ctx.inputs
+  let rep slot = Dict.getOr Anf.Word slot source.repr
+  let payment =
+    match token with
+    | Some _ ->
+      MemoryInputs.storage ctx.inputs (Option.withDefault 0 (Owned.tokenSize ctx.calls binding.op)) token
+    | None -> MemoryCost.Absent
+  if Set.member id ctx.permanent then
+    match binding.op with
+    | Anf.Make _ _ | Anf.Closure _ _ | Anf.Apply _ _ | Anf.ApplyBorrowed _ _ | Anf.Box _ | Anf.Encode _ | Anf.Intrinsic _ _ ->
+      notice MemoryCost.Permanent
+    | _ -> []
+  else if Set.member id ctx.decimals then
+    notice MemoryCost.FrameText
+  else
+    match binding.op with
+    | Anf.Box value | Anf.Encode value ->
+      if rep value = Anf.Raw then integer ctx value else MemoryEffects.wrap (rep value)
+    | Anf.Unbox _ | Anf.Decode _ -> MemoryEffects.unwrap (rep id)
+    | Anf.Field base _ _ -> field ctx base id
+    | Anf.FieldAt _ _ -> MemoryEffects.field
+    | Anf.Update base _ _ -> [
+      MemoryCost.Replace (arg base) (Dict.getOr 0 (base, 0) ctx.inputs.bytes)
+    ]
+    | Anf.UpdateAt _ _ _ -> [MemoryCost.Replace MemoryCost.Other 0]
+    | Anf.Make tag fields ->
+      let size =
+        MemoryEffects.cellBytes tag (List.length fields) (NativeLayout.bitmap source.repr fields)
+      [MemoryCost.Construct size payment]
+    | Anf.Closure _ captures ->
+      match Dict.get id ctx.fn.closures with
+      | Some ClosureUse.Static -> notice MemoryCost.Permanent
+      | Some ClosureUse.Stack -> notice MemoryCost.StackClosure
+      | _ -> heap (MemoryCost.HeapClosure (48 + 8 * List.length captures))
+    | Anf.Direct target args ->
+      call ctx target (List.map (MemoryInputs.forward ctx.inputs) args) payment
+    | Anf.Apply callee args | Anf.ApplyBorrowed callee args -> apply ctx id callee args
+    | Anf.Native DataOp.Unique [array] | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_array_unique" | _ }) [array] -> [
+      MemoryCost.CopyBuffer (arg array) 1
+    ]
+    | Anf.Native (DataOp.SetAt kind _) [array, _, item] -> overwrite ctx array kind item
+    | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_array_set" | _ }) [array, _, item] ->
+      overwrite ctx array DataOp.Dynamic item
+    | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_list_reverse_prefix" | _ }) [_, xs] -> [
+      MemoryCost.ReversePrefix (MemoryInputs.forward ctx.inputs xs)
+    ]
+    | Anf.Native code _ -> MemoryEffects.native code
+    | Anf.Intrinsic builtin _ -> MemoryEffects.primitive builtin
+    | Anf.External spec _ -> [
+      MemoryCost.Observe (MemoryCost.Foreign spec.symbol) MemoryCost.unknown
+    ]
+    | Anf.Literal _ | Anf.Immediate _ | Anf.StringValue _ | Anf.EmptyOption | Anf.OptionCast _ | Anf.Tagged _ _ | Anf.Pair _ _ | Anf.Pack _ | Anf.Part _ _ | Anf.Unpack _ _ | Anf.First _ | Anf.Payload _ | Anf.Arithmetic _ _ _ | Anf.Compare _ _ _ | Anf.Negate _ | Anf.Bundle _ | Anf.Component _ _ | Anf.Tag _ _ | Anf.GlobalValue _ -> []
+
+let located origin items = List.map (fun action -> (origin, action)) items
+
+// If all children have just acquired owners then resetting the shell
+// cannot dispose of a child. An omitted or borrowed projection may.
+let complete ctx base before =
+  let fields seen step =
+    match step with
+    | Owned.Eval { id, op = Anf.Field root index width | _ } _ ->
+      if root = base && not (Set.member id ctx.fn.loans) && Dict.get id ctx.fn.original.repr = Some Anf.Word && List.isEmpty (field ctx root id) then
+        (width, Set.insert index (second seen))
+      else
+        seen
+    | _ -> seen
+  let (n, seen) = List.foldl fields (0, Set.empty) before
+  n > 0 && n = Set.size seen
+
+let second (_, value) = value
+
+let action ctx (before, found) step =
+  let (prefix, more) =
+    match step with
+    | Owned.Dup _ -> ([], [])
+    | Owned.Drop id -> ([], located (-1) (release id ctx))
+    | Owned.Reset id ->
+      ([], if complete ctx id before then [] else located (-1) MemoryEffects.release)
+    | Owned.Eval binding storage ->
+      let keep =
+        match binding.op with
+        | Anf.Field _ _ _ -> step :: before
+        | _ -> []
+      (keep, located binding.origin (evaluate ctx binding storage))
+  (prefix, List.append (List.reverse more) found)
+
+let cleanup ctx flag yes dropped freed =
+  let immediate = MemoryInputs.immediate ctx.inputs flag yes
+  let live id = id <> flag && Some id <> immediate && not (Set.member id ctx.inputs.constants)
+  if not (List.isEmpty freed) then
+    [MemoryCost.Observe MemoryCost.DiscardedStorage MemoryEffects.released]
+  else if List.any live dropped then MemoryEffects.release else []
+
+let block ctx item =
+  let (_, steps) = List.foldl (action ctx) ([], []) item.steps
+  let end =
+    match item.exit with
+    | Anf.Branch flag left right ->
+      // As in native emission, a failed exhaustive match has no cleanup
+      // to perform on its terminal trap edge.
+      let drops label items = if Set.member label ctx.traps then [] else items
+      List.append (cleanup ctx flag true (drops left item.yes) item.freeYes) (cleanup ctx flag false (drops right item.no) item.freeNo)
+    | exit ->
+      let loop =
+        match exit with
+        | Anf.Recur _ -> notice MemoryCost.TailLoop
+        | Anf.Link _ _ -> notice MemoryCost.LinkedLoop
+        | _ -> []
+      List.append (cleanup ctx (-1) true [] item.freeYes) loop
+  List.append (List.reverse steps) (located (-1) end)
+
+let targets item =
+  match item.exit with
+  | Anf.Link _ _ | Anf.Recur _ -> [0]
+  | _ -> Anf.targets item.exit
+
+// Collapse the control-flow graph before adding costs. A cycle can spend
+// its budget repeatedly, whereas an allocation on its exit executes once.
+let regions ctx =
+  let blocks = Dict.fromList (List.map (fun b -> (b.label.id, b)) ctx.fn.blocks)
+  let graph = Dict.map (fun _ b -> targets b) blocks
+  let groups = Components.ordered graph
+  let first group = Option.withDefault (-1) (List.head group)
+  let index acc group = List.foldl (fun ids id -> Dict.insert id (first group) ids) acc group
+  let ids = List.foldl index Dict.empty groups
+  let component id = Dict.getOr (-1) id ids
+  let region group =
+    let id = first group
+    let visit key = Option.withDefault [] (Option.map (block ctx) (Dict.get key blocks))
+    let links key = List.map component (Dict.getOr [] key graph)
+    let next = Set.fromList (List.concatMap links group)
+    {
+      actions = List.concatMap visit group,
+      id = id,
+      next = Set.toList (Set.remove id next),
+      repeats = Set.member id next
+    }
+  {
+    entry = component 0,
+    regions = List.map region groups,
+    result = ctx.inputs.result,
+    shape = ctx.fn.signature.shape
+  }
+
+let limited shape = {
+  entry = 0,
+  regions = [
+    {
+      actions = [(-1, MemoryCost.Observe MemoryCost.Limit MemoryCost.unknown)],
+      id = 0,
+      next = [],
+      repeats = false
+    }
+  ],
+  result = MemoryCost.Unproven,
+  shape = shape
+}
+
+body : Owned.Definition -> Dict Global.Name Global.Name -> Set Global.Name -> List Poly.Ty -> Owned.Function -> MemoryCost.Body
+let body def partners jumps inputs fn =
+  let work = List.foldl (fun n b -> n + 1 + List.length b.steps) 0 fn.blocks
+  if work > 8192 then
+    limited fn.signature.shape
+  else
+    let bindings = List.concatMap (fun b -> b.bindings) fn.original.blocks
+    let literals =
+      if def.staticData then
+        NativeLiterals.collect "memory" def.calls fn bindings
+      else
+        NativeLiterals.disabled
+    let decimals = NativeDecimal.analyze def.stack (NativeLayout.frame fn) fn
+    let permanent = Set.fromList (Dict.keys literals.slots)
+    let fixed = Set.union permanent decimals.locals
+    regions {
+      calls = def.calls,
+      decimals = decimals.locals,
+      fn = fn,
+      inputs = MemoryInputs.analyze def fn inputs fixed bindings,
+      jumps = jumps,
+      partners = partners,
+      permanent = permanent,
+      traps = Set.fromList (List.concatMap (fun b ->
+        if b.exit = Anf.Trap && List.isEmpty b.steps && List.isEmpty b.storage then
+          [b.label.id]
+        else
+          []) fn.blocks)
+    }
+
+internal analyze : Owned.Definition -> List Poly.Ty -> Set Global.Name -> MemoryCost.Definition
+let analyze def inputs jumps =
+  let partner key sig known =
+    if Option.isSome sig.retained then Dict.insert (RetainedCall.name key) key known else known
+  let partners = Dict.foldl partner Dict.empty def.calls
+  let entry = body def partners jumps inputs def.entry
+  let lifted = Dict.map (fun _ fn -> body def partners Set.empty [] fn) def.lambdas
+  let primary = Dict.insert (-1) entry lifted
+  match def.alternate with
+  | None -> primary
+  | Some other -> Dict.insert (-2) (body def partners Set.empty inputs other) primary
+
+// MutualLoops runs after ownership insertion. Inspect the ordinary entry's
+// final instructions: a remaining direct call still needs a native frame.
+internal jumps : CallFacts.Table -> List Global.Name -> Machine.Batch -> Set Global.Name
+let jumps calls members batch =
+  match batch.functions with
+  | [] -> Set.empty
+  | entry :: _ ->
+    let called acc op =
+      match op with
+      | Machine.Call sig _ -> Set.insert sig.name acc
+      | _ -> acc
+    let names = List.foldl (fun acc block -> List.foldl called acc block.ops) Set.empty entry.blocks
+    let jump name =
+      match Dict.get name calls with
+      | Some sig -> not (Set.member (NativeLayout.direct name sig).name names)
+      | None -> false
+    Set.fromList (List.filter jump members)

@@ -3086,6 +3086,15 @@ subcommands: `api <Module>` (a module's public interface), `outline <File>`,
 footprint). Recommended loop: `fai query api <M>` to learn a module, edit, then
 `fai check` (incremental), then `fai test --match <M>`.
 
+`fai query memory <Module.name|file:line:column> [--explain]` inspects the
+optimized definition without running it. `total` includes callees; `traversal`
+excludes calls through function values. Use `assuming` only when every listed
+input condition holds. A unique list spine includes every tail cell. A
+`bounded` count is an upper bound, `mayRepeat` identifies potentially repeated
+work, and `unknown` means the compiler could not establish a bound. Unknown
+results succeed; inspect `findings` for reasons. `--explain` adds source text
+and call paths. `--message-format=human` prints a text report.
+
 ---
 
 ## 15. Common errors and how to fix them

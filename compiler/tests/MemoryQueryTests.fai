@@ -1,0 +1,222 @@
+module MemoryQueryTests
+
+let file path id = ToolWire.object [
+  ("path", Json.String path),
+  ("label", Json.String ("src/" ++ path ++ ".fai")),
+  ("id", ToolWire.number id),
+  ("origin", Json.String ""),
+  ("selected", Json.Boolean true),
+  ("readOnly", Json.Boolean false),
+  ("standard", Json.Boolean false)
+]
+
+let registry = Json.toString (ToolWire.array identity [file "A" 1, file "B" 2])
+
+let compiler = ToolWire.object [
+  ("target", Json.String "x86_64-unknown-linux-gnu"),
+  ("version", Json.String "1.0.0"),
+  ("toolBuildId", Json.String "test-build")
+]
+
+let operation name explain human =
+  let params = ToolWire.object [
+    ("target", Json.String name),
+    ("compiler", compiler),
+    ("explain", Json.Boolean explain),
+    ("human", Json.Boolean human)
+  ]
+  Json.toString (ToolWire.tagged "Memory" params)
+
+let put name body db =
+  FunctionalBackend.put name (Bytes.fromString ("module " ++ name ++ "\n" ++ body)) db
+
+let sources first second =
+  let db = FunctionalBackend.packages Dict.empty (FunctionalBackend.empty 4096)
+  put "B" second (put "A" first db)
+
+let request db prior query =
+  let (next, cache, response) = ProjectInspection.run ["A", "B"] [query, registry] db prior
+  let answer = Result.withDefault Json.Null (Json.parse response)
+  let rendered = ToolData.text "rendered" answer
+  let value = Result.withDefault Json.Null (Json.parse rendered)
+  (next, cache, {
+    ok = ToolData.get "ok" answer = Json.Boolean true,
+    output = rendered,
+    value = value
+  })
+
+let inspect first second name =
+  let (_, _, result) = request (sources first second) None (operation name true false)
+  result
+
+let entry = "let f xs = match xs with | [] -> [] | x :: t -> [x] :: f t"
+
+let find kind result =
+  let findings = ToolData.list (ToolData.get "findings" result.value)
+  Option.withDefault Json.Null (List.find (fun row -> ToolData.text "kind" row = kind) findings)
+
+let same _ =
+  let db = sources entry ""
+  let (checked, cache, named) = request db None (operation "A.f" true false)
+  let (_, _, position) = request checked cache (operation "src/A.fai:2:5" true false)
+  Expect.isTrue named.output (named.ok && named = position && ToolData.get "schemaVersion" named.value = ToolWire.number 1 && ToolData.get "compiler" named.value = compiler)
+
+let unicode _ =
+  let line = "let f x = if \"é😀\" = x then [x] else []"
+  let result = inspect line "" "A.f"
+  let item = find "freshCell" result
+  let prefix = "let f x = if \"é😀\" = x then "
+  let start = Bytes.length (Bytes.fromString ("module A\n" ++ prefix))
+  let span = ToolData.get "span" item
+  Expect.all [
+    Expect.isTrue result.output (result.ok && ToolData.text "source" item = "[x]"),
+    Expect.isTrue "the byte interval selects the complete singleton" (ToolData.get "byteStart" span = ToolWire.number start && ToolData.get "byteEnd" span = ToolWire.number (start + 3)),
+    Expect.isTrue "one-based scalar coordinates" (ToolData.at [
+      "start",
+      "line"
+    ] span = ToolWire.number 2 && ToolData.at [
+      "start",
+      "column"
+    ] span = ToolWire.number (1 + String.length prefix))
+  ]
+
+let human _ =
+  let (_, _, result) = request (sources entry "") None (operation "A.f" true true)
+  Expect.isTrue result.output (result.ok && String.contains result.output "A.f :" && String.contains result.output "24 B" && String.contains result.output "src/A.fai:2:" && String.contains result.output "xs" && result.value = Json.Null)
+
+let callback _ =
+  let result = inspect "let invoke f x = f x" "" "A.invoke"
+  let site = find "unknownCallback" result
+  Expect.isTrue result.output (result.ok && ToolData.at [
+    "total",
+    "allocation",
+    "kind"
+  ] result.value = Json.String "unknown" && ToolData.at [
+    "traversal",
+    "stack"
+  ] result.value = Json.String "constant" && ToolData.at [
+    "parameter",
+    "name"
+  ] site = Json.String "f")
+
+let compact _ =
+  let (_, _, result) = request (sources entry "") None (operation "A.f" false false)
+  let item = find "freshCell" result
+  Expect.isTrue result.output (result.ok && ToolData.get "bytes" item = ToolWire.number 24 && ToolData.get "via" item = Json.Null && ToolData.get "source" item = Json.Null)
+
+let moved _ =
+  let build header = header ++ "public make : Bool -> List Bool\nlet make x = [x]"
+  let call = "let f value = B.make value"
+  let op = operation "A.f" true false
+  let (before, cache, first) = request (sources call (build "")) None op
+  let shifted = build "// changed 😀\n\n"
+  let (changed, updated, after) = request (put "B" shifted before) cache op
+  let (_, _, clean) = request (sources call shifted) None op
+  let (_, _, back) = request (put "B" (build "") changed) updated op
+  let site = find "freshCell" after
+  Expect.all [
+    Expect.isTrue after.output (after.ok && first <> after && after = clean && back = first),
+    Expect.isTrue "explain names the direct caller" (ToolData.get "via" site = ToolWire.array Json.String [
+      "A.f"
+    ]),
+    Expect.isTrue "the location tracks the edited callee" (ToolData.at [
+      "span",
+      "file"
+    ] site = Json.String "src/B.fai" && ToolData.at [
+      "span",
+      "start",
+      "line"
+    ] site = ToolWire.number 5)
+  ]
+
+let invalid _ =
+  let result = inspect "let f x = x + missing" "" "A.f"
+  Expect.isTrue result.output (result.ok && ToolData.at [
+    "total",
+    "allocation",
+    "kind"
+  ] result.value = Json.String "unknown" && find "sourceError" result <> Json.Null)
+
+let unrelated _ =
+  let result = inspect "let f x = x + 1" "let g = missing" "A.f"
+  Expect.isTrue result.output (result.ok && ToolData.at [
+    "total",
+    "allocation",
+    "maxObjects"
+  ] result.value = ToolWire.number 0)
+
+let rejected name =
+  let result = inspect "let f x = x" "let f x = x" name
+  Expect.isTrue result.output (not result.ok && ToolData.text "error" result.value <> "")
+
+let nested _ =
+  let answer = inspect "module Inner =\n  let f x = x" "" "A.Inner.f"
+  Expect.isTrue answer.output (answer.ok && ToolData.at [
+    "target",
+    "path"
+  ] answer.value = Json.String "A.Inner.f")
+
+let inlined _ =
+  let body = "let singleton value = [value]\nlet f left right = (singleton left, singleton right)"
+  let answer = inspect body "" "A.f"
+  let rows = ToolData.list (ToolData.get "findings" answer.value)
+  let sources = List.map (ToolData.text "source") rows
+  Expect.isTrue answer.output (answer.ok && List.member "singleton left" sources && List.member "singleton right" sources && not (List.member "left" sources))
+
+let cap _ =
+  let items = String.join ", " (List.map (fun _ -> "x") (List.range 0 129))
+  let text = "let f x = [" ++ items ++ "]"
+  let expanded = inspect text "" "A.f"
+  let (_, _, brief) = request (sources text "") None (operation "A.f" false false)
+  let length output = List.length (ToolData.list (ToolData.get "findings" output.value))
+  Expect.all [
+    Expect.isTrue "only the sites are capped" (expanded.ok && length expanded = 128 && ToolData.get "truncated" expanded.value = Json.Boolean true),
+    Expect.isTrue "the bound uses all operations" (ToolData.at [
+      "total",
+      "allocation",
+      "maxObjects"
+    ] expanded.value = ToolWire.number 129),
+    Expect.isTrue "the summary groups equal reasons" (brief.ok && length brief = 1 && ToolData.get "total" brief.value = ToolData.get "total" expanded.value)
+  ]
+
+let offsets _ =
+  let text =
+    "let rev acc xs = match xs with | [] -> acc | h :: t -> rev (h :: acc) t\nf : { flag : Bool | _ } -> List Bool -> List Bool\nlet f r xs = if r.flag then rev [] xs else xs"
+  let result = inspect text "" "A.f"
+  let conditions = ToolData.list (ToolData.get "conditions" result.value)
+  match conditions with
+  | [item] ->
+    Expect.isTrue result.output (ToolData.at [
+      "parameter",
+      "name"
+    ] item = Json.String "xs" && ToolData.at ["parameter", "index"] item = ToolWire.number 2)
+  | _ -> Expect.fail result.output
+
+let renamed _ =
+  let op = operation "A.f" false false
+  let build name =
+    "let f " ++ name ++ " xs = match xs with | [] -> [] | h :: t -> " ++ name ++ " h :: f " ++ name ++ " t"
+  let (first, cache, left) = request (sources (build "old") "") None op
+  let (_, _, right) = request (put "A" (build "new") first) cache op
+  let actual r = ToolData.at ["parameter", "name"] (find "unknownCallback" r)
+  Expect.isTrue right.output (actual left = Json.String "old" && actual right = Json.String "new" && ToolData.get "total" left.value = ToolData.get "total" right.value)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "memory query presentation" [
+  Test.test "position and resolved name share the same result" same,
+  Test.test "multibyte source positions and exact byte ranges" unicode,
+  Test.test "render physical bytes and source coordinates for humans" human,
+  Test.test "unresolved callback is a successful partial result" callback,
+  Test.test "the default summary omits snippets and paths" compact,
+  Test.test "a warm helper edit refreshes evidence independently of costs" moved,
+  Test.test "an invalid definition cannot receive a guarantee" invalid,
+  Test.test "a broken sibling file preserves a valid answer" unrelated,
+  Test.test "ambiguous names fail" (fun _ -> rejected "f"),
+  Test.test "missing definitions fail" (fun _ -> rejected "A.g"),
+  Test.test "an out-of-bounds position fails" (fun _ -> rejected "src/A.fai:2:300"),
+  Test.test "a private nested function is addressable" nested,
+  Test.test "inlined allocations use the caller's source coordinates" inlined,
+  Test.test "bound detailed output independently of the proof" cap,
+  Test.test "hidden row offsets do not change argument numbers" offsets,
+  Test.test "refresh names while reusing a callback summary" renamed
+]

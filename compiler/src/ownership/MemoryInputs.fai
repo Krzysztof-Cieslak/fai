@@ -1,0 +1,387 @@
+module MemoryInputs
+
+// Formal arguments describe the selected entry. A reference-count reset
+// consumes one local owner; it gives no evidence about other aliases in the
+// caller. Preserve a conditional fact only while the entry can supply it.
+internal type Inputs = {
+  arguments : Dict Int MemoryCost.Argument,
+  bytes : Dict (Int * Int) Int,
+  constants : Set Int,
+  exposed : Set Int,
+  ops : Dict Int Anf.Operator,
+  result : MemoryCost.SpineResult,
+  spines : Set Int
+}
+
+let duplicated found step =
+  match step with
+  | Owned.Dup id -> Set.insert id found
+  | _ -> found
+
+let next block =
+  match block.exit with
+  | Anf.Recur args | Anf.Link _ args -> [args]
+  | Anf.Jump 0 args -> [args]
+  | _ -> []
+
+let indexed items = List.zip (List.range 0 (List.length items)) items
+
+let compact width = 8 + 8 * width
+
+// A borrowed input can still supply an owned child to a caller. Keeping
+// that child while consuming the original root changes ownership of part
+// of the graph, without a Dup of the root itself.
+let exposed calls fn known step =
+  let read seen pair =
+    match pair with
+    | (id, CallFacts.Read) -> Set.insert id seen
+    | _ -> seen
+  match step with
+  | Owned.Eval { op = (Anf.Direct _ _ as call) | _ } _ ->
+    // A borrowed reader may publish a child even with a scalar result.
+    List.foldl read known (CallFacts.inputs calls call)
+  | Owned.Eval { id, op | _ } _ ->
+    if not (Anf.tracked fn.repr id) then
+      known
+    else
+      match op with
+      | Anf.Field base _ _ | Anf.FieldAt base _ | Anf.Part base _ -> Set.insert base known
+      | Anf.Intrinsic _ _ | Anf.External _ _ | Anf.Native (DataOp.Get _ _ | DataOp.TakeSlot _ _) _ ->
+        List.foldl read known (CallFacts.inputs calls op)
+      | _ -> known
+  | _ -> known
+
+let family _ target table =
+  match target with
+  | FunctionInfo.Variant ctor ->
+    match Poly.split ctor.head.count ctor.scheme with
+    | Some (_, _, Poly.Apply name _) -> Dict.insert name ctor.family table
+    | _ -> table
+  | _ -> table
+
+// The same parameter can match several variants. A token carries a width
+// but no tag. Only rely on a size agreed on by all alternatives with that
+// width. In particular, a Float read from a generic field does not prove
+// that it was stored in a raw slot.
+let layout targets id table alternative =
+  let width = alternative.count
+  let key = (id, width)
+  let size =
+    if width <= 8 || width > 15 || alternative.tag > 2047 then
+      MemoryEffects.cellBytes alternative.tag width 0
+    else
+      match Dict.get alternative.name targets with
+      | Some (FunctionInfo.Variant ctor) ->
+        MemoryEffects.cellBytes alternative.tag width (TagLayout.scalars ctor)
+      | _ -> 0
+  if width = 0 then
+    table
+  else
+    Dict.insert key (if Dict.getOr size key table = size then size else 0) table
+
+// CollectionLower's list loops use a uniform cursor argument and plain
+// projections. A chunk traversal also tests a second list cursor.
+// Specializations of scalar functions and array loops start with a raw Int.
+let cursors name fn =
+  match (Global.owner name, fn.arguments, fn.shape.inputs, fn.blocks) with
+  | (Some _, cursor :: _ :: source :: _ :: _, Anf.Word :: Anf.Raw :: extra :: _ :: _, { bindings = { op = Anf.Tag slot (TagLayout.Bit 0) | _ } :: _ | _ } :: _) ->
+    if fn.id >= 0 || slot <> cursor then
+      []
+    else if extra = Anf.Word then [cursor, source] else [cursor]
+  | _ -> []
+
+let layouts definition fn inputs =
+  let targets = definition.targets
+  let families = Dict.foldl family Dict.empty targets
+  let args = List.drop (List.length fn.arguments - List.length inputs) fn.arguments
+  let spine (spines, sizes) id = (Set.insert id spines, Dict.insert (id, 2) (compact 2) sizes)
+  let add (spines, sizes) pair =
+    match pair with
+    | (id, Poly.Apply "List" [_]) -> spine (spines, sizes) id
+    | (id, Poly.Apply name _) ->
+      let cases = Dict.getOr [] name families
+      (spines, List.foldl (layout targets id) sizes cases)
+    | _ -> (spines, sizes)
+  let initial = List.foldl spine (Set.empty, Dict.empty) (cursors definition.id fn)
+  List.foldl add initial (List.zip args inputs)
+
+let sizes fn table binding =
+  match binding.op with
+  | Anf.Make tag fields ->
+    let n = List.length fields
+    let bytes = MemoryEffects.cellBytes tag n (NativeLayout.bitmap fn.repr fields)
+    Dict.insert (binding.id, n) bytes (Dict.insert (binding.id, 0) bytes table)
+  | _ -> table
+
+let safeFields fn known binding =
+  match binding.op with
+  | Anf.Field _ _ _ ->
+    if Dict.get binding.id fn.compactFields = Some ValueShape.Immediate then
+      Set.insert binding.id known
+    else
+      known
+  | Anf.Immediate _ | Anf.EmptyOption | Anf.StringValue _ | Anf.GlobalValue _ | Anf.Compare _ _ _ | Anf.Closure _ [] | Anf.Native (DataOp.ImmediateCompare _ | DataOp.TextClass | DataOp.TagInteger DataOp.Proven | DataOp.TagInteger DataOp.Shadow) _ ->
+    Set.insert binding.id known
+  | _ -> known
+
+let held args ids = List.map (fun id -> MemoryCost.held (Dict.getOr MemoryCost.Other id args)) ids
+
+let target definition args binding =
+  match binding.op with
+  | Anf.GlobalValue name ->
+    match Dict.get name definition.calls with
+    | Some sig -> Some (MemoryCost.Callable (name, -1) (List.length sig.shape.inputs) [] [])
+    | None ->
+      match Dict.get name definition.targets with
+      | Some (FunctionInfo.Variant ctor) ->
+        let n = ctor.head.count
+        let bytes = MemoryEffects.cellBytes ctor.head.tag n (TagLayout.scalars ctor)
+        Some (MemoryCost.Constructor name n 0 bytes)
+      | Some (FunctionInfo.Primitive op) -> Some (MemoryCost.Intrinsic name op 0)
+      | _ -> None
+  | Anf.Closure index captures ->
+    match Dict.get index definition.lambdas with
+    | Some fn ->
+      Some (MemoryCost.Callable (definition.id, index) (List.length fn.original.arguments) [] (held args captures))
+    | None -> None
+  | _ -> None
+
+let producer definition ops name slots =
+  let list =
+    match Dict.get name definition.targets with
+    | Some (FunctionInfo.Function sig) ->
+      match Poly.split sig.arity sig.scheme with
+      | Some (_, _, Poly.Apply "List" [_]) -> true
+      | _ -> false
+    | _ -> Option.isSome (Global.owner name)
+  let empty seen (i, id) =
+    if Dict.get id ops = Some (Anf.Immediate 1) then Set.insert i seen else seen
+  match Dict.get name definition.calls with
+  | Some { retained = None | _ } ->
+    if list then
+      MemoryCost.Produced { empty = List.foldl empty Set.empty (indexed slots), name = name }
+    else
+      MemoryCost.Other
+  | _ -> MemoryCost.Other
+
+let origin definition ops fixed copied args binding =
+  let keep value = Dict.insert binding.id value args
+  match target definition args binding with
+  | Some value -> keep value
+  | None ->
+    match binding.op with
+    | Anf.Direct name slots ->
+      if Set.member binding.id copied then args else keep (producer definition ops name slots)
+    | Anf.Apply callee items | Anf.ApplyBorrowed callee items ->
+      match Dict.get callee args with
+      | Some (MemoryCost.Callable key arity saved env) ->
+        let count = List.length saved + List.length items
+        if count < arity then
+          keep (MemoryCost.Callable key arity (List.append saved (held args items)) env)
+        else
+          args
+      | Some (MemoryCost.Constructor name arity saved bytes) ->
+        let count = saved + List.length items
+        if count < arity then keep (MemoryCost.Constructor name arity count bytes) else args
+      | Some (MemoryCost.Intrinsic name op saved) ->
+        let count = saved + List.length items
+        if count < FunctionInfo.arity op then keep (MemoryCost.Intrinsic name op count) else args
+      | _ -> args
+    | Anf.Make _ _ | Anf.Update _ _ _ | Anf.Native (DataOp.Unique | DataOp.Reserve | DataOp.SetAt _ _) _ ->
+      if Set.member binding.id fixed || Set.member binding.id copied then
+        args
+      else
+        keep MemoryCost.Fresh
+    | _ -> args
+
+// Every linked cell must be private, right down to the returned terminator.
+// An accumulator preserves this fact only if it stays intact or becomes the
+// tail of one new exclusive cons. No property of the elements is required.
+let spineResult fn ops args escaped copied =
+  let free id = not (Set.member id copied || Set.member id escaped || Set.member id fn.loans)
+  let cons id =
+    match (Dict.get id args, Dict.get id ops) with
+    | (Some MemoryCost.Fresh, Some (Anf.Make 1 [_, tail])) -> if free id then Some tail else None
+    | _ -> None
+  let link hole = hole.index = 1 && Option.isSome (cons hole.cell)
+  let valid block =
+    match block.exit with
+    | Anf.Link holes _ -> List.all link holes
+    | _ -> true
+  let result block =
+    match block.exit with
+    | Anf.Return id -> [id]
+    | _ -> []
+  let returns = List.concatMap result fn.blocks
+  match returns with
+  | [id] ->
+    if not (List.all valid fn.blocks) then
+      MemoryCost.Unproven
+    else if Dict.get id ops = Some (Anf.Immediate 1) then
+      MemoryCost.Private
+    else if not (free id) then
+      MemoryCost.Unproven
+    else
+      match Dict.get id args with
+      | Some (MemoryCost.Produced source) -> MemoryCost.Forward source
+      | _ ->
+        let preserves (i, slot) =
+          let carry values =
+            match List.head (List.drop i values) with
+            | Some value -> value = id || cons value = Some id
+            | None -> false
+          slot = id && List.all carry (List.concatMap next fn.blocks)
+        match List.find preserves (indexed fn.original.arguments) with
+        | Some (i, _) -> MemoryCost.Onto i
+        | None -> MemoryCost.Unproven
+  | _ -> MemoryCost.Unproven
+
+// A fresh head says nothing about the tail it points to. For a list loop
+// require an exclusive spine on entry and a single, transferred tail on
+// each advancing edge. A second projection or capture loses the proof.
+let parameters fn spines copied bindings ops fixed escaped =
+  let edges = List.concatMap next fn.blocks
+  let param (table, rebound) pair =
+    let (i, id) = pair
+    let carried =
+      List.map (fun args -> Option.withDefault (-1) (List.head (List.drop i args))) edges
+    let changed = List.filter (fun slot -> slot <> id) carried
+    let tail binding =
+      match binding.op with
+      | Anf.Field parent 1 2 -> parent = id
+      | _ -> false
+    let onlyFields binding =
+      match binding.op with
+      | Anf.Tag _ _ | Anf.Field _ _ _ -> true
+      | _ -> not (List.member id (Anf.inputs binding.op))
+    let advance slot =
+      if Set.member slot copied || Set.member slot fixed || Set.member slot fn.loans || Set.member slot escaped then
+        false
+      else
+        match Dict.get slot ops with
+        | Some (Anf.Field parent 1 2) ->
+          parent = id && Set.member id spines && List.length (List.filter tail bindings) = 1 && List.all onlyFields bindings
+        | Some (Anf.Make _ _) -> not (Set.member id spines)
+        | Some (Anf.Update base _ _) -> base = id && not (Set.member id spines)
+        | Some (Anf.Native (DataOp.SetAt _ _) [base, _, _]) -> base = id
+        | _ -> false
+    let inputs =
+      if not (List.all advance changed) then
+        table
+      else if Set.member id copied || Set.member id fn.loans then
+        Dict.insert id (MemoryCost.Retained i) table
+      else
+        Dict.insert id (MemoryCost.Formal i) table
+    // Rebuilding preserves ownership of the new root only. Its children
+    // need not have the same aliases as the initial parameter's children.
+    (inputs, if List.isEmpty changed then rebound else Set.insert id rebound)
+  let count =
+    // The call graph stores the lifted entry's borrowed environment after
+    // its explicit arguments, independently of their physical register IDs.
+    List.length fn.original.arguments
+  let capture table (i, id) = Dict.insert id (MemoryCost.Retained (count + i)) table
+  let env = List.foldl capture Dict.empty (indexed fn.original.captures)
+  List.foldl param (env, escaped) (indexed fn.original.arguments)
+
+// A tree traversal may move both children out of a node before its two
+// recursive calls. Follow a child only across an uninterrupted extraction
+// ending at the parent's death, with no competing projection or alias.
+let descendants fn copied params =
+  let reads (seen, blocked) step =
+    match step with
+    | Owned.Eval { op = Anf.Field root index width | _ } _ ->
+      let key = (root, index, width)
+      (Set.insert key seen, if Set.member key seen then Set.insert root blocked else blocked)
+    | Owned.Eval { op = Anf.Tag _ _ | _ } _ -> (seen, blocked)
+    | Owned.Eval binding _ ->
+      (seen, List.foldl (fun acc id -> Set.insert id acc) blocked (Anf.inputs binding.op))
+    | _ -> (seen, blocked)
+  let (_, blocked) =
+    List.foldl reads (Set.empty, copied) (List.concatMap (fun b -> b.steps) fn.blocks)
+  let field (owner, table) step =
+    match step with
+    | Owned.Reset id | Owned.Drop id -> (Some id, table)
+    | Owned.Eval { id, op = Anf.Field root _ _ | _ } _ ->
+      let eligible =
+        owner = Some root && not (Set.member root blocked || Set.member id copied || Set.member id fn.loans)
+      match Dict.get root params with
+      | Some (MemoryCost.Formal i) ->
+        if eligible && Dict.get id fn.original.compactFields = Some ValueShape.Uniform then
+          (owner, Dict.insert id (MemoryCost.Descendant i) table)
+        else
+          (owner, table)
+      | _ -> (owner, table)
+    | _ -> (None, table)
+  let block table b =
+    let (_, result) = List.foldl field (None, table) (List.reverse b.steps)
+    result
+  if List.any (fun b -> not (List.isEmpty (next b))) fn.blocks then
+    params
+  else
+    List.foldl block params fn.blocks
+
+internal analyze : Owned.Definition -> Owned.Function -> List Poly.Ty -> Set Int -> List Anf.Binding -> Inputs
+let analyze definition fn inputs fixed bindings =
+  let source = fn.original
+  let ops = Dict.fromList (List.map (fun b -> (b.id, b.op)) bindings)
+  let copied = List.foldl (fun acc b -> List.foldl duplicated acc b.steps) Set.empty fn.blocks
+  let (spines, initial) = layouts definition source inputs
+  let scan = exposed definition.calls source
+  let escaped = List.foldl (fun acc b -> List.foldl scan acc b.steps) Set.empty fn.blocks
+  let (params, exposedInputs) = parameters fn spines copied bindings ops fixed escaped
+  let small id count (known, layouts) =
+    match count with
+    | ValueShape.Skip -> (Set.insert id known, layouts)
+    | ValueShape.Fixed fields ->
+      let n = List.length fields
+      let sized = Dict.insert (id, 0) (compact n) (Dict.insert (id, n) (compact n) layouts)
+      (known, if n <= 8 then sized else layouts)
+    | _ -> (known, layouts)
+  let (constants, widths) = Dict.foldl small (fixed, initial) source.counts
+  let args = List.foldl (origin definition ops fixed copied) (descendants fn copied params) bindings
+  {
+    arguments = args,
+    bytes = List.foldl (sizes source) widths bindings,
+    constants = List.foldl (safeFields source) constants bindings,
+    exposed = exposedInputs,
+    ops = ops,
+    result = if source.shape.output = Anf.Word then
+      spineResult fn ops args escaped copied
+    else
+      MemoryCost.Unproven,
+    spines = spines
+  }
+
+internal argument : Inputs -> Int -> MemoryCost.Argument
+let argument inputs id = Dict.getOr MemoryCost.Other id inputs.arguments
+
+internal forward : Inputs -> Int -> MemoryCost.Argument
+let forward inputs id =
+  let value = argument inputs id
+  if Set.member id inputs.exposed then
+    match value with
+    | MemoryCost.Formal i -> MemoryCost.Retained i
+    | MemoryCost.Descendant _ | MemoryCost.Produced _ -> MemoryCost.Other
+    | _ -> value
+  else
+    value
+
+internal storage : Inputs -> Int -> Option Owned.Token -> MemoryCost.Storage
+let storage inputs width token =
+  match token with
+  | None -> MemoryCost.Absent
+  | Some Owned.Incoming -> MemoryCost.Incoming
+  | Some (Owned.Recycled id) ->
+    MemoryCost.Credit (argument inputs id) (Dict.getOr 0 (id, width) inputs.bytes) (Set.member id inputs.spines)
+
+// The low-bit test observes an immediate on one branch. A drop on that
+// edge cannot free anything (for example, the [] arm of list reversal).
+internal immediate : Inputs -> Int -> Bool -> Option Int
+let immediate inputs flag yes =
+  match Dict.get flag inputs.ops with
+  | Some (Anf.Compare op a b) ->
+    match (Dict.get a inputs.ops, Dict.get b inputs.ops) with
+    | (Some (Anf.Tag root (TagLayout.Bit _)), Some (Anf.Literal 0)) ->
+      if (op = "<>" && yes) || (op = "=" && not yes) then Some root else None
+    | _ -> None
+  | _ -> None
