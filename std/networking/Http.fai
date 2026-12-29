@@ -1812,6 +1812,13 @@ type HeadMetadata = {
   transfers : List String
 }
 
+// The scanner returns body framing separately. Only DetailedHead needs
+// the general framing, expectation and connection checks.
+type HeadDecision =
+  | NoDirectives
+  | CloseOnly
+  | DetailedHead (List String) (List String) (List String) (List String)
+
 // Names have passed ASCII token validation. Collect protocol values in wire
 // order, but defer interpreting them until the entire head has been validated.
 // The first byte rejects unrelated names before allocating their lowercase form.
@@ -1822,6 +1829,8 @@ let fieldBytesEqual bytes start expected size index =
   else
     Int.or (Bytes.unsafeGet (start + index) bytes) 32 = Bytes.unsafeGet index expected && fieldBytesEqual bytes start expected size (index + 1)
 
+// Zero leaves the pending directive alone; 1–4 identify Expect,
+// Connection, Content-Length and Transfer-Encoding respectively.
 fieldRangeKind : Bytes -> Int -> Int -> Int
 let fieldRangeKind bytes start finish =
   let size = finish - start
@@ -1837,9 +1846,8 @@ let fieldRangeKind bytes start finish =
   else
     0
 
-rememberField : Bytes -> Int -> Int -> Int -> Int -> HeadMetadata -> HeadMetadata
-let rememberField bytes start finish valueStart valueEnd metadata =
-  let kind = fieldRangeKind bytes start finish
+rememberField : Bytes -> Int -> Int -> Int -> HeadMetadata -> HeadMetadata
+let rememberField bytes kind valueStart valueEnd metadata =
   if kind = 0 then
     metadata
   else
@@ -1854,22 +1862,48 @@ let rememberField bytes start finish valueStart valueEnd metadata =
     else
       { metadata with transfers = value :: metadata.transfers }
 
-finishFields : Array Int -> HeadMetadata -> Result (Array Int * HeadMetadata) String
-let finishFields fields metadata =
+detailedFields : Bytes -> HeadMetadata -> Int -> Int -> Int -> HeadDecision
+let detailedFields bytes previous kind first last =
+  let metadata = rememberField bytes kind first last previous
   match metadata with
-  | { connections = [], expectations = [], lengths = [], transfers = [] } -> Ok (fields, metadata)
   | { connections, expectations, lengths, transfers } ->
-    Ok (fields, {
-      connections = List.reverse connections,
-      expectations = List.reverse expectations,
-      lengths = List.reverse lengths,
-      transfers = List.reverse transfers
-    })
+    DetailedHead (List.reverse connections) (List.reverse expectations) (List.reverse lengths) (List.reverse transfers)
+
+// Eighteen digits always fit. Other spellings go to the full parser.
+shortLength : Bytes -> Int -> Int -> Int -> Int
+let shortLength bytes i end acc =
+  if i = end then
+    acc
+  else
+    let b = Bytes.unsafeGet i bytes
+    if b < 48 || b > 57 then -1 else shortLength bytes (i + 1) end (acc * 10 + b - 48)
+
+// The most recent directive is still a range in the validated byte buffer.
+// If there were earlier directives their lists contain the original spellings.
+finishFields : Bytes -> HeadMetadata -> Int -> Int -> Int -> Array Int -> Result (Array Int * BodyFraming * HeadDecision) String
+let finishFields bytes previous kind first last fields =
+  if kind = 0 then
+    Ok (fields, NoBody, NoDirectives)
+  else
+    match previous with
+    | { connections = [], expectations = [], lengths = [], transfers = [] } ->
+      let n = last - first
+      if kind = 4 && n = 7 && Prim.bytesFindUtf8 bytes "chunked" first last = first then
+        Ok (fields, Chunked, NoDirectives)
+      else if kind = 2 && n = 5 && Prim.bytesFindUtf8 bytes "close" first last = first then
+        Ok (fields, NoBody, CloseOnly)
+      else
+        let size = if kind = 3 && n > 0 && n <= 18 then shortLength bytes first last 0 else -1
+        if size >= 0 then
+          Ok (fields, SizedBody size, NoDirectives)
+        else
+          Ok (fields, NoBody, detailedFields bytes previous kind first last)
+    | _ -> Ok (fields, NoBody, detailedFields bytes previous kind first last)
 
 // Validate the whole head before interpreting it. ASCII delimiters preserve
 // scalar boundaries, so the copied line and later whole-buffer conversion are
 // valid UTF-8. Finish byte parsing before transferring the head into its text.
-parseRequestHeadMeta : Bytes -> Result (Method * Url * Headers * String * HeadMetadata) String
+parseRequestHeadMeta : Bytes -> Result (Method * Url * Headers * String * BodyFraming * HeadDecision) String
 let parseRequestHeadMeta bytes =
   if not (Bytes.isValidUtf8 bytes) then
     Err "request headers are not valid UTF-8"
@@ -1883,12 +1917,43 @@ let parseRequestHeadMeta bytes =
     | Err error -> Err error
     | Ok (method, url, version) ->
       let metadata = { connections = [], expectations = [], lengths = [], transfers = [] }
-      match scanRequestFields bytes length fieldsStart (Array.withCapacity 16) metadata with
+      match scanRequestFields bytes length fieldsStart (Array.withCapacity 16) metadata 0 0 0 with
       | Err error -> Err error
-      | Ok (ranges, metadata) ->
+      | Ok (ranges, framing, metadata) ->
         match Headers.fromRanges (Prim.bytesToString bytes) ranges with
         | Err error -> Err error
-        | Ok headers -> Ok (method, url, headers, version, metadata)
+        | Ok headers -> Ok (method, url, headers, version, framing, metadata)
+example: (match parseRequestHeadMeta (Bytes.fromString "POST / HTTP/1.1\r\nContent-Length:\t999999999999999999 \r\nX-Note: café\r\nConnection: keep-alive\r\n\r\n") with
+| Ok (_, _, headers, _, SizedBody n, NoDirectives) ->
+  n = 999999999999999999 && Headers.toList headers = [
+    ("Content-Length", "999999999999999999"),
+    ("X-Note", "café"),
+    ("Connection", "keep-alive")
+  ]
+| _ -> false)
+example: (match parseRequestHeadMeta (Bytes.fromString "POST / HTTP/1.1\r\nConnection: keep-alive\r\nTRANSFER-ENCODING: chunked\r\nX-Next: yes\r\n\r\n") with
+| Ok (_, _, _, _, Chunked, NoDirectives) -> true
+| _ -> false)
+example: (match parseRequestHeadMeta (Bytes.fromString "GET / HTTP/1.1\r\nConnection: close\r\nConnection: keep-alive\r\n\r\n") with
+| Ok (_, _, headers, _, NoBody, CloseOnly) ->
+  Headers.getAll "connection" headers = ["close", "keep-alive"]
+| _ -> false)
+example: (match parseRequestHeadMeta (Bytes.fromString "POST / HTTP/1.1\r\nContent-Length: 007\r\nX-Other: λ\r\ncontent-length: 7, 07\r\n\r\n") with
+| Ok (_, _, _, _, _, DetailedHead [] [] lengths []) ->
+  lengths = ["007", "7, 07"] && framingFrom [] lengths NoBody = Ok (SizedBody 7)
+| _ -> false)
+example: (match parseRequestHeadMeta (Bytes.fromString "POST / HTTP/1.1\r\nContent-Length: 9223372036854775808\r\n\r\n") with
+| Ok (_, _, _, _, _, DetailedHead [] [] lengths []) ->
+  framingFrom [] lengths NoBody = Err "Content-Length is too large"
+| _ -> false)
+example: (match parseRequestHeadMeta (Bytes.fromString "POST / HTTP/1.1\r\nContent-Length: 1\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n") with
+| Ok (_, _, _, _, _, DetailedHead [] ["100-continue"] lengths transfers) ->
+  framingFrom transfers lengths NoBody = Err "Transfer-Encoding and Content-Length cannot be combined"
+| _ -> false)
+example: parseRequestHeadMeta (Bytes.fromString "POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\nBad name: x\r\n\r\n") = Err "invalid header field"
+forall n: (match parseRequestHeadMeta (Bytes.fromString ("POST / HTTP/1.1\r\nContent-Length: " ++ Int.toString (Int.abs (n % 1000000000000000000)) ++ "\r\n\r\n")) with
+| Ok (_, _, _, _, SizedBody length, NoDirectives) -> length = Int.abs (n % 1000000000000000000)
+| _ -> false)
 
 // Even after a bad name byte, a missing colon on this line takes precedence.
 fieldNameError : Bytes -> Int -> Int -> String
@@ -1902,12 +1967,14 @@ let fieldNameError bytes i length =
 
 // Both spans use byte offsets in the already validated UTF-8 head. Only
 // ASCII delimiters can bound a name or a trimmed field value.
-scanRequestFields : Bytes -> Int -> Int -> Array Int -> HeadMetadata -> Result (Array Int * HeadMetadata) String
-let scanRequestFields bytes length lineStart fields metadata =
+// Keep one pending directive until a second one requires the general parser.
+// The complete field index remains available to the handler in either case.
+scanRequestFields : Bytes -> Int -> Int -> Array Int -> HeadMetadata -> Int -> Int -> Int -> Result (Array Int * BodyFraming * HeadDecision) String
+let scanRequestFields bytes length lineStart fields metadata pending from until =
   if lineStart >= length then
-    finishFields fields metadata
+    finishFields bytes metadata pending from until fields
   else if Bytes.unsafeGet lineStart bytes = 13 && lineStart + 1 < length && Bytes.unsafeGet (lineStart + 1) bytes = 10 then
-    scanRequestFields bytes length (lineStart + 2) fields metadata
+    scanRequestFields bytes length (lineStart + 2) fields metadata pending from until
   else
     let index = tokenEnd bytes lineStart length
     if index >= length || Bytes.unsafeGet index bytes <> 58 then
@@ -1927,11 +1994,15 @@ let scanRequestFields bytes length lineStart fields metadata =
         let last = owsEnd bytes first end
         let nextFields =
           Array.push last (Array.push first (Array.push index (Array.push lineStart fields)))
-        let nextMetadata = rememberField bytes lineStart index first last metadata
-        if end >= length then
-          finishFields nextFields nextMetadata
+        let kind = fieldRangeKind bytes lineStart index
+        // A bare keep-alive never requests closure, including on HTTP/1.0.
+        // The header index retains it in its original position.
+        if kind = 0 || (kind = 2 && last - first = 10 && Prim.bytesFindUtf8 bytes "keep-alive" first last = first) then
+          scanRequestFields bytes length (end + 2) nextFields metadata pending from until
         else
-          scanRequestFields bytes length (end + 2) nextFields nextMetadata
+          let previous =
+            if pending = 0 then metadata else rememberField bytes pending from until metadata
+          scanRequestFields bytes length (end + 2) nextFields previous kind first last
 
 honorExpectations : Transport 'e -> String -> List String -> BodyFraming -> Result Unit String / 'e
 let honorExpectations t version values framing =
@@ -2031,21 +2102,33 @@ let parseRequestAfter t buffered start =
   | Ok (headBytes, leftover, bodyStart) ->
     match parseRequestHeadMeta headBytes with
     | Err e -> Err (ReadFailed e)
-    | Ok (method, url, headers, version, metadata) ->
+    | Ok (method, url, headers, version, framing, metadata) ->
       match metadata with
-      | { connections = [], expectations = [], lengths = [], transfers = [] } ->
-        // No framing, Expect or Connection fields: the next byte begins
-        // another request, and the protocol version decides persistence.
-        Ok {
+      | NoDirectives | CloseOnly ->
+        let close = version <> "HTTP/1.1" || metadata = CloseOnly
+        match framing with
+        | NoBody -> Ok {
           chunks = [],
-          close = version <> "HTTP/1.1",
+          close = close,
           headers = headers,
           method = method,
           next = bodyStart,
           rest = leftover,
           url = url
         }
-      | { connections, expectations, lengths, transfers } ->
+        | _ ->
+          match readRequestBody t leftover bodyStart framing with
+          | Err e -> Err (ReadFailed e)
+          | Ok (chunks, rest, next) -> Ok {
+            chunks = chunks,
+            close = close,
+            headers = headers,
+            method = method,
+            next = next,
+            rest = rest,
+            url = url
+          }
+      | DetailedHead connections expectations lengths transfers ->
         match framingFrom transfers lengths NoBody with
         | Err e -> Err (ReadFailed e)
         | Ok framing ->

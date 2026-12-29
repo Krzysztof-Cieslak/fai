@@ -1,0 +1,101 @@
+module HttpRequestOwnerTests
+
+// Keep the original requests in a channel until the reader and its input
+// buffer have gone away. Only then inspect their headers and pull the bodies.
+drain : Net -> Connection -> Bool -> Result Bool String / { Net }
+let drain net client received =
+  match net.recv client 4096 with
+  | Err error -> Err error
+  | Ok bytes -> if Bytes.isEmpty bytes then Ok received else drain net client true
+
+exchange : Runtime -> Listener -> String -> Nursery -> Result (Bool * List (Http.Request { })) String / { Concurrency, Net, Tls }
+let exchange rt listener text nursery =
+  let c = rt.concurrency
+  let saved = c.channel 4
+  let handle request =
+    let _ = c.send saved request
+    Ok (Http.textResponse 200 "ok")
+  let server = c.spawn nursery (fun _ -> Http.serveListener rt listener handle)
+  let result =
+    match rt.net.connect "127.0.0.1" (rt.net.localPort listener) with
+    | Err error -> Err error
+    | Ok client ->
+      let reply =
+        match rt.net.send client (Bytes.fromString text) with
+        | Err error -> Err error
+        | Ok _ -> drain rt.net client false
+      let _ = rt.net.close client
+      reply
+  let _ = c.cancel server
+  let stopped = c.await server
+  let _ = c.close saved
+  match (result, stopped) with
+  | (Ok received, Ok _) -> Ok (received, Async.collect c saved)
+  | (Err error, _) -> Err error
+  | (_, Err error) -> Err error
+
+check : Runtime -> String -> (Bool * List (Http.Request { }) -> Test.Check) -> Test.Check / { Clock, Concurrency, Net, Tls }
+let check rt text inspect =
+  let run _ =
+    match rt.net.listen 0 with
+    | Err error -> Err error
+    | Ok listener -> rt.concurrency.scope (exchange rt listener text)
+  match Async.timeout rt.concurrency rt.clock 10000 run with
+  | None -> Expect.fail "the server did not close the connection"
+  | Some result -> Expect.ok identity inspect result
+
+let next = "GET /next HTTP/1.1\r\nConnection: close\r\n\r\n"
+
+let pipeline rt text fields body =
+  check rt (text ++ next) (fun result ->
+    match result with
+    | (true, [first, second]) -> Expect.all [
+      Expect.isTrue "fields stay in wire order" (Headers.toList first.headers = fields),
+      Expect.isTrue "the first body ends at its own boundary" (Http.bodyText first.body = Ok body),
+      Expect.equal identity "/next" (Url.path second.url),
+      Expect.isTrue "the next head owns its fields" (Headers.toList second.headers = [
+        ("Connection", "close")
+      ]),
+      Expect.isTrue "the second request has no body" (Http.bodyBytes second.body = Ok Bytes.empty)
+    ]
+    | _ -> Expect.fail "expected two ordered requests")
+
+tests : Test.Suite Test.Context { Clock, Concurrency, Net, Tls }
+let tests = Test.describe "retained HTTP requests" [
+  Test.test "a fixed byte count survives trailing fields and a multibyte body" (fun ctx ->
+    pipeline ctx.runtime "POST /one HTTP/1.1\r\nContent-Length:\t003 \r\nX-Note: λ\r\nConnection: keep-alive\r\n\r\nλ!" [
+      ("Content-Length", "003"),
+      ("X-Note", "λ"),
+      ("Connection", "keep-alive")
+    ] "λ!"),
+  Test.test "a chunked body consumes its trailers before the next head" (fun ctx ->
+    pipeline ctx.runtime "POST /one HTTP/1.1\r\ntransfer-encoding: chunked\r\nX-Note: end\r\n\r\n1\r\na\r\n2\r\nbc\r\n0\r\nX-Trailer: yes\r\n\r\n" [
+      ("transfer-encoding", "chunked"),
+      ("X-Note", "end")
+    ] "abc"),
+  Test.test "matching repeated lengths retain every spelling" (fun ctx ->
+    pipeline ctx.runtime "POST /one HTTP/1.1\r\nContent-Length: 003\r\nX: middle\r\ncontent-length: 3, 03\r\n\r\nabc" [
+      ("Content-Length", "003"),
+      ("X", "middle"),
+      ("content-length", "3, 03")
+    ] "abc"),
+  Test.test "a zero length leaves the whole next request unread" (fun ctx ->
+    pipeline ctx.runtime "POST /one HTTP/1.1\r\nContent-Length: 0\r\n\r\n" [
+      ("Content-Length", "0")
+    ] ""),
+  Test.test "a long decimal with leading zeros still uses the checked length" (fun ctx ->
+    pipeline ctx.runtime "POST /one HTTP/1.1\r\nContent-Length: 0000000000000000003\r\n\r\nabc" [
+      ("Content-Length", "0000000000000000003")
+    ] "abc"),
+  Test.test "conflicting framing fails before continue or handler invocation" (fun ctx ->
+    check ctx.runtime "POST / HTTP/1.1\r\nContent-Length: 1\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n" (fun result ->
+      match result with
+      | (false, []) -> Test.pass
+      | _ -> Expect.fail "expected no output and no handler invocation")),
+  Test.test "HTTP/1.0 closes while retaining the keep-alive field" (fun ctx ->
+    check ctx.runtime "GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n" (fun result ->
+      match result with
+      | (true, [request]) ->
+        Expect.isTrue "the original connection field is visible" (Headers.get "Connection" request.headers = Some "keep-alive")
+      | _ -> Expect.fail "expected one request"))
+]

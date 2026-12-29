@@ -18,6 +18,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The HTTP server reads simple request body lengths and chunked framing
+  directly from validated header bytes. Handlers still see every field in
+  order, and repeated or ambiguous fields retain the full framing checks.
 - Small record readers and lookups can borrow a caller's retained argument
   through nested field reads. Last uses and first-class calls keep their
   original release timing.

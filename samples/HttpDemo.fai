@@ -35,7 +35,9 @@ module HttpDemo
 // Request field scanning preserves Unicode values and duplicate field order.
 // A validated, uniquely owned head transfers into header text after byte parsing.
 // Buffered sends render their computed byte length after the other header fields.
-// Request protocol metadata is collected with field validation in wire order.
+// The server can read a simple body length or chunked framing directly from
+// the validated head. Headers.toList req.headers still includes those fields
+// in their original order, even when more fields follow them.
 // Each response validates and classifies its own fields once during sending.
 // A failed buffered body sends no prefix. Chunked output sends the head first.
 // Selected fields encode into one byte buffer, retaining duplicate order and values.

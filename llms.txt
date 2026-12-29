@@ -1248,6 +1248,9 @@ use `JsonDecode.fromBytes decoder body` to decode directly from the index
 or `JsonDecode.fromDocument decoder doc` to reuse a parsed document.
 
 A clean EOF between requests ends the loop. A partial head or body is an error.
+The server validates the complete request head before acting on body framing
+or `Expect`. The handler can still read the original fields in wire order
+with `Headers.toList request.headers`, including repeated names.
 HTTP/1.0 closes after its response. Cancel the serving task to terminate idle
 connections as well; there is no implicit idle timeout.
 On Unix, idle native plaintext connections can release their stacks between
@@ -2302,6 +2305,9 @@ Deferred: IANA time zones / `ZonedDateTime` with DST rules (this is offset-only)
    Partial header and framing-line reads resume searching at the prior suffix.
    Request protocol metadata is collected during validation and interpreted only after
    the complete head passes, preserving duplicate order and error precedence.
+   A single short decimal length or literal `chunked` coding can be read
+   directly from the head. Longer decimal values still use checked parsing.
+   A `Connection: keep-alive` field stays visible even on HTTP/1.0.
    Field names must be nonempty ASCII tokens followed by a colon. Without
    Content-Length or Transfer-Encoding the request has an empty body; any
    following bytes belong to the next request.
