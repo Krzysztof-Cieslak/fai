@@ -69,6 +69,18 @@ let real x =
     Expect.equal Int.toString (Float.toBits (Float.sqrt x)) (Float.toBits (Cells.unary Float.sqrt x))
   ]
 
+let unsigned value =
+  let n = Float.toBits value
+  let high = Int.shiftRightLogical n 32
+  let index = Int.shiftRightLogical n 63
+  let packed = [| high, high / 2 |]
+  let expected = if n < 0 then high / 2 else high
+  Expect.all [
+    Expect.equal Int.toString expected (Array.unsafeGet index packed),
+    Expect.equal Int.toString (Int.shiftRightLogical n 33) (Array.unsafeGet 1 packed),
+    Expect.equal Int.toString n (Option.withDefault 0 (Some (Int.shiftRightLogical n 64)))
+  ]
+
 let byteReads _ =
   let values = List.range 0 256
   let bytes = Bytes.fromList values
@@ -89,6 +101,7 @@ let tests = Test.describe "standard scalar readers" [
     RuntimeStats.measure ctx "indirectRoot" 81 9 (cost 2 64)),
   Test.property "integer operations preserve all bits through function values" (Test.tuple2 Test.floatAll Test.floatAll) bits,
   Test.property "floating operations agree through function values" Test.floatAll real,
+  Test.property "shifted array indices and quotients retain their full bit ranges" Test.floatAll unsigned,
   Test.test "byte readers retain the input and zero-extend every value" byteReads,
   Test.test "abbreviations use permanent text" (fun ctx ->
     RuntimeStats.measure ctx "calendarNames" 2 42 (cost 0 0)),

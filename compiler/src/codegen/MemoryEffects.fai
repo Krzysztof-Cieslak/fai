@@ -98,6 +98,7 @@ let primitive op =
   | FunctionInfo.ShowInt -> buffer 1
   | FunctionInfo.Builtin spec ->
     match spec.symbol with
+    | "fai_json_document_unique_borrowed" | "fai_text_pairs_is_empty_borrowed" -> []
     | "fai_not" | "fai_compare_borrowed" | "fai_hash_borrowed" | "fai_equal_borrowed" | "fai_string_length_borrowed" | "fai_string_contains_borrowed" | "fai_bytes_is_utf8_borrowed" | "fai_array_length_borrowed" | "fai_char_to_code" | "fai_char_from_code" -> []
     | "fai_array_get_borrowed" -> field
     | "fai_array_set" | "fai_array_push" | "fai_array_unique" -> copy 1

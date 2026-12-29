@@ -149,6 +149,68 @@ let boxedRead options load value expected =
 
 let byte = operation 8 (DataOp.ByteAt DataOp.Checked) [0, 2]
 
+let shifted options name amount divisor expected =
+  let shift = operation 4 (DataOp.Bits name) [0, 3]
+  let input =
+    match amount with
+    | Some _ -> [0]
+    | None -> [0, 3]
+  let before =
+    match amount with
+    | Some n -> [binding 3 (Anf.Literal n), shift]
+    | None -> [shift]
+  let (value, steps) =
+    match divisor with
+    | None -> (4, before)
+    | Some n ->
+      (6, List.append before [binding 5 (Anf.Literal n), binding 6 (Anf.Arithmetic "/" 4 5)])
+  let fn = {
+    arguments = input,
+    blocks = [block 0 (List.append steps [binding 7 (Anf.Box value)]) (Anf.Return 7)],
+    captures = [],
+    compactFields = Dict.empty,
+    counts = Dict.empty,
+    id = -1,
+    projections = Dict.empty,
+    replacedCall = false,
+    repr = Dict.fromList [
+      (0, Anf.Raw),
+      (3, Anf.Raw),
+      (4, Anf.Raw),
+      (5, Anf.Raw),
+      (6, Anf.Raw),
+      (7, Anf.Word)
+    ],
+    shape = { inputs = List.map (fun _ -> Anf.Raw) input, output = Anf.Word }
+  }
+  let result = IndexProof.optimize options fn
+  let last = List.head (List.reverse (List.concatMap (fun b -> b.bindings) result.blocks))
+  let op =
+    match expected with
+    | None -> Anf.Box value
+    | Some proof -> Anf.Native (DataOp.TagInteger proof) [value]
+  Expect.isTrue "apply only a proved immediate range" (Option.map (fun item ->
+    item.op) last = Some op)
+
+let logical = shifted enabled "shiftRightLogical"
+
+let signBit id operand = operation id (DataOp.Bits "shiftRightLogical") [operand, 5]
+
+let distinctResults _ =
+  let first = [binding 5 (Anf.Literal 63), signBit 6 2, signBit 7 3]
+  let uses = [read 8 0 6, read 9 0 7]
+  check enabled (single (List.append first uses)) [DataOp.Checked, DataOp.Checked]
+
+let selectBit count expected =
+  let steps = [
+    binding 5 (Anf.Literal 63),
+    signBit 6 2,
+    binding 7 (Anf.Literal count),
+    operation 8 DataOp.Repeat [7, 1],
+    read 9 8 6
+  ]
+  check enabled (single steps) [expected]
+
 let tag shadow expected =
   boxedRead { enabled with
     shadow = shadow
@@ -177,6 +239,35 @@ let edit _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "index proofs" [
+  Test.test "the unsigned high 32 bits fit a tagged integer" (fun _ ->
+    logical (Some 32) None (Some DataOp.Proven)),
+  Test.test "the largest unsigned 62-bit value fits" (fun _ ->
+    logical (Some 2) None (Some DataOp.Proven)),
+  Test.test "a sign bit indexes a pair of slots" (fun _ -> selectBit 2 DataOp.Proven),
+  Test.test "a sign bit can exceed a one-slot array" (fun _ -> selectBit 1 DataOp.Checked),
+  Test.test "equal unsigned ranges have separate SSA identities" distinctResults,
+  Test.test "one cleared high bit is insufficient" (fun _ -> logical (Some 1) None None),
+  Test.test "a shift count of 64 retains every input bit" (fun _ -> logical (Some 64) None None),
+  Test.test "a negative count uses the low six bits" (fun _ ->
+    logical (Some (-1)) None (Some DataOp.Proven)),
+  Test.test "a full-width wrapped count can be zero" (fun _ ->
+    logical (Some (-9223372036854775808)) None None),
+  Test.test "an unknown shift count might preserve every bit" (fun _ -> logical None None None),
+  Test.test "a signed shift has no unsigned lower bound" (fun _ ->
+    shifted enabled "shiftRight" (Some 32) None None),
+  Test.test "halving a 63-bit unsigned value fits an immediate" (fun _ ->
+    logical (Some 1) (Some 2) (Some DataOp.Proven)),
+  Test.test "division by one retains the full output range" (fun _ ->
+    logical (Some 1) (Some 1) None),
+  Test.test "a zero divisor supplies no evidence" (fun _ -> logical (Some 32) (Some 0) None),
+  Test.test "a negative divisor does not preserve unsigned bounds" (fun _ ->
+    logical (Some 32) (Some (-1)) None),
+  Test.test "shadow checks validate unsigned range evidence" (fun _ ->
+    shifted { enabled with
+      shadow = true
+    } "shiftRightLogical" (Some 32) (Some 2) (Some DataOp.Shadow)),
+  Test.test "disabled bounds retain the checked conversion" (fun _ ->
+    shifted { enabled with bounds = false } "shiftRightLogical" (Some 32) (Some 2) None),
   Test.test "a successful load does not validate a wrapping offset" overflow,
   Test.test "a guarded predecessor removes one check" previous,
   Test.test "a proven index needs no full-width box" (fun _ -> tag false DataOp.Proven),

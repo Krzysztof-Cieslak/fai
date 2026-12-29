@@ -83,6 +83,7 @@ let native name =
   match Primitive.lookup name with
   | Some spec ->
     match MemoryEffects.primitive (FunctionInfo.Builtin spec) with
+    | [] -> MemoryCost.empty
     | [MemoryCost.Observe _ usage] -> usage
     | _ -> MemoryCost.unknown
   | None -> MemoryCost.unknown
@@ -367,5 +368,9 @@ let tests = Test.describe "memory bounds and evidence" [
     Expect.isTrue "one link per byte" ((native "bytesToList").cells = MemoryCost.MayRepeat && (native "bytesToList").deallocation = MemoryCost.MayFree)),
   Test.test "unmodeled primitives cannot imply an allocation bound" (fun _ ->
     Expect.isTrue "no native estimate" ((native "jsonDocumentParse") = MemoryCost.unknown)),
+  Test.test "the borrowed JSON name check creates no Fai objects" (fun _ ->
+    Expect.isTrue "the index and decoded text are borrowed" (native "jsonDocumentUnique" = MemoryCost.empty)),
+  Test.test "text-pair emptiness borrows both table layouts" (fun _ ->
+    Expect.isTrue "empty and nonempty tables return an immediate" (native "textPairsIsEmpty" = MemoryCost.empty)),
   Test.property "dynamic list literals charge every constructed cell" Test.int manyCells
 ]

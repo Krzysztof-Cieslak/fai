@@ -46,6 +46,21 @@ let component e id base position =
 
 let product e id fields = { e with fields = Dict.insert id fields e.fields }
 
+// The upper bound belongs to one SSA definition. Encoding it on the
+// term avoids inserting large constants into the small-offset graph.
+let logicalShift e id count =
+  match index e count with
+  | Bounds.Literal n ->
+    let shift = Int.and n 63
+    if shift = 0 then e else remember e id (Bounds.Unsigned id (Int.shiftRightLogical (-1) shift))
+  | _ -> e
+
+let quotient e id left right =
+  match (index e left, index e right) with
+  | (Bounds.Unsigned _ high, Bounds.Literal divisor) ->
+    if divisor > 0 then remember e id (Bounds.Unsigned id (high / divisor)) else e
+  | _ -> e
+
 summarize : Dict Int Anf.Rep -> Evidence -> Anf.Binding -> Evidence
 let summarize reps e binding =
   let id = binding.id
@@ -67,18 +82,21 @@ let summarize reps e binding =
   | Anf.Native DataOp.Unique [array] -> { e with roots = Dict.insert id (root e array) e.roots }
   | Anf.Native (DataOp.TagInteger _) [from] -> remember e id (index e from)
   | Anf.Native DataOp.ByteLength [buffer] -> remember e id (Bounds.ByteLength buffer)
+  | Anf.Native (DataOp.ByteAt _) _ -> remember { e with active = true } id (Bounds.Unsigned id 255)
+  | Anf.Native (DataOp.Bits "shiftRightLogical") [_, count] -> logicalShift e id count
   | Anf.Native (DataOp.SetAt _ _) [xs, _, _] | Anf.Native (DataOp.PutSlot _ _) [xs, _, _] | Anf.Native (DataOp.StoreProduct _ _) (xs :: _) -> { e with
     active = true,
     roots = Dict.insert id (root e xs) e.roots
   }
-  | Anf.Native (DataOp.Get _ _) _ | Anf.Native (DataOp.EqualAt _ _) _ | Anf.Native (DataOp.ByteAt _) _ | Anf.Native (DataOp.Push DataOp.Integer) _ -> { e with
+  | Anf.Native (DataOp.Get _ _) _ | Anf.Native (DataOp.EqualAt _ _) _ | Anf.Native (DataOp.Push DataOp.Integer) _ -> { e with
     active = true
   }
   | Anf.Compare op a b ->
     if raw a && raw b then { e with tests = Dict.insert id (op, a, b) e.tests } else e
-  | Anf.Arithmetic op _ _ ->
+  | Anf.Arithmetic op x y ->
     if raw id then
-      { e with active = e.active || op = "/" || op = "%", raw = Set.insert id e.raw }
+      let next = { e with active = e.active || op = "/" || op = "%", raw = Set.insert id e.raw }
+      if op = "/" then quotient next id x y else next
     else
       e
   | Anf.Box value ->
@@ -186,20 +204,10 @@ let step ctx state binding =
       value
     ])
   | Anf.Native (DataOp.ByteAt _) [bytes, id] ->
-    let read =
-      access e proof state binding (Bounds.ByteLength bytes) id (fun p -> Anf.Native (DataOp.ByteAt p) [
-        bytes,
-        id
-      ])
-    // The load zero-extends the byte. Only spend graph space on its
-    // range if this result crosses a uniform boundary. The offset and
-    // buffer length can still be full-width integers.
-    if Set.member binding.id e.raw then
-      let value = index e binding.id
-      let lower = Bounds.constrain (Bounds.Literal 0) value 0 read.facts
-      { read with facts = Bounds.constrain value (Bounds.Literal 255) 0 lower }
-    else
-      read
+    access e proof state binding (Bounds.ByteLength bytes) id (fun p -> Anf.Native (DataOp.ByteAt p) [
+      bytes,
+      id
+    ])
   | Anf.Native (DataOp.SetAt elem _) [array, id, value] ->
     access e proof state binding (length e array) id (fun p -> Anf.Native (DataOp.SetAt elem p) [
       array,
