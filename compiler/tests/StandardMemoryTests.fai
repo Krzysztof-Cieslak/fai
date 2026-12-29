@@ -14,6 +14,7 @@ let functions = group "function total" [
   ("Crypto", "equal"),
   ("DateTimeFormat", "agrees hour12 isDigit isFieldChar monthVal pow10 validWidth"),
   ("DayOfWeek", "fromInt plus toInt toShortString toString"),
+  ("Deque", "isEmpty length peek peekBack peekFront top vacant validBlock"),
   ("Dict", "get getOr isEmpty member size"),
   ("Duration", "compare days inWholeDays inWholeHours inWholeMilliseconds inWholeMinutes inWholeSeconds"),
   ("Duration", "isNegative isZero nanosecondOfDay totalDays totalHours totalMilliseconds totalMinutes totalSeconds"),
@@ -58,6 +59,7 @@ let initializers = group "initializer total" [
   ("Bytes", "empty"),
   ("Crypto", "systemEntropy"),
   ("DateTimeFormat", "ampmNames defaultParts monthFull monthShort weekdayFull weekdayShort"),
+  ("Deque", "empty"),
   ("Dict", "delta empty ratio"),
   ("Directory", "walkOptions"),
   ("Duration", "nanosPerDay nanosPerHour nanosPerMinute nanosPerSecond zero"),
@@ -87,6 +89,7 @@ let initializers = group "initializer total" [
 ]
 
 let traversals = group "function traversal" [
+  ("Deque", "append digitCount foldl foldr fromList rightBlock rightMiddle toList visit visitBlock visitDigit visitMiddle"),
   ("Dict", "foldl foldr fromList getOrElse"),
   ("Expect", "all andThen"),
   ("HashDict", "getOrElse getOrElseFrom"),
@@ -108,6 +111,9 @@ let conditional = [
   ("Async.parallelInScope", "function traversal uniqueSpine:2"),
   ("Bytes.fromString", "function total uniqueInlineString:1"),
   ("Bytes.toString", "function total uniqueBuffer:1"),
+  ("Deque.mapDigit", "function traversal uniqueCell:3"),
+  ("Deque.refill", "function total uniqueCell:3"),
+  ("Deque.smaller", "function total uniqueCell:1 uniqueCell:2 uniqueCell:3"),
   ("HashDict.placeEntry", "function total uniqueBuffer:2"),
   ("HashSet.placeEntry", "function total uniqueBuffer:2"),
   ("List.append", "function total uniqueSpine:1"),

@@ -29,6 +29,55 @@ let cycle n queue =
 
 let repeated n = cycle n (heap 128)
 
+let fill n i q = if i >= n then q else fill n (i + 1) (Deque.pushBack i q)
+
+let deque n = fill n 0 Deque.empty
+
+// Add the even positions at the back and the odd ones at the front
+// so every prefix stays sorted, including across simultaneous carries.
+let both n i q =
+  if i >= n then
+    q
+  else if i % 2 = 0 then
+    both n (i + 1) (Deque.pushBack (n / 2 + i / 2) q)
+  else
+    both n (i + 1) (Deque.pushFront (n / 2 - 1 - i / 2) q)
+
+let alternating n = both n 0 Deque.empty
+
+let readEnds lo hi q =
+  if Deque.length q <> hi - lo then
+    -1
+  else if lo = hi then
+    lo
+  else if (hi - lo) % 3 = 0 then
+    match Deque.popFront q with
+    | Some (x, rest) -> if x = lo then readEnds (lo + 1) hi rest else -1
+    | None -> -1
+  else
+    match Deque.popBack q with
+    | Some (x, rest) -> if x = hi - 1 then readEnds lo (hi - 1) rest else -1
+    | None -> -1
+
+let dequeue n = readEnds 0 n (alternating n)
+
+let sharedDeque n =
+  let original = deque n
+  let extended = Deque.pushBack n original
+  Option.withDefault (-1) (Deque.peekBack original) + Option.withDefault (-1) (Deque.peekBack extended)
+
+let mapped n =
+  let updated = Deque.map (fun x -> x + 1) (Deque.reverse (alternating n))
+  Deque.foldr (fun x total -> total + x) 0 updated
+
+let rotate n q =
+  if n <= 0 then
+    Option.withDefault (-1) (Deque.peekFront q)
+  else
+    match Deque.popFront q with
+    | None -> -1
+    | Some (x, rest) -> rotate (n - 1) (Deque.pushBack x rest)
+
 internal select : String -> Option (Int -> Int)
 let select name =
   match name with
@@ -36,4 +85,10 @@ let select name =
   | "priorityShared" -> Some sharedHeap
   | "priorityDrain" -> Some ordered
   | "priorityCycle" -> Some repeated
+  | "dequeBack" -> Some (fun n -> Deque.length (deque n))
+  | "dequeBoth" -> Some (fun n -> Deque.length (alternating n))
+  | "dequeShared" -> Some sharedDeque
+  | "dequeDrain" -> Some dequeue
+  | "dequeMap" -> Some mapped
+  | "dequeRotate" -> Some (fun n -> rotate n (deque 127))
   | _ -> None

@@ -123,6 +123,7 @@ table **and** the decision log in `docs/MEMORY.md`).
 | Package model | **`docs/PACKAGES.md`** specifies Git repository + subdirectory identities, path-scoped release tags, explicit module imports, and per-root/platform locked graphs. **`compiler/src/tooling/PackageSearch.fai`** and **`PackageLocked.fai`** select and check dependency graphs. **`compiler/host/client`** holds metadata, source and lock models and supplies project snapshots across clients and dependency commands. Library/executable/test sources have explicit ownership, native symbols include package/scope identity, and shared/personal configurations retain independent warm contexts. Valid pins are retained; Git restoration and metadata edits obey locked/offline policy and compare-and-replace publication. |
 | Database access | The reserved standard module **`SqliteHost`** exposes an explicit SQLite capability over the bundled native engine. Optional **`sql`** and **`sqlite`** source packages provide common values, typed row decoding, scoped cursors and pinned transaction sessions. Database operations carry their capability effect; the default Runtime is extended explicitly by applications that need it. |
 | Priority queues | The reserved `PriorityQueue` standard module owns an opaque persistent min-heap. `Prelude` re-exports `PriorityQueue 'p 'a`. Queue operations order priorities alone; ties retain all entries with unspecified order. |
+| Double-ended queues | The reserved `Deque` standard module owns a persistent finger tree. `Prelude` re-exports `Deque 'a`. Both ends support inspection, insertion and removal. Reversal is constant time. |
 
 ## 4. Language at a glance
 
@@ -142,6 +143,13 @@ to its nearest empty subtree. Merge follows right spines, recycling unique
 nodes and preserving snapshots. Size saturates at the largest Int if repeated
 self-merges exceed it. `Test.priorityQueue` and `forall` generate entries
 through `fromList` so rank and order remain valid.
+
+`Deque` keeps one to three items at each end and pairs the interior at each
+successive level. Padded cells saved beside the middle can become pairs on
+overflow or digits on removal. Unique paths recycle these cells while retained
+versions keep their ends. `map`, `filter` and `foldl` follow front-to-back
+order, including on reversed values; `foldr` visits the back first. `Test.deque`
+and `forall` use front-to-back lists to generate and shrink valid trees.
 
 Subset checks visit the existing tree or table directly. `List.drop` and
 `List.dropWhile` transfer a suffix without rebuilding its first link, including
@@ -982,7 +990,7 @@ fai/
 ├── samples/             # language by example (canonical, tested .fai tour)
 ├── std/                 # standard library: real .fai modules (grouped into subfolders), embedded at build time
 │   ├── core/            # auto-imported core: Prelude, Option, Result
-│   ├── collections/     # List, Array, Dict, Set, HashDict, HashSet, PriorityQueue
+│   ├── collections/     # List, Array, Dict, Set, HashDict, HashSet, PriorityQueue, Deque
 │   ├── primitives/      # Int, Float, Char, String, Bytes
 │   ├── networking/      # Net, Http, Tls, Url, Headers
 │   ├── concurrency/     # Concurrency, Async

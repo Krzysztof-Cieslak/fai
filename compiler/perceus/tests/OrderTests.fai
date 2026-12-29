@@ -168,8 +168,26 @@ let wholeOrder log =
   | Some n -> mark log 3 n
   | None -> -1
 
+let dequeOrder log =
+  let q = Deque.reverse (Deque.fromList (List.range 0 16))
+  let mapped = Deque.map (fun x -> mark log x (x + 16)) q
+  let kept = Deque.filter (fun x -> mark log x (x % 2 = 0)) mapped
+  let add n x = mark log (x + 16) (n + x)
+  let subtract x n = mark log (x + 32) (n - x)
+  Deque.foldr subtract (Deque.foldl add 0 kept) kept
+
+let dequeTrace =
+  let evens = List.filter (fun x -> x % 2 = 0) (List.range 0 16)
+  List.concat [
+    List.reverse (List.range 0 16),
+    List.reverse (List.range 16 32),
+    List.reverse (List.map (fun x -> x + 32) evens),
+    List.map (fun x -> x + 48) evens
+  ]
+
 tests : Test.Suite Test.Context { Concurrency }
 let tests = Test.describe "observable evaluation order" [
+  Test.test "reversed deque callbacks cross both fingers and inner pairs in order" (observe dequeOrder 0 dequeTrace),
   Test.test "array partitions break equal-size ties to the right" partitionOrder,
   Test.test "an inconsistent comparator retains the heap fallback trace" heapOrder,
   Test.test "membership evaluates its key and the complete effectful input once" (observe membership 42 [

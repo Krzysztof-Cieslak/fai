@@ -297,7 +297,7 @@ shadows outer).
 
 **Reserved module names** (the standard library; do not define your own):
 `Prelude`, `List`, `Array`, `Option`, `Result`, `Dict`, `Set`, `HashDict`,
-`HashSet`, `PriorityQueue`, `String`, `Bytes`, `Int`, `Float`, `Char`, `Concurrency`, `Net`,
+`HashSet`, `PriorityQueue`, `Deque`, `String`, `Bytes`, `Int`, `Float`, `Char`, `Concurrency`, `Net`,
 `Async`, `Stream`, `Io`, `Headers`, `Url`, `Http`, `Tls`, and the date & time
 modules `Instant`, `Duration`, `LocalDate`, `LocalTime`, `LocalDateTime`,
 `Offset`, `OffsetDateTime`, `Period`, `DayOfWeek`, `Month`, `DateTimeFormat`. The
@@ -766,6 +766,9 @@ pure updater and invokes it exactly once on the existing value or the default;
 `PriorityQueue.insert (deadline, order) task queue` stores a task without
 invoking it. `PriorityQueue.pop queue` returns `Some (priority, task, rest)`
 or `None`; the application decides when to run the task.
+`Deque.pushBack task pending` and `Deque.pushFront urgent pending` likewise
+store values. `Deque.map`, `filter`, and `foldl` run callbacks front to back;
+`foldr` runs them back to front. Each forwards the callback's effects.
 
 The capability interfaces (defined `public` in the prelude; shown here so you know
 their methods — each method's own capability appears as its effect):
@@ -1658,7 +1661,7 @@ function performs; plain arrows are pure. Collection functions are
 
 Types: `Option 'a` (`None` | `Some 'a`), `Result 'ok 'err` (`Ok 'ok` | `Err 'err`),
 `Dict 'k 'v`, `Set 'a`, `HashDict 'k 'v`, `HashSet 'a`, `PriorityQueue 'p 'a`,
-`Runtime`; the opaque
+`Deque 'a`, `Runtime`; the opaque
 concurrency handles `Task 'a`, `Channel 'a`, `Nursery`, and the opaque network
 handles `Listener`, `Connection`, `UdpSocket`. (`Bytes`, `String`, `Array`, `List`
 are built-in type constructors, also usable unqualified.)
@@ -1946,6 +1949,39 @@ union       : HashSet 'a -> HashSet 'a -> HashSet 'a
 intersection: HashSet 'a -> HashSet 'a -> HashSet 'a
 difference  : HashSet 'a -> HashSet 'a -> HashSet 'a
 isSubset    : HashSet 'a -> HashSet 'a -> Bool
+```
+
+### Deque — persistent double-ended queue
+
+Use `pushBack` with `popFront` for a FIFO, or push and pop at the same end
+for a stack. A pop returns `None` on empty and `Some (item, rest)` otherwise.
+Length, reversal and peeking take constant time. Each push or pop takes
+amortized constant time along a sequence of updates, logarithmic worst case.
+`append` pushes the shorter input onto the longer one. Earlier snapshots
+remain valid. Structural equality can see the direction and tree shape;
+compare `toList` results to compare only contents.
+
+```
+empty     : Deque 'a
+singleton : 'a -> Deque 'a
+length    : Deque 'a -> Int
+isEmpty   : Deque 'a -> Bool
+peekFront : Deque 'a -> Option 'a
+peekBack  : Deque 'a -> Option 'a
+pushFront : 'a -> Deque 'a -> Deque 'a
+pushBack  : 'a -> Deque 'a -> Deque 'a
+popFront  : Deque 'a -> Option ('a * Deque 'a)
+popBack   : Deque 'a -> Option ('a * Deque 'a)
+reverse   : Deque 'a -> Deque 'a
+append    : Deque 'a -> Deque 'a -> Deque 'a
+fromList  : List 'a -> Deque 'a
+toList    : Deque 'a -> List 'a
+fromArray : Array 'a -> Deque 'a
+toArray   : Deque 'a -> Array 'a
+map       : ('a -> 'b / 'e) -> Deque 'a -> Deque 'b / 'e
+filter    : ('a -> Bool / 'e) -> Deque 'a -> Deque 'a / 'e
+foldl     : ('s -> 'a -> 's / 'e) -> 's -> Deque 'a -> 's / 'e
+foldr     : ('a -> 's -> 's / 'e) -> 's -> Deque 'a -> 's / 'e
 ```
 
 ### PriorityQueue — persistent min-priority queue
@@ -2556,6 +2592,7 @@ char : Arbitrary Char    string : Arbitrary String  unit : Arbitrary Unit
 list   : Arbitrary 'a -> Arbitrary (List 'a)
 array  : Arbitrary 'a -> Arbitrary (Array 'a)
 priorityQueue : Arbitrary 'p -> Arbitrary 'a -> Arbitrary (PriorityQueue 'p 'a)
+deque : Arbitrary 'a -> Arbitrary (Deque 'a)
 option : Arbitrary 'a -> Arbitrary (Option 'a)
 result : Arbitrary 'a -> Arbitrary 'e -> Arbitrary (Result 'a 'e)
 tuple2 : Arbitrary 'a -> Arbitrary 'b -> Arbitrary ('a * 'b)

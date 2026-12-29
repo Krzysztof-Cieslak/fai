@@ -73,6 +73,20 @@ retired; IDs are not reused).
 
 ## Decision log
 
+- `Deque 'a` adapts the padded finger tree in [Lorenzen, Leijen and
+  Swierstra, §4.3](https://doi.org/10.1145/3607840) to both ends. An outer
+  digit holds ordinary elements; inner digits hold perfect binary blocks of
+  equal height. This keeps the recursive types regular. Two single fingers
+  share one node and a saved cell. Otherwise digits of combined length `d`
+  need one parent, two digit cells and `d - 3` nearby spares. A carry spends a
+  spare on a pair; borrowing reverses the transfer. The middle contains `m`
+  pairs in an `m`-item tree, so the tree holds exactly one three-slot cell per
+  element. A nonempty wrapper holds length, direction and tree. A cascade
+  needs logarithmic stack; an unshared path can recycle cells at every level.
+  A retained version shares untouched blocks. Reversal exchanges the logical
+  ends, and callbacks observe logical order. Compare `toList` results when
+  only contents matter. Property tests draw and shrink logical lists.
+
 - `PriorityQueue 'p 'a` uses a leftist min-heap. Merge compares root priorities
   and unpacks the chosen root before recursing. A unique root can supply the
   six-slot node on return. Cached rank is one plus the right rank, bounded by

@@ -1,0 +1,503 @@
+module Deque
+
+// A finger holds one to three entries at either end, outside first.
+// Each level of the middle tree stores pairs in left-to-right order.
+// Leaves pair actual elements. Forks pair blocks of the same height.
+type Digit 'a =
+  | One 'a Unit Unit
+  | Two 'a 'a Unit
+  | Three 'a 'a 'a
+
+type Block 'a =
+  | Leaves 'a 'a Unit
+  | Fork (Block 'a) (Block 'a) Unit
+
+// The second parameter is the item at this level: an element at the
+// outside, a Block at every inner level. The padding and saved cells
+// adapt the three-slot representation of Lorenzen, Leijen and Swierstra,
+// "FP²: Fully in-Place Functional Programming", §4.3, to both ends.
+//
+// A Thin level has two single fingers and saves one cell. In Deep the
+// finger lengths sum to d >= 3, and d - 3 cells are saved. These cells
+// wrap the middle, ready for the next carry. A level with m middle
+// items pays for m pairs and an m-item tree. With the saved cells the
+// tree therefore uses one three-slot cell per element. A nonempty queue
+// also has a wrapper for its length, direction and tree.
+type Tree 'a 'item =
+  | End
+  | Single 'item Unit Unit
+  | Thin 'item (Credit 'a) 'item
+  | Deep (Digit 'item) (Tree 'a (Block 'a)) (Digit 'item)
+  | Spare (Tree 'a 'item) Unit Unit
+
+type Credit 'a =
+  | Saved (Tree 'a (Block 'a)) Unit Unit
+
+/// A persistent double-ended queue. Each end takes amortized constant
+/// time along a sequence of updates. An individual carry can cross a
+/// logarithmic number of levels. A retained version keeps its contents.
+/// Compare `toList` results for equality by contents; structural equality
+/// also sees the tree shape and direction.
+public opaque type Deque 'a =
+  | Empty
+  | Queue Int Bool (Tree 'a 'a)
+
+/// An empty deque.
+public empty : Deque 'a
+let empty = Empty
+
+/// A deque containing one element.
+public singleton : 'a -> Deque 'a
+let singleton x = Queue 1 false (Single x () ())
+
+/// Number of elements, in constant time.
+public length : Deque 'a -> Int
+let length q =
+  match q with
+  | Empty -> 0
+  | Queue n _ _ -> n
+
+/// True when both ends are empty.
+public isEmpty : Deque 'a -> Bool
+let isEmpty q = length q = 0
+example: isEmpty empty
+
+/// Reverse in constant time by exchanging the roles of the two ends.
+public reverse : Deque 'a -> Deque 'a
+let reverse q =
+  match q with
+  | Empty -> Empty
+  | Queue n flipped tree -> Queue n (n > 1 && not flipped) tree
+example: peekFront (reverse (fromList [1, 2, 3])) = Some 3
+
+let top digit =
+  match digit with
+  | One x _ _ | Two x _ _ | Three x _ _ -> x
+
+let peek left tree =
+  match tree with
+  | End -> None
+  | Single x _ _ -> Some x
+  | Thin x _ y -> Some (if left then x else y)
+  | Deep front _ back -> Some (top (if left then front else back))
+  | Spare rest _ _ -> peek left rest
+
+/// Inspect the front in constant time.
+public peekFront : Deque 'a -> Option 'a
+let peekFront q =
+  match q with
+  | Empty -> None
+  | Queue _ flipped tree -> peek (not flipped) tree
+
+/// Inspect the back in constant time.
+public peekBack : Deque 'a -> Option 'a
+let peekBack q =
+  match q with
+  | Empty -> None
+  | Queue _ flipped tree -> peek flipped tree
+example: peekFront empty = None
+example: peekBack (singleton "one") = Some "one"
+
+// On overflow, keep the two outer entries and push the inner pair
+// into the middle. The first Spare becomes the pair. The new cell is
+// needed only where the carry stops. A smaller digit can reuse its own
+// cell and store the new cell for a later carry.
+let grow carry left x tree =
+  match tree with
+  | End -> Single x () ()
+  | Single a _ _ ->
+    let center = Saved End () ()
+    if left then Thin x center a else Thin a center x
+  | Thin a credit b ->
+    let near = if left then a else b
+    let far = if left then b else a
+    let next = Two x near ()
+    let (Saved middle _ _) = credit
+    let there = One far () ()
+    if left then Deep next middle there else Deep there middle next
+  | Deep front middle back ->
+    let here = if left then front else back
+    let there = if left then back else front
+    match here with
+    | One y _ _ ->
+      let next = Two x y ()
+      let center = Spare middle () ()
+      if left then Deep next center there else Deep there center next
+    | Two y z _ ->
+      let next = Three x y z
+      let center = Spare middle () ()
+      if left then Deep next center there else Deep there center next
+    | Three y z w ->
+      let next = Two x y ()
+      let center = if left then carry left z w middle else carry left w z middle
+      if left then Deep next center there else Deep there center next
+  | Spare t _ _ -> Spare (grow carry left x t) () ()
+
+let carryBlocks left a b center =
+  match center with
+  | Spare middle _ _ -> grow carryBlocks left (Fork a b ()) middle
+  | _ -> grow carryBlocks left (Fork a b ()) center
+
+let carryElements left a b center =
+  match center with
+  | Spare middle _ _ -> grow carryBlocks left (Leaves a b ()) middle
+  | _ -> grow carryBlocks left (Leaves a b ()) center
+
+/// Add a new front element.
+public pushFront : 'a -> Deque 'a -> Deque 'a
+let pushFront x q =
+  match q with
+  | Empty -> singleton x
+  | Queue n flipped tree -> Queue (n + 1) flipped (grow carryElements (not flipped) x tree)
+
+/// Add a new back element.
+public pushBack : 'a -> Deque 'a -> Deque 'a
+let pushBack x q =
+  match q with
+  | Empty -> singleton x
+  | Queue n flipped tree -> Queue (n + 1) flipped (grow carryElements flipped x tree)
+example: peekFront (pushFront 1 (singleton 2)) = Some 1
+example: peekBack (pushBack 2 (singleton 1)) = Some 2
+
+type Pull 'a 'item =
+  | NoItem
+  | Taken 'item (Tree 'a 'item) Unit
+
+type Refill 'a 'item =
+  | Absent
+  | Borrowed 'item 'item (Credit 'a)
+
+// A shrinking digit pays for its new parent with one saved cell. If
+// there was no spare, both digits are now singletons and become Thin.
+// Other shapes in this branch are unreachable for a valid tree.
+let smaller front middle back =
+  match middle with
+  | Spare rest _ _ -> Deep front rest back
+  | _ ->
+    match front with
+    | One a _ _ ->
+      let saved = Saved middle () ()
+      match back with
+      | One b _ _ -> Thin a saved b
+      | _ -> End
+    | _ -> End
+
+let reduce left next middle there =
+  smaller (if left then next else there) middle (if left then there else next)
+
+// If the middle has no pair left, its unused cells pay for splitting
+// the opposite digit. Its innermost item comes out at the near end.
+// One, Two and Three arrive with zero, one and two spare cells.
+let vacant tree =
+  match tree with
+  | End -> true
+  | Spare rest _ _ -> vacant rest
+  | _ -> false
+
+let lastDigit left middle other =
+  match other with
+  | One a _ _ -> Single a () ()
+  | Two a b _ ->
+    let front = if left then b else a
+    let back = if left then a else b
+    match middle with
+    | Spare rest _ _ -> Thin front (Saved rest () ()) back
+    | _ -> End
+  | Three a b c ->
+    let here = Two c b ()
+    match middle with
+    | Spare rest _ _ -> reduce left here rest (One a () ())
+    | _ -> End
+
+let refill left near saved far =
+  let front = if left then near else far
+  let back = if left then far else near
+  let (Saved rest _ _) = saved
+  Deep front rest back
+
+let refillFromMiddle borrow left middle there =
+  if vacant middle then
+    lastDigit left middle there
+  else
+    match borrow left middle with
+    | Absent -> End
+    | Borrowed a b saved -> refill left (Two a b ()) saved there
+
+// The released root carries the item back out. On underflow a Thin
+// level turns its saved cell into the far digit. A Deep level saves the
+// depleted digit instead: its replacement will be one item longer.
+let pull borrow left tree =
+  match tree with
+  | End -> NoItem
+  | Single x _ _ -> Taken x End ()
+  | Thin a credit b ->
+    let x = if left then a else b
+    let y = if left then b else a
+    let (Saved center _ _) = credit
+    let there = One y () ()
+    Taken x (refillFromMiddle borrow left center there) ()
+  | Deep front middle back ->
+    let here = if left then front else back
+    let there = if left then back else front
+    match here with
+    | Three x y z -> Taken x (reduce left (Two y z ()) middle there) ()
+    | Two x y _ -> Taken x (reduce left (One y () ()) middle there) ()
+    | One x _ _ -> Taken x (refillFromMiddle borrow left (Spare middle () ()) there) ()
+  | Spare t _ _ ->
+    match pull borrow left t with
+    | NoItem -> NoItem
+    | Taken x rest _ -> Taken x (Spare rest () ()) ()
+
+// A pair and its return cell become the two items and one saved cell.
+// Only the outer level can encounter Leaves; inner pairs are Forks.
+let borrowBlocks left middle =
+  match pull borrowBlocks left middle with
+  | NoItem -> Absent
+  | Taken block rest _ ->
+    let saved = Saved rest () ()
+    match block with
+    | Fork a b _ -> if left then Borrowed a b saved else Borrowed b a saved
+    | _ -> Absent
+
+let borrowElements left middle =
+  match pull borrowBlocks left middle with
+  | NoItem -> Absent
+  | Taken block rest _ ->
+    let saved = Saved rest () ()
+    match block with
+    | Leaves a b _ -> if left then Borrowed a b saved else Borrowed b a saved
+    | _ -> Absent
+
+let pop front q =
+  match q with
+  | Empty -> None
+  | Queue 1 _ (Single x _ _) -> Some (x, Empty)
+  | Queue n flipped tree ->
+    let reversed = n > 2 && flipped
+    match pull borrowElements (front <> flipped) tree with
+    | NoItem -> None
+    | Taken x rest _ -> Some (x, Queue (n - 1) reversed rest)
+
+/// Remove the front, returning the element and remainder, or None.
+public popFront : Deque 'a -> Option ('a * Deque 'a)
+let popFront queue = pop true queue
+
+/// Remove the back, returning the element and remainder, or None.
+public popBack : Deque 'a -> Option ('a * Deque 'a)
+let popBack queue = pop false queue
+example: popFront empty = None
+example: popBack empty = None
+example: popFront (singleton "first") = Some ("first", empty)
+example: popBack (pushFront 1 (singleton 2)) = Some (2, singleton 1)
+
+/// Build from front to back.
+public fromList : List 'a -> Deque 'a
+let fromList items = List.foldl (fun q x -> pushBack x q) empty items
+
+/// Build in increasing index order.
+public fromArray : Array 'a -> Deque 'a
+let fromArray items = Array.foldl (fun q x -> pushBack x q) empty items
+
+let visitDigit f step forward outside state digit =
+  match digit with
+  | One x _ _ -> step forward f state x
+  | Two x y _ ->
+    let next = step forward f state (if outside then x else y)
+    step forward f next (if outside then y else x)
+  | Three x y z ->
+    let next = step forward f state (if outside then x else z)
+    step forward f (step forward f next y) (if outside then z else x)
+
+// Traverse the tree directly. A reversed traversal exchanges both
+// ends and visits each inner block right-to-left. The first digit is
+// always read outside-in; the last is always read inside-out.
+let visit f step nested forward state tree =
+  match tree with
+  | End -> state
+  | Single x _ _ -> step forward f state x
+  | Thin x (Saved center _ _) y ->
+    let first = step forward f state (if forward then x else y)
+    let mid = nested forward f first center
+    step forward f mid (if forward then y else x)
+  | Deep front center back ->
+    let start = if forward then front else back
+    let stop = if forward then back else front
+    let mid = nested forward f (visitDigit f step forward true state start) center
+    visitDigit f step forward false mid stop
+  | Spare t _ _ -> visit f step nested forward state t
+
+let visitBlock forward f state block =
+  match block with
+  | Leaves x y _ -> if forward then f (f state x) y else f (f state y) x
+  | Fork a b _ ->
+    let first = if forward then a else b
+    let last = if forward then b else a
+    visitBlock forward f (visitBlock forward f state first) last
+
+visitMiddle : Bool -> ('s -> 'a -> 's / 'e) -> 's -> Tree 'a (Block 'a) -> 's / 'e
+let visitMiddle forward f state tree = visit f visitBlock visitMiddle forward state tree
+
+// Adapt a right-fold callback inside the block traversal. The adapter
+// does not escape to a different level.
+let rightBlock forward f state block = visitBlock forward (fun s x -> f x s) state block
+
+rightMiddle : Bool -> ('a -> 's -> 's / 'e) -> 's -> Tree 'a (Block 'a) -> 's / 'e
+let rightMiddle forward f state tree = visit f rightBlock rightMiddle forward state tree
+
+/// Visit elements from front to back in order.
+public foldl : ('s -> 'a -> 's / 'e) -> 's -> Deque 'a -> 's / 'e
+let foldl f state q =
+  match q with
+  | Empty -> state
+  | Queue _ flipped tree ->
+    visit f (fun _ step s x -> step s x) visitMiddle (not flipped) state tree
+example: foldl (fun n x -> n * 10 + x) 0 (fromList [1, 2, 3]) = 123
+
+/// Visit elements from back to front in order.
+public foldr : ('a -> 's -> 's / 'e) -> 's -> Deque 'a -> 's / 'e
+let foldr f state q =
+  match q with
+  | Empty -> state
+  | Queue _ flipped tree -> visit f (fun _ step s x -> step x s) rightMiddle flipped state tree
+example: foldr (fun x n -> n * 10 + x) 0 (fromList [1, 2, 3]) = 321
+
+/// Return the elements in front-to-back order.
+public toList : Deque 'a -> List 'a
+let toList q = foldr (fun x xs -> x :: xs) [] q
+example: toList (pushFront 1 (pushBack 3 (singleton 2))) = [1, 2, 3]
+forall xs: toList (fromList xs) = xs
+forall xs: toList (reverse (fromList xs)) = List.reverse xs
+
+/// Return the elements in front-to-back order.
+public toArray : Deque 'a -> Array 'a
+let toArray q = foldl (fun xs x -> Array.push x xs) (Array.withCapacity (length q)) q
+forall xs: toArray (fromArray xs) = xs
+
+/// Concatenate by pushing the shorter side onto the longer one. This
+/// takes amortized linear time in the length of the shorter input.
+public append : Deque 'a -> Deque 'a -> Deque 'a
+let append a b =
+  if length a <= length b then foldr pushFront b a else foldl (fun q x -> pushBack x q) a b
+forall xs ys: toList (append (fromList xs) (fromList ys)) = List.append xs ys
+
+/// Keep matching elements, testing each exactly once from front to back.
+public filter : ('a -> Bool / 'e) -> Deque 'a -> Deque 'a / 'e
+let filter keep q = foldl (fun acc x -> if keep x then pushBack x acc else acc) empty q
+example: toList (filter (fun x -> x % 2 = 0) (fromList [1, 2, 3, 4])) = [2, 4]
+
+// Map in logical order but keep the physical shape, including every
+// saved cell. A unique tree can supply all the result's storage.
+let mapDigit forward f digit =
+  match digit with
+  | One x _ _ -> One (f x) () ()
+  | Two x y _ ->
+    if forward then
+      Two (f x) (f y) ()
+    else
+      let b = f y
+      Two (f x) b ()
+  | Three x y z ->
+    if forward then
+      Three (f x) (f y) (f z)
+    else
+      let c = f z
+      let b = f y
+      Three (f x) b c
+
+let mapBlock forward f block =
+  match block with
+  | Leaves x y _ ->
+    if forward then
+      Leaves (f x) (f y) ()
+    else
+      let b = f y
+      Leaves (f x) b ()
+  | Fork a b _ ->
+    if forward then
+      Fork (mapBlock forward f a) (mapBlock forward f b) ()
+    else
+      let right = mapBlock forward f b
+      Fork (mapBlock forward f a) right ()
+
+let mapTree forward f nested tree =
+  match tree with
+  | End -> End
+  | Single x _ _ -> Single (f x) () ()
+  | Thin x credit y ->
+    let start = if forward then x else y
+    let stop = if forward then y else x
+    let first = f start
+    let (Saved middle _ _) = credit
+    let saved = Saved (nested middle) () ()
+    let last = f stop
+    if forward then Thin first saved last else Thin last saved first
+  | Deep front middle back ->
+    let start = if forward then front else back
+    let stop = if forward then back else front
+    let first = mapDigit true f start
+    let center = nested middle
+    let last = mapDigit false f stop
+    if forward then Deep first center last else Deep last center first
+  | Spare rest _ _ -> Spare (mapTree forward f nested rest) () ()
+
+mapMiddle : Bool -> ('a -> 'b / 'e) -> Tree 'a (Block 'a) -> Tree 'b (Block 'b) / 'e
+let mapMiddle forward f tree =
+  mapTree forward (fun block -> mapBlock forward f block) (fun t -> mapMiddle forward f t) tree
+
+/// Apply a function once per element, from front to back.
+public map : ('a -> 'b / 'e) -> Deque 'a -> Deque 'b / 'e
+let map f q =
+  match q with
+  | Empty -> Empty
+  | Queue n flipped tree ->
+    Queue n flipped (mapTree (not flipped) f (fun t -> mapMiddle (not flipped) f t) tree)
+forall xs: toList (map Int.toString (reverse (fromList xs))) = List.map Int.toString (List.reverse xs)
+
+// Verify the internal space invariant independently of traversal and
+// cached length. At level h, each block contains exactly 2^h elements.
+let validBlock height block =
+  match block with
+  | Leaves _ _ _ -> height = 1
+  | Fork a b _ -> height > 1 && validBlock (height - 1) a && validBlock (height - 1) b
+
+let digitCount valid digit =
+  match digit with
+  | One x _ _ -> if valid x then 1 else -1
+  | Two x y _ -> if valid x && valid y then 2 else -1
+  | Three x y z -> if valid x && valid y && valid z then 3 else -1
+
+let checkedCount valid nested spares tree =
+  match tree with
+  | Spare rest _ _ -> if spares > 0 then checkedCount valid nested (spares - 1) rest else -1
+  | End -> if spares = 0 then 0 else -1
+  | Single x _ _ -> if spares = 0 && valid x then 1 else -1
+  | Thin x (Saved middle _ _) y ->
+    let m = nested 0 middle
+    if spares = 0 && valid x && valid y && m >= 0 then 2 + 2 * m else -1
+  | Deep front middle back ->
+    let d = digitCount valid front + digitCount valid back
+    if spares <> 0 || d < 3 then
+      -1
+    else
+      let m = nested (d - 3) middle
+      if m < 0 then -1 else d + 2 * m
+
+let checkMiddle height spares tree =
+  checkedCount (validBlock height) (checkMiddle (height + 1)) spares tree
+
+let valid q =
+  match q with
+  | Empty -> true
+  | Queue n flipped tree ->
+    n > 0 && (n > 1 || not flipped) && checkedCount (fun _ -> true) (checkMiddle 1) 0 tree = n
+
+let checkEnds q =
+  valid q && match popFront q with
+  | None -> isEmpty q
+  | Some (x, rest) ->
+    peekFront q = Some x && match popBack rest with
+    | None -> isEmpty rest
+    | Some (y, middle) -> peekBack rest = Some y && valid rest && checkEnds middle
+forall q: checkEnds q
+forall xs ys: checkEnds (append (reverse (fromList xs)) (fromList ys))
+forall q x y: valid (map identity (pushFront x (pushBack y q)))

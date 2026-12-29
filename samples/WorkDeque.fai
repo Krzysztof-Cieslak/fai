@@ -1,0 +1,26 @@
+module WorkDeque
+
+/// Normal jobs join the back. An urgent job goes straight to the front.
+public schedule : Bool -> String -> Deque String -> Deque String
+let schedule urgent job pending =
+  if urgent then Deque.pushFront job pending else Deque.pushBack job pending
+
+let pending = Deque.empty |> schedule false "read" |> schedule false "write"
+
+let revised = schedule true "recover" pending
+example: Deque.toList revised = ["recover", "read", "write"]
+example: Deque.peekFront pending = Some "read"
+example: match Deque.popFront revised with
+| None -> false
+| Some (first, rest) -> first = "recover" && Deque.toList rest = Deque.toList pending
+example: match Deque.popBack revised with
+| None -> false
+| Some (last, rest) -> last = "write" && Deque.toList rest = ["recover", "read"]
+
+/// Tasks can also hold a queue of follow-up tasks.
+type TaskPlan =
+  | Plan String (Deque TaskPlan)
+
+let children (Plan _ more) = more
+forall task: Deque.length (children task) = List.length (Deque.toList (children task))
+forall q: Deque.reverse (Deque.reverse q) = q

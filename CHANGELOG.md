@@ -19,6 +19,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `Deque 'a` provides a persistent double-ended queue with amortized
+  constant-time pushes and pops, constant-time reversal and a `Test.deque`
+  generator. Rename any application module named `Deque`, which is now reserved.
 - `PriorityQueue 'p 'a` is a persistent min-priority queue with logarithmic
   insert, merge and pop, constant-time peek and size, and a `Test.priorityQueue`
   generator. `PriorityQueue` is now a reserved standard module name; rename

@@ -44,6 +44,7 @@ let resolve ctx name =
     "HashDict",
     "HashSet",
     "PriorityQueue",
+    "Deque",
     "Path",
     "Instant",
     "Duration",

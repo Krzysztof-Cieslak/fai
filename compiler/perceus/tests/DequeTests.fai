@@ -1,0 +1,140 @@
+module DequeTests
+
+let agrees q xs =
+  let length = Deque.length q = List.length xs && Deque.isEmpty q = List.isEmpty xs
+  let ends = Deque.peekFront q = List.head xs && Deque.peekBack q = List.head (List.reverse xs)
+  length && ends && Deque.toList q = xs && Deque.foldl (fun a x -> x :: a) [] q = List.reverse xs
+
+// Retain the old value across each operation and check it before
+// continuing with the new value. The oracle uses ordinary lists.
+let walk commands q xs =
+  match commands with
+  | [] -> agrees q xs
+  | x :: rest ->
+    let next changed ys = agrees q xs && walk rest changed ys
+    let op = Int.floorMod x 11
+    if op < 3 then
+      next (Deque.pushFront x q) (x :: xs)
+    else if op < 6 then
+      next (Deque.pushBack x q) (List.append xs [x])
+    else if op < 8 then
+      match (Deque.popFront q, xs) with
+      | (Some (a, more), b :: bs) -> a = b && next more bs
+      | (None, []) -> next q xs
+      | _ -> false
+    else if op < 10 then
+      match (Deque.popBack q, List.reverse xs) with
+      | (Some (a, more), b :: bs) -> a = b && next more (List.reverse bs)
+      | (None, []) -> next q xs
+      | _ -> false
+    else
+      next (Deque.reverse q) (List.reverse xs)
+
+let trace commands =
+  Expect.isTrue "a snapshot disagrees with the list" (walk commands Deque.empty [])
+
+let joining (xs, ys) =
+  let front = Deque.reverse (Deque.fromList xs)
+  let back = Deque.fromList ys
+  let joined = Deque.append front back
+  let all = List.append (List.reverse xs) ys
+  let keep n = n % 3 = 1
+  Expect.all [
+    Expect.isTrue "the joined sequence retains both ends" (agrees joined all),
+    Expect.isTrue "filter preserves order" (agrees (Deque.filter keep joined) (List.filter keep all)),
+    Expect.isTrue "mapping may change the element type" (agrees (Deque.map Int.toString joined) (List.map Int.toString all)),
+    Expect.isTrue "both inputs still match" (agrees front (List.reverse xs) && agrees back ys)
+  ]
+
+let generated q =
+  let xs = Deque.toList q
+  let kit = Test.deque Test.int
+  let smaller candidate = agrees candidate (Deque.toList candidate)
+  Expect.all [
+    Expect.isTrue "valid generated queue" (agrees q xs),
+    Expect.isTrue "shrinking rebuilds the fingers" (List.all smaller (kit.shrink q))
+  ]
+
+let boundaries _ =
+  let q = Deque.reverse (Deque.singleton (-9223372036854775808))
+  let wider = Deque.pushFront 9223372036854775807 q
+  let final = Deque.reverse wider
+  Expect.all [
+    Expect.isTrue "empty and singleton reversals keep canonical values" (Deque.reverse Deque.empty = Deque.empty && Deque.popBack q = Some (-9223372036854775808, Deque.empty)),
+    Expect.isTrue "two full-width elements" (Deque.popFront final = Some (-9223372036854775808, Deque.singleton 9223372036854775807)),
+    Expect.isTrue "empty pops are total" (Deque.popFront Deque.empty = None && Deque.popBack Deque.empty = None)
+  ]
+
+let retained _ =
+  let xs = List.range 0 4092
+  let original = Deque.fromList xs
+  let before = Deque.pushFront (-1) original
+  let after = Deque.pushBack 4092 original
+  let reversed = Deque.reverse original
+  let updated = Deque.map (fun x -> 2 * x) reversed
+  Expect.all [
+    Expect.isTrue "front branch" (agrees before (-1 :: xs)),
+    Expect.isTrue "back carry" (agrees after (List.range 0 4093)),
+    Expect.isTrue "reversed branch" (agrees updated (List.reverse (List.map (fun x -> 2 * x) xs))),
+    Expect.isTrue "original" (agrees original xs && agrees reversed (List.reverse xs))
+  ]
+
+let floats xs =
+  let data = Array.fromList xs
+  let q = Deque.fromArray data
+  Expect.isTrue "raw slots preserve exact IEEE values" (Deque.toArray (Deque.reverse q) = Array.reverse data && Deque.toArray q = data)
+
+let functions _ =
+  let q = Deque.fromList (List.map (fun n -> fun x -> x + n) (List.range 0 100))
+  let larger = Deque.append q q
+  let applied = Deque.map (fun f -> f 1) larger
+  let expected = List.range 1 101
+  Expect.isTrue "every closure keeps its environment" (agrees applied (List.append expected expected))
+
+let storage n stats = Expect.all [
+  RuntimeStats.count "one tree cell per item and the queue wrapper" (n + 1) stats.allocations,
+  RuntimeStats.count "uniform three-slot cells" ((n + 1) * 32) stats.allocatedBytes,
+  RuntimeStats.count "only the final structure stays live" (n + 1) stats.peakLiveObjects
+]
+
+// 4 * (2^10 - 1) pushes at one end leave ten consecutive full digits.
+// An unbuffered tree reaches the same total after the carry, but would
+// allocate eleven cells during that push. Check both sides of the step.
+let carries mode ctx =
+  let before = RuntimeStats.measure ctx mode 4092 4092 (storage 4092)
+  let after = RuntimeStats.measure ctx mode 4093 4093 (storage 4093)
+  Expect.all [before, after]
+
+let drain ctx =
+  RuntimeStats.measure ctx "dequeDrain" 8193 (8193 / 3) (fun stats -> Expect.all [
+    RuntimeStats.count "only the returned pairs" (8194 + 8193) stats.allocations,
+    RuntimeStats.count "no intermediate storage for borrowing from the middle" (8194 * 32 + 8193 * 24) stats.allocatedBytes
+  ])
+
+let mapped ctx = RuntimeStats.measure ctx "dequeMap" 1024 (1024 * 1025 / 2) (storage 1024)
+
+let shared ctx =
+  RuntimeStats.measure ctx "dequeShared" 4092 8183 (fun stats ->
+    Expect.isTrue "only the changed fingers and their spares are copied" (stats.allocations > 4094 && stats.allocations <= 4093 + 40))
+
+let rotate =
+  RuntimeStats.bounded "dequeRotate" 257 8192 (fun n ->
+    n % 127) (fun n stats ->
+    RuntimeStats.count "one pop result and one new entry per turn" (128 + 2 * n) stats.allocations)
+
+tests : Test.Suite Test.Context { Env, ProcessHost.Process }
+let tests = Test.describe "persistent deque" [
+  Test.property "interleaved operations and all retained snapshots follow a list" (Test.list Test.int) trace,
+  Test.property "concatenate both ways and transform without changing the inputs" (Test.tuple2 (Test.list Test.int) (Test.list Test.int)) joining,
+  Test.property "the arbitrary and its shrinker preserve logical contents" (Test.deque Test.int) generated,
+  Test.property "round-trip Float bits through reversed arrays" (Test.list Test.floatAll) floats,
+  Test.test "empty, singleton and two-item transitions" boundaries,
+  Test.test "branch a long queue at a cascade of full digits" retained,
+  Test.test "duplicate a queue of captured functions" functions,
+  Test.test "saved cells pay for every recursive back carry" (carries "dequeBack"),
+  Test.test "alternating ends share the spare cells" (carries "dequeBoth"),
+  Test.test "draining alternating ends reuses all inner cells" drain,
+  Test.test "mapping a reversed queue and folding reuse all storage" mapped,
+  Test.test "a shared cascading carry copies a logarithmic path" shared,
+  Test.test "moving the front to the back keeps bounded live storage" rotate
+]

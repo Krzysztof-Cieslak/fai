@@ -241,6 +241,31 @@ let priorityOwner rt path temp =
     ]
   | _ -> Expect.fail "the minimum was lost"
 
+let skipFront n q =
+  if n = 0 then
+    q
+  else
+    match Deque.popFront q with
+    | Some (_, rest) -> skipFront (n - 1) rest
+    | None -> Deque.empty
+
+dequeOwner : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let dequeOwner rt path temp =
+  let items = Array.init 129 (fun i -> if i = 63 then Some temp else None)
+  let q = skipFront 63 (Deque.fromArray items)
+  let held = exists rt.fs path true
+  match Deque.popBack (Deque.reverse q) with
+  | Some (Some item, rest) ->
+    let valid = rt.fs.temporaryPath item = Ok path
+    let gone = exists rt.fs path false
+    Expect.all [
+      held,
+      Expect.isTrue "the inner pair delivered the original handle" valid,
+      gone,
+      Expect.equal Int.toString 65 (Deque.length rest)
+    ]
+  | _ -> Expect.fail "the inner pair lost its handle"
+
 snapshot : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
 let snapshot rt path temp =
   let original = [| Some temp |]
@@ -738,6 +763,7 @@ tests : Test.Suite Test.Context { Clock, Concurrency, FileSystem, Net, Tls }
 let tests = Test.describe "last use of native resources" [
   Test.test "sorting retains the pivot through its last comparison and output slot" (withOwner pivot),
   Test.test "popping a priority queue releases the handle before the remaining heap" (withOwner priorityOwner),
+  Test.test "deque spares release a removed handle while the rest stays live" (withOwner dequeOwner),
   Test.test "array reversal transfers each resource into its new position" (withOwner reversed),
   Test.test "array membership releases an element with its last owner" (withOwner membership),
   Test.test "List.dropWhile releases a skipped owner before advancing" (withOwner dropPrefix),
