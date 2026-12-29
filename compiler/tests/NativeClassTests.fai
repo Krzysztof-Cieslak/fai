@@ -66,8 +66,54 @@ let agrees words =
     vector = bit && scalar = (if bit then 1 else 0)
   Expect.isTrue "every byte has one consistent scalar and vector answer" (Bytes.length data = 288 && List.all check (List.range 0 256))
 
+let smallSet mask enabledHere =
+  let code = "let f text = Prim.stringBytesAll text " ++ mask
+  let result = run code enabled (FunctionalBackend.empty 2048)
+  let word op =
+    match op with
+    | Machine.Imm Machine.BitAnd _ 0x7f7f7f7f7f7f7f7f -> true
+    | _ -> false
+  match entry result with
+  | Some { functions = fn :: _ | _ } ->
+    Expect.isTrue mask (List.isEmpty result.output.diagnostics && List.member "fai_string_bytes_all_table" (ScalarCodeTests.calls fn) && List.any word (ScalarCodeTests.operations fn) = enabledHere)
+  | _ -> Expect.fail mask
+
+let exact words =
+  match NativeClasses.intervals words with
+  | None -> false
+  | Some plan ->
+    let table = NativeClasses.encode words
+    let check i =
+      let present =
+        if i >= 128 then plan.high else List.any (fun (a, b) -> a <= i && i <= b) plan.low
+      present = (Bytes.unsafeGet i table = 1)
+    List.all check (List.range 0 256)
+
+let interval (x, y, b) =
+  let a = Int.and x 127
+  let c = Int.and y 127
+  let lower = if a < c then a else c
+  let upper = if a > c then a else c
+  let member i = (lower <= i && i <= upper) || i = 0
+  let add word i = if member i then Int.or word (Int.shiftLeft 1 (i % 64)) else word
+  let first = List.foldl add 0 (List.range 0 64)
+  let second = List.foldl add 0 (List.range 64 128)
+  let high = if b then -1 else 0
+  Expect.isTrue "one or two intervals cover exactly the supplied class" (exact (first, second, high, high))
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "compiled byte membership" [
+  Test.test "a closed interval permits whole-word checks" (fun _ ->
+    smallSet "0xffffffff00000000 0x7fffffffffffffff 0 0" true),
+  Test.test "an extra singleton and a full upper half need no rescan" (fun _ ->
+    smallSet "0xffffffff00000200 0x7fffffffffffffff (-1) (-1)" true),
+  Test.test "three separate low ranges use the table" (fun _ -> smallSet "0x15 0 0 0" false),
+  Test.test "a nonuniform upper half uses the table" (fun _ ->
+    smallSet "0xffffffff00000000 0x7fffffffffffffff 0 1" false),
+  Test.test "an empty low half keeps the ordinary reader" (fun _ -> smallSet "0 0 (-1) (-1)" false),
+  Test.test "the two boundary members can occupy separate singleton runs" (fun _ ->
+    Expect.isTrue "0 and 127" (exact (1, 0x8000000000000000, -1, -1))),
+  Test.property "a run across a mask boundary retains its endpoints" (Test.tuple3 Test.int Test.int Test.bool) interval,
   Test.test "the borrowed span uses all four full-width literal words" (fun _ ->
     verify fixedSpan enabled "fai_bytes_span_table" 4 (Some (0x8000000000000000, 0x7fffffffffffffff, -1, -1))),
   Test.test "a literal String class uses a two-argument reader" (fun _ ->

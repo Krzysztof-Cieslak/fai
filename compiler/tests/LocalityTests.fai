@@ -53,6 +53,7 @@ let function index captures args blocks =
     counts = Dict.empty,
     id = index,
     projections = Dict.empty,
+    replacedCall = false,
     repr = Dict.fromList (List.map (fun id -> (id, Anf.Word)) (List.append captures args)),
     shape = shape
   }

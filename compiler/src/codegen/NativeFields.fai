@@ -32,6 +32,28 @@ let components fn owner steps =
     if Set.member owner fn.loans then None else parts owner width Dict.empty steps
   | _ -> None
 
+// A last-use Int extracted from a uniform slot can immediately become
+// another uniform field. Move its original word, including a full-width
+// box, only when no other instruction or exit needs the raw integer.
+let roundTrips repr seen steps =
+  match steps with
+  | Owned.Eval { id, op = Anf.Unbox source | _ } None :: Owned.Drop owner :: Owned.Eval { op = Anf.Box value | _ } None :: tail ->
+    let forward =
+      owner = source && value = id && Dict.get id repr = Some Anf.Raw && Dict.get source repr = Some Anf.Word
+    roundTrips repr (if forward then Set.insert id seen else seen) tail
+  | _ :: rest -> roundTrips repr seen rest
+  | [] -> seen
+
+internal forwarded : Owned.Function -> Set Int
+let forwarded fn =
+  let block known row = roundTrips fn.original.repr known row.steps
+  let selected = List.foldl block Set.empty fn.blocks
+  if Set.isEmpty selected then
+    Set.empty
+  else
+    let counts = BooleanFlow.uses fn.original.blocks
+    Set.filter (fun id -> Dict.get id counts = Some 1) selected
+
 // Drop unselected components in reverse layout order at the original
 // release. Equal values in different slots still have independent owners.
 internal transferParts : Parts -> List Int -> Dict Int (List Int) -> Flow.Builder -> Dict Int (List Int) * Flow.Builder

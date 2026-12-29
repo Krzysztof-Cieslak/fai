@@ -24,6 +24,12 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Matching a tuple of two to eight simple `Option` values can skip the
   temporary tuple and `Some` cells. All initializers still run once, in
   source order, before the first pattern test.
+- Short byte searches and simple byte classes can check several positions
+  at once. `Bytes.find` and `Bytes.findIn` can read a String pattern
+  without allocating an intermediate `Bytes` buffer.
+- Native code can group adjacent `Array Int` appends, update small uniform
+  records directly and forward boxed integers between containers.
+  Shared inputs keep their original contents.
 
 ## [0.3.2] - 2026-12-28
 

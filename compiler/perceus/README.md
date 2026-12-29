@@ -39,6 +39,7 @@ The nested reader cases observe a file through a sibling path. They check
 the release point on a final projection, during a suspended or cancelled
 call, and when a closure takes an independent reference to the file.
 
+
 The [cost tests](tests/PerceusTests.fai) start a fresh [workload](measure/Main.fai)
 for each input. Allocation accounting starts after argument decoding and
 stops before printing the answer. The same workload must compute the right
@@ -54,6 +55,9 @@ insertion order needs exactly one fresh `Dict` or `Set` node per entry.
 and Float bit patterns, independently shared elements, in-place layout
 changes and partial applications. [TextSpaceTests](tests/TextSpaceTests.fai)
 checks growth, decimal appends, split views and multibyte slice boundaries.
+[ValuePathTests](tests/ValuePathTests.fai) compares literal searches with a
+byte-by-byte reference and checks grouped appends and record updates with
+aliases, growth and full-width integers.
 
 [FixedSpaceTests](tests/FixedSpaceTests.fai) uses short and long runs of the
 same loop. It checks a closed-form answer and accounts for the initial state

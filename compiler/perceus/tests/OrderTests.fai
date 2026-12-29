@@ -123,8 +123,27 @@ let observedPair first log =
   | (Some x, Some y) -> mark log 4 (x + y)
   | _ -> mark log 5 0
 
+let byteOrder log =
+  let pattern = "雪"
+  match Bytes.findIn (mark log 1 1) (mark log 2 20) (Bytes.fromString (mark log 3 pattern)) (mark log 4 (Bytes.fromString "0123456789雪abcd")) with
+  | Some n -> mark log 5 n
+  | None -> -1
+
+let wholeOrder log =
+  match Bytes.find (Bytes.fromString (mark log 1 "a")) (mark log 2 (Bytes.fromString "bbba")) with
+  | Some n -> mark log 3 n
+  | None -> -1
+
 tests : Test.Suite Test.Context { Concurrency }
 let tests = Test.describe "observable evaluation order" [
+  Test.test "range search evaluates each bound, text and buffer in order" (observe byteOrder 10 [
+    1,
+    2,
+    3,
+    4,
+    5
+  ]),
+  Test.test "whole search evaluates the buffer only once" (observe wholeOrder 3 [1, 2, 3]),
   Test.test "a missing first value still evaluates the second initializer" (observe (observedPair (-1)) 0 [
     -1,
     22,

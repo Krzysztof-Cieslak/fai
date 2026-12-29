@@ -1385,6 +1385,9 @@ server:
   part of the calling convention. The ordinary entry remains responsible for
   last uses: projecting a field can release a native resource in a sibling
   before a subsequent effect. First-class calls keep that same entry.
+  Replacing direct calls
+  with byte readers also preserves the caller's projection ownership facts
+  so that an unrelated last-use resource cannot survive an extra effect.
 
 - **D101 Inline releases.** Use the known storage layout to specialize local release
   paths. Keep tag, immortality and shared-count checks where applicable. The runtime
@@ -2320,6 +2323,15 @@ server:
   readers use atomic loads because count updates share the word. Structural
   equality/ordering/hash, projections, reuse and record update decode either form;
   a record update copies if changing its scalar bitmap changes the header size.
+  Updates of a known uniform record up to four slots can test the complete
+  header when the replacement is a known compact product. A sole local owner
+  permits replacement followed by release of the old field. A matching shared
+  layout keeps the original alive through acquisition of every other field.
+  An immediately reboxed Int can move its original uniform word, including
+  a full-width box, when the scalar has just that use. Consecutive consuming
+  appends of two to eight Ints can store into spare array capacity after one
+  atomic owner check and a combined tagged-range test. All guards precede
+  the first store. Ordinary appends handle sharing, growth and wide integers.
   Iterative destruction decodes compact metadata once for a child scan and once
   for reclaiming storage, avoiding repeated descriptor/shape classification.
   Child traversal order, shared counts and native-resource finalization remain
@@ -3238,8 +3250,16 @@ server:
     table of 256 scalar membership bytes and two 16-byte vector masks. The
     compiler records this fact on the evaluated SSA value, so a branch merge or
     changed loop argument cannot retain stale class bits. Dynamic classes
-    compute masks on demand. Short prefixes and other targets keep scalar
-    scanning; byte classes remain arbitrary and no request
+    compute masks on demand. A literal class with one or two inclusive ASCII
+    intervals and a uniform high half can check eight bytes per word in a
+    window of 8 to 64 bytes. Its first rejected byte remains observable.
+    A literal search observed only by comparing with its starting position
+    can use a bounded prefix comparison. Negative starts retain the original
+    clamping and missing-value semantics. For observable offsets, one to
+    four literal bytes can be compared at eight adjacent starts in a short
+    in-bounds window. Only the lowest matching lane is consumed. Borrowed
+    invariant Strings can carry the visible length and backing address around
+    a loop, including for slices. Byte classes remain arbitrary and no request
     data is cached. Empty protocol-metadata lists are handled directly after
     head validation, retaining framing defaults and all nonempty error ordering.
     A whole-String byte-class test borrows the inline text or the exact window

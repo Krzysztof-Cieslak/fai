@@ -130,6 +130,10 @@ let retag shared ctx =
 
 tests : Test.Suite Test.Context { Env, ProcessHost.Process }
 let tests = Test.describe "native Perceus costs" [
+  Test.test "a literal search allocates only the sixteen byte source" (fun ctx ->
+    RuntimeStats.measure ctx "search" 1 8 (totals 1 48 0)),
+  Test.test "a missing literal search allocates no pattern buffer" (fun ctx ->
+    RuntimeStats.measure ctx "search" 10 (-1) (totals 1 48 0)),
   Test.test "two present small integer results need no tuple or option cells" (fun ctx ->
     RuntimeStats.measure ctx "both" 20 42 (cells 0)),
   Test.test "a failed first pattern still needs no cell for the second present result" (fun ctx ->

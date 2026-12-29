@@ -1,0 +1,14 @@
+module BranchOwners
+
+internal type BytesOwner = { data : Bytes, file : Io.Temporary }
+
+// The reader borrows the bytes; a final use of the record still
+// releases its other fields before calling the observer.
+internal checkEmpty : (Bool -> 'a / 'e) -> BytesOwner -> 'a / 'e
+let checkEmpty read box = read (Bytes.isEmpty box.data)
+
+internal checkIndex : (Bool -> 'a / 'e) -> BytesOwner -> 'a / 'e
+let checkIndex read box =
+  match Bytes.find (Bytes.fromString "xy") box.data with
+  | None -> read false
+  | Some index -> read (index = 8)

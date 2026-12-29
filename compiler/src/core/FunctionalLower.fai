@@ -537,14 +537,18 @@ let actuals ctx names site target args builder =
 saturated : Context -> EnvMap -> Int -> Int -> Global.Name -> FunctionInfo.Target -> List Int -> Build -> Int * Build
 let saturated ctx names site head name target inputs builder =
   let ty = Dict.getOr Poly.unit site ctx.typed.types
-  match NativeRule.select name ty inputs with
-  | Some (code, ordered) -> NativeRule.emit site code ordered builder
-  | None ->
-    match (if ctx.options.inline then NativeRule.forwarding name else None) with
-    | Some op ->
+  match (NativeRule.select name ty inputs, ctx.options.inline, name, inputs) with
+  | (Some (code, ordered), _, _, _) -> NativeRule.emit site code ordered builder
+  | (None, true, { binding = "isEmpty", scope = "Bytes" }, [_]) ->
+    let (size, a) = NativeRule.emit site DataOp.ByteLength inputs (Anf.replacingCall builder)
+    let (zero, b) = Anf.add site Anf.Raw (Anf.Literal 0) a
+    Anf.add site Anf.Word (Anf.Compare "=" size zero) b
+  | _ ->
+    match (if ctx.options.inline then NativeRule.forwarding name builder else None) with
+    | Some (op, ready) ->
       match Primitive.lookup op with
       | Some spec ->
-        direct ctx names site head name (FunctionInfo.Primitive (FunctionInfo.Builtin spec)) inputs builder
+        direct ctx names site head name (FunctionInfo.Primitive (FunctionInfo.Builtin spec)) inputs ready
       | None -> Anf.error ("unknown forwarding primitive `" ++ op ++ "`") builder
     | None ->
       let projection =
@@ -604,6 +608,15 @@ let reduce ctx names site head args builder =
         pipe ctx names site a b builder
       else
         ordinaryCall ctx names site head args builder
+  | (Some (Functional.Reference { binding = "find", scope = "Bytes" }), _) | (Some (Functional.Reference { binding = "findIn", scope = "Bytes" }), _) ->
+    let eligible =
+      ctx.options.native && ctx.options.fusion && representation ctx site = Anf.Niche && builder.budget >= 8
+    match (if eligible then ByteSearch.identify ctx.typed site else None) with
+    | Some plan ->
+      let charged = { builder with budget = builder.budget - 8 }
+      let (inputs, next) = values ctx names (ByteSearch.arguments plan) [] charged
+      ByteSearch.lower site inputs next
+    | None -> ordinaryCall ctx names site head args builder
   | (Some (Functional.Reference { binding = "toString", scope = "Bytes" }), [part]) ->
     // Validate the selected bytes before allocating the String. The three
     // slice arguments keep their original strict evaluation order.

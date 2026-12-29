@@ -83,10 +83,75 @@ let byteAt value index builder =
   let (result, i) = Flow.emit Machine.I64 (Machine.LoadByte start 32) h
   (first join, Flow.enter join (Flow.jump join [result] i))
 
+// A borrowed text argument is immutable for the entire call. A loop
+// may reuse its visible length and backing address only if every edge
+// passes that same argument unchanged. These registers carry no owners.
+internal windows : Owned.Function -> List Anf.Binding -> List Int
+let windows fn all =
+  let body = fn.original
+  let text read binding =
+    match binding.op with
+    | Anf.Native DataOp.TextByte [input, _] -> Set.insert input read
+    | _ -> read
+  let repeats block =
+    match block.exit with
+    | Anf.Recur _ -> true
+    | _ -> false
+  let fixed id block =
+    match block.exit with
+    | Anf.Recur args ->
+      List.length args = List.length body.arguments && List.member (id, id) (List.zip body.arguments args)
+    | Anf.Link _ _ -> false
+    | _ -> not (List.member 0 (Anf.targets block.exit))
+  if body.id >= 0 || List.length body.blocks > 64 || not (List.any repeats body.blocks) then
+    []
+  else
+    let reads = List.foldl text Set.empty all
+    let used id =
+      Set.member id reads && Set.member id fn.loans && Dict.get id body.counts = Some ValueShape.CheckHeader && List.all (fixed id) body.blocks
+    if Set.isEmpty reads then [] else List.take 2 (List.filter used body.arguments)
+
+internal prepare : (Int -> Int) -> List Int -> List Int -> Flow.Builder -> List Int * Flow.Builder
+let prepare reg inputs args builder =
+  let address id (state, ready) =
+    let source = reg id
+    let (length, a) = load source 24 ready
+    let (window, b) = base source a
+    (window :: length :: state, b)
+  List.foldr address (args, builder) inputs
+
+internal carried : List Int -> List Int -> Dict Int (Int * Int)
+let carried ids params =
+  match (ids, params) with
+  | (id :: rest, window :: length :: more) -> Dict.insert id (window, length) (carried rest more)
+  | _ -> Dict.empty
+
+internal read : Int -> Int -> Int -> Flow.Builder -> NativeOps.Emission
+let read window length index builder =
+  let (access, a) = Flow.reserve [] builder
+  let (join, b) = Flow.reserve [Machine.I64] a
+  let (missing, c) = NativeOps.constant (-1) b
+  let (ok, d) = Flow.emit Machine.I8 (Machine.Bin Machine.UnsignedLess index length) c
+  let e = Flow.close (Machine.Branch ok (Flow.edge access []) (Flow.edge join [missing])) d
+  let (start, f) =
+    Flow.emit Machine.I64 (Machine.Bin Machine.Add window index) (Flow.enter access e)
+  let (result, g) = Flow.emit Machine.I64 (Machine.LoadByte start 32) f
+  (first join, Flow.enter join (Flow.jump join [result] g))
+
+internal matches : Int -> Window -> Flow.Builder -> NativeOps.Emission
 let matches window piece builder =
   let (actual, a) = Flow.emit piece.ty (Machine.Load piece.ty window (32 + piece.offset)) builder
   let (expected, b) = Flow.emit piece.ty (Machine.Const piece.ty piece.value) a
   Flow.emit Machine.I8 (Machine.Bin Machine.Equal actual expected) b
+
+// A bounded byte prefix may need three words. The final read can overlap
+// the preceding one, but always ends at the last supplied pattern byte.
+internal prefix : Bytes -> List Window
+let prefix data =
+  let n = Bytes.length data
+  if n <= 16 then
+    reads data
+  else if n <= 24 then [word data 0 8, word data 8 8, word data (n - 8) 8] else []
 
 let compareBytes input data builder =
   let (length, a) = load input 24 builder

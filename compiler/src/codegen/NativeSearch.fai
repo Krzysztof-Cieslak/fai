@@ -1,0 +1,327 @@
+module NativeSearch
+
+// A temporary absolute index can stand for a prefix test only if every
+// observation asks whether the first match begins at the supplied start.
+// Keep the complete search for indices used by other operations or exits.
+internal type Plan =
+  | Prefix Bytes Bool
+  | Window Bytes
+
+let probe binding =
+  match binding.op with
+  | Anf.Native (DataOp.FindBytes true) _ -> true
+  | _ -> false
+
+let literal known binding =
+  match binding.op with
+  | Anf.StringValue text ->
+    if Dict.size known >= 16 then
+      known
+    else
+      let bytes = Bytes.fromString text
+      let n = Bytes.length bytes
+      if n > 0 && n <= 24 then Dict.insert binding.id bytes known else known
+  | _ -> known
+
+let candidate texts state binding =
+  match binding.op with
+  | Anf.Native (DataOp.FindBytes true) [_, needle, start, _] ->
+    match Dict.get needle texts with
+    | Some bytes ->
+      if Dict.size state < 12 then Dict.insert binding.id (start, bytes) state else state
+    | None -> state
+  | _ -> state
+
+let same literals a b =
+  a = b || (Dict.member a literals && Dict.get a literals = Dict.get b literals)
+
+let checked literals state a b =
+  match Dict.get a state with
+  | None -> state
+  | Some (start, _) -> if same literals start b then state else Dict.remove a state
+
+let discard state id = Dict.remove id state
+
+let use literals state binding =
+  match binding.op with
+  | Anf.Compare "=" a b | Anf.Compare "<>" a b -> checked literals (checked literals state a b) b a
+  | _ -> List.foldl discard state (Anf.inputs binding.op)
+
+internal analyze : Anf.Function -> NativeScalar.Facts -> List Anf.Binding -> Dict Int Plan
+let analyze fn scalars all =
+  if not (List.any probe all) then
+    Dict.empty
+  else
+    let texts = List.foldl literal Dict.empty all
+    let choices = List.foldl (candidate texts) Dict.empty all
+    let restricted = List.foldl (use scalars.literals) choices all
+    let outgoing state block = List.foldl discard state (Anf.operands block.exit)
+    let permitted = List.foldl outgoing restricted fn.blocks
+    let plan id (start, bytes) result =
+      if Dict.member id permitted then
+        Dict.insert id (Prefix bytes (Dict.getOr (-1) start scalars.literals >= 0)) result
+      else if Bytes.length bytes <= 4 && Dict.size result < 6 then
+        Dict.insert id (Window bytes) result
+      else
+        result
+    Dict.foldl plan Dict.empty choices
+
+let first label = Option.withDefault (-1) (List.head label.params)
+
+let bytesMatch window value builder piece =
+  let (other, a) = NativeText.matches window piece builder
+  Flow.emit Machine.I8 (Machine.Bin Machine.BitAnd value other) a
+
+let prefix data nonnegative source needle start finish builder =
+  let (done, a) = Flow.reserve [Machine.I64] builder
+  let ready =
+    // For a start of -1 a missing match would compare equal to the start.
+    // Preserve the clamping rules through the original call on negative input.
+    if nonnegative then
+      a
+    else
+      let (ordinary, b) = Flow.reserve [] a
+      let (fast, c) = Flow.reserve [] b
+      let (negative, d) = Flow.emit Machine.I8 (Machine.Imm Machine.Less start 0) c
+      let fallback = Flow.cold ordinary (Flow.branch negative ordinary fast d)
+      let (result, e) =
+        NativeOps.call "fai_bytes_find_utf8_raw" [source, needle, start, finish] fallback
+      Flow.enter fast (Flow.jump done [result] e)
+  let (read, b) = Flow.reserve [] ready
+  let (missing, c) = NativeOps.constant (-1) b
+  let (length, d) = Flow.emit Machine.I64 (Machine.Load Machine.I64 source 24) c
+  let (limit, e) = Flow.emit Machine.I64 (Machine.Imm Machine.Add length 1) d
+  let (end, f) = Flow.emit Machine.I64 (Machine.Imm Machine.Add start (Bytes.length data)) e
+  let (inside, g) =
+    // start + width cannot wrap as an unsigned word. The unsigned check
+    // rejects signed overflow before any pointer arithmetic or byte load.
+    Flow.emit Machine.I8 (Machine.Bin Machine.UnsignedLess end limit) f
+  let (enough, h) = Flow.emit Machine.I8 (Machine.Bin Machine.AtMost end finish) g
+  let (valid, i) = Flow.emit Machine.I8 (Machine.Bin Machine.BitAnd inside enough) h
+  let j = Flow.close (Machine.Branch valid (Flow.edge read []) (Flow.edge done [missing])) i
+  let (window, k) = Flow.emit Machine.I64 (Machine.Bin Machine.Add source start) (Flow.enter read j)
+  let (matches, l) =
+    match NativeText.prefix data with
+    | [] -> ScalarMachine.flag true k
+    | part :: rest ->
+      let next (value, state) piece = bytesMatch window value state piece
+      List.foldl next (NativeText.matches window part k) rest
+  let (result, m) = Flow.emit Machine.I64 (Machine.Select matches start missing) l
+  (first done, Flow.enter done (Flow.jump done [result] m))
+
+let binary op x y = Flow.emit Machine.I64 (Machine.Bin op x y)
+
+let immediate op x n = Flow.emit Machine.I64 (Machine.Imm op x n)
+
+let test op x y = Flow.emit Machine.I8 (Machine.Bin op x y)
+
+// Each byte of the difference is zero at a possible starting position.
+// A borrow in the subtraction can set a later marker, but cannot set one
+// before the first match. Only the lowest marked lane is used.
+let mark difference builder =
+  let (low, a) = immediate Machine.Add difference (-0x0101010101010101) builder
+  let (inverse, b) = immediate Machine.BitXor difference (-1) a
+  let (bits, c) = binary Machine.BitAnd low inverse b
+  immediate Machine.BitAnd bits 0x8080808080808080 c
+
+// Move a single high bit to the base of its byte. Multiplying by the
+// byte sequence 7..0 selects the corresponding index in the top byte.
+let lane mask builder =
+  let (zero, a) = NativeOps.constant 0 builder
+  let (negated, b) = binary Machine.Sub zero mask a
+  let (bit, c) = binary Machine.BitAnd negated mask b
+  let (one, d) = immediate Machine.Ushr bit 7 c
+  let (indices, e) = NativeOps.constant 0x0001020304050607 d
+  let (product, f) = binary Machine.Mul one indices e
+  immediate Machine.Ushr product 56 f
+
+let difference source data offset builder =
+  let repeated = Bytes.unsafeGet offset data * 0x0101010101010101
+  let (input, a) = Flow.emit Machine.I64 (Machine.Load Machine.I64 source (32 + offset)) builder
+  immediate Machine.BitXor input repeated a
+
+// At lane i each load compares another byte of the same candidate i.
+// OR makes a zero lane require agreement on the complete pattern.
+let differences source data builder =
+  let more (previous, state) offset =
+    let (value, next) = difference source data offset state
+    binary Machine.BitOr previous value next
+  List.foldl more (difference source data 0 builder) (List.range 1 (Bytes.length data))
+
+// Each window tests eight possible starts. The final window may overlap
+// an earlier miss. It is wholly inside the original range, even for a
+// non-aligned end. Longer or clamped ranges use the native search engine.
+let window data source needle start finish builder =
+  let width = Bytes.length data
+  let minimum =
+    // For eight candidate starts the final read ends width + 7 bytes past
+    // the first start. A single unsigned interval test also rejects ranges
+    // too short for that first complete window.
+    width + 7
+  let (done, a) = Flow.reserve [Machine.I64] builder
+  let (slow, b) = Flow.reserve [] a
+  let (begin, c) = Flow.reserve [] b
+  let (loop, d) = Flow.reserve [Machine.I64] c
+  let (hit, e) = Flow.reserve [] d
+  let (miss, f) = Flow.reserve [] e
+  let (advance, g) = Flow.reserve [] f
+  let (length, h) = Flow.emit Machine.I64 (Machine.Load Machine.I64 source 24) g
+  let (limit, i) = immediate Machine.Add length 1 h
+  let (inside, j) = test Machine.UnsignedLess finish limit i
+  let (positive, k) = Flow.emit Machine.I8 (Machine.Imm Machine.AtLeast start 0) j
+  let (valid, l) = test Machine.BitAnd inside positive k
+  let (last, m) = immediate Machine.Add finish (0 - minimum) l
+  let (extra, n) = binary Machine.Sub last start m
+  let (bound, o) = NativeOps.constant (128 - minimum + 1) n
+  let (short, p) = test Machine.UnsignedLess extra bound o
+  let (fits, q) = test Machine.BitAnd valid short p
+  let fallback = Flow.cold slow (Flow.branch fits begin slow q)
+  let (result, r) =
+    NativeOps.call "fai_bytes_find_utf8_raw" [source, needle, start, finish] fallback
+  let initial = Flow.enter begin (Flow.jump done [result] r)
+  let at = first loop
+  let (base, s) = binary Machine.Add source at (Flow.enter loop (Flow.jump loop [start] initial))
+  let (delta, t) = differences base data s
+  let (mask, u) = mark delta t
+  let (found, v) = Flow.emit Machine.I8 (Machine.Imm Machine.Different mask 0) u
+  let (offset, w) = lane mask (Flow.enter hit (Flow.branch found hit miss v))
+  let (pos, x) = binary Machine.Add at offset w
+  let (missing, y) = NativeOps.constant (-1) (Flow.enter miss (Flow.jump done [pos] x))
+  let (end, z) = test Machine.Equal at last y
+  let more = Flow.close (Machine.Branch end (Flow.edge done [missing]) (Flow.edge advance [])) z
+  let (next, a1) = immediate Machine.Add at 8 (Flow.enter advance more)
+  let (before, b1) = test Machine.Less next last a1
+  let (chosen, c1) = Flow.emit Machine.I64 (Machine.Select before next last) b1
+  (first done, Flow.enter done (Flow.innerJump loop [chosen] c1))
+
+internal emit : Plan -> Int -> Int -> Int -> Int -> Flow.Builder -> NativeOps.Emission
+let emit plan source needle start finish builder =
+  match plan with
+  | Prefix data proven -> prefix data proven source needle start finish builder
+  | Window data -> window data source needle start finish builder
+
+// Keep an exact byte cursor through short delimiter scans. The ordinary
+// primitive handles long ranges and any start requiring clamping.
+let short window length start byte contains done builder =
+  let (loop, a) = Flow.reserve [Machine.I64] builder
+  let (read, b) = Flow.reserve [] a
+  let (advance, c) = Flow.reserve [] b
+  let index = first loop
+  let next = Flow.enter loop (Flow.jump loop [start] c)
+  let (inside, d) = test Machine.UnsignedLess index length next
+  let (absent, e) = if contains then NativeOps.constant 1 d else (length, d)
+  let f = Flow.close (Machine.Branch inside (Flow.edge read []) (Flow.edge done [absent])) e
+  let (at, g) = binary Machine.Add window index (Flow.enter read f)
+  let (actual, h) = Flow.emit Machine.I64 (Machine.LoadByte at 32) g
+  let (equal, i) = Flow.emit Machine.I8 (Machine.Imm Machine.Equal actual byte) h
+  let (found, j) = if contains then NativeOps.constant 3 i else (index, i)
+  let k = Flow.close (Machine.Branch equal (Flow.edge done [found]) (Flow.edge advance [])) j
+  let (more, l) = immediate Machine.Add index 1 (Flow.enter advance k)
+  (first done, Flow.enter done (Flow.innerJump loop [more] l))
+
+let choose valid symbol args builder =
+  let (done, a) = Flow.reserve [Machine.I64] builder
+  let (small, b) = Flow.reserve [] a
+  let (long, c) = Flow.reserve [] b
+  let fallback = Flow.cold long (Flow.branch valid small long c)
+  let (result, d) = NativeOps.call symbol args fallback
+  (done, Flow.enter small (Flow.jump done [result] d))
+
+internal delimiter : (Int * Int) -> Int -> Int -> Int -> Int -> Flow.Builder -> NativeOps.Emission
+let delimiter (window, length) source start needle byte builder =
+  let (count, a) = binary Machine.Sub length start builder
+  let (limit, b) = NativeOps.constant 17 a
+  let (fits, c) = test Machine.UnsignedLess count limit b
+  let (positive, d) = Flow.emit Machine.I8 (Machine.Imm Machine.AtLeast start 0) c
+  let (valid, e) = test Machine.BitAnd fits positive d
+  let (done, f) = choose valid "fai_string_byte_end_raw" [source, start, needle] e
+  short window length start byte false done f
+
+internal contains : Int -> Int -> Int -> Flow.Builder -> NativeOps.Emission
+let contains source needle byte builder =
+  let (length, a) = Flow.emit Machine.I64 (Machine.Load Machine.I64 source 24) builder
+  let (fits, b) = Flow.emit Machine.I8 (Machine.Imm Machine.AtMost length 16) a
+  let (done, c) = choose fits "fai_string_contains_borrowed" [source, needle] b
+  let (window, d) = NativeText.base source c
+  let (start, e) = NativeOps.constant 0 d
+  short window length start byte true done e
+
+// A lane has at most seven bits, and each bias is in 0..128, so no
+// addition carries between bytes. The high bits differ precisely when
+// the original lane is inside the inclusive interval.
+let accepted bytes (mask, builder) (first, last) =
+  let (lo, a) = immediate Machine.Add bytes ((128 - first) * 0x0101010101010101) builder
+  let (hi, b) = immediate Machine.Add bytes ((127 - last) * 0x0101010101010101) a
+  let (present, c) = binary Machine.BitXor lo hi b
+  binary Machine.BitOr mask present c
+
+exceptions : NativeClasses.Intervals -> Int -> Flow.Builder -> NativeOps.Emission
+let exceptions plan input builder =
+  let (bytes, a) = immediate Machine.BitAnd input 0x7f7f7f7f7f7f7f7f builder
+  let (yes, b) = List.foldl (accepted bytes) (NativeOps.constant 0 a) plan.low
+  let (no, c) =
+    if plan.high then
+      let (good, next) = binary Machine.BitOr yes input b
+      immediate Machine.BitXor good (-1) next
+    else
+      let (missing, next) = immediate Machine.BitXor yes (-1) b
+      binary Machine.BitOr missing input next
+  immediate Machine.BitAnd no 0x8080808080808080 c
+
+let scan plan source start finish text table valid builder =
+  let (done, a) = Flow.reserve [Machine.I64] builder
+  let (slow, b) = Flow.reserve [] a
+  let (begin, c) = Flow.reserve [] b
+  let (loop, d) = Flow.reserve [Machine.I64] c
+  let (check, e) = Flow.reserve [] d
+  let (next, f) = Flow.reserve [] e
+  let (advance, g) = Flow.reserve [] f
+  let (last, h) = immediate Machine.Add finish (-8) g
+  let (space, i) = binary Machine.Sub last start h
+  let (limit, j) = NativeOps.constant 57 i
+  let (small, k) = test Machine.UnsignedLess space limit j
+  let (eligible, l) = test Machine.BitAnd small valid k
+  let init = Flow.enter begin (Flow.branch eligible begin slow l)
+  let (window, m) = if text then NativeText.base source init else (source, init)
+  let (success, n) = if text then NativeOps.constant 3 m else (finish, m)
+  let at = first loop
+  let (p, o) = binary Machine.Add window at (Flow.enter loop (Flow.jump loop [start] n))
+  let (data, r) = Flow.emit Machine.I64 (Machine.Load Machine.I64 p 32) o
+  let (mask, s) = exceptions plan data r
+  let (ok, t) = Flow.emit Machine.I8 (Machine.Imm Machine.Equal mask 0) s
+  let inspect = Flow.enter check (Flow.branch ok next check t)
+  let (answer, stopped) =
+    if text then
+      NativeOps.constant 1 inspect
+    else
+      let (offset, ready) = lane mask inspect
+      binary Machine.Add at offset ready
+  let u = Flow.jump done [answer] stopped
+  let (complete, v) = test Machine.Equal at last (Flow.enter next u)
+  let w = Flow.close (Machine.Branch complete (Flow.edge done [success]) (Flow.edge advance [])) v
+  let (more, x) = immediate Machine.Add at 8 (Flow.enter advance w)
+  let (inside, y) = test Machine.Less more last x
+  let (chosen, z) = Flow.emit Machine.I64 (Machine.Select inside more last) y
+  let fallback = Flow.cold slow (Flow.innerJump loop [chosen] z)
+  let (ordinary, final) =
+    if text then
+      NativeOps.call "fai_string_bytes_all_table" [source, table] fallback
+    else
+      NativeOps.call "fai_bytes_span_table" [source, start, finish, table] fallback
+  (first done, Flow.enter done (Flow.jump done [ordinary] final))
+
+internal accepts : NativeClasses.Intervals -> Int -> Int -> Flow.Builder -> NativeOps.Emission
+let accepts plan source table builder =
+  let (length, a) = Flow.emit Machine.I64 (Machine.Load Machine.I64 source 24) builder
+  let (zero, b) = NativeOps.constant 0 a
+  let (valid, c) = ScalarMachine.flag true b
+  scan plan source zero length true table valid c
+
+internal span : NativeClasses.Intervals -> Int -> Int -> Int -> Int -> Flow.Builder -> NativeOps.Emission
+let span plan source start finish table builder =
+  let (length, a) = Flow.emit Machine.I64 (Machine.Load Machine.I64 source 24) builder
+  let (limit, b) = immediate Machine.Add length 1 a
+  let (inside, c) = test Machine.UnsignedLess finish limit b
+  let (positive, d) = Flow.emit Machine.I8 (Machine.Imm Machine.AtLeast start 0) c
+  let (valid, e) = test Machine.BitAnd inside positive d
+  scan plan source start finish false table valid e
