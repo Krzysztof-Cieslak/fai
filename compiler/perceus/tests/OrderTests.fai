@@ -66,6 +66,11 @@ let foldRight log =
   let add x acc = mark log (10 + x) (10 * acc + x)
   List.foldr (mark log 0 add) (mark log 1 0) [mark log 2 2, mark log 3 3, mark log 4 4]
 
+let dropPrefix log =
+  let input = [1, 2, 3, 4]
+  let tail = List.dropWhile (fun x -> mark log x (x < 3)) input
+  if input = [1, 2, 3, 4] && tail = [3, 4] then 42 else -1
+
 let flat log =
   let make i = mark log i [i, i + 10]
   let add total value = mark log (20 + value) (value + total)
@@ -136,6 +141,11 @@ let wholeOrder log =
 
 tests : Test.Suite Test.Context { Concurrency }
 let tests = Test.describe "observable evaluation order" [
+  Test.test "List.dropWhile tests the first rejection once and stops" (observe dropPrefix 42 [
+    1,
+    2,
+    3
+  ]),
   Test.test "range search evaluates each bound, text and buffer in order" (observe byteOrder 10 [
     1,
     2,

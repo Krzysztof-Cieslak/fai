@@ -121,11 +121,21 @@ let concatFrom current remaining =
       | next :: rest -> concatFrom next rest
     | x :: rest -> x :: concatFrom rest remaining
 
-/// Sum a list of integers.
+// Keep the accumulator in the integer calling convention even when the
+// caller passes sum as a function value.
+sumFrom : Int -> List Int -> Int
+let sumFrom acc xs =
+  match xs with
+  | [] -> acc
+  | x :: rest -> sumFrom (acc + x) rest
+
+/// Sum a list of integers with wrapping addition.
 public sum : List Int -> Int
-let sum xs = foldl (fun acc x -> acc + x) 0 xs
+let sum xs = sumFrom 0 xs
 example: sum [1, 2, 3] = 6
 example: sum [] = 0
+example: sum [9223372036854775807, 1] = -9223372036854775808
+forall xs: sum xs = foldl (fun acc x -> acc + x) 0 xs
 
 /// Whether every element satisfies `pred`.
 public all : ('a -> Bool / 'e) -> List 'a -> Bool / 'e
@@ -162,13 +172,19 @@ let take n xs =
   | x :: rest -> if n <= 0 then [] else x :: take (n - 1) rest
 example: take 2 [1, 2, 3] = [1, 2]
 
-/// All but the first `n` elements.
+/// Return the existing suffix after `n` elements, or all of `xs` for `n <= 0`.
 public drop : Int -> List 'a -> List 'a
 let drop n xs =
-  match xs with
-  | [] -> []
-  | x :: rest -> if n <= 0 then x :: rest else drop (n - 1) rest
+  if n <= 0 then
+    xs
+  else
+    match xs with
+    | [] -> []
+    | _ :: rest -> drop (n - 1) rest
 example: drop 2 [1, 2, 3] = [3]
+example: drop (-9223372036854775808) [1, 2] = [1, 2]
+example: drop 9223372036854775807 [1, 2] = []
+forall n xs: append (take n xs) (drop n xs) = xs
 
 /// The integers `[lo, lo+1, …, hi-1]`.
 public range : Int -> Int -> List Int
@@ -213,13 +229,15 @@ let takeWhile pred xs =
   | x :: rest -> if pred x then x :: takeWhile pred rest else []
 example: takeWhile (fun x -> x < 3) [1, 2, 3, 1] = [1, 2]
 
-/// The remainder after the longest prefix satisfying `pred`.
+/// Return the suffix starting at the first element that fails `pred`.
 public dropWhile : ('a -> Bool / 'e) -> List 'a -> List 'a / 'e
 let dropWhile pred xs =
   match xs with
   | [] -> []
-  | x :: rest -> if pred x then dropWhile pred rest else x :: rest
+  | x :: rest -> if pred x then dropWhile pred rest else xs
 example: dropWhile (fun x -> x < 3) [1, 2, 3, 1] = [3, 1]
+example: dropWhile (fun x -> x > 0) [1, 2] = []
+forall xs: append (takeWhile (fun x -> x < 0) xs) (dropWhile (fun x -> x < 0) xs) = xs
 
 /// Map each element to a list and concatenate the results.
 public concatMap : ('a -> List 'b / 'e) -> List 'a -> List 'b / 'e
