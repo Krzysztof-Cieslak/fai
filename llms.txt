@@ -872,7 +872,8 @@ Key facts:
   `env.console.writeLine`, `env.clock.now ()`).
 - **Effects propagate through combinators.** `List.map` over a console-using
   function reflects `{ Console }`; composing differently-effecting functions
-  unions their effects.
+  unions their effects. `List.dropWhile` tests elements in order through
+  the first rejection, including that element, and skips all later tests.
 - **Signatures preserve latent and polymorphic effects.** A callback returned by
   `Console -> (String -> Unit / { Console })` remains effectful when called.
   An invoker has type `(Unit -> 'a / 'e) -> 'a / 'e`; dropping its final `/ 'e`,
@@ -1666,6 +1667,10 @@ compare  : 'a -> 'a -> Int                          // -, 0, + (any non-function
 
 ### List — linked list `List 'a` (head/tail recursion, `::`, `[...]`)
 
+`drop` and `dropWhile` share the surviving suffix even if the original
+list is retained. `List.sum` and `Array.sum` use wrapping 64-bit addition
+and keep the running total unboxed.
+
 `sortBy` is stable: equal-key elements keep their input order. Buffered merging
 retains the unchosen run head while preserving every comparator call. Large calls use
 private merge buffers while small lists stay on the linked path; both preserve
@@ -1840,6 +1845,9 @@ foldr       : ('k -> 'v -> 'acc -> 'acc) -> 'acc -> Dict 'k 'v -> 'acc
 ```
 
 ### Set — ordered set (balanced tree, O(log n), sorted iteration)
+
+`Set.isSubset` and `HashSet.isSubset` check membership directly without
+materializing either set as a list.
 
 ```
 empty       : Set 'a

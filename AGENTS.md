@@ -136,6 +136,11 @@ Ordered `Dict`/`Set` bulk operations join arbitrarily shrunken subtrees with the
 general weight-balanced join. Ordering, cached sizes, and balance hold at every
 node; the internal tree shape can change while logical contents remain identical.
 
+Subset checks visit the existing tree or table directly. `List.drop` and
+`List.dropWhile` transfer a suffix without rebuilding its first link, including
+on shared input. `List.sum` and `Array.sum` keep a raw wrapping accumulator;
+only a wide result crossing a uniform call boundary needs a new box.
+
 Structural `Array.sort` detects ascending, descending, and equal runs in linear
 work, returning or reversing the same unique buffer. General input retains the
 three-way introsort and heap fallback, with insertion sort for small partitions.

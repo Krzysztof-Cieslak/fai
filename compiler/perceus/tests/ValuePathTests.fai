@@ -68,6 +68,43 @@ let integer = { gen = word, show = Int.toString, shrink = Test.int.shrink }
 
 let group = Test.tuple4 integer integer integer integer
 
+let indirectSums values =
+  let expected = List.foldl (fun acc n -> acc + n) 0 values
+  let array = Array.fromList values
+  Expect.all [
+    Expect.equal Int.toString expected (Cells.callSum List.sum values),
+    Expect.equal Int.toString expected (Cells.callSum Array.sum array),
+    Expect.equal (Test.list integer).show values (Array.toList array)
+  ]
+
+let sparseSubset _ =
+  let all = HashSet.fromList (List.range 0 257)
+  let sparse = List.foldl (fun set i -> HashSet.remove i set) all (List.range 1 256)
+  let pair = HashSet.fromList [256, 0, 256]
+  Expect.all [
+    Expect.isTrue "only live keys count after deletions" (HashSet.isSubset sparse pair && HashSet.isSubset pair sparse),
+    Expect.isTrue "same size with one missing key" (not (HashSet.isSubset sparse (HashSet.fromList [
+      0,
+      255
+    ]))),
+    Expect.isTrue "empty table with retained capacity" (HashSet.isSubset (HashSet.remove 0 (HashSet.remove 256 sparse)) HashSet.empty),
+    Expect.equal Int.toString 257 (HashSet.size all)
+  ]
+
+let floatSubset _ =
+  let nan = Float.fromBits 0x7ff8000000000042
+  let values = [-0.0, nan]
+  let different = [0.0, nan]
+  let same = [nan, -0.0, nan]
+  let ordered = Set.fromList values
+  let hashed = HashSet.fromList values
+  Expect.all [
+    Expect.isTrue "ordered subset distinguishes signed zeros" (not (Set.isSubset ordered (Set.fromList different))),
+    Expect.isTrue "hashed subset distinguishes signed zeros" (not (HashSet.isSubset hashed (HashSet.fromList different))),
+    Expect.isTrue "ordered subset recognizes equal NaN payloads" (Set.isSubset ordered (Set.fromList same)),
+    Expect.isTrue "hashed subset recognizes equal NaN payloads" (HashSet.isSubset hashed (HashSet.fromList same))
+  ]
+
 type Record = { contents : List String, count : Int, label : String }
 
 replace : String -> Record -> Record
@@ -94,6 +131,9 @@ let shared (n, text) =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "native readers and value transfers" [
+  Test.property "indirect sums preserve all 64 bits and shared inputs" (Test.list integer) indirectSums,
+  Test.test "subset checks skip empty hash slots after growth and deletion" sparseSubset,
+  Test.test "subset checks preserve structural Float equality" floatSubset,
   Test.property "binary prefixes and suffixes preserve overlapping matches" (Test.tuple4 Test.int Test.int (Test.list Test.int) (Test.list Test.int)) contents,
   Test.property "full-width starts and dynamic UTF-8 needles obey byte offsets" (Test.tuple3 Test.string Test.string integer) dynamic,
   Test.test "an inverted range has no empty match" (fun _ ->

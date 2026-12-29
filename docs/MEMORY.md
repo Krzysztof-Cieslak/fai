@@ -1074,6 +1074,11 @@ Data layer (ADTs, pattern matching, structural records with rows):
   boxed; the arithmetic/comparison primitive is selected from the operand type
   during Core lowering. The curated multi-file `std/` layout and auto-import are
   D73.
+  - Collection readers also work without caller fusion. Integer sums keep
+    a typed accumulator through the loop, so first-class calls can box only
+    the final result. Prefix drops return a live cursor directly. Subset
+    checks visit the left tree in order or scan occupied hash slots backwards,
+    preserving the order of the former list traversal.
 - **D72 Field-access code generation.** A closed record uses canonical sorted labels
   and a known slot offset. Thread row offsets as leading evidence for polymorphic
   uses, including partial applications and forwarding calls. Preserve scalar-slot

@@ -64,6 +64,17 @@ let sharedElements n =
   let result = List.reverse (copies n element [])
   List.length result + List.sum element
 
+let sharedSuffix byValue n =
+  let input = build n []
+  let rest = if byValue then List.dropWhile (fun x -> x <= 64) input else List.drop 64 input
+  check rest + List.sum input
+
+// A multiple of four copies makes the final sum small while many partial
+// sums are outside the immediate range. All input slots share one box.
+let wideListSum n = Cells.callSum List.sum (copies n (4611686018427387904 + n) [])
+
+let wideArraySum n = Cells.callSum Array.sum (Array.repeat n (4611686018427387904 + n))
+
 type Row = { index : Int, visible : Bool }
 
 rows : Int -> List Row
@@ -97,6 +108,18 @@ let digest table = Dict.foldl (fun key value total -> key + value + total) 0 tab
 let dict n = digest (fillDict n Dict.empty)
 
 let set n = Set.foldl (fun key total -> key + total) 0 (fillSet n Set.empty)
+
+let orderedSubset test n =
+  let left = fillSet n Set.empty
+  let right = fillSet (n + 1) Set.empty
+  if test && not (Set.isSubset left right) then -1 else Set.size left + Set.size right
+
+let fillHash n keys = if n <= 0 then keys else fillHash (n - 1) (HashSet.insert n keys)
+
+let hashedSubset test n =
+  let left = fillHash n HashSet.empty
+  let right = fillHash (n + 1) HashSet.empty
+  if test && not (HashSet.isSubset left right) then -1 else HashSet.size left + HashSet.size right
 
 let map table = Dict.map (fun key value -> value + key) table
 
@@ -184,6 +207,10 @@ let select name =
   | "sharedLibraryReverse" -> Some (fun n -> shared List.reverse n)
   | "sharedElements" -> Some sharedElements
   | "savedTail" -> Some (fun n -> savedTail (build n []))
+  | "sharedDrop" -> Some (sharedSuffix false)
+  | "sharedDropWhile" -> Some (sharedSuffix true)
+  | "wideListSum" -> Some wideListSum
+  | "wideArraySum" -> Some wideArraySum
   | "smart" -> Some (fun n -> unique smart n)
   | "sharedSmart" -> Some (fun n -> shared smart n)
   | "standard" -> Some (fun n -> unique standard n)
@@ -196,6 +223,10 @@ let select name =
   | "retainedRows" -> Some retainedRows
   | "dict" -> Some dict
   | "set" -> Some set
+  | "setInputs" -> Some (orderedSubset false)
+  | "setSubset" -> Some (orderedSubset true)
+  | "hashSetInputs" -> Some (hashedSubset false)
+  | "hashSetSubset" -> Some (hashedSubset true)
   | "dictMap" -> Some update
   | "sharedDictMap" -> Some retained
   | "remove" -> Some remove

@@ -27,6 +27,13 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   bounds. Compiler tests check zero-allocation guarantees and their ownership
   conditions.
 
+### Changed
+
+- `List.drop` and `List.dropWhile` return the existing suffix even for
+  shared inputs. `Set.isSubset` and `HashSet.isSubset` check membership
+  without building key lists. `List.sum` and `Array.sum` keep a full-width
+  integer accumulator even when passed as function values.
+
 ## [0.3.3] - 2026-12-29
 
 ### Highlights

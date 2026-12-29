@@ -165,11 +165,18 @@ let foldrFrom f xs i acc =
   if i < 0 then acc else foldrFrom f xs (i - 1) (f (Prim.arrayGet xs i) acc)
 example: foldr (fun x acc -> x + acc) 0 (fromList [1, 2, 3]) = 6
 
-/// Sum an array of integers.
+// A typed index loop can read full-width elements and accumulate their
+// sum without boxing either operand at a generic fold callback.
+sumFrom : Array Int -> Int -> Int -> Int -> Int
+let sumFrom xs i n acc = if i >= n then acc else sumFrom xs (i + 1) n (acc + unsafeGet i xs)
+
+/// Sum an array of integers with wrapping addition.
 public sum : Array Int -> Int
-let sum xs = foldl (fun acc x -> acc + x) 0 xs
+let sum xs = sumFrom xs 0 (length xs) 0
 example: sum (fromList [1, 2, 3]) = 6
 example: sum empty = 0
+example: sum [| -9223372036854775808, -1 |] = 9223372036854775807
+forall xs: sum xs = foldl (fun acc x -> acc + x) 0 xs
 
 /// Reverse an array. The unique owner reverses in place by swapping ends.
 public reverse : Array 'a -> Array 'a

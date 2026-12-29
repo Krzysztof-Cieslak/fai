@@ -69,6 +69,11 @@ let transform xs = Array.map (fun x -> x * 2 + 1) xs
 internal applyEach : (Int -> Int) -> Array Int -> Array Int
 let applyEach f xs = Array.map f xs
 
+// Keep the callee unknown here so a direct sum loop in the caller cannot
+// hide allocations inside the standard function's first-class entry.
+internal callSum : ('a -> Int) -> 'a -> Int
+let callSum f xs = f xs
+
 let first x _ = x
 
 internal namedPartial : Array Int -> Array (Int -> Int)

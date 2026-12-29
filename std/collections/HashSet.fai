@@ -236,11 +236,25 @@ public difference : HashSet 'a -> HashSet 'a -> HashSet 'a
 let difference a b = fromList (List.filter (fun x -> not (member x b)) (toList a))
 example: size (difference (insert 2 (singleton 1)) (singleton 1)) = 1
 
+// toList prepends occupied slots. Scan backwards to preserve that order
+// without constructing the list of keys.
+subsetFrom : Array (Slot 'a) -> HashSet 'a -> Int -> Bool
+let subsetFrom slots other i =
+  if i < 0 then
+    true
+  else
+    match Array.unsafeGet i slots with
+    | Empty -> subsetFrom slots other (i - 1)
+    | Full x -> member x other && subsetFrom slots other (i - 1)
+
 /// Whether every element of `a` is also in `b`.
 public isSubset : HashSet 'a -> HashSet 'a -> Bool
-let isSubset a b = List.all (fun x -> member x b) (toList a)
+let isSubset (HS count slots) b =
+  count = 0 || (count <= size b && subsetFrom slots b (Array.length slots - 1))
 example: isSubset (singleton 1) (insert 2 (singleton 1))
 example: isSubset (singleton 3) (singleton 1) = false
+example: isSubset empty empty
+forall xs ys: isSubset (fromList xs) (fromList ys) = List.all (fun x -> List.member x ys) xs
 // Laws over sets built through the public API (membership-based, so they do not
 // depend on the unspecified iteration order).
 forall xs x: member x (insert x (fromList xs))

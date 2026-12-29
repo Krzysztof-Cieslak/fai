@@ -647,8 +647,33 @@ let readerRelease search rt path temp =
     let final = BranchOwners.checkEmpty (read false) box
     Expect.all [first, final]
 
+dropPrefix : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let dropPrefix rt path temp =
+  let skip item =
+    match item with
+    | Some _ -> true
+    | None -> exists rt.fs path false <> Test.pass
+  let rest = List.dropWhile skip [Some temp, None]
+  Expect.isTrue "the previous head must die before the next predicate" (rest = [None])
+
+keepSuffix : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let keepSuffix rt path temp =
+  let rest = List.drop 1 [None, Some temp]
+  let kept = exists rt.fs path true
+  let result =
+    match rest with
+    | [Some owner] -> rt.fs.temporaryPath owner = Ok path
+    | _ -> false
+  Expect.all [
+    kept,
+    Expect.isTrue "the returned suffix owns the file" result,
+    exists rt.fs path false
+  ]
+
 tests : Test.Suite Test.Context { Clock, Concurrency, FileSystem, Net, Tls }
 let tests = Test.describe "last use of native resources" [
+  Test.test "List.dropWhile releases a skipped owner before advancing" (withOwner dropPrefix),
+  Test.test "List.drop transfers the owner in the surviving suffix" (withOwner keepSuffix),
   Test.test "an inlined buffer check preserves the last record release" (withOwner (readerRelease false)),
   Test.test "a fused pattern search preserves the last record release" (withOwner (readerRelease true)),
   Test.test "an unused callback releases before the next effect on last use" (withOwner unusedOwner),

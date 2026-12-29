@@ -227,11 +227,16 @@ let difference a b =
     | (la, _, ra) -> join2 (difference la lb) (difference ra rb)
 example: size (difference (insert 2 (singleton 1)) (singleton 1)) = 1
 
-/// Whether every element of `a` is also in `b`.
+/// Test membership in ascending order, stopping at the first missing element.
 public isSubset : Set 'a -> Set 'a -> Bool
-let isSubset a b = List.all (fun x -> member x b) (toList a)
+let isSubset a b =
+  match a with
+  | SetEmpty -> true
+  | SetNode _ left value right -> isSubset left b && member value b && isSubset right b
 example: isSubset (singleton 1) (insert 2 (singleton 1))
 example: isSubset (singleton 3) (singleton 1) = false
+example: isSubset empty empty
+forall xs ys: isSubset (fromList xs) (fromList ys) = List.all (fun x -> List.member x ys) xs
 
 /// Build a set from a list (duplicates collapse).
 public fromList : List 'a -> Set 'a

@@ -27,6 +27,21 @@ let spine name shared n cells answer ctx =
 
 let scale n = spine "mapList" "sharedList" n n (sum n + n)
 
+let sharedSuffix name ctx =
+  let n = 129
+  let kept = sum n - sum 64 + (n - 64) + 65 * 1000
+  RuntimeStats.measure ctx name n (kept + sum n) (cost n (24 * n))
+
+let subset inputs tested ctx =
+  let n = 257
+  let answer = 2 * n + 1
+  let same before after = Expect.all [
+    count "only the two input sets allocate" before.allocations after.allocations,
+    count "no temporary list storage" before.allocatedBytes after.allocatedBytes
+  ]
+  RuntimeStats.measure ctx inputs n answer (fun before ->
+    RuntimeStats.measure ctx tested n answer (same before))
+
 let build name width factor ctx =
   let run n stats = cost n (n * (8 + 8 * width)) stats
   let linear a b = Expect.all [
@@ -143,6 +158,12 @@ let tests = Test.describe "rebuilding persistent structures" [
     RuntimeStats.measure ctx "sharedElements" 50 100 (cost 51 (24 * 51))),
   Test.test "a borrowed tail forces a copy of just the shared suffix" (fun ctx ->
     RuntimeStats.measure ctx "savedTail" 50 (51325 + sum 50 - 1) (cost 99 (24 * 99))),
+  Test.test "List.drop shares the entire retained suffix" (sharedSuffix "sharedDrop"),
+  Test.test "List.dropWhile shares the first rejected link" (sharedSuffix "sharedDropWhile"),
+  Test.test "indirect List.sum needs only the input links and one wide element" (fun ctx ->
+    RuntimeStats.measure ctx "wideListSum" 256 65536 (cost 257 (24 * 256 + 32))),
+  Test.test "indirect Array.sum needs only the input array and one wide element" (fun ctx ->
+    RuntimeStats.measure ctx "wideArraySum" 256 65536 (cost 2 (32 + 8 * 256 + 32))),
   Test.test "a small user constructor preserves reuse at the recursive call" (spine "smart" "sharedSmart" 50 50 3375),
   Test.test "a standard map returns exactly the changed list" (spine "standard" "sharedStandard" 50 50 3375),
   Test.test "a double constructor allocates one additional link per element" (spine "stutter" "sharedStutter" 50 100 3650),
@@ -153,6 +174,8 @@ let tests = Test.describe "rebuilding persistent structures" [
   Test.test "sharing two hundred and fifty links costs two hundred and fifty new cells" (scale 250),
   Test.test "sorted Dict insertion and rotations cost one node per key" (build "dict" 5 11),
   Test.test "sorted Set insertion and rotations cost one node per key" (build "set" 4 1),
+  Test.test "Set.isSubset visits shared trees without a key list" (subset "setInputs" "setSubset"),
+  Test.test "HashSet.isSubset visits shared tables without a key list" (subset "hashSetInputs" "hashSetSubset"),
   Test.test "mapping an ordered dictionary reuses its entire unique tree" mapTree,
   Test.test "removing an interior key preserves an independently held dictionary" remove,
   Test.test "a two-field prefix cannot consume three-field storage" prefix,
