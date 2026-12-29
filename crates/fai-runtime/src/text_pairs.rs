@@ -263,6 +263,28 @@ fn name_matches(name: &str, lower: &str) -> bool {
     if name.is_ascii() { name.eq_ignore_ascii_case(lower) } else { name.to_lowercase() == lower }
 }
 
+/// Check for a field without materializing its value. ASCII names need no
+/// scratch. For arbitrary constructed headers use whole-string lowercasing,
+/// including context-sensitive mappings and non-ASCII names mapping to ASCII.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_text_pairs_contains_borrowed(value: Value, name: Value) -> Value {
+    // SAFETY: the caller keeps this typed String live through the scan.
+    let name = unsafe { crate::string_str(name) };
+    let found = if name.is_ascii() {
+        pairs(&value).any(|(field, _)| {
+            if field.text.is_ascii() {
+                field.text.eq_ignore_ascii_case(name)
+            } else {
+                field.text.to_lowercase().eq_ignore_ascii_case(name)
+            }
+        })
+    } else {
+        let lower = name.to_lowercase();
+        pairs(&value).any(|(field, _)| name_matches(field.text, &lower))
+    };
+    crate::from_bool(found)
+}
+
 /// Find the first value for a lowercased name, borrowing both operands.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_text_pairs_get_borrowed(value: Value, lower: Value) -> Value {

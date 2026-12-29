@@ -442,6 +442,7 @@ let operation borrowed op args builder =
   | (DataOp.FromBits, [x]) -> NativeOps.float x builder
   | (DataOp.ToBits, [x]) -> NativeOps.bits x builder
   | (DataOp.ShowInt, _) -> NativeOps.call "fai_int_to_string_raw" args builder
+  | (DataOp.TextWidth, _) -> NativeOps.call "fai_text_width_raw" args builder
   | (DataOp.AppendInt, _) -> NativeOps.call "fai_string_append_int_raw" args builder
   | (DataOp.Substring, _) -> NativeOps.call "fai_string_substring_raw" args builder
   | (DataOp.Take, _) -> NativeOps.call "fai_string_take_raw" args builder

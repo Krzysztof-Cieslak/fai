@@ -48,6 +48,10 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   uniqueness checks. Byte loads, constant logical right shifts and their
   positive integer quotients can avoid unnecessary boxing checks, including
   when reading the length of an indexed JSON container.
+- `Path.fromNativeBytes` keeps validated input bytes, and path classification
+  and `Headers.contains` avoid temporary Fai values. `TextCells.width`
+  returns a direct integer. `Crypto.equal` uses the existing constant-time
+  comparison without copying the two buffers.
 
 ## [0.3.3] - 2026-12-29
 

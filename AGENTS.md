@@ -1482,6 +1482,11 @@ display is escaped and never an operational path. Equality compares exact native
 spelling. Normalization is lexical, preserves Windows verbatim paths, and does
 not resolve symbolic links. Resolving relative paths requires an explicit
 absolute base; Windows drive-relative children are rejected.
+`Path.fromNativeBytes` validates complete nonzero native units and returns the
+input buffer on success. Lexical root checks borrow the spelling. Header
+presence checks inspect names in both storage forms without materializing
+values. Display width returns a raw integer at direct calls. `Crypto.equal`
+uses the same constant-time comparison on the original byte slices.
 
 Filesystem operations take `Path` and return `FileSystem.Error`, including kind,
 operation, source/destination paths and a native code. Binary reads have explicit

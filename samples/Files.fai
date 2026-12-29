@@ -1,5 +1,11 @@
 module Files
 
+// Native path spellings round-trip without interpreting bytes as text.
+let relative = Result.withDefault Path.empty (Path.fromString "data/file")
+example: Path.isRelative relative
+example: Path.fromNativeBytes (Path.toNativeBytes relative) = Ok relative
+example: Path.fromNativeBytes (Bytes.fromList [0, 0]) = Err Path.InvalidPath
+
 /// Read a small UTF-8 configuration file with an explicit allocation limit.
 public readConfig : { fs : FileSystem | _ } -> Path -> Result String FileSystem.Error / { FileSystem }
 let readConfig env path = File.readText env.fs 65536 path

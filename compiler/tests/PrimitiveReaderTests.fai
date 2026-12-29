@@ -48,6 +48,10 @@ let tests = Test.describe "native primitive readers" [
     0
   ]),
   Test.test "byte count" (fun _ -> check "Bytes" "b = Prim.bytesLength b" DataOp.ByteLength [0]),
+  Test.test "display cell width" (fun _ -> check "TextCells" "wide s = Prim.textWidth wide s" DataOp.TextWidth [
+    0,
+    1
+  ]),
   Test.test "byte load retains the primitive's buffer-first argument order" (fun _ -> check "Bytes" "i b = Prim.bytesGet b i" (DataOp.ByteAt DataOp.Checked) [
     1,
     0

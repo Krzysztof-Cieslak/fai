@@ -1281,6 +1281,7 @@ It escapes UTF-8 bytes, including a literal `+` as `%2B`. `Int.fromString`
 accepts only ASCII decimal digits with an optional leading minus and wraps
 on overflow; check the range separately for bounded protocol fields.
 Received headers support cheap selective reads with `Headers.get`/`getAll`;
+`Headers.contains name headers` tests names directly, even for empty values.
 `Headers.toList` materializes all fields in their original order. Their storage
 is immutable and owned: retaining headers or passing them to another task is
 safe, and parsed headers compare and hash like the same constructed field list.
@@ -1558,6 +1559,8 @@ require Concurrency for cleanup.
 `Path.fromString : String -> Result Path Path.Error` rejects embedded NULs.
 `fromNativeBytes`/`toNativeBytes` round-trip native units (Unix bytes; Windows
 little-endian UTF-16). `nativeEncoding` identifies the target encoding.
+`fromNativeBytes` keeps the original bytes after rejecting NUL units and
+incomplete Windows units. Unpaired UTF-16 surrogates round-trip.
 `toString` is checked; `display` returns quoted escaped diagnostic text.
 `empty`, `isAbsolute`, `isRelative`, `parent`, `fileName`, `stem`, `extension`,
 `root`, and `components` inspect lexical structure. `join base child` follows
@@ -1569,6 +1572,9 @@ target` rejects incompatible roots. `withFileName name path` and
 renders `InvalidEncoding`, `InvalidPath`, and `IncompatibleBase`.
 
 ### Terminal and Unicode cells
+
+`TextCells.width ambiguousWide text` measures display cells directly. Set the
+flag to `true` to count East Asian ambiguous-width characters as wide.
 
 The optional `packages/tui` source package provides `TuiText` grapheme editing and
 safe display text, `TuiStyle` colors/styles, and `TuiScreen` checked cell grids and
@@ -2441,7 +2447,8 @@ scheduled operations use the blocking pool and observe task cancellation.
 
 `Crypto.blake3 : Bytes -> Bytes` (unkeyed, 32-byte output), `Crypto.sha256`,
 `hmacSha256`, `pbkdf2Sha256`, `equal` and `scramPassword` are pure
-protocol primitives. `Crypto.systemEntropy : Crypto.Entropy` provides effectful
+protocol primitives. `Crypto.equal` compares the original byte buffers in
+constant time for equal lengths. `Crypto.systemEntropy : Crypto.Entropy` provides effectful
 OS random bytes. `Wire.reusePortNet : Net` is a native capability whose
 `listen` requests Linux TCP port sharing. All other operations use `stdNet`,
 including UDP. `Wire.peer net connection` reports the actual TCP peer;

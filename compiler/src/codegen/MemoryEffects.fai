@@ -70,6 +70,7 @@ let native code =
   match code with
   | DataOp.Length | DataOp.ByteLength | DataOp.TextLength | DataOp.ImmediateCompare _ | DataOp.Structural _ _ | DataOp.RawOrder | DataOp.Hash _ | DataOp.FindBytes _ | DataOp.SpanBytes | DataOp.TextByte | DataOp.TextEnd | DataOp.TextClass | DataOp.UnsignedPower _ _ _ | DataOp.ByteAt _ | DataOp.CheckCapacity | DataOp.Bits _ | DataOp.ToInt | DataOp.ToFloat | DataOp.SquareRoot | DataOp.FromBits | DataOp.ToBits | DataOp.PayloadInt | DataOp.PayloadBit -> []
   | DataOp.TagInteger DataOp.Checked -> wrap Anf.Raw
+  | DataOp.TextWidth -> release
   | DataOp.TagInteger _ -> []
   | DataOp.Get DataOp.Dynamic _ | DataOp.TakeSlot DataOp.Dynamic _ -> field
   | DataOp.Get _ _ | DataOp.EqualAt _ _ -> []
@@ -101,6 +102,9 @@ let primitive op =
     | "fai_json_document_unique_borrowed" | "fai_text_pairs_is_empty_borrowed" -> []
     | "fai_not" | "fai_compare_borrowed" | "fai_hash_borrowed" | "fai_equal_borrowed" | "fai_string_length_borrowed" | "fai_string_contains_borrowed" | "fai_bytes_is_utf8_borrowed" | "fai_array_length_borrowed" | "fai_char_to_code" | "fai_char_from_code" -> []
     | "fai_array_get_borrowed" -> field
+    | "fai_path_valid_borrowed" | "fai_path_is_absolute_borrowed" | "fai_text_pairs_contains_borrowed" -> []
+    | "fai_crypto_equal" -> release
+    | "fai_text_width" -> effect MemoryCost.IntegerBox (consuming 1)
     | "fai_array_set" | "fai_array_push" | "fai_array_unique" -> copy 1
     | "fai_string_byte_at_borrowed" | "fai_string_bytes_all_borrowed" | "fai_bytes_get_borrowed" | "fai_is_valid_char_code" ->
       release

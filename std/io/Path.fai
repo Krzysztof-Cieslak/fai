@@ -37,8 +37,12 @@ example: fromString "a\u{0}b" = Err InvalidPath
 
 /// Construct a path from native units, rejecting NULs and incomplete UTF-16 units.
 public fromNativeBytes : Bytes -> Result Path Error
-let fromNativeBytes bytes = convert (unary 3 bytes)
+let fromNativeBytes bytes = if Prim.pathValid bytes then Ok bytes else Err InvalidPath
 example: fromNativeBytes Bytes.empty = fromString ""
+example: fromNativeBytes (Bytes.fromList [0, 0]) = Err InvalidPath
+forall xs: match fromNativeBytes (Bytes.fromList xs) with
+| Ok path -> toNativeBytes path = Bytes.fromList xs
+| Err why -> why = InvalidPath
 
 /// The exact native encoding; suitable for round trips on the same platform.
 public toNativeBytes : Path -> Bytes
@@ -66,15 +70,17 @@ let empty = Bytes.empty
 example: fromString "" = Ok empty
 
 public isAbsolute : Path -> Bool
-let isAbsolute path =
-  match unary 4 path with
-  | (0, _) -> true
-  | _ -> false
+let isAbsolute path = Prim.pathIsAbsolute path
 example: not (isAbsolute empty)
+example: Result.map isAbsolute (fromString (if nativeEncoding = "windows" then
+  "C:\\work"
+else
+  "/work")) = Ok true
 
 public isRelative : Path -> Bool
 let isRelative path = not (isAbsolute path)
 example: isRelative empty
+example: Result.map isRelative (fromString "folder/file") = Ok true
 
 /// Parent of the final component; a root has no parent.
 public parent : Path -> Option Path

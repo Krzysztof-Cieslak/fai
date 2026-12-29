@@ -372,5 +372,13 @@ let tests = Test.describe "memory bounds and evidence" [
     Expect.isTrue "the index and decoded text are borrowed" (native "jsonDocumentUnique" = MemoryCost.empty)),
   Test.test "text-pair emptiness borrows both table layouts" (fun _ ->
     Expect.isTrue "empty and nonempty tables return an immediate" (native "textPairsIsEmpty" = MemoryCost.empty)),
+  Test.test "presence checks borrow both the table and the lookup name" (fun _ ->
+    Expect.isTrue "no matching field escapes" (native "textPairsContains" = MemoryCost.empty)),
+  Test.test "the native path checks lend their spelling to the reader" (fun _ ->
+    Expect.isTrue "a valid path and its byte spelling can share storage" (native "pathValid" = MemoryCost.empty && native "pathIsAbsolute" = MemoryCost.empty)),
+  Test.test "binary equality can release the two buffers" (fun _ ->
+    Expect.isTrue "the result is an immediate Boolean" (native "cryptoEqual" = MemoryEffects.released)),
+  Test.test "the uniform display width result can require a full-width box" (fun _ ->
+    Expect.isTrue "only the direct width result is raw" ((native "textWidth").allocation = once)),
   Test.property "dynamic list literals charge every constructed cell" Test.int manyCells
 ]

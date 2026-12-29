@@ -608,6 +608,63 @@ fn missing_lookup_returns_none_without_materializing_fields() {
     });
 }
 
+#[track_caller]
+fn contains(table: Value, query: &str, expected: bool) {
+    let name = make_str(query);
+    reset_allocations();
+    assert_eq!(fai_text_pairs_contains_borrowed(table, name), from_bool(expected));
+    assert_eq!(allocations(), 0);
+    assert_eq!(read_string(name), query.as_bytes());
+    let lower = make_str(&query.to_lowercase());
+    let found = fai_text_pairs_get_borrowed(table, lower);
+    assert_eq!(is_boxed(found), expected);
+    fai_drop(found);
+    fai_drop(lower);
+    fai_drop(name);
+    fai_drop(table);
+}
+
+#[test]
+fn contains_borrows_the_value_in_an_indexed_header() {
+    balanced(|| {
+        let table = view(&[("Content-Type".into(), "a".repeat(32768))], "padding");
+        contains(table, "CONTENT-TYPE", true);
+    });
+}
+
+#[test]
+fn contains_skips_a_missing_name_in_a_list() {
+    balanced(|| contains(list(&[("A".into(), "first".into())]), "B", false));
+}
+
+#[test]
+fn contains_accepts_empty_values_and_duplicate_names() {
+    balanced(|| {
+        let table = view(&[("A".into(), String::new()), ("a".into(), "b".into())], "");
+        contains(table, "a", true);
+    });
+}
+
+#[test]
+fn contains_matches_an_ascii_query_to_a_unicode_name() {
+    balanced(|| contains(list(&[("K".into(), "v".into())]), "K", true));
+}
+
+#[test]
+fn contains_matches_a_unicode_query_to_an_ascii_name() {
+    balanced(|| contains(list(&[("K".into(), "v".into())]), "K", true));
+}
+
+#[test]
+fn contains_preserves_context_sensitive_lowercasing() {
+    balanced(|| contains(view(&[("ΟΣ".into(), "v".into())], "suffix"), "οσ", false));
+}
+
+#[test]
+fn contains_preserves_expanding_lowercase_mappings() {
+    balanced(|| contains(view(&[("İ".into(), "v".into())], ""), "i\u{307}", true));
+}
+
 #[test]
 fn retained_range_array_updates_cannot_change_the_table() {
     balanced(|| {

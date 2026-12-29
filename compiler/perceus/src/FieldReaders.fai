@@ -66,6 +66,34 @@ let highBit n = Cells.binary Int.shiftRightLogical (-9223372036854775808 + n) 63
 
 let squareRoot n = Float.toInt (Cells.unary Float.sqrt (Int.toFloat n))
 
+let nativeUnits n bytes total =
+  if n <= 0 then
+    total
+  else
+    match Path.fromNativeBytes bytes with
+    | Err _ -> -1
+    | Ok path ->
+      if Path.isRelative path && not (Path.isAbsolute path) && Path.toNativeBytes path = bytes then
+        nativeUnits (n - 1) bytes (total + 1)
+      else
+        -1
+
+let pathReads n =
+  match Path.fromString "dir/é" with
+  | Ok path -> nativeUnits n (Path.toNativeBytes path) 0
+  | Err _ -> -1
+
+let fields n headers total =
+  if n <= 0 then
+    total
+  else if Headers.contains "X-REQUEST" headers && not (Headers.contains "Missing" headers) then
+    fields (n - 1) headers (total + 1)
+  else
+    -1
+
+let headerReads n =
+  fields n (Headers.fromList [("Accept", "text/plain"), ("x-request", ""), ("X-Request", "b")]) 0
+
 internal select : String -> Option (Int -> Int)
 let select name =
   match name with
@@ -77,4 +105,6 @@ let select name =
   | "invalidWideChar" -> Some invalidChar
   | "indirectShift" -> Some highBit
   | "indirectRoot" -> Some squareRoot
+  | "pathReads" -> Some pathReads
+  | "headerReads" -> Some headerReads
   | _ -> None
