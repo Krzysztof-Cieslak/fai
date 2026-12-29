@@ -5,6 +5,7 @@ module Bounds
 internal type Term =
   | Literal Int
   | Register Int
+  | Unsigned Int Int
   | Unboxed Int
   | Length Int
   | ByteLength Int
@@ -109,12 +110,13 @@ let equal left right k facts =
 let floor term =
   match term with
   | Literal n -> n
-  | Length _ | ByteLength _ | ItemLength _ _ -> 0
+  | Length _ | ByteLength _ | ItemLength _ _ | Unsigned _ _ -> 0
   | _ -> min
 
 let ceiling term =
   match term with
   | Literal n -> n
+  | Unsigned _ high -> high
   | Length _ | ItemLength _ _ -> 0x0fffffffffffffff
   | _ -> max
 

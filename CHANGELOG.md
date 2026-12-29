@@ -44,6 +44,10 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   per element. Generated searches keep numeric targets in registers. Generic
   equality and inequality can compare a freshly read slot directly with an
   existing value, preserving exact Float bits.
+- `fai query memory` recognizes the borrowed header emptiness and JSON
+  uniqueness checks. Byte loads, constant logical right shifts and their
+  positive integer quotients can avoid unnecessary boxing checks, including
+  when reading the length of an indexed JSON container.
 
 ## [0.3.3] - 2026-12-29
 
