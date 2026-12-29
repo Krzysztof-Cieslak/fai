@@ -227,15 +227,35 @@ let difference a b =
     | (la, _, ra) -> join2 (difference la lb) (difference ra rb)
 example: size (difference (insert 2 (singleton 1)) (singleton 1)) = 1
 
-/// Test membership in ascending order, stopping at the first missing element.
+// The predicate keeps the searched tree alive for the entire walk. Each
+// lookup can then borrow its path, even when the keys are shared.
+all : ('a -> Bool) -> Set 'a -> Bool
+let all pred s =
+  match s with
+  | SetEmpty -> true
+  | SetNode _ left x right -> all pred left && pred x && all pred right
+
+/// Whether every element of `a` is also in `b`.
 public isSubset : Set 'a -> Set 'a -> Bool
 let isSubset a b =
   match a with
   | SetEmpty -> true
-  | SetNode _ left value right -> isSubset left b && member value b && isSubset right b
+  | SetNode n left x right ->
+    match b with
+    | SetEmpty -> false
+    | SetNode m smaller y larger ->
+      if n > m then
+        false
+      else if compare x y = 0 then
+        isSubset left smaller && isSubset right larger
+      else
+        all (fun k -> member k b) a
 example: isSubset (singleton 1) (insert 2 (singleton 1))
 example: isSubset (singleton 3) (singleton 1) = false
 example: isSubset empty empty
+example: isSubset (fromList [1, 2, 3]) (fromList [5, 4, 3, 2, 1])
+example: isSubset (fromList [3, 4, 5]) (fromList [1, 2, 3, 4, 5])
+example: not (isSubset (fromList [1, 3, 5]) (fromList [1, 2, 4, 5]))
 forall xs ys: isSubset (fromList xs) (fromList ys) = List.all (fun x -> List.member x ys) xs
 
 /// Build a set from a list (duplicates collapse).

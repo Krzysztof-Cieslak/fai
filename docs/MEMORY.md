@@ -1077,8 +1077,9 @@ Data layer (ADTs, pattern matching, structural records with rows):
   - Collection readers also work without caller fusion. Integer sums keep
     a typed accumulator through the loop, so first-class calls can box only
     the final result. Prefix drops return a live cursor directly. Subset
-    checks visit the left tree in order or scan occupied hash slots backwards,
-    preserving the order of the former list traversal.
+    checks split ordered trees at matching roots. Where roots differ, an
+    in-order walk captures the searched tree so membership calls borrow
+    their paths. Hash sets scan occupied slots backwards in `toList` order.
 - **D72 Field-access code generation.** A closed record uses canonical sorted labels
   and a known slot offset. Thread row offsets as leading evidence for polymorphic
   uses, including partial applications and forwarding calls. Preserve scalar-slot
