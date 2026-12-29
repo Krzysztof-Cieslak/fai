@@ -59,8 +59,8 @@ let integer ctx value =
 // The Float fallback boxes the incoming value for the runtime. In contrast
 // a wide Int still needs a box when the write succeeds in place.
 let overwrite ctx array kind item =
-  let count = if kind = DataOp.FloatSlot then 2 else 1
-  let copy = MemoryCost.CopyBuffer (MemoryInputs.argument ctx.inputs array) count
+  let write = if kind = DataOp.FloatSlot then MemoryCost.FloatWrite else MemoryCost.WholeBuffer
+  let copy = MemoryCost.CopyBuffer (MemoryInputs.argument ctx.inputs array) write
   let boxed = if kind = DataOp.Integer then integer ctx item else []
   let drops =
     if kind = DataOp.FloatSlot || (kind = DataOp.Uniform && Dict.get array ctx.fn.original.counts = Some ValueShape.LeafArray) then
@@ -111,8 +111,23 @@ let evaluate ctx binding token =
       call ctx target (List.map (MemoryInputs.forward ctx.inputs) args) payment
     | Anf.Apply callee args | Anf.ApplyBorrowed callee args -> apply ctx id callee args
     | Anf.Native DataOp.Unique [array] | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_array_unique" | _ }) [array] | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_array_reverse" | _ }) [array] -> [
-      MemoryCost.CopyBuffer (arg array) 1
+      MemoryCost.CopyBuffer (arg array) MemoryCost.WholeBuffer
     ]
+    | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_bytes_to_string" | _ }) [bytes] -> [
+      MemoryCost.CopyBuffer (MemoryInputs.forward ctx.inputs bytes) MemoryCost.WholeBuffer
+    ]
+    | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_bytes_from_string" | _ }) [text] -> [
+      MemoryCost.CopyBuffer (MemoryInputs.forward ctx.inputs text) MemoryCost.EncodeText
+    ]
+    | Anf.Intrinsic (FunctionInfo.Builtin { symbol = ("fai_bytes_from_list" | "fai_bytes_concat_many") | _ } as op) [xs] ->
+      if Dict.get xs ctx.inputs.ops = Some (Anf.Immediate 1) then
+        notice MemoryCost.Permanent
+      else
+        MemoryEffects.primitive op
+    | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_cleanup" | _ }) [body] ->
+      // The scheduler masks cancellation and applies the owned thunk to
+      // Unit once. Only the authenticated entry uses this calling convention.
+      [MemoryCost.Invoke (MemoryInputs.forward ctx.inputs body) [MemoryCost.Other]]
     | Anf.Native (DataOp.SetAt kind _) [array, _, item] -> overwrite ctx array kind item
     | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_array_set" | _ }) [array, _, item] ->
       overwrite ctx array DataOp.Dynamic item

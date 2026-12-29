@@ -1149,7 +1149,10 @@ needs zero fresh cells and constant stack. Every cons cell must be exclusive;
 elements can still be shared. Retaining a tail, capturing the list in a
 closure, or using a permanent list can invalidate this condition.
 `uniqueCell` concerns just the root cell. `uniqueBuffer` requires one
-local owner of the buffer. `uniqueGraph` requires exclusive, reusable
+local owner of the buffer. `uniqueInlineString` additionally requires the
+String to hold its bytes inline. For example, `Bytes.fromString` can
+transfer such a String, but must copy the bytes of a substring view even
+when the caller holds the only reference. `uniqueGraph` requires exclusive, reusable
 storage throughout the reachable data, including across sibling subtrees.
 The unconditional bounds remain valid even when the conditions fail.
 For updates, the storage must have one local owner; an immortal value or
@@ -1168,7 +1171,7 @@ can share all three element values.
   "compiler": { "version": string, "target": string, "toolBuildId": string },
   "entry": "function" | "initializer",
   "total": Usage, "traversal": Usage,
-  "conditions": [ { "kind": "uniqueSpine" | "uniqueCell" | "uniqueBuffer" | "uniqueGraph",
+  "conditions": [ { "kind": "uniqueSpine" | "uniqueCell" | "uniqueBuffer" | "uniqueInlineString" | "uniqueGraph",
                     "parameter": Parameter, "message": string } ],
   "assuming": { "total": Usage, "traversal": Usage } | null,
   "findings": [ { "kind": string, "message": string, "symbol": string,
@@ -1211,6 +1214,10 @@ Use `kind` to interpret a finding. A `freshCell` requires a fresh object
 choices. `integerBox`, `fieldBox`, `fallbackBox`, `conversion` and
 `callingConvention` can explain why reusing all the data cells still
 allows other allocations.
+`nativeResult` accounts for the Fai objects produced by a native operation,
+including error returns. For example, `Headers.fromList` can store the list
+in one table; `Headers.toList` can build a pair and list link per field
+when reading an indexed table. Native scratch space is excluded in both cases.
 `unknownCallback`, `unknownPrimitive`, `foreignCall`, `sourceError`,
 `unavailable`, `analysisLimit` and `boundOverflow` identify missing bounds.
 Allow for additional kinds as the compiler gains new optimizations.

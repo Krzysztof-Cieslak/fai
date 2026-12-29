@@ -111,6 +111,7 @@ internal type Requirement =
   | Root
   | Spine
   | BufferOwner
+  | InlineString
   | Graph
 
 // Source slots, like the ownership IR, survive whitespace edits. Resolve
@@ -144,6 +145,7 @@ internal type Reason =
   | FallbackBox
   | UniqueBuffer Int Requirement
   | Update
+  | NativeResult String Bound
   | Native String
   | Foreign String
   | Callback Int
@@ -209,11 +211,18 @@ internal type Storage =
   | Incoming
   | Credit Argument Int Bool
 
+// A Float write boxes the replacement only on the copy path. Text can
+// transfer storage only when the input itself holds the bytes inline.
+internal type BufferUse =
+  | WholeBuffer
+  | FloatWrite
+  | EncodeText
+
 internal type Action =
   | Observe Reason Usage
   | Construct Int Storage
   | Replace Argument Int
-  | CopyBuffer Argument Int
+  | CopyBuffer Argument BufferUse
   | ReversePrefix Argument
   | Direct Key (List Argument) Storage Bool
   | Invoke Argument (List Argument)

@@ -103,14 +103,25 @@ let replace arg bytes =
   else
     (MemoryCost.Update, MemoryCost.add (fixed MemoryCost.cell) drop)
 
-let buffer arg count =
+let buffer arg use =
+  let count = if use = MemoryCost.FloatWrite then 2 else 1
   let cost = { (MemoryEffects.objects count) with deallocation = MemoryCost.MayFree }
   match arg with
   | MemoryCost.Formal i ->
-    (MemoryCost.UniqueBuffer i MemoryCost.BufferOwner, MemoryCost.conditional cost)
+    let required =
+      if use = MemoryCost.EncodeText then MemoryCost.InlineString else MemoryCost.BufferOwner
+    (MemoryCost.UniqueBuffer i required, MemoryCost.conditional cost)
   | MemoryCost.Descendant i ->
-    (MemoryCost.UniqueBuffer i MemoryCost.Graph, MemoryCost.conditional cost)
-  | MemoryCost.Fresh -> (MemoryCost.PrivateBuffer, MemoryCost.zero)
+    // Exclusivity throughout a graph says nothing about substring views.
+    if use = MemoryCost.EncodeText then
+      (MemoryCost.BufferCopy, fixed cost)
+    else
+      (MemoryCost.UniqueBuffer i MemoryCost.Graph, MemoryCost.conditional cost)
+  | MemoryCost.Fresh ->
+    if use = MemoryCost.EncodeText then
+      (MemoryCost.BufferCopy, fixed cost)
+    else
+      (MemoryCost.PrivateBuffer, MemoryCost.zero)
   | MemoryCost.Retained i -> (MemoryCost.RetainedBuffer i, fixed cost)
   | _ -> (MemoryCost.BufferCopy, fixed cost)
 
@@ -170,10 +181,10 @@ let action instance region (site, op) =
     }
     | _ -> note region site (construct size available)
   | MemoryCost.Replace owner bytes -> note region site (replace (argument owner) bytes)
-  | MemoryCost.CopyBuffer owner count ->
-    let (reason, cost) = buffer (argument owner) count
+  | MemoryCost.CopyBuffer owner use ->
+    let (reason, cost) = buffer (argument owner) use
     let written = note region site (reason, cost)
-    if count = 2 && reason <> MemoryCost.PrivateBuffer then
+    if use = MemoryCost.FloatWrite && reason <> MemoryCost.PrivateBuffer then
       note written site (MemoryCost.FallbackBox, MemoryCost.zero)
     else
       written

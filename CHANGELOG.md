@@ -24,8 +24,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Use `--explain` for source locations and call paths, or
   `--message-format=human` for a text report. `fai query memory --std`
   lists the installed standard library's public functions and their current
-  bounds. Compiler tests check zero-allocation guarantees and their ownership
-  conditions.
+  bounds. Reports include native result storage, cleanup callbacks and the
+  ownership and layout needed to transfer buffers between Bytes and String.
+  Compiler tests check zero-allocation guarantees and their ownership conditions.
 
 ### Changed
 

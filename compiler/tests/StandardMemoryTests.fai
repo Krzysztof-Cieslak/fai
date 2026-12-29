@@ -54,6 +54,7 @@ let functions = group "function total" [
 ]
 
 let initializers = group "initializer total" [
+  ("Bytes", "empty"),
   ("Crypto", "systemEntropy"),
   ("DateTimeFormat", "ampmNames defaultParts monthFull monthShort weekdayFull weekdayShort"),
   ("Dict", "delta empty ratio"),
@@ -72,6 +73,7 @@ let initializers = group "initializer total" [
   ("LocalTime", "midnight nanosPerDay nanosPerHour nanosPerMinute nanosPerSecond"),
   ("Offset", "maxSeconds zero"),
   ("OffsetDateTime", "nanosPerSecond"),
+  ("Path", "empty"),
   ("Period", "zero"),
   ("Prelude", "stdClock stdConcurrency stdConsole stdEnv stdNet stdRandom stdTls"),
   ("ProcessHost", "native"),
@@ -86,12 +88,14 @@ let traversals = group "function traversal" [
   ("Dict", "foldl foldr fromList getOrElse"),
   ("Expect", "all andThen"),
   ("HashDict", "getOrElse getOrElseFrom"),
+  ("Http", "renderAllParts"),
   ("List", "all any dropWhile find foldl"),
   ("Option", "andThen getOrElse map"),
   ("Prelude", "|>"),
   ("Result", "getOrElse"),
   ("Set", "all foldl foldr fromList"),
-  ("Test", "firstFailing")
+  ("Test", "firstFailing"),
+  ("Wire", "cleanup cleanupRaw")
 ]
 
 // Indices refer to the source parameters, starting at one. In particular
@@ -100,6 +104,8 @@ let conditional = [
   ("Array.reverse", "function total uniqueBuffer:1"),
   ("Async.mapConcurrentInScope", "function traversal uniqueSpine:3"),
   ("Async.parallelInScope", "function traversal uniqueSpine:2"),
+  ("Bytes.fromString", "function total uniqueInlineString:1"),
+  ("Bytes.toString", "function total uniqueBuffer:1"),
   ("HashDict.placeEntry", "function total uniqueBuffer:2"),
   ("HashSet.placeEntry", "function total uniqueBuffer:2"),
   ("List.append", "function total uniqueSpine:1"),
