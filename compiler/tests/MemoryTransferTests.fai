@@ -1,0 +1,84 @@
+module MemoryTransferTests
+
+let subject = Global.name "M" "f"
+
+let zero = MemoryCost.AtMost 0
+
+let once = MemoryCost.AtMost 1
+
+let has why report = List.any (fun site -> site.reason = why) report.sites
+
+let source text check =
+  let (_, answer) = Query.get (FunctionalBackend.MemoryOf subject) (DataTests.source text)
+  match answer.result with
+  | Ok (FunctionalBackend.Memory report) -> Expect.isTrue text (check report)
+  | Ok (FunctionalBackend.Rejected reason) -> Expect.fail (FunctionalReport.rejection reason)
+  | _ -> Expect.fail "no report"
+
+let flags = "type Flags = { left : Bool, right : Bool }\n"
+
+let updates = "{ r with left = r.right, right = r.left }"
+
+let rev = "let rev acc xs = match xs with | [] -> acc | h :: t -> rev (h :: acc) t\n"
+
+let smart =
+  "let cons x xs = x :: xs\nlet smart xs = match xs with | [] -> [] | x :: rest -> cons (x + 1) (smart rest)\n"
+
+let fields count =
+  let names = List.map (fun n -> "flag" ++ Int.toString n ++ " : Bool") (List.range 0 count)
+  "type Row = { " ++ String.join ", " names ++ " }\nf : Row -> Row\nlet f r = { r with flag0 = r.flag1, flag1 = r.flag0 }"
+
+let token _ =
+  let text = "module R\npublic cons : 'a -> List 'a -> List 'a\nlet cons x xs = x :: xs"
+  let caller = "let f xs = match xs with | [] -> [] | b :: rest -> R.cons b rest"
+  let base = FunctionalBackend.put "R" (Bytes.fromString text) (DataTests.source caller)
+  let loaded = FunctionalBackend.members ["M", "R"] base
+  let request = FunctionalBackend.MemoryOf subject
+  let constructor = Global.name "R" "cons"
+  let (one, alone) = Query.get (FunctionalBackend.MemoryOf constructor) loaded
+  let (two, normal) = Query.get request one
+  let disabled = { FunctionalOptimize.enabled with tokens = false }
+  let (three, control) = Query.get request (FunctionalBackend.configure disabled two)
+  let (_, back) = Query.get request (FunctionalBackend.configure FunctionalOptimize.enabled three)
+  match (alone.result, normal.result, control.result) with
+  | (Ok (FunctionalBackend.Memory single), Ok (FunctionalBackend.Memory paid), Ok (FunctionalBackend.Memory fresh)) -> Expect.all [
+    Expect.isTrue "no caller supplies a token to the queried constructor" (single.cost.total.unique.cells = once),
+    Expect.isTrue "the caller can supply a token" (paid.cost.total.always.cells = once && paid.cost.total.unique.cells = zero),
+    Expect.isTrue "disabling transfer changes the body queried through the caller" (fresh.cost.total.unique.cells = once && back.result = normal.result)
+  ]
+  | _ -> Expect.fail "missing imported constructor"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "memory bounds across ownership transfers" [
+  Test.test "an imported constructor spends its caller's reuse token" token,
+  Test.test "one multi-field update needs at most one record copy" (fun _ ->
+    source (flags ++ "f : Flags -> Flags\nlet f r = " ++ updates) (fun report ->
+      report.cost.total.unique.cells = zero && report.cost.total.always.cells = once)),
+  Test.test "a recursive update preserves the closed layout on each back edge" (fun _ ->
+    source (flags ++ "f : Flags -> Int -> Flags\nlet f r n = if n = 0 then r else f " ++ updates ++ " (n-1)") (fun report ->
+      report.cost.total.unique.cells = zero && report.cost.total.always.cells = MemoryCost.MayRepeat)),
+  Test.test "an update cannot keep a snapshot and reuse it" (fun _ ->
+    source (flags ++ "f : Flags -> Flags * Flags\nlet f r =\n  let x = { r with left = true }\n  (x, { x with right = true })") (fun report ->
+      report.cost.total.unique.cells <> zero)),
+  Test.test "open rows do not establish a compact physical layout" (fun _ ->
+    source "let f r = { r with left = true, right = false }" (fun report ->
+      report.cost.total.unique.cells <> zero && has MemoryCost.Update report)),
+  Test.test "all eight record slots fit the compact scalar bitmap" (fun _ ->
+    source (fields 8) (fun report ->
+      report.cost.total.unique.cells = zero && report.cost.total.always.cells = once)),
+  Test.test "a wider record needs independent layout evidence" (fun _ ->
+    source (fields 9) (fun report ->
+      report.cost.total.unique.cells <> zero && has MemoryCost.Update report)),
+  Test.test "a recursive helper needs only the spine when it consumes list tails" (fun _ ->
+    source (smart ++ "let f xs = smart xs") (fun report ->
+      report.cost.total.unique.cells = zero && has (MemoryCost.UniqueCell 0 24 MemoryCost.Spine) report && not (has (MemoryCost.UniqueCell 0 24 MemoryCost.Graph) report))),
+  Test.test "a recursive constructor result can feed another consumer" (fun _ ->
+    source (rev ++ smart ++ "let f xs = rev [] (smart xs)") (fun report ->
+      report.cost.total.unique.cells = zero && has (MemoryCost.RecycledCell 24) report)),
+  Test.test "a list stored in the head requires a graph condition" (fun _ ->
+    source (rev ++ "let f xs = match xs with | [] -> [] | inner :: _ -> rev [] inner") (fun report ->
+      has (MemoryCost.UniqueCell 0 24 MemoryCost.Graph) report)),
+  Test.test "a retained recursive tail does not yield a private result" (fun _ ->
+    source (rev ++ "let prepend n xs = if n <= 0 then xs else true :: prepend (n-1) xs\nlet f xs = (rev [] (prepend 2 xs), xs)") (fun report ->
+      report.cost.total.unique.cells = MemoryCost.MayRepeat))
+]
