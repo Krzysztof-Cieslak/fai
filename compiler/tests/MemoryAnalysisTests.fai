@@ -378,6 +378,8 @@ let tests = Test.describe "memory bounds and evidence" [
     Expect.isTrue "a valid path and its byte spelling can share storage" (native "pathValid" = MemoryCost.empty && native "pathIsAbsolute" = MemoryCost.empty)),
   Test.test "binary equality can release the two buffers" (fun _ ->
     Expect.isTrue "the result is an immediate Boolean" (native "cryptoEqual" = MemoryEffects.released)),
+  Test.test "regex predicates consume their arguments and return only a tag" (fun _ ->
+    Expect.isTrue "no captured spans or request error objects" (native "regexProbeText" = MemoryEffects.released && native "regexProbeBytes" = MemoryEffects.released)),
   Test.test "the uniform display width result can require a full-width box" (fun _ ->
     Expect.isTrue "only the direct width result is raw" ((native "textWidth").allocation = once)),
   Test.property "dynamic list literals charge every constructed cell" Test.int manyCells

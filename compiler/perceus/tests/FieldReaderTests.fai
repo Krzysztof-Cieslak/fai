@@ -134,6 +134,9 @@ let byteReads _ =
 
 tests : Test.Suite Test.Context { Env, ProcessHost.Process }
 let tests = Test.describe "standard scalar readers" [
+  Test.test "a successful regex presence test returns an immediate answer" (reads "regexHit" 1),
+  Test.test "a binary regex miss avoids constructing a match result" (reads "regexMiss" 1),
+  Test.test "a split UTF-8 offset returns a permanent regex error" (reads "regexInvalid" 7),
   Test.test "an indirect shift boxes its wide input only at the call boundary" (fun ctx ->
     RuntimeStats.measure ctx "indirectShift" 42 1 (cost 1 32)),
   Test.test "an indirect square root boxes just the argument and result" (fun ctx ->

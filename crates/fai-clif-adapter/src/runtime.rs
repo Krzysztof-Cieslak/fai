@@ -136,6 +136,8 @@ pub(crate) fn functions() -> Addresses {
         fai_regex_find_text,
         fai_regex_test_bytes,
         fai_regex_test_text,
+        fai_regex_probe_bytes,
+        fai_regex_probe_text,
         fai_sqlite_open,
         fai_sqlite_close,
         fai_sqlite_begin,

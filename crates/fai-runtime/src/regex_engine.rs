@@ -47,6 +47,36 @@ fn error(code: i64, message: impl Into<String>) -> Error {
     Error { code, message: message.into(), start: -1, end: -1 }
 }
 
+// Search requests have a closed set of failures with no pattern spans.
+// Their discriminants follow RegexEngine.Probe, after Miss and Hit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i64)]
+enum SearchError {
+    Arity = 2,
+    InvalidProgram,
+    Mode,
+    Limit,
+    Offset,
+    Boundary,
+    Internal,
+}
+
+type SearchResult<T> = std::result::Result<T, SearchError>;
+
+impl From<SearchError> for Error {
+    fn from(failure: SearchError) -> Self {
+        match failure {
+            SearchError::Arity => error(1, "invalid regex request arity"),
+            SearchError::InvalidProgram => error(8, "invalid compiled regex value"),
+            SearchError::Mode => error(8, "text/binary regex mode mismatch"),
+            SearchError::Limit => error(10, "input byte limit exceeded"),
+            SearchError::Offset => error(7, "invalid search offset"),
+            SearchError::Boundary => error(7, "search offset splits a Unicode scalar"),
+            SearchError::Internal => error(9, "regex engine internal failure"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Description {
     pattern: String,
@@ -200,13 +230,13 @@ fn compile(pattern: &str, options: [i64; 7]) -> Result<Arc<Program>> {
     }))
 }
 
-fn program(value: Value) -> Result<Arc<Program>> {
+fn program(value: Value) -> SearchResult<Arc<Program>> {
     // SAFETY: boxed values have a descriptor. Only this module constructs the
     // dedicated regex kind, whose single slot is an Arc<Program> owner.
     if !crate::is_boxed(value)
         || unsafe { crate::object_kind(crate::as_obj(value)) } != crate::KIND_REGEX
     {
-        return Err(error(8, "invalid compiled regex value"));
+        return Err(SearchError::InvalidProgram);
     }
     let raw = unsafe { crate::read_i64(crate::as_obj(value), crate::HANDLE_PTR_OFFSET) };
     // SAFETY: keep the cell's Arc count intact while cloning a temporary owner.
@@ -274,17 +304,17 @@ fn result_parts<T>(result: Result<T>, encode: impl FnOnce(T) -> Value) -> (i64, 
 
 fn caught<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
-        .unwrap_or_else(|_| Err(error(9, "regex engine internal failure")))
+        .unwrap_or_else(|_| Err(SearchError::Internal.into()))
 }
 
-fn integers<const N: usize>(value: Value) -> Result<[i64; N]> {
+fn integers<const N: usize>(value: Value) -> SearchResult<[i64; N]> {
     // SAFETY: typed intrinsic operands are arrays; validate the descriptor and
     // arity before reading their statically Int element slots.
     if !crate::is_boxed(value)
         || unsafe { crate::object_kind(crate::as_obj(value)) } != crate::KIND_ARRAY
         || unsafe { crate::array_len(value) } != N
     {
-        return Err(error(1, "invalid regex request arity"));
+        return Err(SearchError::Arity);
     }
     Ok(std::array::from_fn(|i| {
         crate::unbox_int(unsafe {
@@ -319,16 +349,16 @@ fn request(
     hay: &[u8],
     query: Value,
     binary: bool,
-) -> Result<(usize, bool, usize)> {
+) -> SearchResult<(usize, bool, usize)> {
     let [start, captures, base, limit] = integers(query)?;
     if program.binary() != binary {
-        return Err(error(8, "text/binary regex mode mismatch"));
+        return Err(SearchError::Mode);
     }
     if limit < 0 || hay.len() as u64 > limit as u64 {
-        return Err(error(10, "input byte limit exceeded"));
+        return Err(SearchError::Limit);
     }
     if start < 0 || base < 0 || base > start || start as u64 > hay.len() as u64 {
-        return Err(error(7, "invalid search offset"));
+        return Err(SearchError::Offset);
     }
     if !binary {
         // Text entry points borrow a runtime String, whose UTF-8 is already
@@ -336,7 +366,7 @@ fn request(
         // complete input at every immutable-cursor step.
         let boundary = |at: usize| at == hay.len() || hay[at] & 0xc0 != 0x80;
         if !boundary(start as usize) || !boundary(base as usize) {
-            return Err(error(7, "search offset splits a Unicode scalar"));
+            return Err(SearchError::Boundary);
         }
     }
     Ok((start as usize, captures != 0, base as usize))
@@ -393,65 +423,93 @@ fn search(
         .collect()
 }
 
-fn find(value: Value, hay: Value, query: Value, binary: bool, existence: bool) -> Value {
-    let outcome = caught(|| {
+fn with_request<T>(
+    value: Value,
+    hay: Value,
+    query: Value,
+    binary: bool,
+    run: impl FnOnce(&Program, &[u8], usize, bool, usize) -> T,
+) -> SearchResult<T> {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let program = program(value)?;
         // SAFETY: the two typed entry points supply String and Bytes respectively.
         let input =
             unsafe { if binary { crate::bytes_bytes(hay) } else { crate::string_bytes(hay) } };
         let (start, captures, base) = request(&program, input, query, binary)?;
-        if existence {
-            let mut lease = program.lease();
-            let scratch = lease.scratch.as_mut().expect("scratch lease");
-            let found = program
-                .regex
-                .search_half_with(
-                    &mut scratch.cache,
-                    &Input::new(input).span(start..input.len()).earliest(true),
-                )
-                .is_some();
-            Ok(if found { vec![[0; 4]] } else { Vec::new() })
-        } else {
-            Ok(search(&program, input, start, captures, base))
-        }
-    });
+        Ok(run(&program, input, start, captures, base))
+    }))
+    .unwrap_or(Err(SearchError::Internal));
     crate::fai_drop(value);
     crate::fai_drop(hay);
     crate::fai_drop(query);
-    result(outcome, |spans| {
-        if existence {
-            crate::from_bool(!spans.is_empty())
-        } else {
-            array(spans.into_iter().map(|s| data(0, &s.map(|n| crate::fai_box_int(n)))).collect())
-        }
+    outcome
+}
+
+fn find(value: Value, hay: Value, query: Value, binary: bool) -> Value {
+    let outcome = with_request(value, hay, query, binary, search);
+    result(outcome.map_err(Error::from), |spans| {
+        array(spans.into_iter().map(|s| data(0, &s.map(|n| crate::fai_box_int(n)))).collect())
     })
+}
+
+fn probe(value: Value, hay: Value, query: Value, binary: bool) -> SearchResult<bool> {
+    with_request(value, hay, query, binary, |program, input, start, _, _| {
+        let mut lease = program.lease();
+        let scratch = lease.scratch.as_mut().expect("scratch lease");
+        program
+            .regex
+            .search_half_with(
+                &mut scratch.cache,
+                &Input::new(input).span(start..input.len()).earliest(true),
+            )
+            .is_some()
+    })
+}
+
+fn probe_tag(outcome: SearchResult<bool>) -> Value {
+    crate::imm_int(match outcome {
+        Ok(found) => i64::from(found),
+        Err(failure) => failure as i64,
+    })
+}
+
+/// Consume a text request and return one immediate RegexEngine.Probe tag.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_regex_probe_text(p: Value, h: Value, q: Value) -> Value {
+    probe_tag(probe(p, h, q, false))
+}
+
+/// Consume a binary request and return one immediate RegexEngine.Probe tag.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_regex_probe_bytes(p: Value, h: Value, q: Value) -> Value {
+    probe_tag(probe(p, h, q, true))
 }
 
 /// Find a text match, with byte spans and scalar offsets relative to request base.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_regex_find_text(p: Value, h: Value, q: Value) -> Value {
-    find(p, h, q, false, false)
+    find(p, h, q, false)
 }
 /// Find a binary match.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_regex_find_bytes(p: Value, h: Value, q: Value) -> Value {
-    find(p, h, q, true, false)
+    find(p, h, q, true)
 }
 /// Test text existence without computing capture locations.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_regex_test_text(p: Value, h: Value, q: Value) -> Value {
-    find(p, h, q, false, true)
+    result(probe(p, h, q, false).map_err(Error::from), crate::from_bool)
 }
 /// Test binary existence without computing capture locations.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_regex_test_bytes(p: Value, h: Value, q: Value) -> Value {
-    find(p, h, q, true, true)
+    result(probe(p, h, q, true).map_err(Error::from), crate::from_bool)
 }
 
 /// Capture names in numeric order, with None for unnamed and whole-match slots.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_regex_names(value: Value) -> Value {
-    let outcome = program(value).map(|p| {
+    let outcome = program(value).map_err(Error::from).map(|p| {
         p.regex
             .group_info()
             .pattern_names(PatternID::ZERO)
@@ -579,6 +637,89 @@ mod tests {
     static SERIAL: Mutex<()> = Mutex::new(());
     const TEXT: [i64; 7] = [2, 65536, 10485760, 2097152, 128, 256, 1];
 
+    #[track_caller]
+    fn text_probe(pattern: &str, input: &str, request: &[i64], expected: i64) {
+        let _lock = SERIAL.lock().unwrap();
+        let _guard = crate::tests::lock();
+        let heap = (crate::live_count(), crate::live_bytes());
+        let storage = storage_counts();
+        let program = program_value(compile(pattern, TEXT).unwrap());
+        let query = array(request.iter().copied().map(crate::make_int).collect());
+        let text = crate::make_str(input);
+        crate::reset_allocations();
+        let answer = fai_regex_probe_text(program, text, query);
+        assert_eq!(answer, crate::imm_int(expected));
+        assert_eq!(crate::allocations(), 0);
+        assert_eq!((crate::live_count(), crate::live_bytes()), heap);
+        assert_eq!(storage_counts(), storage);
+    }
+
+    #[test]
+    fn probe_hit_returns_an_immediate_without_a_result_cell() {
+        text_probe("(a+)", "a", &[0, 1, 0, 1], 1);
+    }
+
+    #[test]
+    fn probe_miss_drops_every_owner() {
+        text_probe("a", "", &[0, 1, 0, 0], 0);
+    }
+
+    #[test]
+    fn probe_arity_has_a_fixed_tag() {
+        text_probe("a", "a", &[0], 2);
+    }
+
+    #[test]
+    fn probe_consumes_a_full_width_invalid_offset() {
+        text_probe("a", "a", &[i64::MAX, 0, 0, 1], 6);
+    }
+
+    #[test]
+    fn probe_checks_the_unicode_checkpoint_without_a_string_error() {
+        text_probe("a", "é", &[2, 0, 1, 2], 7);
+    }
+
+    #[test]
+    fn binary_probe_retains_aliases_through_the_call() {
+        let _lock = SERIAL.lock().unwrap();
+        let _guard = crate::tests::lock();
+        let heap = (crate::live_count(), crate::live_bytes());
+        let mut options = TEXT;
+        options[0] = 1;
+        let program = program_value(compile(r"\xFF", options).unwrap());
+        let query =
+            array(vec![crate::imm_int(0), crate::imm_int(1), crate::imm_int(0), crate::imm_int(1)]);
+        let input = crate::make_bytes(&[255]);
+        crate::reset_allocations();
+        let probe = fai_regex_probe_bytes(
+            crate::fai_dup(program),
+            crate::fai_dup(input),
+            crate::fai_dup(query),
+        );
+        assert_eq!(probe, crate::imm_int(1));
+        assert_eq!(crate::allocations(), 0);
+        let ordinary = fai_regex_test_bytes(program, input, query);
+        assert_eq!(crate::data_tag_of(ordinary), 0);
+        assert_eq!(crate::fai_data_field(ordinary, 0), crate::from_bool(true));
+        crate::fai_drop(ordinary);
+        assert_eq!((crate::live_count(), crate::live_bytes()), heap);
+    }
+
+    #[test]
+    fn invalid_program_precedes_the_request_check() {
+        let _lock = SERIAL.lock().unwrap();
+        let _guard = crate::tests::lock();
+        let heap = (crate::live_count(), crate::live_bytes());
+        let answer = fai_regex_probe_text(crate::imm_int(0), crate::make_str(""), array(vec![]));
+        assert_eq!(answer, crate::imm_int(3));
+        assert_eq!((crate::live_count(), crate::live_bytes()), heap);
+    }
+
+    #[test]
+    fn internal_probe_failure_keeps_its_distinct_tag() {
+        assert_eq!(probe_tag(Err(SearchError::Internal)), crate::imm_int(8));
+    }
+
     #[test]
     fn text_reports_scalar_and_byte_positions() {
         let _lock = SERIAL.lock().unwrap();
@@ -688,7 +829,7 @@ mod tests {
             crate::imm_int(0),
             crate::imm_int(100),
         ]);
-        assert_eq!(request(&program, "é".as_bytes(), query, false).err().unwrap().code, 7);
+        assert_eq!(request(&program, "é".as_bytes(), query, false), Err(SearchError::Boundary));
         crate::fai_drop(query);
         assert_eq!((crate::live_count(), crate::live_bytes()), heap);
     }

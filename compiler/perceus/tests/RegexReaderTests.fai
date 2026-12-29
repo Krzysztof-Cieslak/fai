@@ -1,0 +1,70 @@
+module RegexReaderTests
+
+let withPattern flags pattern check =
+  match RegexEngine.compile pattern [| flags, 65536, 10485760, 2097152, 128, 256, 1 |] with
+  | Err (RegexEngine.EngineError _ message _ _) -> Expect.fail message
+  | Ok program -> check program
+
+let error code message = Err (RegexEngine.EngineError code message (-1) (-1))
+
+let text program value request expected =
+  let actual = RegexEngine.isMatchText program value request
+  let spans =
+    Result.map (fun items -> not (Array.isEmpty items)) (RegexEngine.findText program value request)
+  Expect.all [
+    Expect.isTrue "the Boolean and error details match" (actual = expected),
+    Expect.isTrue "text search agrees, including error precedence" (actual = spans)
+  ]
+
+let binary program value request expected =
+  let actual = RegexEngine.isMatchBytes program value request
+  let spans =
+    Result.map (fun items ->
+      not (Array.isEmpty items)) (RegexEngine.findBytes program value request)
+  Expect.all [
+    Expect.isTrue "the Boolean and error details match" (actual = expected),
+    Expect.isTrue "binary search agrees, including error precedence" (actual = spans)
+  ]
+
+let atOffset (start, base, limit, capture) =
+  let bound x = Int.floorMod x 12 - 1
+  let query = [| bound start, capture, bound base, bound limit |]
+  let value = "β.😀ab"
+  let bytes = Bytes.fromString value
+  let present items = not (Array.isEmpty items)
+  withPattern 2 "a(b)?" (fun plain ->
+    withPattern 1 "a(b)?" (fun raw -> Expect.all [
+      Expect.isTrue "typed text request" (RegexEngine.isMatchText plain value query = Result.map present (RegexEngine.findText plain value query)),
+      Expect.isTrue "typed binary request" (RegexEngine.isMatchBytes raw bytes query = Result.map present (RegexEngine.findBytes raw bytes query))
+    ]))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "regex presence" [
+  Test.test "an empty match at the end counts" (fun _ ->
+    withPattern 2 "$" (fun p -> text p "é" [| 2, 1, 2, 2 |] (Ok true))),
+  Test.test "captures do not change an unsuccessful Boolean search" (fun _ ->
+    withPattern 2 "é(a)?" (fun p -> text p "é" [| 2, 1, 0, 2 |] (Ok false))),
+  Test.test "binary input accepts arbitrary bytes and offsets" (fun _ ->
+    withPattern 1 "\\xFF" (fun p ->
+      binary p (Bytes.fromList [128, 255]) [| 1, 0, 1, 2 |] (Ok true))),
+  Test.test "arity is checked even before mode" (fun _ ->
+    withPattern 1 "." (fun p -> text p "" [||] (error 1 "invalid regex request arity"))),
+  Test.test "mode precedes the input limit" (fun _ ->
+    withPattern 2 "." (fun p ->
+      binary p Bytes.empty [| 0, 0, 0, -1 |] (error 8 "text/binary regex mode mismatch"))),
+  Test.test "the input limit precedes an invalid offset" (fun _ ->
+    withPattern 2 "." (fun p ->
+      text p "β" [| -1, 0, 0, 1 |] (error 10 "input byte limit exceeded"))),
+  Test.test "a full-width start cannot name a slot" (fun _ ->
+    withPattern 1 "." (fun p ->
+      binary p Bytes.empty [| 9223372036854775807, 0, 0, 0 |] (error 7 "invalid search offset"))),
+  Test.test "a scalar checkpoint cannot follow the start" (fun _ ->
+    withPattern 2 "." (fun p -> text p "a" [| 0, 0, 1, 1 |] (error 7 "invalid search offset"))),
+  Test.test "a checkpoint may not split a scalar" (fun _ ->
+    withPattern 2 "." (fun p ->
+      text p "β" [| 2, 0, 1, 2 |] (error 7 "search offset splits a Unicode scalar"))),
+  Test.test "a start may not split a scalar" (fun _ ->
+    withPattern 2 "." (fun p ->
+      text p "β" [| 1, 0, 0, 2 |] (error 7 "search offset splits a Unicode scalar"))),
+  Test.property "request validation agrees with capturing searches" (Test.tuple4 Test.int Test.int Test.int Test.int) atOffset
+]
