@@ -57,6 +57,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Array.reverse` moves raw slots without per-element boxes, including for
   Float arrays. Private arrays reverse in place; a shared array needs at most
   one copy.
+- `Array.sort` and `Array.sortBy` keep the pivot and partition boundaries
+  in local variables, avoiding one temporary tuple per partition and
+  repeated reads of the pivot. Comparator order is unchanged.
 
 ## [0.3.3] - 2026-12-29
 

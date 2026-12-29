@@ -146,6 +146,9 @@ work, returning or reversing the same unique buffer. General input retains the
 three-way introsort and heap fallback, with insertion sort for small partitions.
 Shared inputs keep their original contents; `sortBy` retains its effectful
 comparator order.
+Both sorts keep a fixed pivot through each partition and pass the boundaries
+directly into the next ranges. Sorting needs no partition tuples. Shared
+buffer copies, generic Float boxes and comparator costs remain separate.
 
 Large `List.sortBy` calls use two private contiguous merge buffers; lists of at
 most 32 elements keep the linked merge path. The second buffer is initialized by

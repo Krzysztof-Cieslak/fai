@@ -66,6 +66,21 @@ let word size seed =
 
 let integer = { gen = word, show = Int.toString, shrink = Test.int.shrink }
 
+let partitions values =
+  let input = Array.fromList values
+  let sorted = List.sort values
+  let numeric = Array.toList (Array.sort input)
+  let compared = Array.toList (Array.sortBy compare input)
+  let floats = List.map Float.fromBits values
+  let ordered = Array.sort (Array.fromList floats)
+  let show = (Test.list integer).show
+  Expect.all [
+    Expect.equal show sorted numeric,
+    Expect.equal show sorted compared,
+    Expect.equal show values (Array.toList input),
+    Expect.equal show (List.map Float.toBits (List.sort floats)) (List.map Float.toBits (Array.toList ordered))
+  ]
+
 let group = Test.tuple4 integer integer integer integer
 
 let indirectSums values =
@@ -180,6 +195,7 @@ let shared (n, text) =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "native readers and value transfers" [
+  Test.property "array partitions preserve full-width values, Float order and aliases" (Test.list integer) partitions,
   Test.property "array membership agrees with bitwise list membership" (Test.tuple2 (Test.list integer) integer) membership,
   Test.test "borrowed comparisons distinguish signed zeros and NaN payloads" special,
   Test.property "indirect sums preserve all 64 bits and shared inputs" (Test.list integer) indirectSums,

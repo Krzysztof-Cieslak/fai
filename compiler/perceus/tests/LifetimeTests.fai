@@ -190,6 +190,23 @@ let membership rt path temp =
     released
   ]
 
+pivot : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let pivot rt path temp =
+  let input = Array.init 35 (fun i -> (34 - i, if i = 17 then Some temp else None))
+  let rank (key, handle) =
+    match handle with
+    | None -> key
+    | Some item -> if rt.fs.temporaryPath item = Ok path then key else -1
+  let sorted = Array.sortBy (fun a b -> compare (rank a) (rank b)) input
+  let held = exists rt.fs path true
+  let slot = Array.unsafeGet 17 sorted
+  let valid =
+    match slot with
+    | (17, Some owner) -> rt.fs.temporaryPath owner = Ok path
+    | _ -> false
+  let gone = exists rt.fs path false
+  Expect.all [held, Expect.isTrue "the pivot owns the original resource" valid, gone]
+
 reversed : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
 let reversed rt path temp =
   let owners = [| Some temp, None |]
@@ -705,6 +722,7 @@ let keepSuffix rt path temp =
 
 tests : Test.Suite Test.Context { Clock, Concurrency, FileSystem, Net, Tls }
 let tests = Test.describe "last use of native resources" [
+  Test.test "sorting retains the pivot through its last comparison and output slot" (withOwner pivot),
   Test.test "array reversal transfers each resource into its new position" (withOwner reversed),
   Test.test "array membership releases an element with its last owner" (withOwner membership),
   Test.test "List.dropWhile releases a skipped owner before advancing" (withOwner dropPrefix),

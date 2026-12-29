@@ -32,6 +32,20 @@ let retainedReverse n =
   let result = Array.reverse original
   ends result - ends original
 
+let permutation n = Array.init n (fun i -> (i * 137 + 19) % n)
+
+let checkSorted i n xs =
+  if i = n then n else if Array.unsafeGet i xs = i then checkSorted (i + 1) n xs else -1
+
+let partitions n = checkSorted 0 n (Array.sort (permutation n))
+
+let comparedPartitions n = checkSorted 0 n (Array.sortBy compare (permutation n))
+
+let sharedPartitions n =
+  let input = permutation n
+  let sorted = Array.sortBy compare input
+  if Array.unsafeGet 0 input = 19 then checkSorted 0 n sorted else -1
+
 // Both branches construct the same shared array and boxed search value.
 // Only the miss needs to examine all the raw Float slots.
 let membership n =
@@ -232,6 +246,9 @@ let select name =
   | "booleans" -> Some booleans
   | "reversedFloats" -> Some reversed
   | "retainedFloats" -> Some retainedReverse
+  | "partitions" -> Some partitions
+  | "comparedPartitions" -> Some comparedPartitions
+  | "sharedPartitions" -> Some sharedPartitions
   | "floatMembership" -> Some membership
   | "rawMembership" -> Some rawMembership
   | "genericMembership" -> Some search
