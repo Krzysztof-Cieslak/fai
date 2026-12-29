@@ -71,7 +71,7 @@ let summarize reps e binding =
     active = true,
     roots = Dict.insert id (root e xs) e.roots
   }
-  | Anf.Native (DataOp.Get _ _) _ | Anf.Native (DataOp.ByteAt _) _ | Anf.Native (DataOp.Push DataOp.Integer) _ -> { e with
+  | Anf.Native (DataOp.Get _ _) _ | Anf.Native (DataOp.EqualAt _ _) _ | Anf.Native (DataOp.ByteAt _) _ | Anf.Native (DataOp.Push DataOp.Integer) _ -> { e with
     active = true
   }
   | Anf.Compare op a b ->
@@ -178,6 +178,12 @@ let step ctx state binding =
     access e proof state binding (length e array) id (fun p -> Anf.Native (DataOp.Get elem p) [
       array,
       id
+    ])
+  | Anf.Native (DataOp.EqualAt different _) [array, id, value] ->
+    access e proof state binding (length e array) id (fun p -> Anf.Native (DataOp.EqualAt different p) [
+      array,
+      id,
+      value
     ])
   | Anf.Native (DataOp.ByteAt _) [bytes, id] ->
     let read =

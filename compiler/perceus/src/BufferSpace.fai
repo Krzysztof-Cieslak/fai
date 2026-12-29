@@ -19,6 +19,30 @@ let boolLoop n total =
 
 let booleans n = boolLoop n 0
 
+// Both branches construct the same shared array and boxed search value.
+// Only the miss needs to examine all the raw Float slots.
+let membership n =
+  let input = Array.repeat 4097 (if n = 0 then -0.0 else 0.0)
+  let found = Array.member (-0.0) input
+  let retained = Array.unsafeGet 4096 input
+  if found = (n = 0) && retained = (if n = 0 then -0.0 else 0.0) then 42 else -1
+
+let rawMembership n =
+  let wide = Array.repeat n (4611686018427387904 + n)
+  let floats = Array.repeat n (-0.0)
+  if Array.member (9223372036854775807 - n) wide || Array.member 0.0 floats then -1 else n
+
+let genericSearch needle xs = Array.member needle xs
+
+let search n =
+  let values = Array.repeat 4097 (-0.0)
+  if genericSearch (if n = 0 then -0.0 else 0.0) values = (n = 0) then 42 else -1
+
+let indirectSearch n =
+  let values = Array.repeat 4097 (-0.0)
+  let needle = if n = 0 then -0.0 else 0.0
+  if Cells.binary Array.member needle values = (n = 0) then 42 else -1
+
 let fillLoop n total =
   if n <= 0 then
     total
@@ -193,6 +217,10 @@ let select name =
   match name with
   | "shared" -> Some shared
   | "booleans" -> Some booleans
+  | "floatMembership" -> Some membership
+  | "rawMembership" -> Some rawMembership
+  | "genericMembership" -> Some search
+  | "indirectMembership" -> Some indirectSearch
   | "filled" -> Some filled
   | "strings" -> Some strings
   | "emptyStart" -> Some emptyStart

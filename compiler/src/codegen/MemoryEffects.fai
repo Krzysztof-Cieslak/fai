@@ -72,7 +72,7 @@ let native code =
   | DataOp.TagInteger DataOp.Checked -> wrap Anf.Raw
   | DataOp.TagInteger _ -> []
   | DataOp.Get DataOp.Dynamic _ | DataOp.TakeSlot DataOp.Dynamic _ -> field
-  | DataOp.Get _ _ -> []
+  | DataOp.Get _ _ | DataOp.EqualAt _ _ -> []
   | DataOp.TakeSlot DataOp.Integer _ -> release
   | DataOp.TakeSlot _ _ -> []
   | DataOp.PutSlot DataOp.Integer _ | DataOp.PushReserved DataOp.Integer _ -> wrap Anf.Raw

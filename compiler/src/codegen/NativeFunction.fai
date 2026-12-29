@@ -364,6 +364,11 @@ let step ctx state action =
     let reg = slot state.registers
     let borrowed = Set.member array ctx.fn.loans && not (Dict.member array ctx.fn.peeks)
     computed next id (NativeData.genericRead raw proof borrowed (reg array) (reg i) next.builder)
+  | Owned.Eval { id, op = Anf.Native (DataOp.EqualAt different proof) [array, i, other] | _ } None ->
+    let (raw, next) = representation state array
+    let reg = slot state.registers
+    let borrowed = Set.member array ctx.fn.loans && not (Dict.member array ctx.fn.peeks)
+    computed next id (NativeData.equalAt raw different proof borrowed (reg array) (reg i) (reg other) next.builder)
   | Owned.Eval { id, op = Anf.Native (DataOp.SetAt DataOp.Dynamic proof) [array, i, item] | _ } None ->
     let (raw, next) = representation state array
     let reg = slot state.registers

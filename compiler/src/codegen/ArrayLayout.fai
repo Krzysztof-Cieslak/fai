@@ -28,7 +28,8 @@ let accessed scan array =
 visit : Scan -> Anf.Binding -> Scan
 let visit state instruction =
   match instruction.op with
-  | Anf.Native (DataOp.Get DataOp.Dynamic _) [array, _] -> accessed state array
+  | Anf.Native (DataOp.Get DataOp.Dynamic _ | DataOp.EqualAt _ _) (array :: _) ->
+    accessed state array
   | Anf.Native (DataOp.SetAt elem _) [array, _, _] ->
     let next = if elem = DataOp.Dynamic then accessed state array else state
     preserve next array instruction.id
@@ -76,7 +77,7 @@ internal carried : Anf.Function -> List Int
 let carried fn =
   let dynamic instruction =
     match instruction.op with
-    | Anf.Native (DataOp.Get DataOp.Dynamic _) _ | Anf.Native (DataOp.SetAt DataOp.Dynamic _) _ ->
+    | Anf.Native (DataOp.Get DataOp.Dynamic _ | DataOp.EqualAt _ _ | DataOp.SetAt DataOp.Dynamic _) _ ->
       true
     | _ -> false
   if fn.id >= 0 || not (List.any (fun b -> List.any dynamic b.bindings) fn.blocks) then

@@ -120,6 +120,22 @@ let peek bounds borrowed array index builder =
   let (base, b) = address array index a
   load base 32 b
 
+// A nonempty array describes its slot layout. For raw Float slots the
+// other generic operand is a boxed Float of the same type. Compare all
+// bits, including the sign of zero and the payload of a NaN.
+internal equalAt : Int -> Bool -> DataOp.Bounds -> Bool -> Int -> Int -> Int -> Flow.Builder -> NativeOps.Emission
+let equalAt raw different bounds borrowed array index other builder =
+  let op = if different then "<>" else "="
+  let (value, b) = peek bounds borrowed array index builder
+  let (floats, c) = Flow.reserve [] b
+  let (uniform, d) = Flow.reserve [] c
+  let (join, e) = Flow.reserve [Machine.I64] d
+  let (bits, f) = load other 24 (Flow.enter floats (Flow.branch raw floats uniform e))
+  let (scalar, g) = NativeCompare.emit op ValueShape.Words value bits f
+  let h = Flow.enter uniform (Flow.jump join [scalar] g)
+  let (answer, done) = NativeCompare.emit op ValueShape.Guard value other h
+  (first join, Flow.enter join (Flow.jump join [answer] done))
+
 let get elem bounds borrowed array index builder =
   let a = checked bounds false borrowed array index builder
   match elem with

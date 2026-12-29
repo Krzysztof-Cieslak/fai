@@ -118,6 +118,42 @@ let orderedSubset (values, pivot) =
     Expect.equal (Test.list integer).show (Set.toList original) (Set.toList reversed)
   ]
 
+let genericTest needle index array =
+  let equal = Array.unsafeGet index array = needle
+  let different = needle <> Array.unsafeGet index array
+  equal && not different
+
+let membership (values, key) =
+  let floats = List.map Float.fromBits values
+  let input = Array.fromList floats
+  let needle = Float.fromBits key
+  let indices = List.range 0 (List.length values)
+  let matches i bits = genericTest needle i input = (bits = key)
+  let expected = List.member key values
+  Expect.all [
+    Expect.isTrue "membership uses exact Float bits" (Array.member needle input = expected),
+    Expect.isTrue "both operand orders agree" (List.all (fun (i, bits) ->
+      matches i bits) (List.zip indices values)),
+    Expect.isTrue "full-width integer elements" (Array.member key (Array.fromList values) = expected),
+    Expect.equal (Test.list integer).show values (List.map Float.toBits (Array.toList input))
+  ]
+
+let special _ =
+  let nan = Float.fromBits 0x7ff8000000000012
+  let other = Float.fromBits 0x7ff8000000000013
+  let input = [| -0.0, nan |]
+  let record = { text = Int.toString 42, values = [nan, -0.0] }
+  Expect.all [
+    Expect.isTrue "distinguish signed zeros" (not (Array.member 0.0 input)),
+    Expect.isTrue "distinguish NaN payloads" (not (Array.member other input)),
+    Expect.isTrue "find the last slot" (Array.member nan input && genericTest nan 1 input),
+    Expect.isTrue "no slot in an empty array" (not (Array.member nan Array.empty)),
+    Expect.isTrue "uniform slots keep structural equality" (Array.member {
+      text = "42",
+      values = [nan, -0.0]
+    } [| record |])
+  ]
+
 type Record = { contents : List String, count : Int, label : String }
 
 replace : String -> Record -> Record
@@ -144,6 +180,8 @@ let shared (n, text) =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "native readers and value transfers" [
+  Test.property "array membership agrees with bitwise list membership" (Test.tuple2 (Test.list integer) integer) membership,
+  Test.test "borrowed comparisons distinguish signed zeros and NaN payloads" special,
   Test.property "indirect sums preserve all 64 bits and shared inputs" (Test.list integer) indirectSums,
   Test.test "subset checks skip empty hash slots after growth and deletion" sparseSubset,
   Test.test "subset checks preserve structural Float equality" floatSubset,

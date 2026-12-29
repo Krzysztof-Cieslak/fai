@@ -1,0 +1,63 @@
+module MemberLoopTests
+
+let array = Library.key "Array"
+
+let sdk =
+  "module Array\npublic member : 'a -> Array 'a -> Bool\nlet member key xs = Prim.arrayLength xs > 0 && Prim.arrayGet xs 0 = key\npublic map : ('a -> 'b) -> Array 'a -> Array 'b\nlet map f xs = [| f (Prim.arrayGet xs 0) |]\npublic range : Int -> Int -> Array Int\nlet range lo hi = [| lo, hi |]\npublic repeat : Int -> 'a -> Array 'a\nlet repeat n x = Prim.arrayRepeat n x"
+
+let base = FunctionalBackend.put array (Bytes.fromString sdk) (FunctionalBackend.empty 4096)
+
+let build text db =
+  let next = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+  FunctionalWorkspace.run ScalarWorkspace.Objects ["M", array] next
+
+let generated run =
+  Dict.values (Dict.filter (fun name _ -> String.contains name "$loop$") run.output.objects)
+
+let calls batch = List.map (fun sig -> sig.name) batch.imports
+
+let direct ty source =
+  "f : " ++ ty ++ " -> Array " ++ ty ++ " -> Bool\nlet f x xs = Array.member x " ++ source
+
+let check source =
+  let run = build source base
+  let (_, result) = Query.get (FunctionalBackend.MemoryOf (Global.name "M" "f")) run.db
+  match (result.result, generated run) with
+  | (Ok (FunctionalBackend.Memory report), [loop]) ->
+    let imports =
+      List.append (calls loop) (Option.withDefault [] (Option.map calls (Dict.get "M.f" run.output.objects)))
+    let noBoxes = not (List.member "fai_box_int" imports || List.member "fai_box_float" imports)
+    let cost = report.cost.total.always
+    Expect.isTrue source (List.isEmpty run.output.diagnostics && noBoxes && cost.allocation = MemoryCost.AtMost 0 && cost.stack = MemoryCost.Constant)
+  | _ -> Expect.fail ("missing memory report or generated membership loop: " ++ source)
+
+let edit _ =
+  let text = direct "'a" "xs"
+  let off = { FunctionalOptimize.enabled with collections = false }
+  let generic = build text base
+  let typed = build (direct "Float" "xs") generic.db
+  let clean = build (direct "Float" "xs") base
+  let disabled = build text (FunctionalBackend.configure off typed.db)
+  let restored = build text (FunctionalBackend.configure FunctionalOptimize.enabled disabled.db)
+  let reads run = List.member "fai_equal_borrowed" (List.concatMap calls (generated run))
+  Expect.all [
+    Expect.isTrue "abstract elements can need structural equality" (reads generic),
+    Expect.isTrue "Float equality uses the slot bits" (not (reads typed)),
+    Expect.isTrue "disabling generated loops retains a library call" (List.isEmpty (generated disabled)),
+    Expect.isTrue "cold and warm membership code agree" (typed.output = clean.output && restored.output = generic.output)
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "array membership loops" [
+  Test.test "a full-width integer needle and elements stay raw" (fun _ ->
+    check (direct "Int" "xs")),
+  Test.test "a Float needle and elements stay raw" (fun _ -> check (direct "Float" "xs")),
+  Test.test "a generic comparison borrows the slot" (fun _ -> check (direct "'a" "xs")),
+  Test.test "an integer range can be searched without materialization" (fun _ ->
+    check "let f x n = Array.member x (Array.range 0 n)"),
+  Test.test "a fused Float stage keeps the resulting scalar" (fun _ ->
+    check (direct "Float" "(Array.map (fun x -> x + 1.0) xs)")),
+  Test.test "a repeated Float can be tested directly" (fun _ ->
+    check "let f n = Array.member (-0.0) (Array.repeat n 0.0)"),
+  Test.test "change the element layout and then disable and restore loops" edit
+]

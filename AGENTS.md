@@ -794,6 +794,12 @@ Option construction does not count as reusable-cell reconstruction.
 Concrete Float array reads, including owned-map slot transfers, load directly
 into floating-point registers. Generic reads still inspect the buffer's layout
 and re-box at their uniform boundary; every Float bit pattern is preserved.
+When a fresh generic slot is compared for equality with an existing local,
+the array and the other operand can stay borrowed. `Array.member` uses this
+path: raw Float slots compare by bits and uniform slots compare structurally.
+Generated membership loops carry concrete Int and Float needles in registers,
+using the final element type after any fused map. A first-class call can
+still box the search value at the uniform boundary.
 Lengths of already-borrowed array parameters carry read-only memory evidence,
 allowing invariant loads to move out of loops without retaining an extra owner.
 Growing or otherwise consumed arrays keep ordinary memory dependencies.

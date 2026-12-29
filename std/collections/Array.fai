@@ -266,14 +266,14 @@ example: find (fun x -> x > 9) (fromList [1, 2, 3]) = None
 
 /// Whether `target` is an element of the array.
 public member : 'a -> Array 'a -> Bool
-let member target xs = memberFrom target xs (Prim.arrayLength xs) 0
+let member target xs = memberFrom target xs (length xs) 0
 
 let memberFrom target xs n i =
-  if i >= n then
-    false
-  else if Prim.arrayGet xs i = target then true else memberFrom target xs n (i + 1)
+  if i >= n then false else if unsafeGet i xs = target then true else memberFrom target xs n (i + 1)
 example: member 2 (fromList [1, 2, 3])
 example: member 9 (fromList [1, 2, 3]) = false
+example: not (member 0.0 [| -0.0 |])
+forall x xs: member x xs = List.member x (toList xs)
 
 /// Whether every element satisfies `pred`.
 public all : ('a -> Bool / 'e) -> Array 'a -> Bool / 'e

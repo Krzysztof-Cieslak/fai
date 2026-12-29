@@ -60,6 +60,42 @@ let repeated _ =
     count descriptor entry = 1 && countOp (Machine.Address "FAI_FLOAT_ARRAY_DESC") = 1 && countOp Machine.Cold = 2 && times "fai_box_float" = 2 && times "fai_dup" = 2
   bounds source check
 
+let comparison expression =
+  let source = "let f x i xs = " ++ expression
+  let check _ entry =
+    let calls = ScalarCodeTests.calls entry
+    let expected = ["fai_array_index_panic", "fai_equal_borrowed"]
+    count descriptor entry = 1 && List.sort calls = List.sort expected
+  bounds source check
+
+let retained expression =
+  let source = "let f x i xs = " ++ expression
+  bounds source (fun _ entry -> List.member "fai_box_float" (ScalarCodeTests.calls entry))
+
+let guarded _ =
+  let source =
+    "let f x i xs = if i < 0 then false else if i >= Array.length xs then false else Array.unsafeGet i xs = x"
+  let check _ entry = ScalarCodeTests.calls entry = ["fai_equal_borrowed"]
+  bounds source check
+
+let adjacent _ =
+  let source = "let f x i xs = (Array.unsafeGet i xs = x, Array.unsafeGet (i + 1) xs <> x)"
+  let check _ entry =
+    let calls = ScalarCodeTests.calls entry
+    let times name = List.length (List.filter (fun actual -> name = actual) calls)
+    count descriptor entry = 1 && times "fai_array_index_panic" = 2 && times "fai_equal_borrowed" = 2 && times "fai_box_float" = 0
+  bounds source check
+
+let shadow _ =
+  let text =
+    "let f x i xs = if i < 0 then false else if i >= Array.length xs then false else Array.unsafeGet i xs = x"
+  let result = PipelineTests.range { FunctionalOptimize.enabled with shadow = true } text
+  match Dict.get "M.f" result.output.objects with
+  | Some { functions = first :: _ | _ } ->
+    let names = ScalarCodeTests.calls first
+    Expect.isTrue "shadow the proven access without a Float box" (List.member "fai_bce_unsound_panic" names && not (List.member "fai_box_float" names))
+  | _ -> Expect.fail "missing checked slot comparison"
+
 let disjoint _ =
   let source = "let f b i xs = if b then Array.unsafeGet i xs else Array.unsafeGet (i + 1) xs"
   bounds source (fun _ entry -> count descriptor entry = 2)
@@ -85,6 +121,19 @@ let over _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "array layout evidence" [
+  Test.test "generic element equality compares a borrowed slot" (fun _ ->
+    comparison "Array.unsafeGet i xs = x"),
+  Test.test "a generic slot can occur on the right of inequality" (fun _ ->
+    comparison "x <> Array.unsafeGet i xs"),
+  Test.test "guarded equality needs no second bounds check" guarded,
+  Test.test "adjacent comparisons share the array layout only" adjacent,
+  Test.test "shadow mode verifies a guarded comparison" shadow,
+  Test.test "a previously loaded element may escape after comparison" (fun _ ->
+    retained "\n  let item = Array.unsafeGet i xs\n  (item = x, item)"),
+  Test.test "an intervening call preserves the original read point" (fun _ ->
+    retained "Array.unsafeGet i xs = x ()"),
+  Test.test "ordering two abstract elements uses structural comparison" (fun _ ->
+    retained "Array.unsafeGet i xs < x"),
   Test.test "the source and updated target preserve their representation" (fun _ -> stable copy [
     false,
     true,

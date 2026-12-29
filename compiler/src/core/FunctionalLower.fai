@@ -748,7 +748,7 @@ let binary ctx names site op left right builder =
     else if ctx.options.native && ctx.options.inline && (Dict.get a second.repr = Some Anf.Word || uniform a) then
       let ty = Dict.getOr (Poly.Parameter 0) left ctx.typed.types
       let how = ValueShape.comparison ctx.typed.layouts.boxed ty
-      NativeRule.emit site (DataOp.Structural op how) [a, b] second
+      NativeRule.compareWords site builder.next op how a b second
     else if uniform a || uniform b then
       let (x, third) = Anf.coerce site Anf.Word a second
       let (y, final) = Anf.coerce site Anf.Word b third

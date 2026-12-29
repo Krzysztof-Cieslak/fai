@@ -108,10 +108,10 @@ let consume body next item builder =
       plus site body.acc raw first
     | Pipeline.Count -> oneMore site body.acc builder
     | Pipeline.Test _ f | Pipeline.Find f -> invoke body f [item] builder
-    | Pipeline.Member _ ->
+    | Pipeline.Member _ rep ->
       let key = Option.withDefault (-1) (List.head body.extras)
-      let (word, a) = Anf.coerce site Anf.Word item builder
-      Anf.add site Anf.Word (Anf.Compare "=" key word) a
+      let (element, a) = Anf.coerce site rep item builder
+      Anf.add site Anf.Word (Anf.Compare "=" key element) a
     | Pipeline.BuildList ->
       let (word, a) = Anf.coerce site Anf.Word item builder
       let (empty, b) = Anf.add site Anf.Word (Anf.Immediate 1) a
@@ -121,7 +121,7 @@ let consume body next item builder =
     | Pipeline.Replace elem layout -> replace ctx elem layout body.acc body.cursor item builder
   match ctx.loop.consumer with
   | Pipeline.Test stop _ -> decide body next item stop value a
-  | Pipeline.Member _ | Pipeline.Find _ -> decide body next item true value a
+  | Pipeline.Member _ _ | Pipeline.Find _ -> decide body next item true value a
   | Pipeline.BuildList ->
     // The loop carries the empty terminator. The destination pointer
     // advances to the newly constructed cons cell's tail on every edge.
@@ -176,7 +176,7 @@ let exhausted body builder =
   let (value, next) =
     match ctx.loop.consumer with
     | Pipeline.Test stop _ -> boolean (not stop)
-    | Pipeline.Member _ -> boolean false
+    | Pipeline.Member _ _ -> boolean false
     | Pipeline.Find _ ->
       if Anf.niche ctx.output then
         Anf.add ctx.site ctx.output Anf.EmptyOption builder
@@ -211,6 +211,24 @@ let input body builder =
     let (next, b) = oneMore ctx.site i a
     (item, next, b)
 
+// A generic membership test on a materialized array only needs a
+// predicate. A preceding map or filter still needs the actual element.
+let iteration body builder =
+  let ctx = body.context
+  match (ctx.options.native, ctx.loop.source, ctx.loop.stages, ctx.loop.consumer, body.extras) with
+  | (true, Pipeline.Buffer _ DataOp.Dynamic, [], Pipeline.Member _ Anf.Word, key :: _) ->
+    let (found, a) =
+      NativeRule.emit ctx.site (DataOp.EqualAt false (proof ctx)) [
+        body.source,
+        body.cursor,
+        key
+      ] builder
+    let (next, b) = oneMore ctx.site body.cursor a
+    decide body next key true found b
+  | _ ->
+    let (item, next, a) = input body builder
+    stages body next item ctx.loop.stages a
+
 generate : Context -> List Int -> Anf.Shape -> Result Anf.Function String
 let generate ctx keys shape =
   let start = Anf.begin shape.inputs
@@ -233,9 +251,8 @@ let generate ctx keys shape =
     let (stop, d) = Anf.reserve [] c
     let e = Anf.branch flag advance stop d
     let f = exhausted body (Anf.enter stop e)
-    let (item, next, g) = input body (Anf.enter advance f)
-    let h = stages body next item ctx.loop.stages g
-    let completed = Anf.finish Anf.Trap (Anf.enter failure h)
+    let g = iteration body (Anf.enter advance f)
+    let completed = Anf.finish Anf.Trap (Anf.enter failure g)
     Result.map (IndexProof.optimize ctx.options) (Anf.function (-1) shape [] slots completed)
   | _ -> Err "missing collection loop state"
 
@@ -314,10 +331,10 @@ let captured ctx names builder =
 let invariants ctx names builder =
   let (keys, extra, first) = captured ctx names builder
   match ctx.loop.consumer with
-  | Pipeline.Member id ->
+  | Pipeline.Member id rep ->
     let (key, a) = ctx.hooks.read id first
-    let (word, b) = Anf.coerce ctx.site Anf.Word key a
-    (keys, word :: extra, b)
+    let (needle, b) = Anf.coerce ctx.site rep key a
+    (keys, needle :: extra, b)
   | _ -> (keys, extra, first)
 
 let start ctx zero seed input builder =
@@ -346,7 +363,7 @@ let lower owner site options output hooks names loop builder =
   let (source, acc, d) = start ctx zero seed values c
   let (state, e) =
     match loop.consumer with
-    | Pipeline.Test _ _ | Pipeline.Member _ | Pipeline.Find _ -> (zero, d)
+    | Pipeline.Test _ _ | Pipeline.Member _ _ | Pipeline.Find _ -> (zero, d)
     | _ -> Anf.coerce site output acc d
   let args = values.cursor :: values.limit :: source :: state :: extra
   let inputs = List.map (fun id -> Dict.getOr Anf.Word id e.repr) args

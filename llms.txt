@@ -1724,7 +1724,10 @@ pipelines when moved work is provably pure and total; a short-circuiting consume
 does not skip traps or divergence in an earlier strict map or producer.
 
 In-place update when uniquely owned; copy-on-share. Safe `get`/`set` return
-`Option`; the `unsafe*` variants skip the bounds check (out of bounds aborts).
+`Option`; out-of-bounds `unsafeGet` and `unsafeSet` abort.
+`Array.member` scans without per-element allocation. Direct numeric searches
+keep the target in a register. Float membership compares exact bits, including
+signed zeros and NaN payloads. A first-class call may box the target once.
 `withCapacity n` starts empty and clamps negative capacities to zero. Capacities
 or growth beyond the platform's allocation-size limit abort before allocation.
 `range lo hi` uses the nonnegative part of the wrapping `Int` difference
