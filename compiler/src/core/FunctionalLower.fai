@@ -1406,6 +1406,7 @@ let lift ctx index info acc =
     let arity = List.length frame.own + List.length info.parameters
     let shape = { inputs = Anf.words arity, output = Anf.Word }
     let nested = { ctx with
+      helpers = FunctionalOptimize.liftedHelpers ctx.typed.body info ctx.helpers,
       keys = List.append frame.captured frame.own,
       peel = ScalarPeel.none,
       routes = Dict.empty,
@@ -1460,7 +1461,7 @@ let relocate ctx used index method previous =
 
 internal definition : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Result Anf.Definition String
 let definition options helpers typed =
-  specialize options helpers Dict.empty Dict.empty Dict.empty Set.empty None typed
+  specialize options helpers Dict.empty Dict.empty Dict.empty Set.empty None None typed
 
 // A scalar entry may call another generated level, or inline a leaf. Emit
 // only members still reachable from actual calls, including a call in
@@ -1477,7 +1478,7 @@ let members options family pending def =
       if Dict.member id def.generated then
         members options family rest def
       else
-        match specialize options family.leaves Dict.empty Dict.empty Dict.empty Set.empty None typed with
+        match specialize options family.leaves Dict.empty Dict.empty Dict.empty Set.empty None None typed with
         | Err reason -> Err reason
         | Ok variant ->
           let next = { def with
@@ -1486,10 +1487,13 @@ let members options family pending def =
           }
           members options family (List.append (CallFacts.calls variant) rest) next
 
-internal family : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> NativeRule.Wrappers -> Set Global.Name -> TextCheck -> ScalarVariants.Family -> Result Anf.Definition String
-let family options helpers factories producers wrappers totals scan variants =
+// Extra dependencies are visible only in the designated lifted function.
+internal type Adapter = Option (Int * FunctionalOptimize.Helpers)
+
+internal family : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> NativeRule.Wrappers -> Set Global.Name -> TextCheck -> Adapter -> ScalarVariants.Family -> Result Anf.Definition String
+let family options helpers factories producers wrappers totals scan adapter variants =
   let available = Dict.union variants.leaves helpers
-  match specialize options available factories producers wrappers totals scan variants.caller with
+  match specialize options available factories producers wrappers totals scan adapter variants.caller with
   | Err reason -> Err reason
   | Ok def ->
     if Dict.isEmpty variants.members then
@@ -1544,22 +1548,31 @@ let repeated options typed loop helpers step =
     }
   Result.map definition (RepeatedMap.lower options typed loop transition)
 
-specialize : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> NativeRule.Wrappers -> Set Global.Name -> TextCheck -> FunctionInfo.Typed -> Result Anf.Definition String
-let specialize options helpers factories producers wrappers totals scan source =
+specialize : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> NativeRule.Wrappers -> Set Global.Name -> TextCheck -> Adapter -> FunctionInfo.Typed -> Result Anf.Definition String
+let specialize options helpers factories producers wrappers totals scan adapter source =
   let typed = FunctionAliases.expose (ChunkFold.expose options source)
   let ctx = context options helpers factories producers wrappers totals typed
   let lambdas = ctx.lambdas
   match lower ctx (-1) [] typed.body.parameters typed.body.root scan with
   | Err message -> Err message
   | Ok (entry, generated) ->
-    let own = Dict.foldl (lift ctx) (Ok Dict.empty) lambdas
+    let lifted index =
+      match adapter with
+      | Some (site, local) ->
+        if index = site then lift { ctx with helpers = local } index else lift ctx index
+      | None -> lift ctx index
+    let own = Dict.foldl lifted (Ok Dict.empty) lambdas
     let roots = closures entry
     let copy = relocate ctx (Set.fromList roots)
     match Dict.foldl copy own ctx.methods.methods with
     | Err message -> Err message
     | Ok lifted ->
       let existing = Dict.foldl merge (Dict.foldl merge typed.targets helpers) factories
-      let targets = Dict.foldl merge existing producers
+      let scoped =
+        match adapter with
+        | Some (_, local) -> Dict.foldl merge existing local
+        | None -> existing
+      let targets = Dict.foldl merge scoped producers
       let complete = Dict.insert write (FunctionInfo.Primitive FunctionInfo.Write) targets
       let live = reachable lifted roots Dict.empty
       Ok {

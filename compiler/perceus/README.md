@@ -38,7 +38,11 @@ the original file during a retained call and its removal on the last call.
 The nested reader cases observe a file through a sibling path. They check
 the release point on a final projection, during a suspended or cancelled
 call, and when a closure takes an independent reference to the file.
-
+[ForwardingLifetimeTests](tests/ForwardingLifetimeTests.fai) checks that a
+closure's incoming record stays live through a borrowing helper. A separate
+call during closure construction has its own lifetime. The byte reader tests
+also check the converse: reading a field must still release an unrelated
+last-use owner before the next callback.
 
 The [cost tests](tests/PerceusTests.fai) start a fresh [workload](measure/Main.fai)
 for each input. Allocation accounting starts after argument decoding and

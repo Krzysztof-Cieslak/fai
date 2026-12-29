@@ -1392,7 +1392,12 @@ server:
   on each self-tail edge. The caller owns the full chain through return.
   The compiler and the independent ownership reader both check the relation
   on every edge. A stored callback acquires an owner on the storing branch.
-  Replacing direct calls
+  When a unary closure forwards its argument and captures to a private
+  helper, the additional inlining budget belongs only to that lifted body.
+  The same helper may be reached during setup without any retained capture.
+  A potentially resource-bearing input requires proof of a single intact
+  transfer to a fresh record passed at once to a captured callback. A
+  projected sibling requires the original call. Replacing direct calls
   with byte readers also preserves the caller's projection ownership facts
   so that an unrelated last-use resource cannot survive an extra effect.
 
