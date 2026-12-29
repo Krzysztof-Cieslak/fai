@@ -2270,11 +2270,16 @@ server:
     re-boxes on read and stores-raw + self-tags on write; any other array keeps the
     uniform-word path (a single hot, header-cache-line load + compare, so non-float
     generic access — the common `Array Int` combinator case — is not regressed). The
-    re-box at the generic boundary is the permanent no-`#16` ceiling: generic
-    float-array *traversal* (non-fused `sort`/`toList`/`append`/… and first-class
-    folds) gains no per-element compute and adds transient allocation, but the memory
-    win (no persistent per-element boxes, O(1)-leaf drop, contiguous `f64`s) holds for
-    *all* `Array Float`, and concrete index loops + fused user pipelines are faster.
+    generic boundary still requires a box for an escaping Float or an element
+    passed to an arbitrary callback. An immediate equality or inequality
+    with an existing uniform operand can borrow the slot through the comparison.
+    `Array.member` takes this path. The original bounds check precedes the load;
+    raw slots compare to the boxed needle's exact bits. Uniform slots use the
+    borrowing structural comparison. A named read or intervening computation
+    retains ordinary ownership and evaluation order.
+    Generated membership loops carry numeric needles in the same scalar
+    representation as the final element after all fused stages. A direct
+    scan of an abstract array can compare its slot under the buffer owner.
   - **Runtime.** `scan_push` treats a float array as a leaf; `fai_array_get`/
     `get_borrowed` re-box a raw slot; `fai_array_set`/`push` store raw bits (freeing
     the transient value box) and self-tag, copying raw slots (no per-element dup) on a

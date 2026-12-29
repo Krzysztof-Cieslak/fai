@@ -8,7 +8,7 @@ let group claim entries =
   List.concatMap members entries
 
 let functions = group "function total" [
-  ("Array", "clamp depthLimit isEmpty length minInt sum sumFrom"),
+  ("Array", "clamp depthLimit isEmpty length member memberFrom minInt sum sumFrom"),
   ("Bytes", "get isEmpty isValidUtf8 length unsafeGet"),
   ("Char", "fromCode toCode"),
   ("DateTimeFormat", "agrees hour12 isDigit isFieldChar monthVal pow10 validWidth"),
@@ -26,7 +26,7 @@ let functions = group "function total" [
   ("Http", "validOptionalHeaderValue validRequestTarget validToken"),
   ("Instant", "compare epochDay isAfter isBefore max min nanoOfDay toUnixTimeMillis toUnixTimeSeconds"),
   ("Int", "abs and complement floorDiv floorMod or shiftLeft shiftRight shiftRightLogical toFloat xor"),
-  ("JsonDocument", "asBool columnLength kind planStart start tag width"),
+  ("JsonDocument", "asBool columnLength kind locate planStart start tag width"),
   ("List", "drop head isEmpty length lengthFrom member sum sumFrom tail"),
   ("LocalDate", "civilOf compare day dayFromEpochDay dayOfWeek dayOfYear daysInMonth daysUntil epochDayOf"),
   ("LocalDate", "isAfter isBefore isLeapYear lengthOfMonth lengthOfYear month monthFromEpochDay monthOfYear"),

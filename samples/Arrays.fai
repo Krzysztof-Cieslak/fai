@@ -33,6 +33,10 @@ public second : Array Int -> Option Int
 let second xs = Array.get 1 xs
 example: second [| 10, 20, 30 |] = Some 20
 example: second [| 7 |] = None
+// Membership compares exact Float bits, including signed zeros.
+example: Array.member (-0.0) [| 1.0, -0.0 |]
+example: not (Array.member 0.0 [| 1.0, -0.0 |])
+example: Array.member (Float.fromBits 0x7ff8000000000001) [| Float.fromBits 0x7ff8000000000001 |]
 
 /// Build an array by index, then sort it (the adaptive in-place structural sort).
 public sortedSquares : Int -> Array Int

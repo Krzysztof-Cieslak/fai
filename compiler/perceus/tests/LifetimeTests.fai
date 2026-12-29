@@ -177,6 +177,19 @@ let overwrite rt path temp =
     Expect.isTrue "both references were overwritten" (empty = [| None, None |])
   ]
 
+membership : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let membership rt path temp =
+  let owners = [| Some temp |]
+  let found = Array.member (Some temp) owners
+  let retained = exists rt.fs path true
+  let missing = Array.member None owners
+  let released = exists rt.fs path false
+  Expect.all [
+    Expect.isTrue "the first comparison observes the same handle" (found && not missing),
+    retained,
+    released
+  ]
+
 snapshot : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
 let snapshot rt path temp =
   let original = [| Some temp |]
@@ -672,6 +685,7 @@ let keepSuffix rt path temp =
 
 tests : Test.Suite Test.Context { Clock, Concurrency, FileSystem, Net, Tls }
 let tests = Test.describe "last use of native resources" [
+  Test.test "array membership releases an element with its last owner" (withOwner membership),
   Test.test "List.dropWhile releases a skipped owner before advancing" (withOwner dropPrefix),
   Test.test "List.drop transfers the owner in the surviving suffix" (withOwner keepSuffix),
   Test.test "an inlined buffer check preserves the last record release" (withOwner (readerRelease false)),

@@ -27,7 +27,7 @@ internal type Consumer =
   | Fold Callback Int
   | Test Bool Callback
   | Find Callback
-  | Member Int
+  | Member Int Anf.Rep
   | BuildList
   | Collect DataOp.Element
   | Replace DataOp.Element Anf.Rep
@@ -456,7 +456,11 @@ let fold ctx scope callback initial source =
 
 let search ctx scope name callback source =
   if name = "member" then
-    consume ctx scope (Member callback) source
+    // Preserve the final element type even when fusion replaces the
+    // original array with a producer of a different type.
+    let rep =
+      if scope = "Array" && ctx.options.native then Anf.rep (element ctx source) else Anf.Word
+    consume ctx scope (Member callback rep) source
   else if name = "all" || name = "any" || name = "find" then
     match resolve ctx 1 callback with
     | Some f ->

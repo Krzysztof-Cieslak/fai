@@ -47,7 +47,7 @@ let frame fn =
 // can also hold a list, closure or data cell; its width alone is ambiguous.
 let buffers known binding =
   match binding.op with
-  | Anf.Native (DataOp.Length | DataOp.Get _ _ | DataOp.TakeSlot _ _) (source :: _) ->
+  | Anf.Native (DataOp.Length | DataOp.Get _ _ | DataOp.EqualAt _ _ | DataOp.TakeSlot _ _) (source :: _) ->
     Set.insert source known
   | Anf.Native (DataOp.Reserve | DataOp.Repeat | DataOp.RepeatLeaf) _ -> Set.insert binding.id known
   | Anf.Native (DataOp.Unique | DataOp.SetAt _ _ | DataOp.PutSlot _ _ | DataOp.StoreProduct _ _ | DataOp.Push _ | DataOp.PushImmediate _ | DataOp.PushReserved _ _) (source :: _) ->
@@ -113,7 +113,7 @@ let include typed def bodies =
 
 let checked binding =
   match binding.op with
-  | Anf.Native (DataOp.Get _ DataOp.Checked) _ | Anf.Native (DataOp.SetAt _ DataOp.Checked) _ ->
+  | Anf.Native (DataOp.Get _ DataOp.Checked) _ | Anf.Native (DataOp.EqualAt _ DataOp.Checked) _ | Anf.Native (DataOp.SetAt _ DataOp.Checked) _ ->
     true
   | _ -> false
 

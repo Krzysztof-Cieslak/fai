@@ -8,6 +8,21 @@ let size n = 32768 * n
 
 let repeated name answer inspect = RuntimeStats.bounded name 12 12000 answer inspect
 
+let membership name ctx =
+  let compare hit miss = Expect.all [
+    count "no new objects on a full scan" hit.allocations miss.allocations,
+    count "no additional bytes on a full scan" hit.allocatedBytes miss.allocatedBytes,
+    count "the shared input stays in place" 0 miss.arrayCopies
+  ]
+  RuntimeStats.measure ctx name 0 42 (fun hit -> RuntimeStats.measure ctx name 1 42 (compare hit))
+
+let rawSearch ctx =
+  let check stats = Expect.all [
+    count "two arrays and their two repeated elements" 4 stats.allocations,
+    count "only input storage" (2 * (32 + 8 * 4097) + 64) stats.allocatedBytes
+  ]
+  RuntimeStats.measure ctx "rawMembership" 4097 4097 check
+
 let oneBuffer n stats = Expect.all [
   count "one allocation per step" n stats.allocations,
   count "one live array" 1 stats.peakLiveObjects,
@@ -81,6 +96,10 @@ let headers name bytes =
 
 tests : Test.Suite Test.Context { Env, ProcessHost.Process }
 let tests = Test.describe "allocator backing after repeated operations" [
+  Test.test "membership scans a shared Float array without boxing each slot" (membership "floatMembership"),
+  Test.test "generic membership borrows raw Float slots" (membership "genericMembership"),
+  Test.test "first-class membership borrows raw Float slots" (membership "indirectMembership"),
+  Test.test "numeric membership allocates only its inputs" rawSearch,
   Test.test "a shared update never retains the preceding copy" (repeated "shared" (fun n ->
     triangle n + n) shared),
   Test.test "a reference-free array releases its entire mapping" (repeated "booleans" (fun n ->

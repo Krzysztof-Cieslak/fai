@@ -32,6 +32,11 @@ let visit log n =
 
 let mixed log = visit log 4
 
+let membership log =
+  let transform x = mark log x (Int.toFloat x)
+  let result = Array.member (mark log 1 3.0) (Array.map transform (mark log 2 [| 3, 4, 5 |]))
+  if result then 42 else -1
+
 let decimal log =
   let text =
     mark log 1 "a" ++ Int.toString (mark log 2 (-123)) ++ mark log 3 "," ++ Int.toString (mark log 4 7) ++ "!"
@@ -141,6 +146,13 @@ let wholeOrder log =
 
 tests : Test.Suite Test.Context { Concurrency }
 let tests = Test.describe "observable evaluation order" [
+  Test.test "membership evaluates its key and the complete effectful input once" (observe membership 42 [
+    1,
+    2,
+    3,
+    4,
+    5
+  ]),
   Test.test "List.dropWhile tests the first rejection once and stops" (observe dropPrefix 42 [
     1,
     2,

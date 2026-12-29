@@ -30,6 +30,7 @@ let shape op =
   | DataOp.TextClass -> sig [v, i, i, i, i] v
   | DataOp.UnsignedPower _ _ _ -> sig [i] i
   | DataOp.ByteAt _ -> sig [v, i] i
+  | DataOp.EqualAt _ _ -> sig [v, i, v] v
   | DataOp.Get elem _ | DataOp.TakeSlot elem _ -> sig [v, i] (rep elem)
   | DataOp.SetAt elem _ | DataOp.PutSlot elem _ -> sig [v, i, rep elem] v
   | DataOp.Push elem | DataOp.PushReserved elem _ -> sig [v, rep elem] v
@@ -58,6 +59,33 @@ let emit site code args builder =
   let sig = shape code
   let (inputs, next) = Anf.adapt site sig.inputs args builder
   Anf.add site sig.output (Anf.Native code inputs) next
+
+// Compare the last loaded generic slot under its array owner. The load
+// must be new to this expression, and the other operand must already have
+// been available on entry. A named read may have later uses, and moving a
+// bounds check past a computed operand could reorder effects or traps.
+let slotTest start different x y builder =
+  match builder.bindings with
+  | ({ id, op = Anf.Native (DataOp.Get DataOp.Dynamic proof) [array, index] | _ } as load) :: rest ->
+    let other = if x = id then y else x
+    let fresh = id >= start && (id = x || id = y)
+    if fresh && other < start && Dict.get other builder.repr = Some Anf.Word then
+      let test = Anf.Native (DataOp.EqualAt different proof) [array, index, other]
+      Some (id, { builder with bindings = { load with op = test } :: rest })
+    else
+      None
+  | _ -> None
+
+internal compareWords : Int -> Int -> String -> ValueShape.Comparison -> Int -> Int -> Anf.Builder -> Int * Anf.Builder
+let compareWords site start op how x y builder =
+  let fused =
+    if how = ValueShape.Guard && (op = "=" || op = "<>") then
+      slotTest start (op = "<>") x y builder
+    else
+      None
+  match fused with
+  | Some result -> result
+  | None -> emit site (DataOp.Structural op how) [x, y] builder
 
 let hashInput boxed ty =
   match Anf.rep ty with

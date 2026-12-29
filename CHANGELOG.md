@@ -40,6 +40,10 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Integer bit operations, numeric conversions, square roots and byte readers
   avoid extra boxing inside standard-library functions passed as values.
   The compiler also recognizes that a loaded byte always fits an immediate.
+- `Array.member` scans shared and private arrays without allocating a box
+  per element. Generated searches keep numeric targets in registers. Generic
+  equality and inequality can compare a freshly read slot directly with an
+  existing value, preserving exact Float bits.
 
 ## [0.3.3] - 2026-12-29
 
