@@ -55,6 +55,15 @@ let savedTail input =
   let suffix = List.tail input
   check (List.reverse input) + List.sum suffix
 
+// All outer cells point at the same inner list. Keeping that element
+// alive does not retain any of the links that reversal must rewrite.
+let copies n element acc = if n <= 0 then acc else copies (n - 1) element (element :: acc)
+
+let sharedElements n =
+  let element = [n]
+  let result = List.reverse (copies n element [])
+  List.length result + List.sum element
+
 type Row = { index : Int, visible : Bool }
 
 rows : Int -> List Row
@@ -171,6 +180,9 @@ let select name =
   | "sharedKeep" -> Some (fun n -> shared keep n)
   | "reverse" -> Some (fun n -> unique reverse n)
   | "sharedReverse" -> Some (fun n -> shared reverse n)
+  | "libraryReverse" -> Some (fun n -> unique List.reverse n)
+  | "sharedLibraryReverse" -> Some (fun n -> shared List.reverse n)
+  | "sharedElements" -> Some sharedElements
   | "savedTail" -> Some (fun n -> savedTail (build n []))
   | "smart" -> Some (fun n -> unique smart n)
   | "sharedSmart" -> Some (fun n -> shared smart n)

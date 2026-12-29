@@ -22,7 +22,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `fai query memory <target>` reports static heap and stack bounds, storage
   reuse conditions and unresolved costs without executing the program.
   Use `--explain` for source locations and call paths, or
-  `--message-format=human` for a text report.
+  `--message-format=human` for a text report. Compiler tests now check
+  the standard library's zero-allocation bounds and their ownership conditions.
 
 ## [0.3.3] - 2026-12-29
 

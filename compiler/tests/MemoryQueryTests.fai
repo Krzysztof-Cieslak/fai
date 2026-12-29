@@ -45,6 +45,7 @@ let request db prior query =
     value = value
   })
 
+internal inspect : String -> String -> String -> { ok : Bool, output : String, value : Json.Value }
 let inspect first second name =
   let (_, _, result) = request (sources first second) None (operation name true false)
   result
