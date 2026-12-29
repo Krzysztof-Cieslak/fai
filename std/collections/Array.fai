@@ -335,17 +335,9 @@ let qsort cmp depth lo hi arr =
   else if depth <= 0 then
     heapSort cmp lo hi arr
   else
-    qsortSplit cmp (depth - 1) lo hi (partitionRange cmp hi lo lo (hi - 1) (pivotToEnd cmp lo hi arr))
-
-// Recurse into the smaller side and tail-call the larger, so the recursion depth
-// stays logarithmic.
-let qsortSplit cmp depth lo hi split =
-  match split with
-  | (equalStart, equalEnd, arr) ->
-    if equalStart - lo < hi - equalEnd then
-      qsort cmp depth equalEnd hi (qsort cmp depth lo equalStart arr)
-    else
-      qsort cmp depth lo equalStart (qsort cmp depth equalEnd hi arr)
+    let ready = pivotToEnd cmp lo hi arr
+    let end = hi - 1
+    partitionRange cmp (depth - 1) lo hi lo lo end (Prim.arrayGet ready end) ready
 
 // Place the median of the first/middle/last elements at `hi-1` (the pivot slot),
 // so a sorted or reverse-sorted run does not degrade to quadratic time. Sorts the
@@ -361,18 +353,25 @@ let pivotToEnd cmp lo hi arr =
 // Three-way partition, keeping the pivot at hi-1 while scanning. Values below
 // `less` are smaller, [less,j) equal, [j,greater) unknown, and [greater,hi-1)
 // larger. Insert the pivot into the equal band and skip that entire band later.
-let partitionRange cmp hi j less greater arr =
+// The scan never writes the pivot slot, so one read serves all comparisons.
+// Finish directly from the scalar boundaries and visit the smaller range first.
+let partitionRange cmp depth lo hi j less greater pivot arr =
   let hi1 = hi - 1
   if j >= greater then
-    (less, greater + 1, swap greater hi1 arr)
-  else
-    let order = cmp (Prim.arrayGet arr j) (Prim.arrayGet arr hi1)
-    if order < 0 then
-      partitionRange cmp hi (j + 1) (less + 1) greater (swap less j arr)
-    else if order > 0 then
-      partitionRange cmp hi j less (greater - 1) (swap j (greater - 1) arr)
+    let equalEnd = greater + 1
+    let placed = swap greater hi1 arr
+    if less - lo < hi - equalEnd then
+      qsort cmp depth equalEnd hi (qsort cmp depth lo less placed)
     else
-      partitionRange cmp hi (j + 1) less greater arr
+      qsort cmp depth lo less (qsort cmp depth equalEnd hi placed)
+  else
+    let order = cmp (Prim.arrayGet arr j) pivot
+    if order < 0 then
+      partitionRange cmp depth lo hi (j + 1) (less + 1) greater pivot (swap less j arr)
+    else if order > 0 then
+      partitionRange cmp depth lo hi j less (greater - 1) pivot (swap j (greater - 1) arr)
+    else
+      partitionRange cmp depth lo hi (j + 1) less greater pivot arr
 
 let heapSort cmp lo hi arr =
   let count = hi - lo
@@ -419,7 +418,9 @@ let qsortOrd depth lo hi arr =
   else if depth <= 0 then
     heapSortOrd lo hi arr
   else
-    qsortSplitOrd (depth - 1) lo hi (partitionRangeOrd hi lo lo (hi - 1) (pivotToEndOrd lo hi arr))
+    let ready = pivotToEndOrd lo hi arr
+    let end = hi - 1
+    partitionRangeOrd (depth - 1) lo hi lo lo end (Prim.arrayGet ready end) ready
 
 // Small partitions avoid pivot selection and recursive partition bookkeeping.
 let insertionSortOrd lo hi i arr =
@@ -439,14 +440,6 @@ let insertValueOrd lo i value arr =
     else
       Prim.arraySet arr i value
 
-let qsortSplitOrd depth lo hi split =
-  match split with
-  | (equalStart, equalEnd, arr) ->
-    if equalStart - lo < hi - equalEnd then
-      qsortOrd depth equalEnd hi (qsortOrd depth lo equalStart arr)
-    else
-      qsortOrd depth lo equalStart (qsortOrd depth equalEnd hi arr)
-
 let pivotToEndOrd lo hi arr =
   let mid = lo + (hi - lo) / 2
   let hi1 = hi - 1
@@ -455,18 +448,23 @@ let pivotToEndOrd lo hi arr =
   let a3 = if Prim.arrayGet a2 lo > Prim.arrayGet a2 mid then swap lo mid a2 else a2
   swap mid hi1 a3
 
-let partitionRangeOrd hi j less greater arr =
+let partitionRangeOrd depth lo hi j less greater pivot arr =
   let hi1 = hi - 1
   if j >= greater then
-    (less, greater + 1, swap greater hi1 arr)
-  else
-    let order = Prim.compare (Prim.arrayGet arr j) (Prim.arrayGet arr hi1)
-    if order < 0 then
-      partitionRangeOrd hi (j + 1) (less + 1) greater (swap less j arr)
-    else if order > 0 then
-      partitionRangeOrd hi j less (greater - 1) (swap j (greater - 1) arr)
+    let equalEnd = greater + 1
+    let placed = swap greater hi1 arr
+    if less - lo < hi - equalEnd then
+      qsortOrd depth equalEnd hi (qsortOrd depth lo less placed)
     else
-      partitionRangeOrd hi (j + 1) less greater arr
+      qsortOrd depth lo less (qsortOrd depth equalEnd hi placed)
+  else
+    let order = Prim.compare (Prim.arrayGet arr j) pivot
+    if order < 0 then
+      partitionRangeOrd depth lo hi (j + 1) (less + 1) greater pivot (swap less j arr)
+    else if order > 0 then
+      partitionRangeOrd depth lo hi j less (greater - 1) pivot (swap j (greater - 1) arr)
+    else
+      partitionRangeOrd depth lo hi (j + 1) less greater pivot arr
 
 let heapSortOrd lo hi arr =
   let count = hi - lo

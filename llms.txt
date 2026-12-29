@@ -1751,7 +1751,9 @@ partitioning skips equal-value bands, and a depth-limited heapsort fallback boun
 worst-case work by O(n log n); duplicate-heavy arrays avoid quadratic partitions.
 `sort` recognizes fully ascending, descending, and equal runs in linear work
 (reversing a descending run); small general partitions use insertion sort.
-The effectful comparator path `sortBy` keeps its comparison order.
+The effectful comparator path `sortBy` keeps its comparison order. Neither
+sort builds a tuple for each partition. Shared inputs, generic Float reads
+and the comparator can still incur allocation costs.
 
 A direct `Array.map` whose input and output element types agree can reuse a
 uniquely owned source buffer and pass each element to its callback without an

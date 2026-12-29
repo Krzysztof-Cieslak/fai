@@ -232,6 +232,15 @@ let inventory run =
   let check = Expect.equal (String.join "\n") wanted found
   (db, cache, Dict.fromList (List.map (fun row -> (name row, row)) rows), check)
 
+// A generic Float read may still need a scalar box. The traversal itself
+// must never construct a tuple to carry partition boundaries.
+let noRangeTuples rows name section =
+  let row = Dict.getOr Json.Null name rows
+  Expect.isTrue (name ++ " must not allocate partition cells") (zero (ToolData.at [
+    section,
+    "dataCells"
+  ] row))
+
 let catalogue ctx =
   let options = NativeDriver.optimizations NativeDriver.Program "default"
   let empty = FunctionalBackend.configure options (FunctionalBackend.empty 0)
@@ -247,7 +256,11 @@ let catalogue ctx =
       let (checked, cache, rows, coverage) = inventory run
       let (_, _, checks) =
         List.foldl (inspect expected rows) (checked, cache, coverage :: missing expected names) names
-      Expect.all (List.reverse checks)
+      Expect.all [
+        Expect.all (List.reverse checks),
+        noRangeTuples rows "Array.sort" "total",
+        noRangeTuples rows "Array.sortBy" "traversal"
+      ]
 
 // Exercise the comparisons with real reports from small changed definitions.
 let rejected text outcome promise =

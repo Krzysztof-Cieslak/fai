@@ -48,6 +48,7 @@ example: Array.toList (sortedSquares 3) = [1, 4, 9]
 example: Array.toList (Array.sort [| 2, 1, 2, 1, 2 |]) = [1, 1, 2, 2, 2]
 example: Array.toList (Array.sort [| 3, 3, 2, 2, 1, 1 |]) = [1, 1, 2, 2, 3, 3]
 example: Array.toList (Array.sortBy (fun a b -> compare b a) [| 1, 2, 1, 2 |]) = [2, 2, 1, 1]
+example: Array.sort (Array.init 41 (fun i -> i * 17 % 41)) = Array.range 0 41
 
 /// `Array` and `List` interconvert; round-tripping preserves the elements.
 public roundTrip : List Int -> List Int

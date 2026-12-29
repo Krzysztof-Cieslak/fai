@@ -8,6 +8,15 @@ let size n = 32768 * n
 
 let repeated name answer inspect = RuntimeStats.bounded name 12 12000 answer inspect
 
+let partitions name copies ctx =
+  let n = 4097
+  let check stats = Expect.all [
+    count "only the input and any shared copy" (copies + 1) stats.allocations,
+    count "no intermediate range triples" ((copies + 1) * (32 + 8 * n)) stats.allocatedBytes,
+    count "at most one copy" copies stats.arrayCopies
+  ]
+  RuntimeStats.measure ctx name n n check
+
 let reversed name copies ctx =
   let n = 4097
   let check stats = Expect.all [
@@ -105,6 +114,9 @@ let headers name bytes =
 
 tests : Test.Suite Test.Context { Env, ProcessHost.Process }
 let tests = Test.describe "allocator backing after repeated operations" [
+  Test.test "structural sorting carries partition bounds in registers" (partitions "partitions" 0),
+  Test.test "a comparator sort passes the partition directly" (partitions "comparedPartitions" 0),
+  Test.test "sorting a retained array copies its buffer once" (partitions "sharedPartitions" 1),
   Test.test "first-class reversal transfers raw Float slots" (reversed "reversedFloats" 0),
   Test.test "a retained Float reversal copies only the buffer" (reversed "retainedFloats" 1),
   Test.test "membership scans a shared Float array without boxing each slot" (membership "floatMembership"),

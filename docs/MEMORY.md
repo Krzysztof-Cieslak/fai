@@ -1893,8 +1893,11 @@ server:
     three-way split and depth-limited heap fallback. The scan stops at the first
     violation, keeping random-input overhead short. `sortBy` recurses
     into the smaller side and tail-calls the larger (logarithmic depth). A
-    median-of-three partition groups equal values and skips their entire band;
-    after twice the binary logarithm of the input length, an in-place heapsort
+    median-of-three partition groups equal values and skips their entire band.
+    Both sorts read the pivot once after placing it in the last slot. The scan
+    leaves that slot alone until it places the pivot in the equal band. It
+    passes the two boundaries and array directly to the recursive calls.
+    After twice the binary logarithm of the input length, an in-place heapsort
     bounds worst-case work by O(n log n). Self-swaps are omitted, and both paths
     preserve zero buffer copies for unique arrays. It diverges
     from `List.sortBy`'s stability, but only observably for `sortBy` with a
