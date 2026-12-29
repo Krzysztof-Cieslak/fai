@@ -238,6 +238,9 @@ let tests = Test.describe "property generators" [
     Poly.int,
     Poly.bool
   ] "priorityQueue"),
+  Test.test "generate deques through real end operations" (collectionGenerator "Deque" [
+    Poly.int
+  ] "deque"),
   Test.test "a scalar needs no recursive sequence generator" scalar,
   Test.test "custom generators supply user data" (fun _ ->
     Expect.isTrue "record and nominal shapes" (customType rose && customType (Poly.record {

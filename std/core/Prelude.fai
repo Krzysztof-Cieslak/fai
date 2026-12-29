@@ -21,6 +21,9 @@ public type Set 'a = Set.Set 'a
 /// A min-priority queue that preserves duplicate entries.
 public type PriorityQueue 'p 'a = PriorityQueue.PriorityQueue 'p 'a
 
+/// A persistent queue with efficient access to both ends.
+public type Deque 'a = Deque.Deque 'a
+
 // The HTTP header collection is an opaque type in the `Headers` module; this alias
 // keeps its name usable unqualified. Build and query it through `Headers.*`.
 public type Headers = Headers.Headers

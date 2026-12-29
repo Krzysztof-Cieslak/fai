@@ -313,6 +313,11 @@ let priorityQueue priorities values =
   collection "PriorityQueue" PriorityQueue.fromList PriorityQueue.toList (tuple2 priorities values)
 example: (priorityQueue int bool).show (PriorityQueue.singleton 1 true) = "PriorityQueue.fromList [(1, true)]"
 
+/// Generate and shrink deques through their front-to-back contents.
+public deque : Arbitrary 'a -> Arbitrary (Deque 'a)
+let deque element = collection "Deque" Deque.fromList Deque.toList element
+example: (deque int).show (Deque.fromList [2, 1]) = "Deque.fromList [2, 1]"
+
 /// Generates triples, shrinking each component in turn.
 public tuple3 : Arbitrary 'a -> Arbitrary 'b -> Arbitrary 'c -> Arbitrary ('a * 'b * 'c)
 let tuple3 a b c =
