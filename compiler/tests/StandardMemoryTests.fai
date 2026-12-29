@@ -1,0 +1,247 @@
+module StandardMemoryTests
+
+// Reviewed zero bounds. A traversal excludes function-value calls.
+// An initializer covers only the work of obtaining the value.
+let group claim entries =
+  let members (scope, names) =
+    List.map (fun name -> (scope ++ "." ++ name, claim)) (String.split " " names)
+  List.concatMap members entries
+
+let functions = group "function total" [
+  ("Array", "clamp depthLimit isEmpty length minInt"),
+  ("Bytes", "isValidUtf8"),
+  ("Char", "toCode"),
+  ("DateTimeFormat", "agrees hour12 isDigit isFieldChar pow10 validWidth"),
+  ("DayOfWeek", "fromInt plus toInt toString"),
+  ("Dict", "get getOr isEmpty member size"),
+  ("Duration", "compare days inWholeDays inWholeHours inWholeMilliseconds inWholeMinutes inWholeSeconds"),
+  ("Duration", "isNegative isZero nanosecondOfDay totalDays totalHours totalMilliseconds totalMinutes totalSeconds"),
+  ("HashDict", "findSlot get getFrom getOr getOrFrom indexFor isEmpty keepInPlace member memberFrom next size updateIndex"),
+  ("HashSet", "findSlot indexFor isEmpty keepInPlace member memberFrom next size"),
+  ("Headers", "headerName"),
+  ("Http", "clientRoots digitValue fieldBytesEqual fieldNameError headerErrorMessage isHeaderEnd isRedirectStatus"),
+  ("Http", "methodName minInt nextInput owsEnd owsStart reasonFor redirectMethodBody responseHasBody"),
+  ("Http", "shortLength simpleFields tokenEnd unsupportedResponse validField validHeaderValue"),
+  ("Http", "validOptionalHeaderValue validRequestTarget validToken"),
+  ("Instant", "compare epochDay isAfter isBefore max min nanoOfDay toUnixTimeMillis toUnixTimeSeconds"),
+  ("Int", "abs floorDiv floorMod"),
+  ("JsonDocument", "asBool columnLength kind planStart start tag width"),
+  ("List", "head isEmpty length lengthFrom member tail"),
+  ("LocalDate", "compare dayOfWeek daysUntil epochDayOf isAfter isBefore isLeapYear toEpochDay"),
+  ("LocalDateTime", "compare epochDay isAfter isBefore nanoOfDay"),
+  ("LocalTime", "compare hour isAfter isBefore millisecond minute nanoOfDay nanoOfSecond pow10 second"),
+  ("Month", "fromInt length toInt toString"),
+  ("Offset", "compare isSign seconds totalMinutes"),
+  ("OffsetDateTime", "isSign offset"),
+  ("Option", "isNone isSome withDefault"),
+  ("Path", "errorToString toNativeBytes"),
+  ("Period", "days hours minutes months nanoseconds seconds years"),
+  ("Prelude", "compare const identity not"),
+  ("Result", "isErr isOk toOption withDefault"),
+  ("Set", "isEmpty member size"),
+  ("String", "contains length"),
+  ("Test", "checkExample issues mix nonNeg nthOr sizeFor successful"),
+  ("Url", "fragment host isAlnumCode isAlphaCode isSome isUnreserved path popSegment port"),
+  ("Url", "query queryKeyEnd scheme schemeTail someNonEmpty userinfo validAuthorityBytes")
+]
+
+let initializers = group "initializer total" [
+  ("Crypto", "systemEntropy"),
+  ("DateTimeFormat", "ampmNames defaultParts monthFull monthShort weekdayFull weekdayShort"),
+  ("Dict", "delta empty ratio"),
+  ("Directory", "walkOptions"),
+  ("Duration", "nanosPerDay nanosPerHour nanosPerMinute nanosPerSecond zero"),
+  ("File", "atomicOptions"),
+  ("Float", "pi"),
+  ("HashDict", "growthFactor initialCapacity loadDenominator loadNumerator"),
+  ("HashSet", "initialCapacity loadDenominator loadNumerator"),
+  ("Headers", "empty"),
+  ("Http", "emptyBody maxRedirects receiveCapacity"),
+  ("Instant", "epoch millisPerDay nanosPerDay nanosPerSecond"),
+  ("JsonDocument", "planLimit"),
+  ("LocalDateTime", "epoch nanosPerDay nanosPerHour nanosPerMinute nanosPerSecond"),
+  ("LocalHost", "native"),
+  ("LocalTime", "midnight nanosPerDay nanosPerHour nanosPerMinute nanosPerSecond"),
+  ("Offset", "maxSeconds zero"),
+  ("OffsetDateTime", "nanosPerSecond"),
+  ("Period", "zero"),
+  ("Prelude", "stdClock stdConcurrency stdConsole stdEnv stdNet stdRandom stdTls"),
+  ("ProcessHost", "native"),
+  ("Set", "delta empty ratio"),
+  ("SqliteHost", "native"),
+  ("Stream", "empty"),
+  ("TerminalHost", "native"),
+  ("Test", "alphabet bool char float floatAll goldenGamma hexDigits int pass string unit")
+]
+
+let traversals = group "function traversal" [
+  ("Dict", "foldl foldr fromList getOrElse"),
+  ("Expect", "all andThen"),
+  ("HashDict", "getOrElse getOrElseFrom"),
+  ("List", "all any find foldl sum"),
+  ("LocalDate", "daysInMonth"),
+  ("Option", "andThen getOrElse map"),
+  ("Prelude", "|>"),
+  ("Result", "getOrElse"),
+  ("Set", "foldl foldr fromList"),
+  ("Test", "firstFailing")
+]
+
+// Indices refer to the source parameters, starting at one. In particular
+// reverse needs exclusive links; map also has a separate callback cost.
+let conditional = [
+  ("Async.mapConcurrentInScope", "function traversal uniqueSpine:3"),
+  ("Async.parallelInScope", "function traversal uniqueSpine:2"),
+  ("HashDict.placeEntry", "function total uniqueBuffer:2"),
+  ("HashSet.placeEntry", "function total uniqueBuffer:2"),
+  ("List.append", "function total uniqueSpine:1"),
+  ("List.drop", "function total uniqueSpine:2"),
+  ("List.dropWhile", "function traversal uniqueSpine:2"),
+  ("List.filter", "function traversal uniqueSpine:2"),
+  ("List.foldr", "function traversal uniqueSpine:3"),
+  ("List.map", "function traversal uniqueSpine:2"),
+  ("List.merge", "function total uniqueSpine:1 uniqueSpine:2"),
+  ("List.mergeBy", "function traversal uniqueSpine:2 uniqueSpine:3"),
+  ("List.reverse", "function total uniqueSpine:1"),
+  ("List.reverseOnto", "function total uniqueSpine:2"),
+  ("List.take", "function total uniqueSpine:2"),
+  ("List.takeWhile", "function traversal uniqueSpine:2"),
+  ("List.zip", "function total uniqueSpine:1 uniqueSpine:2"),
+  ("Result.map", "function traversal uniqueCell:2"),
+  ("Result.mapError", "function traversal uniqueCell:2")
+]
+
+let promises = List.concat [functions, initializers, traversals, conditional]
+
+// Load the same authenticated source catalogue as a complete program workspace.
+// The compiler package runs its tests with its own root as the working directory.
+let load fs db pending =
+  match pending with
+  | [] -> Ok db
+  | entry :: rest ->
+    match SourceDriver.loadChild fs ".." entry.path with
+    | Err why -> Err why
+    | Ok bytes ->
+      if Library.authenticate entry bytes then
+        load fs (FunctionalBackend.put (Library.key entry.name) bytes db) rest
+      else
+        Err ("Unrecognized standard source: " ++ entry.path)
+
+let registry =
+  let file (i, entry) = ToolWire.object [
+    ("id", ToolWire.number i),
+    ("path", Json.String (Library.key entry.name)),
+    ("label", Json.String entry.path),
+    ("origin", Json.String "$standard"),
+    ("selected", Json.Boolean true),
+    ("readOnly", Json.Boolean true),
+    ("standard", Json.Boolean true)
+  ]
+  let ids = List.range 1 (1 + List.length Library.complete)
+  Json.toString (ToolWire.array file (List.zip ids Library.complete))
+
+let zero bound =
+  ToolData.text "kind" bound = "zero" && ToolData.get "maxObjects" bound = ToolWire.number 0
+
+let free value = zero (ToolData.get "allocation" value) && zero (ToolData.get "dataCells" value)
+
+let requirement item =
+  ToolData.text "kind" item ++ ":" ++ Json.toString (ToolData.at ["parameter", "index"] item)
+
+let describe result =
+  let assuming = ToolData.get "assuming" result
+  let conditions = List.map requirement (ToolData.list (ToolData.get "conditions" result))
+  let entry = ToolData.text "entry" result ++ " "
+  let given what = entry ++ what ++ " " ++ String.join " " conditions
+  if free (ToolData.get "total" result) then
+    Some (entry ++ "total")
+  else if free (ToolData.get "total" assuming) then
+    Some (given "total")
+  else if free (ToolData.get "traversal" result) then
+    Some (entry ++ "traversal")
+  else if free (ToolData.get "traversal" assuming) then Some (given "traversal") else None
+
+let read response =
+  let envelope = Result.withDefault Json.Null (Json.parse response)
+  if ToolData.get "ok" envelope = Json.Boolean true then
+    Result.withDefault Json.Null (Json.parse (ToolData.text "rendered" envelope))
+  else
+    Json.Null
+
+let verify name expected result =
+  let hint = "Run fai query memory " ++ name ++ " --explain --message-format=human"
+  if ToolData.get "schemaVersion" result <> ToolWire.number 1 || ToolData.at [
+    "target",
+    "path"
+  ] result <> Json.String name then
+    Expect.fail ("Missing memory report for " ++ name ++ ". " ++ hint)
+  else
+    match (expected, describe result) with
+    | (None, None) -> Test.pass
+    | (None, Some claim) -> Expect.fail ("Review a new zero bound: " ++ name ++ " " ++ claim)
+    | (Some promise, Some claim) -> Expect.context hint (Expect.equal identity promise claim)
+    | (Some promise, None) ->
+      let kind section = ToolData.string (ToolData.at [section, "allocation", "kind"] result)
+      Expect.fail (name ++ " lost " ++ promise ++ " (total " ++ kind "total" ++ ", traversal " ++ kind "traversal" ++ "). " ++ hint)
+
+let missing expected names =
+  let absent = Set.difference (Set.fromList (Dict.keys expected)) (Set.fromList names)
+  List.map (fun name -> Expect.fail ("Missing standard definition: " ++ name)) (Set.toList absent)
+
+// Check each binding against the independent catalogue in one workspace.
+// Reusing the query database avoids rebuilding the library for every check.
+let inspect expected (db, cache, checks) name =
+  let command =
+    Json.toString (ToolWire.tagged "Memory" (ToolWire.object [("target", Json.String name)]))
+  let (next, warm, response) =
+    match cache with
+    | None -> ProjectInspection.run Library.keys [command, registry] db None
+    | Some prior -> ProjectInspection.repeat prior command db
+  let check = verify name (Dict.get name expected) (read response)
+  (next, warm, check :: checks)
+
+let catalogue ctx =
+  let options = NativeDriver.optimizations NativeDriver.Program "default"
+  let empty = FunctionalBackend.configure options (FunctionalBackend.empty 0)
+  match load ctx.runtime.fs (FunctionalBackend.packages Dict.empty empty) Library.complete with
+  | Err why -> Expect.fail why
+  | Ok db ->
+    let run = FunctionalWorkspace.run ScalarWorkspace.Check Library.keys db
+    if not (List.isEmpty run.output.diagnostics) then
+      Expect.fail (String.join "\n" (List.map (fun d -> d.issue.message) run.output.diagnostics))
+    else
+      let expected = Dict.fromList promises
+      let names = List.map Global.text (Dict.keys run.output.signatures)
+      let (_, _, checks) =
+        List.foldl (inspect expected) (run.db, None, missing expected names) names
+      Expect.all (List.reverse checks)
+
+// Exercise the comparisons with real reports from small changed definitions.
+let rejected text outcome promise =
+  let report = MemoryQueryTests.inspect text "" "A.f"
+  let kind = ToolData.at ["total", "allocation", "kind"] report.value
+  let check = verify "A.f" promise report.value
+  Expect.isTrue report.output (report.ok && kind = Json.String outcome && check <> Test.pass)
+
+let reverse = "let f acc xs = match xs with | [] -> acc | x :: rest -> f (x :: acc) rest"
+
+tests : Test.Suite Test.Context { FileSystem }
+let tests = Test.describe "standard library memory" [
+  Test.test "each guarantee has one declaration" (fun _ ->
+    Expect.equal Int.toString (List.length promises) (Dict.size (Dict.fromList promises))),
+  Test.test "a new allocation breaks a zero bound" (fun _ ->
+    rejected "let f x = [x]" "bounded" (Some "function total")),
+  Test.test "an unknown total cannot pass with a zero traversal" (fun _ ->
+    rejected "let f op x = op x" "unknown" (Some "function total")),
+  Test.test "a new ownership condition weakens an unconditional bound" (fun _ ->
+    rejected reverse "mayRepeat" (Some "function total")),
+  Test.test "an ownership condition must refer to the right input" (fun _ ->
+    rejected reverse "mayRepeat" (Some "function total uniqueSpine:1")),
+  Test.test "new zero bounds need a reviewed expectation" (fun _ ->
+    rejected "let f x = x + 1" "zero" None),
+  Test.test "a missing binding cannot disappear from coverage" (fun _ ->
+    Expect.isTrue "missing guarantee" (Expect.all (missing (Dict.singleton "A.f" "function total") [
+      "A.other"
+    ]) <> Test.pass)),
+  Test.test "account for all allocation-free standard definitions" catalogue
+]

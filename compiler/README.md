@@ -778,6 +778,18 @@ results. `MemoryQuery` resolves evidence against the current source registry,
 including locations in helpers and the owners of generated loops. See the
 [public result schema](../docs/CLI.md#fai-query-memory-target---explain).
 
+Run `fai --no-local --frozen -C compiler test tests/StandardMemoryTests.fai`
+to check the standard library's zero-allocation guarantees. One named case
+loads the authenticated `std/` sources from the checkout, enumerates public
+and private bindings, and calls the memory query for each binding in a shared
+workspace. The catalogue separates calls, initializers and traversals, with
+one-based input positions for ownership conditions. It checks both total
+heap objects and data cells. A lost bound, a changed condition or a new
+zero result needs review. Inspect the reported symbol with `fai query memory
+<target> --explain --message-format=human` before editing the expectations.
+The native Perceus tests independently measure `List.reverse` with private
+links, a retained list, a retained suffix and shared elements.
+
 Identical requests share an immutable workspace view. A changed callee
 can therefore update its caller's inferred types even when that caller's
 source bytes stayed identical. Comments can move positions independently of

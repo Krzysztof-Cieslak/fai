@@ -1145,6 +1145,12 @@ The unconditional bounds remain valid even when the conditions fail.
 For updates, the storage must have one local owner; an immortal value or
 a buffer marked for sharing across tasks can still require a copy.
 
+For example, reversing `a → b → c` requires changing the link from `a` to
+`b` into an end marker, and redirecting the other two links. If the caller
+returns `(xs, List.reverse xs)`, the original `xs` must still point from
+`a` to `b` to `c`, so the reversed list needs its own links. The two lists
+can share all three element values.
+
 ```jsonc
 {
   "schemaVersion": 1,

@@ -138,6 +138,9 @@ let tests = Test.describe "rebuilding persistent structures" [
   Test.test "doubling each element recycles its link" (spine "twice" "sharedTwice" 50 50 4600),
   Test.test "a filter retaining every element can reuse every link" (spine "keep" "sharedKeep" 50 50 2325),
   Test.test "reverse reuses each transferred link and changes the first value" (spine "reverse" "sharedReverse" 50 50 51325),
+  Test.test "List.reverse reuses exclusive links and copies retained links" (spine "libraryReverse" "sharedLibraryReverse" 50 50 51325),
+  Test.test "List.reverse can reuse every link even when the elements are shared" (fun ctx ->
+    RuntimeStats.measure ctx "sharedElements" 50 100 (cost 51 (24 * 51))),
   Test.test "a borrowed tail forces a copy of just the shared suffix" (fun ctx ->
     RuntimeStats.measure ctx "savedTail" 50 (51325 + sum 50 - 1) (cost 99 (24 * 99))),
   Test.test "a small user constructor preserves reuse at the recursive call" (spine "smart" "sharedSmart" 50 50 3375),
