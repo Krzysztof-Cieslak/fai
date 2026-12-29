@@ -127,11 +127,11 @@ let previous _ =
     block 3 [] (Anf.Return 4)
   ] [DataOp.Proven]
 
-let tag shadow expected =
-  let pack = binding 10 (Anf.Box 2)
+let boxedRead options load value expected =
+  let pack = binding 10 (Anf.Box value)
   let fn = {
     arguments = [0, 2],
-    blocks = [block 0 [read 8 0 2, pack] (Anf.Return 10)],
+    blocks = [block 0 [load, pack] (Anf.Return 10)],
     captures = [],
     compactFields = Dict.empty,
     counts = Dict.empty,
@@ -141,13 +141,18 @@ let tag shadow expected =
     repr = Dict.fromList [(0, Anf.Word), (2, Anf.Raw), (8, Anf.Raw), (10, Anf.Word)],
     shape = { inputs = [Anf.Word, Anf.Raw], output = Anf.Word }
   }
-  let result = IndexProof.optimize { enabled with shadow = shadow } fn
+  let result = IndexProof.optimize options fn
   match result.blocks with
-  | [{ bindings = [_, item] | _ }] ->
-    Expect.isTrue "tag only the checked index" (item.op = Anf.Native (DataOp.TagInteger expected) [
-      2
-    ])
+  | [{ bindings = [first, item] | _ }] ->
+    Expect.isTrue "retain the bounds check and tag only a proven value" (first = load && item.op = expected)
   | _ -> Expect.fail "missing integer conversion"
+
+let byte = operation 8 (DataOp.ByteAt DataOp.Checked) [0, 2]
+
+let tag shadow expected =
+  boxedRead { enabled with
+    shadow = shadow
+  } (read 8 0 2) 2 (Anf.Native (DataOp.TagInteger expected) [2])
 
 let edit _ =
   let path = Library.key "Array"
@@ -176,6 +181,18 @@ let tests = Test.describe "index proofs" [
   Test.test "a guarded predecessor removes one check" previous,
   Test.test "a proven index needs no full-width box" (fun _ -> tag false DataOp.Proven),
   Test.test "a shadow tag rechecks the signed range" (fun _ -> tag true DataOp.Shadow),
+  Test.test "a loaded byte always fits an immediate" (fun _ ->
+    boxedRead enabled byte 8 (Anf.Native (DataOp.TagInteger DataOp.Proven) [8])),
+  Test.test "shadow execution rechecks a loaded byte" (fun _ ->
+    boxedRead { enabled with
+      shadow = true
+    } byte 8 (Anf.Native (DataOp.TagInteger DataOp.Shadow) [8])),
+  Test.test "disabling bounds keeps the ordinary byte conversion" (fun _ ->
+    boxedRead { enabled with bounds = false } byte 8 (Anf.Box 8)),
+  Test.test "a byte offset may still need a full-width box" (fun _ ->
+    boxedRead enabled byte 2 (Anf.Box 2)),
+  Test.test "an array of integers can contain full-width elements" (fun _ ->
+    boxedRead enabled (read 8 0 2) 8 (Anf.Box 8)),
   Test.test "edit the lower bound and restore the guarded load" edit,
   Test.test "retain the first probe" (fun _ -> check enabled (single repeated) [
     DataOp.Checked,

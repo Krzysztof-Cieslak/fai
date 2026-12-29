@@ -2100,6 +2100,10 @@ Stream.fileLines runtime (Result.withDefault Path.empty (Path.fromString "log.tx
 
 ### Int — `Int` (64-bit)
 
+Shift counts use the low six bits, including for negative counts. Integer
+bit operations, numeric conversions and square roots use scalar registers.
+Passing these functions as values can still box arguments and results.
+
 ```
 toString          : Int -> String
 fromString        : String -> Option Int               // ASCII decimal, optional -, wraps on overflow

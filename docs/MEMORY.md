@@ -1095,6 +1095,11 @@ Data layer (ADTs, pattern matching, structural records with rows):
   `Prim.<name>`. Other files receive `FAI2014`. Publish ordinary wrappers such as
   `Int.toString`. Eliminate the wrapper only for a saturated call to a recognized
   definition, preserving evaluation order and the primitive's argument ownership.
+  Integer bit operations, numeric conversions, square roots and byte reads
+  use the same raw operations inside the wrapper. The first-class bridge
+  still owns its uniform arguments and result. A successful byte load gives
+  its result a range of 0 through 255; the index and length retain their
+  full-width conversions.
 
 - **D75 Operators are symbolic identifiers with F#-style precedence; the
   overloaded ones are std interface methods; user-defined operators are allowed

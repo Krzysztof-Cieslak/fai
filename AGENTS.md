@@ -1995,6 +1995,10 @@ loops. Builders keep owned arguments for transfer and reuse.
 Byte lengths and element reads compile to native loads with raw integer indices
 and results, including in concurrent programs. Bounds failures keep the runtime
 byte-index diagnostic; uniform and first-class boundaries retain normal boxing.
+The loaded byte is always in `0..255`, even with a full-width index. Its
+conversion to an `Option Int` payload needs no box. Integer bit operations,
+numeric conversions and square roots also use raw registers inside their
+library wrappers, including when reached through a first-class bridge.
 `Bytes.find needle bytes` returns the first byte offset of a complete pattern.
 `Bytes.findIn start end needle bytes` restricts it to the clamped `[start, end)`
 range and still returns an absolute offset. An empty pattern matches the start;
