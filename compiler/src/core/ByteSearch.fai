@@ -1,0 +1,57 @@
+module ByteSearch
+
+// A saturated search can borrow the original text of a freshly encoded
+// needle. Evaluate every operand in its original position, including an
+// effectful producer of either bound, the text or the source buffer.
+internal type Search =
+  | Entire Int Int
+  | Range Int Int Int Int
+
+let encoded typed needle =
+  match Pipeline.application typed needle with
+  | Some ("Bytes", "fromString", [text]) -> Some text
+  | _ -> None
+
+internal identify : FunctionInfo.Typed -> Int -> Option Search
+let identify typed site =
+  match Pipeline.application typed site with
+  | Some ("Bytes", "find", [pattern, bytes]) ->
+    Option.map (fun text -> Entire text bytes) (encoded typed pattern)
+  | Some ("Bytes", "findIn", [start, finish, pattern, bytes]) ->
+    Option.map (fun text -> Range start finish text bytes) (encoded typed pattern)
+  | _ -> None
+
+internal arguments : Search -> List Int
+let arguments plan =
+  match plan with
+  | Entire text bytes -> [text, bytes]
+  | Range start finish text bytes -> [start, finish, text, bytes]
+
+let search site source text start finish builder =
+  let (offset, a) =
+    NativeRule.emit site (DataOp.FindBytes true) [
+      source,
+      text,
+      start,
+      finish
+    ] (Anf.replacingCall builder)
+  let (zero, b) = Anf.add site Anf.Raw (Anf.Literal 0) a
+  let (missing, c) = Anf.add site Anf.Word (Anf.Compare "<" offset zero) b
+  let (none, d) = Anf.reserve [] c
+  let (some, e) = Anf.reserve [] d
+  let (join, f) = Anf.reserve [Anf.Niche] e
+  let g = Anf.enter none (Anf.branch missing none some f)
+  let (empty, h) = Anf.add site Anf.Niche Anf.EmptyOption g
+  let (word, i) = Anf.coerce site Anf.Word offset (Anf.enter some (Anf.jump join [empty] h))
+  let (value, j) = Anf.add site Anf.Niche (Anf.Tagged 1 word) i
+  (Option.withDefault (-1) (List.head join.params), Anf.enter join (Anf.jump join [value] j))
+
+internal lower : Int -> List Int -> Anf.Builder -> Int * Anf.Builder
+let lower site args builder =
+  match args with
+  | [text, source] ->
+    let (zero, a) = Anf.add site Anf.Raw (Anf.Literal 0) builder
+    let (limit, b) = NativeRule.emit site DataOp.ByteLength [source] a
+    search site source text zero limit b
+  | [start, finish, text, source] -> search site source text start finish builder
+  | _ -> Anf.error "invalid encoded search arguments" builder

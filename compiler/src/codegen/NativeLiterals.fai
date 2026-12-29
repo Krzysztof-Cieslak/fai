@@ -5,7 +5,7 @@ internal type Reference =
   | Address String
 
 internal type Objects = {
-  classes : Dict Int String,
+  classes : Dict Int (String * Option NativeClasses.Intervals),
   data : List Machine.Data,
   slots : Dict Int Reference
 }

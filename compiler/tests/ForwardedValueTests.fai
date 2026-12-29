@@ -1,0 +1,195 @@
+module ForwardedValueTests
+
+let enabled = FunctionalOptimize.enabled
+
+let put db (name, text) =
+  let file = Bytes.fromString ("module " ++ name ++ "\n" ++ text)
+  FunctionalBackend.put (Library.key name) file db
+
+let observe libs name code controls view =
+  let subject = Global.name name "f"
+  let path = Library.key name
+  let base =
+    FunctionalBackend.configure controls (FunctionalBackend.packages Dict.empty (FunctionalBackend.empty 4096))
+  let sources = List.foldl put base ((name, code) :: libs)
+  let inputs = path :: List.map (fun (id, _) -> Library.key id) libs
+  let run = FunctionalWorkspace.run ScalarWorkspace.Objects inputs sources
+  let (_, output) = Query.get (FunctionalBackend.OwnershipOf subject) run.db
+  match (output.result, Dict.get (Global.text subject) run.output.objects) with
+  | (Ok (FunctionalBackend.Function def), Some { functions = fn :: _ | _ }) ->
+    let calls = ScalarCodeTests.calls fn
+    let ops = ScalarCodeTests.operations fn
+    Expect.isTrue (code ++ ": " ++ String.join ", " calls) (List.isEmpty run.output.diagnostics && OwnershipVerify.check def = Ok () && view def.entry fn calls ops)
+  | _ ->
+    Expect.fail (code ++ ": " ++ String.join "; " (List.map (fun d ->
+      d.issue.message) run.output.diagnostics))
+
+let text body options check = observe [] "TextCells" body options check
+
+let library = [
+  ("Int", "public toString : Int -> String\nlet toString n = Prim.intToString n"),
+  ("TextPairs", "internal renderList : String -> String -> String -> String -> List (String * String) -> Bytes\nlet renderList a b c d e = Prim.textPairsRenderList a b c d e\ninternal renderRows : String -> String -> String -> String -> Int -> Bool -> List (Int * String * String) -> Bytes\nlet renderRows a b c d e f g = Prim.textPairsRenderRows a b c d e f g")
+]
+
+let rowCode =
+  "let f n xs =\n  let end = \"Total: \" ++ Int.toString n ++ \"\\r\\n\"\n  TextPairs.renderList \"a\" \": \" \"\\r\\n\" end xs"
+
+let row controls frame =
+  observe library "Http" rowCode controls (fun _ fn calls _ ->
+    List.member "fai_text_pairs_render_list_borrowed" calls && List.member 96 fn.slots = frame && List.member "fai_format_int_in_slot" calls = frame && List.member "fai_string_append_int_raw" calls <> frame)
+
+let keepsAlias _ =
+  let code =
+    "let f n xs =\n  let text = Int.toString n\n  (TextPairs.renderList \"\" \"\" \"\" text xs, text)"
+  observe library "Http" code enabled (fun _ fn calls _ ->
+    List.member "fai_text_pairs_render_list_borrowed" calls && not (List.member 96 fn.slots) && not (List.member "fai_format_int_in_slot" calls))
+
+let counted _ =
+  let code = "let f n xs = TextPairs.renderRows \"\" \"=\" \"!\" \"\" n true xs"
+  observe library "Http" code enabled (fun _ _ calls _ ->
+    List.member "fai_text_pairs_render_rows_borrowed" calls)
+
+let scan s =
+  "let f text i =\n  let c = Prim.stringByteAt text i\n  if c < 0 then i else f " ++ s ++ " (i+1)"
+
+let input source expected options =
+  let known owned _ _ _ =
+    let all = List.concatMap (fun b -> b.bindings) owned.original.blocks
+    NativeText.windows owned all = expected
+  text source options known
+
+let byteRead op =
+  match op with
+  | Machine.LoadByte _ 32 -> true
+  | _ -> false
+
+let delimiter token expected =
+  let code =
+    "let f text i =\n  let b = Prim.stringByteAt text i\n  if b = 1 then f text (i+1) else Prim.stringByteEnd text i " ++ token
+  text code enabled (fun _ _ calls ops ->
+    List.length (List.filter byteRead ops) = expected && List.member "fai_string_byte_end_raw" calls)
+
+let contains value enabledHere =
+  let code = "let f s = Prim.stringContains s \"" ++ value ++ "\""
+  text code enabled (fun _ _ calls ops ->
+    List.any byteRead ops = enabledHere && List.member "fai_string_contains_borrowed" calls)
+
+let updated source expected =
+  let inspect fn =
+    let calls = ScalarCodeTests.calls fn
+    List.member "fai_record_update" calls && List.member "fai_make_compact3" calls = expected
+  ScalarCodeTests.inspect source inspect
+
+let packet = "type Packet = { names : List String, number : Int, payload : Bytes }\n"
+
+let fixedPacket =
+  packet ++ "f : Packet -> String -> Packet\nlet f p s = { p with names = s :: p.names }"
+
+let negate _ =
+  let decl = [("Prelude", "public not : Bool -> Bool\nlet not b = Prim.not b")]
+  let xor op =
+    match op with
+    | Machine.Imm Machine.BitXor _ 2 -> true
+    | _ -> false
+  observe decl "TextCells" "let f flag = not flag" enabled (fun _ _ calls ops ->
+    List.isEmpty calls && List.any xor ops)
+
+let edge _ =
+  let code = "let f read bytes = if read bytes then 1 else 2"
+  let inspect fn =
+    let calls = ScalarCodeTests.calls fn
+    List.any ScalarCodeTests.runtimeApply calls && not (List.member "fai_drop" calls)
+  ScalarCodeTests.inspect code inspect
+
+let projection expression inlined =
+  let bytes =
+    "public length : Bytes -> Int\nlet length b = Prim.bytesLength b\npublic isEmpty : Bytes -> Bool\nlet isEmpty b = length b = 0\npublic isValidUtf8 : Bytes -> Bool\nlet isValidUtf8 b = Prim.bytesIsUtf8 b"
+  let prelude = "public not : Bool -> Bool\nlet not b = Prim.not b"
+  let source =
+    "type Box = { data : Bytes, owner : Int -> Int }\nf : Box -> (Bool -> Int) -> Int\nlet f p check = check (" ++ expression ++ ")"
+  observe [
+    ("Bytes", bytes),
+    ("Prelude", prelude)
+  ] "TextCells" source enabled (fun entry _ _ _ ->
+    entry.original.replacedCall = inlined && List.head entry.signature.borrowed = Some (not inlined))
+
+let unreachable _ =
+  let start = Anf.begin []
+  let (result, a) = Anf.add 1 Anf.Word (Anf.Immediate 1) start
+  let (dead, b) = Anf.reserve [] a
+  let ended = Anf.enter dead (Anf.finish (Anf.Return result) b)
+  let ready = Anf.finish Anf.Trap (Anf.replacingCall ended)
+  match Anf.function (-1) { inputs = [], output = Anf.Word } [] [] ready with
+  | Ok fn ->
+    Expect.isTrue "a disconnected call cannot change borrow inference" (not fn.replacedCall)
+  | Err error -> Expect.fail error
+
+let pass =
+  "type Part = { length : Int, text : String }\nf : Result (Int * String) String -> Option Part\nlet f value = match value with | Ok (n,s) -> Some { length = n, text = s } | Err _ -> None"
+
+let integer source options expected =
+  let prelude =
+    "module Prelude\npublic type Result 'a 'b = | Ok 'a | Err 'b\npublic type Option 'a = | None | Some 'a"
+  let key = Library.key "Prelude"
+  let known = FunctionalBackend.put key (Bytes.fromString prelude) (DataTests.source source)
+  let run =
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      "M",
+      key
+    ] (FunctionalBackend.configure options known)
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf (Global.name "M" "f")) run.db
+  match (reply.result, Dict.get "M.f" run.output.objects) with
+  | (Ok (FunctionalBackend.Function def), Some { functions = entry :: _ | _ }) ->
+    let calls = ScalarCodeTests.calls entry
+    Expect.isTrue (String.join ", " calls) (OwnershipVerify.check def = Ok () && List.member "fai_box_int" calls <> expected)
+  | _ -> Expect.fail (String.join "; " (List.map (fun d -> d.issue.message) run.output.diagnostics))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "preserving values across readers and updates" [
+  Test.test "a folded emptiness check preserves the projected record's release" (fun _ ->
+    projection "Bytes.isEmpty p.data" true),
+  Test.test "a forwarded UTF-8 check preserves the projection's release" (fun _ ->
+    projection "Bytes.isValidUtf8 p.data" true),
+  Test.test "an intervening negation still counts as a call for projection ownership" (fun _ ->
+    projection "not (Bytes.length p.data = 0)" true),
+  Test.test "a length load alone can still borrow the record" (fun _ ->
+    projection "Bytes.length p.data = 0" false),
+  Test.test "only reachable replacements affect the calling convention" unreachable,
+  Test.test "an integer suffix reaches the borrowed row encoder in a frame slot" (fun _ ->
+    row enabled true),
+  Test.test "disabling stack storage keeps the heap suffix" (fun _ ->
+    row { enabled with stack = false } false),
+  Test.test "a retained suffix keeps its own owner" keepsAlias,
+  Test.test "a selective encoder keeps the supplied label mask" counted,
+  Test.test "a direct field return transfers the original Int word" (fun _ ->
+    integer pass enabled true),
+  Test.test "disabling native emission restores the integer conversion" (fun _ ->
+    integer pass { enabled with native = false } false),
+  Test.test "arithmetic keeps an independent scalar" (fun _ ->
+    integer (String.join "length = n + 1" (String.split "length = n" pass)) enabled false),
+  Test.test "a fixed input is valid for every iteration" (fun _ -> input (scan "text") [0] enabled),
+  Test.test "a changed text input loses its proof" (fun _ -> input (scan "\"new\"") [] enabled),
+  Test.test "an owned parameter keeps ordinary reads" (fun _ -> input (scan "text") [] { enabled with
+    borrow = false
+  }),
+  Test.test "a constant byte can use its owner's window" (fun _ -> delimiter "38" 2),
+  Test.test "a dynamic byte keeps the ordinary reader" (fun _ -> delimiter "i" 1),
+  Test.test "a negative delimiter never becomes an unsigned byte" (fun _ -> delimiter "(-1)" 1),
+  Test.test "a delimiter above 255 cannot be truncated" (fun _ -> delimiter "256" 1),
+  Test.test "a one-byte pattern can read a short text directly" (fun _ -> contains "%" true),
+  Test.test "an empty pattern keeps the ordinary contains call" (fun _ -> contains "" false),
+  Test.test "a non-ASCII character spans several bytes" (fun _ -> contains "λ" false),
+  Test.test "a known update handles aliases by copying the unchanged slots" (fun _ ->
+    updated fixedPacket true),
+  Test.test "an unknown replacement can be a scalar" (fun _ ->
+    updated (packet ++ "f : Packet -> List String -> Packet\nlet f p names = { p with names = names }") false),
+  Test.test "a raw Float field needs the descriptor-aware update" (fun _ ->
+    updated (String.join "number : Float" (String.split "number : Int" fixedPacket)) false),
+  Test.test "a wider record keeps the generic update" (fun _ ->
+    updated (String.join "a : Int, b : Int, number : Int" (String.split "number : Int" fixedPacket)) false),
+  Test.test "a tested Boolean needs no final release" (fun _ ->
+    ScalarCodeTests.inspect "let f flag = if flag then 1 else 2" (fun fn ->
+      List.isEmpty (ScalarCodeTests.calls fn))),
+  Test.test "a tested Boolean from a callback keeps argument transfer" edge,
+  Test.test "Boolean negation consumes one tagged word" negate
+]

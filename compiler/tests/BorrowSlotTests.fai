@@ -27,6 +27,7 @@ let fixture plain steps exit =
     counts = Dict.empty,
     id = -1,
     projections = Dict.singleton 3 plain,
+    replacedCall = false,
     repr = Dict.fromList types,
     shape = signature
   }

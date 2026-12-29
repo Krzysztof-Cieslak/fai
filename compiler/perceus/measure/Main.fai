@@ -201,10 +201,17 @@ let both n =
   | (Some x, Some y) -> x + y
   | _ -> -1
 
+let search n =
+  let source = Bytes.fromString "abcdefghij123456"
+  match Bytes.findIn n 16 (Bytes.fromString "ij") source with
+  | Some pos -> pos
+  | None -> -1
+
 let select key =
   match key with
   | "scalar" -> Some (fun x -> x + 1)
   | "both" -> Some both
+  | "search" -> Some search
   | "mapList" -> Some mapList
   | "sharedList" -> Some sharedList
   | "filterList" -> Some filterList

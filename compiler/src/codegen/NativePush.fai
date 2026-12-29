@@ -1,0 +1,79 @@
+module NativePush
+
+// Only consecutive, consuming Int appends can share a capacity check.
+// Intervening uses, releases, calls and shadow assertions split the group.
+let adjacent steps =
+  match steps with
+  | Owned.Eval { id, op = Anf.Native (DataOp.Push DataOp.Integer) _ | _ } None :: (Owned.Eval { op = Anf.Native (DataOp.Push DataOp.Integer) [base, _] | _ } None :: _ as rest) ->
+    id = base || adjacent rest
+  | _ :: rest -> adjacent rest
+  | [] -> false
+
+internal uses : Owned.Function -> Dict Int Int
+let uses fn =
+  if List.any (fun block -> adjacent block.steps) fn.blocks then
+    BooleanFlow.uses fn.original.blocks
+  else
+    Dict.empty
+
+internal type Group = { items : List Int, last : Int, tail : List Owned.Step }
+
+let more uses left last items steps =
+  if left <= 0 || Dict.get last uses <> Some 1 then
+    finish last items steps
+  else
+    match steps with
+    | Owned.Eval { id, op = Anf.Native (DataOp.Push DataOp.Integer) [base, x] | _ } None :: rest ->
+      if base = last then more uses (left - 1) id (x :: items) rest else finish last items steps
+    | _ -> finish last items steps
+
+let finish last items steps = { items = List.reverse items, last = last, tail = steps }
+
+internal select : Dict Int Int -> Int -> Int -> List Owned.Step -> Option Group
+let select uses id x steps =
+  if Dict.isEmpty uses then
+    None
+  else
+    let group = more uses 7 id [x] steps
+    if group.last = id then None else Some group
+
+// x fits a tagged word iff x + 2^62, wrapping, has a clear sign bit.
+// No stores are visible until both capacity and every value have passed.
+let biased (bits, builder) x =
+  let (shifted, a) = Flow.emit Machine.I64 (Machine.Imm Machine.Add x 0x4000000000000000) builder
+  Flow.emit Machine.I64 (Machine.Bin Machine.BitOr bits shifted) a
+
+let store address (offset, builder) x =
+  let (twice, a) = Flow.emit Machine.I64 (Machine.Imm Machine.Shl x 1) builder
+  let (word, b) = Flow.emit Machine.I64 (Machine.Imm Machine.BitOr twice 1) a
+  (offset + 8, NativeOps.store word address offset b)
+
+let ordinary (array, builder) x =
+  let (item, a) = NativeOps.box Anf.Raw x builder
+  NativeOps.call "fai_array_push" [array, item] a
+
+internal emit : Int -> List Int -> Flow.Builder -> NativeOps.Emission
+let emit array values builder =
+  let (fast, a) = Flow.reserve [] builder
+  let (slow, b) = Flow.reserve [] a
+  let (join, c) = Flow.reserve [Machine.I64] b
+  let (local, d) = NativeData.localOwner array c
+  let (length, e) = Flow.emit Machine.I64 (Machine.Load Machine.I64 array 24) d
+  let (size, f) = Flow.emit Machine.I64 (Machine.Load Machine.I64 array 16) e
+  let (words, g) = Flow.emit Machine.I64 (Machine.Imm Machine.Ushr size 3) f
+  let (capacity, h) = Flow.emit Machine.I64 (Machine.Imm Machine.Add words (-4)) g
+  let (next, i) = Flow.emit Machine.I64 (Machine.Imm Machine.Add length (List.length values)) h
+  let (fits, j) = Flow.emit Machine.I8 (Machine.Bin Machine.AtMost next capacity) i
+  let start = NativeOps.constant 0 j
+  let (bits, k) = List.foldl biased start values
+  let (small, l) = Flow.emit Machine.I8 (Machine.Imm Machine.AtLeast bits 0) k
+  let (room, m) = Flow.emit Machine.I8 (Machine.Bin Machine.BitAnd local fits) l
+  let (valid, n) = Flow.emit Machine.I8 (Machine.Bin Machine.BitAnd room small) m
+  let write = Flow.enter fast (Flow.branch valid fast slow n)
+  let (offset, o) = Flow.emit Machine.I64 (Machine.Imm Machine.Shl length 3) write
+  let (address, p) = Flow.emit Machine.I64 (Machine.Bin Machine.Add array offset) o
+  let (_, q) = List.foldl (store address) (32, p) values
+  let published = NativeOps.store next array 24 q
+  let fallback = Flow.cold slow (Flow.jump join [array] published)
+  let (copy, r) = List.foldl ordinary (array, fallback) values
+  (Option.withDefault (-1) (List.head join.params), Flow.enter join (Flow.jump join [copy] r))

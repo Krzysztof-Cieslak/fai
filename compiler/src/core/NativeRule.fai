@@ -137,15 +137,21 @@ let select name result args =
 
 // The authenticated SDK fixes the argument order and representation
 // of these forwarding definitions. Retain the primitive's exact loans.
-internal forwarding : Global.Name -> Option String
-let forwarding name =
+internal forwarding : Global.Name -> Anf.Builder -> Option (String * Anf.Builder)
+let forwarding name builder =
+  let primitive op = Some (op, builder)
+  let reader op = Some (op, Anf.replacingCall builder)
   match (name.scope, name.binding) with
-  | ("Headers", "fromList") | ("TextPairs", "fromList") -> Some "textPairsFromList"
-  | ("Headers", "toList") | ("TextPairs", "toList") -> Some "textPairsToList"
-  | ("Headers", "fromRanges") | ("TextPairs", "fromRanges") -> Some "textPairsFromRanges"
-  | ("RegexEngine", "slice") -> Some "regexSlice"
-  | ("String", "contains") -> Some "stringContains"
-  | ("String", "split") -> Some "split"
+  | ("Prelude", "not") -> reader "not"
+  | ("Bytes", "isValidUtf8") -> reader "bytesIsUtf8"
+  | ("Headers", "fromList") | ("TextPairs", "fromList") -> primitive "textPairsFromList"
+  | ("Headers", "toList") | ("TextPairs", "toList") -> primitive "textPairsToList"
+  | ("Headers", "fromRanges") | ("TextPairs", "fromRanges") -> primitive "textPairsFromRanges"
+  | ("TextPairs", "renderList") -> reader "textPairsRenderList"
+  | ("TextPairs", "renderRows") -> reader "textPairsRenderRows"
+  | ("RegexEngine", "slice") -> primitive "regexSlice"
+  | ("String", "contains") -> primitive "stringContains"
+  | ("String", "split") -> primitive "split"
   | _ -> None
 
 // A forwarding wrapper must account for every source parameter exactly

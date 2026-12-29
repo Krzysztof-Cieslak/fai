@@ -472,8 +472,79 @@ let lookupShared rt path temp =
     exists rt.fs path false
   ]
 
+type OwnerFields = { files : List Io.Temporary, keep : List Io.Temporary, title : String }
+
+replaceOwners : Io.Temporary -> OwnerFields -> OwnerFields
+let replaceOwners next rec = { rec with files = [next] }
+
+savedPath : FileSystem -> OwnerFields -> Path -> Test.Check / { FileSystem }
+let savedPath fs rec path =
+  match rec.files with
+  | [owner] ->
+    Expect.isTrue "the record still addresses the same open handle" (fs.temporaryPath owner = Ok path)
+  | _ -> Expect.fail "one owner was stored"
+
+copied : Bool -> { fs : FileSystem, tempRoot : Path } -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let copied shared rt path temp =
+  match rt.fs.createTemporary rt.tempRoot false with
+  | Err why -> Test.error (FileSystem.errorToString why)
+  | Ok next ->
+    match rt.fs.temporaryPath next with
+    | Err why -> Test.error (FileSystem.errorToString why)
+    | Ok other ->
+      let original = { files = [temp], keep = [], title = "first" }
+      if shared then
+        let replacement = replaceOwners next original
+        let kept = exists rt.fs path true
+        let first = savedPath rt.fs original path
+        let gone = exists rt.fs path false
+        let last = savedPath rt.fs replacement other
+        Expect.all [kept, first, gone, last, exists rt.fs other false]
+      else
+        let replacement = replaceOwners next original
+        let early = exists rt.fs path false
+        let last = savedPath rt.fs replacement other
+        Expect.all [early, last, exists rt.fs other false]
+
+recordOwners : Bool -> Test.Context -> Test.Check / { FileSystem }
+let recordOwners shared ctx =
+  withOwner (fun rt path temp ->
+    copied shared { fs = rt.fs, tempRoot = ctx.tempRoot } path temp) ctx
+
+repeatedOwner : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let repeatedOwner rt path temp =
+  let aliases = [temp]
+  let before = { files = aliases, keep = aliases, title = "old" }
+  let changed = replaceOwners temp before
+  let first = savedPath rt.fs before path
+  let after = exists rt.fs path true
+  let last = savedPath rt.fs changed path
+  Expect.all [first, after, last, exists rt.fs path false]
+
+readerRelease : Bool -> Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let readerRelease search rt path temp =
+  let read expected valid = Expect.all [
+    Expect.isTrue "unexpected result from the byte reader" valid,
+    exists rt.fs path expected
+  ]
+  let bytes = if search then Bytes.fromString "abcdefghxyzzz" else Bytes.empty
+  let box = { data = bytes, file = temp }
+  if search then
+    let first = BranchOwners.checkIndex (read true) box
+    let final = BranchOwners.checkIndex (read false) box
+    Expect.all [first, final]
+  else
+    let first = BranchOwners.checkEmpty (read true) box
+    let final = BranchOwners.checkEmpty (read false) box
+    Expect.all [first, final]
+
 tests : Test.Suite Test.Context { Clock, Concurrency, FileSystem, Net, Tls }
 let tests = Test.describe "last use of native resources" [
+  Test.test "an inlined buffer check preserves the last record release" (withOwner (readerRelease false)),
+  Test.test "a fused pattern search preserves the last record release" (withOwner (readerRelease true)),
+  Test.test "replacing a unique record field releases its previous resource" (recordOwners false),
+  Test.test "a shared record keeps the previous field until the last reader" (recordOwners true),
+  Test.test "the replacement and another field can refer to the same native owner" (withOwner repeatedOwner),
   Test.test "a successful dictionary lookup returns an owner after the table dies" (withOwner lookupShared),
   Test.test "a retained and a final record projection have distinct release points" (withOwner observations),
   Test.test "a nested field can escape in a closure" (withOwner throughClosure),

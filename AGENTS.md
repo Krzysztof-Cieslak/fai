@@ -554,6 +554,8 @@ record or union parameter. The caller must retain the actual argument or a
 proven ancestor through the call. Both entries run through ownership insertion
 and verification. Escaping fields acquire references, and final uses, partial
 applications and first-class calls keep the original entry.
+Folding a byte reader preserves the enclosing function's prior consumption
+of projected parameters, including the release of any sibling resources.
 
 A runtime function value that is an immortal closure and is exactly saturated
 can use a guarded indirect call to its uniform entry, avoiding `apply_n` dispatch.
@@ -761,6 +763,11 @@ Boxed results acquire references through the concurrency-aware runtime. Schedule
 writes atomically check for one local owner before updating a live slot or
 appending within capacity. Growth and shared buffers use the runtime without
 cached worker-local pointers.
+Adjacent single-use `Array Int` appends can share one capacity and ownership
+check for up to eight tagged values. A failure uses ordinary appends in order.
+Small fixed record updates require an exact compact header, a zero scalar
+bitmap and a known uniform replacement. Only one local owner permits a store.
+Shared copies retain unchanged fields before releasing the original owner.
 Structural comparisons and hashes also borrow polymorphic operands. Borrow
 inference follows these readers and permits unchanged inspect-only self-tail
 parameters to remain borrowed; changing or newly constructed arguments stay
@@ -1982,6 +1989,12 @@ entry to borrow literal UTF-8 bytes without constructing a temporary buffer.
 Typed search and byte-class scans pass bounds and return offsets as raw Ints.
 Short patterns check a bounded number of candidate starts, advancing by one
 after a miss so overlapping matches remain visible.
+When every use compares a literal search result to its start, the compiler
+can test just the prefix. A negative start keeps the original search. For
+short in-bounds ranges, one to four literal bytes can be matched at eight
+candidate starts per word. Simple constant classes can use one or two exact
+ASCII intervals and a uniform answer for bytes 128 through 255. All loads
+stay within the visible byte range, including the final overlapping word.
 Validated request header names are filtered by their ASCII initial before any
 lowercase metadata comparison; original spelling, order and errors are preserved.
 String/Bytes conversion transfers a unique inline buffer by changing its kind.

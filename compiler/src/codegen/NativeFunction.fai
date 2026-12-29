@@ -11,6 +11,7 @@ type Context = {
   decimals : NativeDecimal.Storage,
   definition : Owned.Definition,
   fn : Owned.Function,
+  forwarded : Set Int,
   frame : NativeLayout.Frame,
   header : Flow.Label,
   hole : Int,
@@ -21,12 +22,15 @@ type Context = {
   locals : Dict Int NativeCount.Local,
   permanent : Set Int,
   prefix : List Int,
+  pushUses : Dict Int Int,
   scalarCalls : Set Int,
   scalars : NativeScalar.Facts,
+  searches : Dict Int NativeSearch.Plan,
   storage : Dict Int (List Owned.Token),
   texts : Dict Int Bytes,
   traps : Set Int,
-  unique : Set Int
+  unique : Set Int,
+  windows : Dict Int (Int * Int)
 }
 
 type State = {
@@ -191,8 +195,14 @@ let operation ctx state binding reuse =
     let (offset, next) = NativeOps.box Anf.Raw (reg index) builder
     one (NativeOps.call "fai_record_update" [reg base, offset, reg replacement] next)
   | Anf.Update base index replacement ->
-    let (offset, next) = NativeOps.constant (index * 2 + 1) builder
-    one (NativeOps.call "fai_record_update" [reg base, offset, reg replacement] next)
+    let known =
+      if ctx.definition.native then
+        NativeUpdate.select ctx.fn.original.counts ctx.locals base index replacement
+      else
+        None
+    match known with
+    | Some fields -> one (NativeUpdate.emit fields (reg base) index (reg replacement) builder)
+    | None -> one (NativeUpdate.ordinary (reg base) index (reg replacement) builder)
   | Anf.Make tag fields ->
     match (Set.member binding.id ctx.cells.pairs, fields) with
     | (true, [x, y]) ->
@@ -216,19 +226,49 @@ let operation ctx state binding reuse =
     | Some signature -> NativeOps.direct name signature (List.map group args) reuse builder
   | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_string_concat" | _ }) [a, b] ->
     one (NativeText.append (Set.member binding.id ctx.unique) ctx.texts a b (reg a) (reg b) builder)
+  | Anf.Intrinsic (FunctionInfo.Not | FunctionInfo.Builtin { symbol = "fai_not" | _ }) [x] ->
+    one (Flow.emit Machine.I64 (Machine.Imm Machine.BitXor (reg x) 2) builder)
+  | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_string_contains_borrowed" | _ } as builtin) [text, needle] ->
+    let pattern = Dict.getOr Bytes.empty needle ctx.texts
+    if ctx.definition.native && Bytes.length pattern = 1 then
+      one (NativeSearch.contains (reg text) (reg needle) (Bytes.unsafeGet 0 pattern) builder)
+    else
+      one (NativeOps.intrinsic builtin [reg text, reg needle] builder)
   | Anf.Intrinsic builtin args -> one (NativeOps.intrinsic builtin (List.map reg args) builder)
   | Anf.Native DataOp.RegexSliceParts args ->
     nativeResult "fai_regex_slice_parts_borrowed" (List.map reg args) builder
   | Anf.Native DataOp.TextPairsParts args ->
     nativeResult "fai_text_pairs_from_ranges_parts" (List.map reg args) builder
+  | Anf.Native DataOp.TextByte [input, index] ->
+    match Dict.get input ctx.windows with
+    | None -> one (NativeText.byteAt (reg input) (reg index) builder)
+    | Some (window, length) -> one (NativeText.read window length (reg index) builder)
+  | Anf.Native DataOp.TextEnd [input, start, needle] ->
+    let byte = Dict.getOr (-1) needle ctx.scalars.literals
+    let known = if byte >= 0 && byte <= 255 then Dict.get input ctx.windows else None
+    match known with
+    | Some window ->
+      one (NativeSearch.delimiter window (reg input) (reg start) (reg needle) byte builder)
+    | None ->
+      one (NativeData.operation true DataOp.TextEnd [reg input, reg start, reg needle] builder)
+  | Anf.Native (DataOp.FindBytes true as code) ([source, needle, start, end] as args) ->
+    match Dict.get binding.id ctx.searches with
+    | Some plan ->
+      one (NativeSearch.emit plan (reg source) (reg needle) (reg start) (reg end) builder)
+    | None -> one (NativeData.operation false code (List.map reg args) builder)
   | Anf.Native (DataOp.SpanBytes | DataOp.TextClass as code) args ->
     match Dict.get binding.id ctx.literals.classes with
     | None -> one (NativeData.operation false code (List.map reg args) builder)
-    | Some label ->
+    | Some (label, intervals) ->
       let (ptr, next) = NativeOps.address label builder
-      if code = DataOp.TextClass then
+      match (code, intervals, args) with
+      | (DataOp.TextClass, Some plan, source :: _) ->
+        one (NativeSearch.accepts plan (reg source) ptr next)
+      | (DataOp.SpanBytes, Some plan, [source, start, finish, _]) ->
+        one (NativeSearch.span plan (reg source) (reg start) (reg finish) ptr next)
+      | (DataOp.TextClass, _, _) ->
         one (NativeOps.call "fai_string_bytes_all_table" [reg (first args), ptr] next)
-      else
+      | _ ->
         let bounds = List.map reg (List.take 3 args)
         one (NativeOps.call "fai_bytes_span_table" (List.append bounds [ptr]) next)
   | Anf.Native (DataOp.SetAt kind proof as code) [array, index, item] ->
@@ -351,6 +391,28 @@ let steps ctx state remaining =
       steps ctx { state with builder = next, registers = reg, tokens = tokens } group.rest
     | None ->
       match (first, rest) with
+      | (Owned.Eval { id, op = Anf.Native (DataOp.Push DataOp.Integer) [array, x] | _ } None, _) ->
+        match NativePush.select ctx.pushUses id x rest with
+        | None -> steps ctx (step ctx state first) rest
+        | Some group ->
+          let reg = slot state.registers
+          let output = NativePush.emit (reg array) (List.map reg group.items) state.builder
+          steps ctx (computed state group.last output) group.tail
+      | (Owned.Eval { id, op = Anf.Native (DataOp.Slice | DataOp.SliceOwned as slice) args | _ } None, Owned.Eval { id = result, op = Anf.Intrinsic (FunctionInfo.Builtin { borrowed = [false], symbol = "fai_bytes_to_string" | _ }) [arg] | _ } None :: tail) ->
+        // The trusted primitive requires a valid UTF-8 range. It consumes
+        // the slice immediately, with no intervening alias or transfer.
+        // Decode directly from the source and keep its ownership mode.
+        if id = arg && ctx.definition.native then
+          let code = if slice = DataOp.Slice then DataOp.TextSlice else DataOp.TextSliceOwned
+          let regs = List.map (slot state.registers) args
+          let (text, a) = NativeData.operation false code regs state.builder
+          let (ok, b) = Flow.reserve [] a
+          let (bad, c) = Flow.reserve [] b
+          let (absent, d) = Flow.emit Machine.I8 (Machine.Imm Machine.Equal text 1) c
+          let e = Flow.close Machine.Trap (Flow.cold bad (Flow.branch absent bad ok d))
+          steps ctx (computed state result (text, Flow.enter ok e)) tail
+        else
+          steps ctx (step ctx state first) rest
       | (Owned.Eval { id, op = Anf.Field owner index _ | _ } None, _) ->
         let conversion =
           if Dict.get id ctx.compactFields = Some ValueShape.Integer then
@@ -372,9 +434,23 @@ let steps ctx state remaining =
         | None -> steps ctx (step ctx state first) rest
       | (Owned.Eval { id, op = Anf.Unbox from | _ } None, Owned.Drop released :: tail) ->
         if from = released && Dict.get id fn.repr = Some Anf.Raw then
-          let (value, next) = NativeData.readInteger true (slot state.registers from) state.builder
-          let reg = Dict.insert id [value] state.registers
-          steps ctx { state with builder = next, registers = reg } tail
+          let forwarded =
+            match tail with
+            | Owned.Eval { id = result, op = Anf.Box source | _ } None :: remaining ->
+              if source = id && Set.member id ctx.forwarded && not (Set.member result ctx.permanent) then
+                Some (result, remaining)
+              else
+                None
+            | _ -> None
+          match forwarded with
+          | Some (result, remaining) ->
+            let reg = Dict.insert result (lanes state.registers from) state.registers
+            steps ctx { state with registers = reg } remaining
+          | None ->
+            let (value, next) =
+              NativeData.readInteger true (slot state.registers from) state.builder
+            let reg = Dict.insert id [value] state.registers
+            steps ctx { state with builder = next, registers = reg } tail
         else
           steps ctx (step ctx state first) rest
       | _ -> steps ctx (step ctx state first) rest
@@ -428,7 +504,10 @@ let selected ctx state condition choice =
 
 branch : Context -> State -> Owned.Block -> Int -> Int -> Int -> Flow.Builder
 let branch ctx state block flag yes no =
-  let drop = account ctx state.registers false
+  // A branch consumes a Bool, including after a join or an indirect
+  // call. Its tagged word has no reference to release. This fact applies
+  // only at this test; other values on the same edge retain their drops.
+  let drop builder id = if id = flag then builder else account ctx state.registers false builder id
   let left = label ctx.labels yes
   let right = label ctx.labels no
   let yesArgs = supply ctx state yes []
@@ -656,13 +735,20 @@ let emit definition fn =
   let flags = List.map (fun _ -> Machine.I8) arrays
   let fixed = if frame.linked || Option.isSome target then Machine.I64 :: flags else flags
   let affine = if frame.linked then [] else NativeAffine.analyze fn.original scalars all
+  let windows =
+    if definition.native && List.isEmpty fixed && List.isEmpty affine then
+      NativeText.windows fn all
+    else
+      []
   let permanent =
     List.foldl permanent (Set.union decimals.locals (Set.fromList (Dict.keys literals.slots))) all
   let cells =
-    NativeCells.select definition.native (List.isEmpty fixed && List.isEmpty affine) fn literals.slots permanent
+    NativeCells.select definition.native (List.isEmpty fixed && List.isEmpty affine && List.isEmpty windows) fn literals.slots permanent
   let prefix =
     if cells.carry then
       [Machine.I64]
+    else if not (List.isEmpty windows) then
+      List.concatMap (fun _ -> [Machine.I64, Machine.I64]) windows
     else
       List.append fixed (List.map (fun _ -> Machine.I64) affine)
   let (entry, first) = Flow.begin signature.params
@@ -678,6 +764,9 @@ let emit definition fn =
       (base :: params, next)
     else if List.isEmpty prefix then
       (params, b)
+    else if not (List.isEmpty windows) then
+      let incoming = install fn.original.repr Dict.empty fn.original.arguments params
+      NativeText.prepare (slot incoming) windows params b
     else
       let incoming = install fn.original.repr Dict.empty fn.original.arguments params
       let (counters, initial) = NativeAffine.start affine (slot incoming) params b
@@ -702,6 +791,7 @@ let emit definition fn =
     decimals = decimals,
     definition = definition,
     fn = fn,
+    forwarded = if definition.native then NativeFields.forwarded fn else Set.empty,
     frame = frame,
     header = header,
     hole = Option.withDefault (-1) (List.head header.params),
@@ -712,15 +802,18 @@ let emit definition fn =
     locals = List.foldl (NativeCount.local fn.original.repr) Dict.empty all,
     permanent = permanent,
     prefix = carried,
+    pushUses = if definition.native then NativePush.uses fn else Dict.empty,
     scalarCalls = if definition.callbacks then
       NativeCallback.scalarCalls fn.original
     else
       Set.empty,
     scalars = scalars,
+    searches = NativeSearch.analyze fn.original scalars all,
     storage = List.foldl storage Dict.empty fn.blocks,
     texts = List.foldl NativeText.collect Dict.empty all,
     traps = List.foldl trap Set.empty fn.blocks,
-    unique = Set.empty
+    unique = Set.empty,
+    windows = NativeText.carried windows carried
   }
   let versions = if List.isEmpty prefix then BufferLoop.analyze fn context.texts else None
   let result =

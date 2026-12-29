@@ -1,0 +1,145 @@
+module NativeSearchTests
+
+let options = FunctionalOptimize.enabled
+
+let path = Library.key "TextCells"
+
+let subject = Global.name "TextCells" "f"
+
+let compile code settings db =
+  let file = Bytes.fromString ("module TextCells\n" ++ code)
+  let inputs = FunctionalBackend.put path file db
+  FunctionalWorkspace.run ScalarWorkspace.Objects [
+    path
+  ] (FunctionalBackend.configure settings inputs)
+
+let fresh code settings = compile code settings (FunctionalBackend.empty 4096)
+
+let check code settings verify =
+  let r = fresh code settings
+  let (_, result) = Query.get (FunctionalBackend.OwnershipOf subject) r.db
+  match (result.result, Dict.get "TextCells.f" r.output.objects) with
+  | (Ok (FunctionalBackend.Function def), Some { functions = entry :: _ | _ }) ->
+    let calls = ScalarCodeTests.calls entry
+    let operations = ScalarCodeTests.operations entry
+    Expect.isTrue (code ++ " calls: " ++ String.join ", " calls) (List.isEmpty r.output.diagnostics && OwnershipVerify.check def = Ok () && verify def.entry.signature.borrowed operations calls)
+  | _ ->
+    Expect.fail (code ++ ": " ++ String.join "; " (List.map (fun d ->
+      d.issue.message) r.output.diagnostics))
+
+let range = "let f b i j = Prim.bytesFindUtf8 b \"abcd\" i j"
+
+let prefix n =
+  let name = String.join "" (List.map (fun _ -> "z") (List.range 0 n))
+  "let f b j = Prim.bytesFindUtf8 b \"" ++ name ++ "\" 0 j = 0"
+
+let loads op =
+  match op with
+  | Machine.Load kind _ offset -> if offset >= 32 then [kind] else []
+  | _ -> []
+
+let locate op =
+  match op with
+  | Machine.Const Machine.I64 0x0001020304050607 -> true
+  | _ -> false
+
+let engine = "fai_bytes_find_utf8_raw"
+
+let exact n expected =
+  check (prefix n) options (fun loans ops calls ->
+    loans = [true, false] && List.concatMap loads ops = expected && List.isEmpty calls)
+
+let fallback code =
+  check code options (fun _ ops calls ->
+    List.isEmpty (List.concatMap loads ops) && List.member engine calls)
+
+let window code n =
+  check code options (fun _ ops calls ->
+    List.member engine calls && List.any locate ops && List.concatMap loads ops = List.map (fun _ ->
+      Machine.I64) (List.range 0 n))
+
+let negative _ =
+  check (range ++ " <> i") options (fun loans ops calls ->
+    loans = [
+      true,
+      false,
+      false
+    ] && List.concatMap loads ops = [Machine.I32] && calls = [engine] && not (List.any locate ops))
+
+let edit _ =
+  let code = range ++ " = i"
+  let both = "let f b i j =\n  let k = Prim.bytesFindUtf8 b \"abcd\" i j\n  (k = i,k)"
+  let before = fresh code options
+  let after = compile both options before.db
+  let broken = compile (range ++ " = missing") options after.db
+  let repaired = compile code options broken.db
+  Expect.all [
+    Expect.isTrue "the returned index needs the complete search" (List.isEmpty before.output.diagnostics && List.isEmpty after.output.diagnostics && before.output.objects <> after.output.objects && after.output = (fresh both options).output),
+    Expect.isTrue "recovery restores the unchanged prefix check" (not (List.isEmpty broken.output.diagnostics) && broken.output = (fresh (range ++ " = missing") options).output && repaired.output = before.output)
+  ]
+
+let raw code wanted =
+  let selected name =
+    match name with
+    | "fai_bytes_text_raw_borrowed" | "fai_bytes_text_raw" | "fai_bytes_to_string" | "fai_bytes_slice_raw" | "fai_bytes_slice_raw_borrowed" -> [
+      name
+    ]
+    | _ -> []
+  let bytes = Library.key "Bytes"
+  let decl =
+    "module Bytes\npublic slice : Int -> Int -> Bytes -> Bytes\nlet slice i j b = Prim.bytesSlice i j b"
+  let known = FunctionalBackend.put bytes (Bytes.fromString decl) (FunctionalBackend.empty 2048)
+  let file = Bytes.fromString ("module TextCells\n" ++ code)
+  let db = FunctionalBackend.put path file known
+  let r = FunctionalWorkspace.run ScalarWorkspace.Objects [path, bytes] db
+  match Dict.get "TextCells.f" r.output.objects with
+  | Some { functions = entry :: _ | _ } ->
+    let calls = List.concatMap selected (ScalarCodeTests.calls entry)
+    Expect.isTrue (code ++ ": " ++ String.join ", " calls) (List.isEmpty r.output.diagnostics && calls = wanted)
+  | _ ->
+    Expect.fail (code ++ ": " ++ String.join "; " (List.map (fun d ->
+      d.issue.message) r.output.diagnostics))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "searching a borrowed byte window" [
+  Test.test "one exact prefix byte" (fun _ -> exact 1 [Machine.I8]),
+  Test.test "two partially overlapping reads" (fun _ -> exact 3 [Machine.I16, Machine.I16]),
+  Test.test "sixteen bytes in two words" (fun _ -> exact 16 [Machine.I64, Machine.I64]),
+  Test.test "seventeen bytes end at the last valid byte" (fun _ -> exact 17 [
+    Machine.I64,
+    Machine.I64,
+    Machine.I64
+  ]),
+  Test.test "exactly three complete words" (fun _ -> exact 24 [
+    Machine.I64,
+    Machine.I64,
+    Machine.I64
+  ]),
+  Test.test "long prefixes use ordinary search" (fun _ -> fallback (prefix 25)),
+  Test.test "an empty prefix still observes clamping" (fun _ -> fallback (prefix 0)),
+  Test.test "a dynamic start of minus one needs the full search" negative,
+  Test.test "a different comparison literal needs the full index" (fun _ ->
+    window (range ++ " = 1") 4),
+  Test.test "a shared index reaching a jump stays exact" (fun _ ->
+    window "let f b i j yes =\n  let k = Prim.bytesFindUtf8 b \"ab\" i j\n  if yes && k = i then i else k" 2),
+  Test.test "the first of several matches is observable" (fun _ -> window range 4),
+  Test.test "a non-ASCII literal counts UTF-8 bytes" (fun _ ->
+    window "let f b i j = Prim.bytesFindUtf8 b \"雪\" i j" 3),
+  Test.test "dynamic needles keep their original reader" (fun _ ->
+    fallback "let f b p i j = Prim.bytesFindUtf8 b p i j"),
+  Test.test "five-byte unrestricted search keeps the general reader" (fun _ ->
+    fallback "let f b i j = Prim.bytesFindUtf8 b \"abcde\" i j"),
+  Test.test "disabling native operations keeps the original call" (fun _ ->
+    check range { options with
+      native = false
+    } (fun _ ops calls ->
+      List.member "fai_bytes_find_utf8_borrowed" calls && not (List.any locate ops))),
+  Test.test "a trusted slice conversion borrows the caller's buffer" (fun _ -> raw "let f b i j = Prim.bytesToString (Bytes.slice i j b)" [
+    "fai_bytes_text_raw_borrowed"
+  ]),
+  Test.test "a retained copy of the slice prevents the handoff" (fun _ -> raw "let f b i j =\n  let piece = Bytes.slice i j b\n  (Prim.bytesToString piece,piece)" [
+    "fai_bytes_slice_raw_borrowed",
+    "fai_bytes_to_string"
+  ]),
+  Test.test "edits that expose an index change the generated search" edit
+]

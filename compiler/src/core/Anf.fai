@@ -78,6 +78,7 @@ internal type Function = {
   counts : Dict Int ValueShape.Count,
   id : Int,
   projections : Dict Int Bool,
+  replacedCall : Bool,
   repr : Dict Int Rep,
   shape : Shape
 }
@@ -109,6 +110,7 @@ internal type Builder = {
   labels : Int,
   next : Int,
   projections : Dict Int Bool,
+  replacedCalls : Set Int,
   repr : Dict Int Rep
 }
 
@@ -352,8 +354,17 @@ let begin args =
     labels = 1,
     next = next,
     projections = Dict.empty,
+    replacedCalls = Set.empty,
     repr = table
   }
+
+// Borrow inference normally sees a direct call in this block. Replacing
+// it with a reader must preserve the consumption of projected parameters:
+// an unselected sibling may have an observable finalizer.
+internal replacingCall : Builder -> Builder
+let replacingCall builder = { builder with
+  replacedCalls = Set.insert builder.current.id builder.replacedCalls
+}
 
 internal reserve : List Rep -> Builder -> Label * Builder
 let reserve args builder =
@@ -574,6 +585,8 @@ let function id shape captures arguments builder =
         counts = Dict.empty,
         id = id,
         projections = builder.projections,
+        replacedCall = not (Set.isEmpty builder.replacedCalls) && List.any (fun b ->
+          Set.member b.label.id builder.replacedCalls) live,
         repr = builder.repr,
         shape = shape
       }

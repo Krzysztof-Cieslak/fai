@@ -1,0 +1,116 @@
+module ValuePathTests
+
+let clamp length n = if n < 0 then 0 else if n > length then length else n
+
+let equalAt pattern input at i =
+  if i = Bytes.length pattern then
+    true
+  else
+    Bytes.unsafeGet i pattern = Bytes.unsafeGet (at + i) input && equalAt pattern input at (i + 1)
+
+let search pattern input at last =
+  if at > last then
+    None
+  else if equalAt pattern input at 0 then Some at else search pattern input (at + 1) last
+
+let reference text start finish input =
+  let pattern = Bytes.fromString text
+  let bound = clamp (Bytes.length input)
+  search pattern input (bound start) (bound finish - Bytes.length pattern)
+
+let matches start finish input =
+  let expected text = reference text start finish input
+  let one = Bytes.findIn start finish (Bytes.fromString "=") input
+  let two = Bytes.findIn start finish (Bytes.fromString "aa") input
+  let three = Bytes.findIn start finish (Bytes.fromString "雪") input
+  let four = Bytes.findIn start finish (Bytes.fromString "abab") input
+  one = expected "=" && two = expected "aa" && three = expected "雪" && four = expected "abab"
+
+let contents (x, y, left, right) =
+  let middle = Bytes.toList (Bytes.fromString "=aaaaababab雪")
+  let input = Bytes.fromList (List.append left (List.append middle right))
+  let start = Int.and x 15 - 2
+  let finish = Bytes.length input - (Int.and y 15) + 2
+  Expect.isTrue "each literal finds the first complete occurrence" (matches start finish input)
+
+let index = (Test.option Test.int).show
+
+let tail n =
+  let data = Bytes.fromString (String.joinArray "" (Array.repeat (n - 4) "a") ++ "abab")
+  Expect.equal index (Some (n - 4)) (Bytes.find (Bytes.fromString "abab") data)
+
+let dynamic (prefix, text, start) =
+  let source = Bytes.fromString (prefix ++ text ++ prefix)
+  let finish = Bytes.length source
+  Expect.equal index (reference text start finish source) (Bytes.findIn start finish (Bytes.fromString text) source)
+
+append : Int -> Int -> Int -> Int -> Array Int -> Array Int
+let append a b c d xs = Array.push d (Array.push c (Array.push b (Array.push a xs)))
+
+let store (capacity, (a, b, c, d), shared) =
+  let source = Array.push 17 (Array.withCapacity (Int.and capacity 15))
+  let expected = [17, a, b, c, d]
+  let show = (Test.list Test.int).show
+  if shared then
+    let result = append a b c d source
+    Expect.all [
+      Expect.equal show expected (Array.toList result),
+      Expect.equal show [17] (Array.toList source)
+    ]
+  else
+    Expect.equal show expected (Array.toList (append a b c d source))
+
+let word size seed =
+  let (value, next) = Test.floatAll.gen size seed
+  (Float.toBits value, next)
+
+let integer = { gen = word, show = Int.toString, shrink = Test.int.shrink }
+
+let group = Test.tuple4 integer integer integer integer
+
+type Record = { contents : List String, count : Int, label : String }
+
+replace : String -> Record -> Record
+let replace x row = { row with contents = x :: row.contents }
+
+forward : Result (Int * String) String -> Option (Int * String)
+let forward result =
+  match result with
+  | Ok (n, text) -> Some (n, text)
+  | Err _ -> None
+
+let shared (n, text) =
+  let original = { contents = [text], count = n, label = text }
+  let updated = replace text original
+  Expect.all [
+    Expect.isTrue "the forwarded integer and text agree" (forward (Ok (n, text)) = Some (n, text)),
+    Expect.equal (Test.list Test.string).show [text] original.contents,
+    Expect.isTrue "all unchanged fields survive" (updated = {
+      contents = [text, text],
+      count = n,
+      label = text
+    })
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "native readers and value transfers" [
+  Test.property "binary prefixes and suffixes preserve overlapping matches" (Test.tuple4 Test.int Test.int (Test.list Test.int) (Test.list Test.int)) contents,
+  Test.property "full-width starts and dynamic UTF-8 needles obey byte offsets" (Test.tuple3 Test.string Test.string integer) dynamic,
+  Test.test "an inverted range has no empty match" (fun _ ->
+    Expect.equal index None (Bytes.findIn 2 1 (Bytes.fromString "") (Bytes.fromString "aaa"))),
+  Test.test "signed extremes are clamped before scanning" (fun _ ->
+    Expect.isTrue "the match can follow eight misses" (matches 0x8000000000000000 0x7fffffffffffffff (Bytes.fromString "--------abab雪"))),
+  Test.test "the last candidate can fall on a short range" (fun _ -> tail 10),
+  Test.test "the last candidate can occupy the eighth lane" (fun _ -> tail 11),
+  Test.test "the final overlapping word includes its end" (fun _ -> tail 12),
+  Test.test "the longest short search can finish at the final byte" (fun _ -> tail 128),
+  Test.test "a longer range keeps the same end" (fun _ -> tail 129),
+  Test.property "four appends respect aliases, growth and full-width words" (Test.tuple3 Test.int group Test.bool) store,
+  Test.test "a matching capacity accepts both immediate endpoints" (fun _ ->
+    store (5, (-4611686018427387904, 4611686018427387903, -1, 0), false)),
+  Test.test "one boxed value prevents all speculative stores" (fun _ ->
+    store (5, (1, 2, 3, 4611686018427387904), false)),
+  Test.test "a shared array survives a group of large signed words" (fun _ ->
+    store (8, (-4611686018427387905, 0x7fffffffffffffff, 0x8000000000000000, 0), true)),
+  Test.property "repeated children and boxed integers survive a shared record update" (Test.tuple2 integer Test.string) shared
+]

@@ -130,8 +130,57 @@ let literal _ =
   inspect source (fun entry ->
     count shape entry = 1 && count atomic entry = 0 && not (List.member "fai_array_push" (ScalarCodeTests.calls entry)) && count (store 32) entry = 4)
 
+let pushes n =
+  let step expr _ = "Array.push x (" ++ expr ++ ")"
+  let base = "f : Int -> Array Int -> Array Int\nlet f x xs = "
+  base ++ List.foldl step "xs" (List.range 0 n)
+
+let grouped n groups =
+  let combined entry =
+    let calls = ScalarCodeTests.calls entry
+    let runtime = List.filter (fun s -> s = "fai_array_push") calls
+    count atomic entry = groups && count (store 24) entry = groups && List.length runtime = n && not (List.member "fai_pool_heads" calls)
+  inspect (pushes n) combined
+
+let kept _ =
+  let source =
+    "f : Int -> Array Int -> (Array Int * Array Int)\nlet f x xs =\n  let once = Array.push x xs\n  let twice = Array.push x once\n  (once, twice)"
+  inspect source (fun entry -> count atomic entry = 2 && count checked entry = 2)
+
+let nextCall _ =
+  let source =
+    "f : (Int -> Int) -> Int -> Array Int -> Array Int\nlet f g x xs =\n  let once = Array.push x xs\n  Array.push (g x) once"
+  inspect source (fun entry ->
+    count checked entry = 2 && List.length (List.filter (fun s ->
+      s = "fai_pool_heads") (ScalarCodeTests.calls entry)) = 2 && List.any ScalarCodeTests.runtimeApply (ScalarCodeTests.calls entry))
+
+let floats _ =
+  let source =
+    "f : Float -> Array Float -> Array Float\nlet f x xs = Array.push x (Array.push x xs)"
+  inspect source (fun entry -> count atomic entry = 2 && count checked entry = 0)
+
+let dynamic _ =
+  let source = "let f x xs = Array.push x (Array.push x xs)"
+  inspect source (fun entry ->
+    count (store 24) entry = 0 && count checked entry = 0 && List.length (List.filter (fun name ->
+      name = "fai_array_push") (ScalarCodeTests.calls entry)) = 2)
+
+let distinct _ =
+  let source =
+    "f : Int -> Array Int -> Array Int -> (Array Int * Array Int)\nlet f x left right =\n  let first = Array.push x left\n  let second = Array.push x (Array.push x right)\n  (first,second)"
+  inspect source (fun entry -> count atomic entry = 2 && count checked entry = 1)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "native array and byte operations" [
+  Test.test "two Int appends share their guard and final length" (fun _ -> grouped 2 1),
+  Test.test "four independent slots retain their ordered fallback" (fun _ -> grouped 4 1),
+  Test.test "eight slots fit one guarded group" (fun _ -> grouped 8 1),
+  Test.test "ten slots split into two bounded groups" (fun _ -> grouped 10 2),
+  Test.test "a retained intermediate array keeps both original checks" kept,
+  Test.test "a callback separates the two appends" nextCall,
+  Test.test "Float appends retain their scalar descriptor writes" floats,
+  Test.test "unknown element layouts keep the ordinary runtime operations" dynamic,
+  Test.test "a separate first append cannot absorb its neighbor" distinct,
   Test.test "a Float load reads the raw slot directly" (fun _ -> read "Float" Machine.F64),
   Test.test "an Int load reads full-width boxes without transient owners" (fun _ ->
     read "Int" Machine.I64),

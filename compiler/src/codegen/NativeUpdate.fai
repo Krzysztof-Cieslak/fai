@@ -1,0 +1,63 @@
+module NativeUpdate
+
+// Recover only small record layouts from the physical parameter types.
+// A freshly constructed data cell is a uniform word, even when some of
+// its own fields are raw. A generic replacement could be a boxed Float.
+internal select : Dict Int ValueShape.Count -> Dict Int NativeCount.Local -> Int -> Int -> Int -> Option (List ValueShape.Field)
+let select counts locals owner index replacement =
+  match (Dict.get owner counts, Dict.get replacement locals) with
+  | (Some (ValueShape.Fixed fields), Some (NativeCount.Product _ _)) ->
+    let n = List.length fields
+    if index >= 0 && index < n && NativeLayout.compact 0 n && not (List.member ValueShape.Dynamic fields) then
+      Some fields
+    else
+      None
+  | _ -> None
+
+internal ordinary : Int -> Int -> Int -> Flow.Builder -> NativeOps.Emission
+let ordinary owner index replacement builder =
+  let (slot, next) = NativeOps.constant (2 * index + 1) builder
+  NativeOps.call "fai_record_update" [owner, slot, replacement] next
+
+// Keep the original record live while taking references to all unchanged
+// fields, including aliases of the replaced value. The new value transfers
+// directly. Its predecessor remains owned by the original record.
+let copy fields owner index value builder =
+  let slot (words, state) (i, kind) =
+    if i = index then
+      (value :: words, state)
+    else
+      let (word, a) = Flow.emit Machine.I64 (Machine.Load Machine.I64 owner (8 + i * 8)) state
+      let b =
+        if kind = ValueShape.Immediate then
+          a
+        else
+          NativeCount.account true ValueShape.CheckTag word a
+      (word :: words, b)
+  let items = List.zip (List.range 0 (List.length fields)) fields
+  let (words, next) = List.foldl slot ([], builder) items
+  let (result, last) = NativeOps.data 0 (List.reverse words) None next
+  (result, NativeOps.drop owner last)
+
+internal emit : List ValueShape.Field -> Int -> Int -> Int -> Flow.Builder -> NativeOps.Emission
+let emit fields owner index value builder =
+  let (unique, a) = Flow.reserve [] builder
+  let (inspect, b) = Flow.reserve [] a
+  let (shared, c) = Flow.reserve [] b
+  let (other, d) = Flow.reserve [] c
+  let (done, e) = Flow.reserve [Machine.I64] d
+  let expected = NativeLayout.header 0 (List.length fields)
+  let (header, f) = Flow.emit Machine.I64 (Machine.AtomicLoad owner) e
+  let (single, g) = Flow.emit Machine.I8 (Machine.Imm Machine.Equal header expected) f
+  let original = Flow.enter unique (Flow.branch single unique inspect g)
+  let offset = 8 + 8 * index
+  let (old, h) = Flow.emit Machine.I64 (Machine.Load Machine.I64 owner offset) original
+  let changed = NativeOps.drop old (NativeOps.store value owner offset h)
+  let i = Flow.enter inspect (Flow.jump done [owner] changed)
+  let (layout, j) = Flow.emit Machine.I64 (Machine.Imm Machine.Ushr header 40) i
+  let (same, k) =
+    Flow.emit Machine.I8 (Machine.Imm Machine.Equal layout (Int.shiftRightLogical expected 40)) j
+  let (fresh, l) =
+    copy fields owner index value (Flow.enter shared (Flow.branch same shared other k))
+  let (result, m) = ordinary owner index value (Flow.cold other (Flow.jump done [fresh] l))
+  (Option.withDefault (-1) (List.head done.params), Flow.enter done (Flow.jump done [result] m))

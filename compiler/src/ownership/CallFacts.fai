@@ -197,7 +197,8 @@ let sources fn =
 internal summarize : Anf.Definition -> ScalarBorrow.Summary
 let summarize definition =
   let fn = definition.entry
-  let reconstruct = List.any (fun block -> List.any builder block.bindings) fn.blocks
+  let reconstruct =
+    fn.replacedCall || List.any (fun block -> List.any builder block.bindings) fn.blocks
   let products = if reconstruct then Set.empty else sources fn
   let used = List.foldl (blockFacts fn.arguments fn.repr reconstruct products) Dict.empty fn.blocks
   let tags = List.foldl (fun s b -> List.foldl matched s b.bindings) Set.empty fn.blocks

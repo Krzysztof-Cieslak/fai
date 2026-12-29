@@ -39,7 +39,33 @@ let encode words =
   let scalar = List.map member (List.range 0 256)
   Bytes.fromList (List.append scalar (List.map octet (List.range 0 32)))
 
-internal type Tables = { data : List Machine.Data, names : Dict Int String }
+internal type Intervals = { high : Bool, low : List (Int * Int) }
+
+internal type Tables = { data : List Machine.Data, names : Dict Int (String * Option Intervals) }
+
+// The top bit selects one uniform answer for 128..255. Each run in
+// the low half is an inclusive interval. A third run needs the table.
+let runs table index start found =
+  if index = 128 then
+    if start < 0 then found else (start, 127) :: found
+  else if Bytes.unsafeGet index table = 0 then
+    let next = if start < 0 then found else (start, index - 1) :: found
+    runs table (index + 1) (-1) next
+  else if start < 0 && List.length found >= 2 then
+    []
+  else
+    runs table (index + 1) (if start < 0 then index else start) found
+
+let choose (_, _, c, d) table =
+  if c <> d || (c <> 0 && c <> -1) then
+    None
+  else
+    match runs table 0 (-1) [] with
+    | [] -> None
+    | items -> Some { high = c = -1, low = List.reverse items }
+
+internal intervals : (Int * Int * Int * Int) -> Option Intervals
+let intervals words = choose words (encode words)
 
 internal empty : Tables
 let empty = { data = [], names = Dict.empty }
@@ -58,4 +84,7 @@ let collect prefix values tables binding =
       relocations = [],
       writable = false
     }
-    { data = entry :: tables.data, names = Dict.insert binding.id label tables.names }
+    {
+      data = entry :: tables.data,
+      names = Dict.insert binding.id (label, choose words entry.bytes) tables.names
+    }
