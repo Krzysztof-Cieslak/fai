@@ -1112,7 +1112,9 @@ It does not execute the definition, evaluate examples, link a program, or load
 application libraries. A value binding reports the work of its initializer.
 For a function, the boundary is one direct invocation with arguments already
 evaluated and no storage supplied by a caller. Query a caller to see how it
-passes actual arguments, reusable storage and callbacks.
+passes actual arguments, reusable storage and callbacks. For example,
+`String.split` borrows its input. If the caller drops the input immediately
+after the call, that release belongs to the caller.
 
 ```sh
 fai query memory List.reverse
