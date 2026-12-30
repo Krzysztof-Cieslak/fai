@@ -28,10 +28,10 @@ let key name = "\0standard:" ++ name
 
 internal standard : List Module
 let standard = List.append modules [
-  item "collections" "Dict" "42cc2330b8f93711b50b2351a0e857985d80f7c7d1502a99654579e7dba34feb",
+  item "collections" "Dict" "c3910f30ce875451c2e3783f958201a575ffa10ad03f574f30dbdacd2f80f992",
   item "collections" "Set" "864b78b5b0b6ef86806f91de745b670460f7951cb0bb1b9004fb995ac4e0345a",
-  item "collections" "HashDict" "20465dbe166aa11987cc95617fec04f1d8f5e7e9da9b89ceb1ded7a5a8e2e365",
-  item "collections" "HashSet" "293dece14eaa569735d6b7e7c34983b5de6ff0f95a30e680bcb1b9f191214306",
+  item "collections" "HashDict" "1a2995e75f4ceb134f6a15fd373c841a5103424c527ee4888b3235d96ece14ec",
+  item "collections" "HashSet" "ee1e186749bda68135d45e79d67d8b745bd0d4f9d80b04f2d6b9042791fdd1d2",
   item "collections" "PriorityQueue" "199b1efbb384bd8e77883d4545b390a10b4c6df3a6e0e3f24a5b427faa03438f",
   item "collections" "Deque" "c9d9223ce7c05ce8210a1a6bfb856ca24a696d4d4716c7e0c9e28ecce572d8ba",
   item "collections" "Vector" "771460d28bfb45e6ccc30c0bc213a4f48dc17085b67526e42cd42dcc4dbb7e1c",

@@ -73,6 +73,15 @@ retired; IDs are not reused).
 
 ## Decision log
 
+- Ordered key and value projections consume entries from least to greatest,
+  then reverse their private list. Hash projections prepend entries from
+  low to high slots. Neither needs temporary key/value pairs. Hash folds
+  visit high slots first to match `toList`, including after deletions.
+  Reading the table across callbacks can retain its contents, so the
+  compiler selects that worker only at saturated calls with proven
+  resource-free entries. Other folds transfer the individual items
+  through the ordinary list, preserving observable last uses.
+
 - In a recursive group with at most one group call on each path, invocations
   form a chain. Only its terminal invocation can execute regions that neither
   reach a group call nor follow one. The cost and evidence passes use both

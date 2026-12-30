@@ -188,6 +188,21 @@ let wholeOrder log =
   | Some n -> mark log 3 n
   | None -> -1
 
+let hashDictOrder ctx =
+  let d = HashDict.fromList [(2, 20), (3, 30), (1, 10), (2, 21)]
+  let run log =
+    let step k v acc = mark log (k + v) (acc + v)
+    HashDict.foldl (mark log 1 step) (mark log 2 0) (mark log 3 d)
+  let items = List.map (fun (k, v) -> k + v) (HashDict.toList d)
+  observe run 61 (List.append [1, 2, 3] items) ctx
+
+let hashSetOrder ctx =
+  let s = HashSet.fromList (List.range 0 21)
+  let run log =
+    let step k acc = mark log k (acc + k)
+    HashSet.foldl step 0 s
+  observe run 210 (HashSet.toList s) ctx
+
 let dequeOrder log =
   let q = Deque.reverse (Deque.fromList (List.range 0 16))
   let mapped = Deque.map (fun x -> mark log x (x + 16)) q
@@ -242,6 +257,8 @@ let vectorEdge log =
 
 tests : Test.Suite Test.Context { Concurrency }
 let tests = Test.describe "observable evaluation order" [
+  Test.test "hash dictionary folds evaluate operands first and follow slot order" hashDictOrder,
+  Test.test "hash set folds visit occupied slots in enumeration order" hashSetOrder,
   Test.test "a branching map completes the left subtree and middle callback before the right subtree" (observe treeOrder 42 (List.range 1 8)),
   Test.test "List.partition calls the predicate once per item from right to left" (observe listPartition 42 [
     5,

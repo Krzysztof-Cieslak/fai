@@ -119,12 +119,56 @@ let candidate uses site op typed =
     | _ -> typed
   | _ -> typed
 
+// A direct hash fold can read the bucket array in reverse instead of
+// first collecting a list. The original list transfers each item to its
+// callback and can release it there. Keep that path for unknown lifetimes.
+let hashFold id = id.binding = "foldl" && (id.scope = "HashDict" || id.scope = "HashSet")
+
+let plainSlot ty = ty = Poly.atom "Float" || Anf.resourceFree ty
+
+let directFold _ op typed =
+  let body = typed.body
+  match op with
+  | Functional.Application head [_, _, source] ->
+    match Dict.get head body.nodes with
+    | Some (Functional.Reference id) ->
+      if not (hashFold id) then
+        typed
+      else
+        match (Dict.get source typed.types, Dict.get id typed.targets) with
+        | (Some (Poly.Apply name items), Some (FunctionInfo.Function sig)) ->
+          let count = if id.scope = "HashDict" then 2 else 1
+          if sig.arity = 3 && name = id.scope ++ "." ++ id.scope && List.length items = count && List.all plainSlot items then
+            let target = Global.name id.scope "foldDirect"
+            let worker = FunctionInfo.Function { sig with visibility = Ast.Internal }
+            { typed with
+              body = { body with
+                globals = target :: body.globals,
+                nodes = Dict.insert head (Functional.Reference target) body.nodes
+              },
+              targets = Dict.insert target worker typed.targets
+            }
+          else
+            typed
+        | _ -> typed
+    | _ -> typed
+  | _ -> typed
+
 internal expose : FunctionalOptimize.Options -> FunctionInfo.Typed -> FunctionInfo.Typed
 let expose options typed =
   let body = typed.body
   let pop id = Option.isSome (operation (id.scope, id.binding))
-  if options.collections && options.fusion && options.niche && Dict.size body.nodes <= 512 && List.any pop body.globals && not (Library.reserved (Global.file body.id.scope)) then
-    let uses = Dict.foldl count Dict.empty body.nodes
-    Dict.foldl (candidate uses) typed body.nodes
-  else
+  if not (options.collections && options.fusion) || Dict.size body.nodes > 512 then
     typed
+  else
+    let reads = List.any hashFold body.globals
+    let moves = options.niche && List.any pop body.globals
+    if not (reads || moves) || Library.reserved (Global.file body.id.scope) then
+      typed
+    else
+      let folds = if reads then Dict.foldl directFold typed body.nodes else typed
+      if moves then
+        let uses = Dict.foldl count Dict.empty body.nodes
+        Dict.foldl (candidate uses) folds body.nodes
+      else
+        folds

@@ -1,0 +1,42 @@
+module CollectionReads
+
+let ordered n d = if n <= 0 then d else ordered (n - 1) (Dict.insert n (3 * n) d)
+
+let hashed n d = if n <= 0 then d else hashed (n - 1) (HashDict.insert n (3 * n) d)
+
+let elements n s = if n <= 0 then s else elements (n - 1) (HashSet.insert n s)
+
+let entry k v total = total + k + v
+
+let item k total = total + k
+
+let readDict shared n =
+  let d = hashed n HashDict.empty
+  if shared then
+    let total = HashDict.foldl entry 0 d
+    total + HashDict.size d
+  else
+    HashDict.foldl entry 0 d
+
+let readSet shared n =
+  let s = elements n HashSet.empty
+  if shared then
+    let total = HashSet.foldl item 0 s
+    total + HashSet.size s
+  else
+    HashSet.foldl item 0 s
+
+internal select : String -> Option (Int -> Int)
+let select name =
+  match name with
+  | "orderedKeys" -> Some (fun n -> List.sum (Dict.keys (ordered n Dict.empty)))
+  | "orderedValues" -> Some (fun n -> List.sum (Dict.values (ordered n Dict.empty)))
+  | "hashTable" -> Some (fun n -> HashDict.size (hashed n HashDict.empty))
+  | "hashKeys" -> Some (fun n -> List.sum (HashDict.keys (hashed n HashDict.empty)))
+  | "hashValues" -> Some (fun n -> List.sum (HashDict.values (hashed n HashDict.empty)))
+  | "hashElements" -> Some (fun n -> HashSet.size (elements n HashSet.empty))
+  | "hashDictFold" -> Some (readDict false)
+  | "sharedHashDictFold" -> Some (readDict true)
+  | "hashSetFold" -> Some (readSet false)
+  | "sharedHashSetFold" -> Some (readSet true)
+  | _ -> None

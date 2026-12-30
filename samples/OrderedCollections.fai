@@ -7,3 +7,11 @@ example: Set.toList (Set.filter keep (Set.fromList (List.range 0 14))) = [0, 1, 
 example: Dict.keys (Dict.filter (fun key value ->
   keep key) (Dict.fromList (List.map (fun key ->
   (key, key)) (List.range 0 14)))) = [0, 1, 2, 3, 4, 5, 6, 13]
+
+let jobs = [(3, "publish"), (1, "check"), (2, "build")]
+example: Dict.values (Dict.fromList jobs) = ["check", "build", "publish"]
+
+let indexed = HashDict.fromList jobs
+example: List.zip (HashDict.keys indexed) (HashDict.values indexed) = HashDict.toList indexed
+example: HashDict.foldl (fun _ job n -> n + String.length job) 0 indexed = 17
+example: HashSet.foldl (fun key n -> key + n) 0 (HashSet.fromList [2, 1, 2, 3]) = 6

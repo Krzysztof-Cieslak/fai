@@ -41,6 +41,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `Dict` and `HashDict` build key and value lists without temporary entry
+  pairs. Eligible `HashDict.foldl` and `HashSet.foldl` calls scan the table
+  directly, preserving callback order and resource lifetimes.
 - `fai query memory` can distinguish a one-time base case from repeated work
   in recursive functions. It also follows ownership through temporary structural
   comparisons. For example, it can prove a one-node insertion bound on a

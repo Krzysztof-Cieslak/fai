@@ -204,6 +204,19 @@ public fromList : List 'a -> HashSet 'a
 let fromList xs = List.foldl (fun s x -> insert x s) empty xs
 example: size (fromList [1, 2, 1, 3]) = 3
 
+// The backwards scan follows toList order. The caller must establish
+// that retaining the keys during later callbacks cannot delay a finalizer.
+let foldSlots f acc slots i =
+  if i < 0 then
+    acc
+  else
+    match Array.unsafeGet i slots with
+    | Empty -> foldSlots f acc slots (i - 1)
+    | Full x -> foldSlots f (f x acc) slots (i - 1)
+
+internal foldDirect : ('a -> 'acc -> 'acc / 'e) -> 'acc -> HashSet 'a -> 'acc / 'e
+let foldDirect f acc (HS _ slots) = foldSlots f acc slots (Array.length slots - 1)
+
 /// Fold the elements in unspecified order.
 public foldl : ('a -> 'acc -> 'acc / 'e) -> 'acc -> HashSet 'a -> 'acc / 'e
 let foldl f acc s = List.foldl (fun a x -> f x a) acc (toList s)

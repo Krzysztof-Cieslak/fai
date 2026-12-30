@@ -684,6 +684,10 @@ match Dict.get key table with
 
 ## 10. Effects and capabilities
 
+`HashDict.foldl` and `HashSet.foldl` forward the callback's effects. The
+callback runs once per live entry in `toList` order. Sort explicitly when
+the order must be independent of the table's construction history.
+
 Compression needs no capability: `Gzip`, `Zlib`, and `Deflate` transform `Bytes`
 purely, and incremental states are immutable snapshots. `CompressionStream`
 forwards its source and callback effects; file and network access remain explicit.
@@ -1899,6 +1903,7 @@ toOption   : Result 'ok 'err -> Option 'ok
 `Dict` and `Set` preserve weight balance through bulk filtering, intersection,
 and difference as well as single-key edits. Their internal tree shape may change;
 compare ordered entries when testing logical content equivalence.
+`Dict.keys` and `Dict.values` build their lists directly in key order.
 
 ```
 empty       : Dict 'k 'v
@@ -1959,6 +1964,9 @@ dictionaries keep their original contents. `HashSet` uses the same rehash policy
 
 Prefer over `Dict` when iteration order does not matter. Iteration order is
 unspecified (but deterministic).
+`keys` and `values` produce just their respective lists, in `toList` order.
+Direct calls to `HashDict.foldl` and `HashSet.foldl` can skip the list when
+the compiler can rule out resource lifetimes in the entries.
 `updateOr fallback f key dict` stores `f old` on a hit or `f fallback` on a miss,
 using one hash/probe chain. A replacement does not resize; adding an absent key
 may grow and re-place using the saved hash. The callback is pure and runs once.
