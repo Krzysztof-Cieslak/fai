@@ -27,6 +27,24 @@ let spine name shared n cells answer ctx =
 
 let scale n = spine "mapList" "sharedList" n n (sum n + n)
 
+let partition shared ctx =
+  let n = 100001
+  let evens = n / 2
+  let answer = evens * (evens + 1) + n - evens
+  let cells = n + 1 + (if shared then n - 1 else 0)
+  if shared then
+    RuntimeStats.measure ctx "partitionRetained" n (answer + sum n - 1) (cost cells (24 * cells))
+  else
+    RuntimeStats.measure ctx "partition" n answer (cost cells (24 * cells))
+
+let stablePartition (pivot, xs) =
+  let (yes, no) = List.partition (fun x -> x >= pivot) xs
+  let render = (Test.list Test.int).show
+  Expect.all [
+    Expect.equal render (List.filter (fun x -> x >= pivot) xs) yes,
+    Expect.equal render (List.filter (fun x -> x < pivot) xs) no
+  ]
+
 let sharedSuffix name ctx =
   let n = 129
   let kept = sum n - sum 64 + (n - 64) + 65 * 1000
@@ -150,6 +168,9 @@ let rebuilt (seed, items, delta, shared) =
 
 tests : Test.Suite Test.Context { Env, ProcessHost.Process }
 let tests = Test.describe "rebuilding persistent structures" [
+  Test.property "partition keeps both subsequences stable and leaves its input intact" (Test.tuple2 Test.int (Test.list Test.int)) stablePartition,
+  Test.test "partition reuses every link on a long exclusive spine" (partition false),
+  Test.test "partition copies only the retained suffix and preserves its sum" (partition true),
   Test.test "doubling each element recycles its link" (spine "twice" "sharedTwice" 50 50 4600),
   Test.test "a filter retaining every element can reuse every link" (spine "keep" "sharedKeep" 50 50 2325),
   Test.test "reverse reuses each transferred link and changes the first value" (spine "reverse" "sharedReverse" 50 50 51325),

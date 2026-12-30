@@ -41,6 +41,10 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `List.partition` now uses constant stack space for long lists and recycles
+  uniquely owned links. Its predicate still runs from right to left and both
+  output lists keep their original order. The last call can consume the
+  predicate's saved arguments.
 - `List.drop` and `List.dropWhile` return the existing suffix even for
   shared inputs. `Set.isSubset` and `HashSet.isSubset` check membership
   without building key lists. `List.sum` and `Array.sum` keep a full-width

@@ -73,6 +73,14 @@ retired; IDs are not reused).
 
 ## Decision log
 
+- `List.partition` reverses the spine, then transfers each link into one of
+  two accumulators. The callback runs from the last element to the first,
+  matching the original recursive evaluation order. The last invocation
+  receives the remaining predicate owner, preserving the release point of
+  partially applied arguments inside that call. Both output lists are
+  stable. Reverse copies the shared part of the spine, leaving the new links
+  available for reuse during the second pass.
+
 - Structural operations walk borrowed payloads iteratively. A comparison
   resumes only after an equal child and saves a cursor only for an unfinished
   suffix. This preserves short-circuiting, including the point at which

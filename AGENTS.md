@@ -163,6 +163,9 @@ Subset checks visit the existing tree or table directly. `List.drop` and
 `List.dropWhile` transfer a suffix without rebuilding its first link, including
 on shared input. `List.sum` and `Array.sum` keep a raw wrapping accumulator;
 only a wide result crossing a uniform call boundary needs a new box.
+`List.partition` reverses the spine and tail-loops into two stable lists.
+The predicate runs once per element from right to left. Exclusive links
+can be reused through both passes, and retained suffixes keep their contents.
 
 Structural `Array.sort` detects ascending, descending, and equal runs in linear
 work, returning or reversing the same unique buffer. General input retains the
