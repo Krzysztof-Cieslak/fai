@@ -1,0 +1,65 @@
+module HashFoldTests
+
+let table = Library.key "HashDict"
+
+let declarations =
+  "module HashDict\npublic opaque type HashDict 'k 'v = | HD 'k 'v\npublic foldl : ('k -> 'v -> 's -> 's / 'e) -> 's -> HashDict 'k 'v -> 's / 'e\nlet foldl f acc (HD k v) = f k v acc\ninternal foldDirect : ('k -> 'v -> 's -> 's / 'e) -> 's -> HashDict 'k 'v -> 's / 'e\nlet foldDirect f acc (HD k v) = f k v acc"
+
+let source key value =
+  "module M\nf : HashDict.HashDict " ++ key ++ " " ++ value ++ " -> Int\nlet f table = HashDict.foldl (fun _ _ n -> n + 1) 0 table"
+
+let name = Global.name "M" "f"
+
+let base options =
+  FunctionalBackend.put table (Bytes.fromString declarations) (FunctionalBackend.configure options (FunctionalBackend.empty 4096))
+
+let run text db =
+  FunctionalWorkspace.run ScalarWorkspace.Objects [
+    table,
+    "M"
+  ] (FunctionalBackend.put "M" (Bytes.fromString text) db)
+
+let inspect result expected =
+  let (_, answer) = Query.get (FunctionalBackend.OwnershipOf name) result.db
+  match answer.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let calls target = Dict.member (Global.name "HashDict" target) def.calls
+    Expect.isTrue "only the chosen fold reaches ownership" (List.isEmpty result.output.diagnostics && OwnershipVerify.check def = Ok () && calls "foldDirect" = expected && calls "foldl" <> expected)
+  | _ ->
+    Expect.fail (String.join "; " (List.map (fun d -> d.issue.message) result.output.diagnostics))
+
+let settings = FunctionalOptimize.enabled
+
+let check options text expected = inspect (run text (base options)) expected
+
+let edit _ =
+  let before = source "Int" "String"
+  let after = source "Int" "(Unit -> String)"
+  let db = base settings
+  let initial = run before db
+  let layout = run (before ++ "\n") initial.db
+  let updated = run after layout.db
+  let repaired = run before updated.db
+  Expect.all [
+    inspect initial true,
+    inspect updated false,
+    inspect repaired true,
+    Expect.isTrue "layout changes leave lowering warm" (not (List.member (FunctionalBackend.Lower name) layout.trace.runs) && initial.output.objects = layout.output.objects),
+    Expect.isTrue "a new closure invalidates the direct call" (updated.output = (run after db).output && initial.output.objects <> updated.output.objects),
+    Expect.isTrue "restoring the payload restores the worker" (initial.output = repaired.output)
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "hash fold selection" [
+  Test.test "the table can retain ordinary values across callbacks" (fun _ ->
+    check settings (source "Float" "(List String)") true),
+  Test.test "a generic value can own a resource" (fun _ ->
+    check settings (source "Int" "'a") false),
+  Test.test "a closure in a key can own a resource" (fun _ ->
+    check settings (source "(Int * (Unit -> Int))" "String") false),
+  Test.test "a first-class consumer keeps the ordinary entry" (fun _ ->
+    check settings "module M\nlet f () = HashDict.foldl (fun k v n -> n + k + v) 0" false),
+  Test.test "the fusion control keeps the ordinary entry" (fun _ ->
+    check { settings with fusion = false } (source "Int" "Int") false),
+  Test.test "changing a stored value and reverting agrees with a cold build" edit
+]

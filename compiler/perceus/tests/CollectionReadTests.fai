@@ -1,0 +1,74 @@
+module CollectionReadTests
+
+let sum n = n * (n + 1) / 2
+
+let ordered name factor ctx =
+  let n = 4097
+  RuntimeStats.measure ctx name n (factor * sum n) (fun stats -> Expect.all [
+    RuntimeStats.count "only the input nodes and output links" (2 * n) stats.allocations,
+    RuntimeStats.count "one five-word node and one cons per key" (n * (48 + 24)) stats.allocatedBytes
+  ])
+
+let hashed input operation factor retained links ctx =
+  let n = 4097
+  let result = factor * sum n + (if retained then n else 0)
+  let verify before after = Expect.all [
+    RuntimeStats.count "only the result spine needs new storage" (n * links) (after.allocations - before.allocations),
+    RuntimeStats.count "no temporary pairs or copies" (24 * n * links) (after.allocatedBytes - before.allocatedBytes),
+    RuntimeStats.count "a read keeps the existing buckets" before.arrayCopies after.arrayCopies
+  ]
+  RuntimeStats.measure ctx input n n (fun before ->
+    RuntimeStats.measure ctx operation n result (verify before))
+
+let matches entries =
+  let pairs = List.map (fun k -> (k, Int.toString k)) entries
+  let ordered = Dict.fromList pairs
+  let hashed = HashDict.fromList pairs
+  let set = HashSet.fromList entries
+  let dictItems = Dict.toList ordered
+  let slots = HashDict.toList hashed
+  let collect k v xs = (k, v) :: xs
+  let keys items = List.map (fun (k, _) -> k) items
+  let values items = List.map (fun (_, v) -> v) items
+  Expect.all [
+    Expect.isTrue "keys in ascending order" (Dict.keys ordered = keys dictItems),
+    Expect.isTrue "values in key order" (Dict.values ordered = values dictItems),
+    Expect.isTrue "keys in slot order" (HashDict.keys hashed = keys slots),
+    Expect.isTrue "values in slot order" (HashDict.values hashed = values slots),
+    Expect.isTrue "fold matches the dictionary enumerator" (HashDict.foldl collect [] hashed = List.reverse slots),
+    Expect.isTrue "fold matches the set enumerator" (HashSet.foldl (fun k xs ->
+      k :: xs) [] set = List.reverse (HashSet.toList set)),
+    Expect.isTrue "retain both dictionaries" (dictItems = Dict.toList ordered && slots = HashDict.toList hashed)
+  ]
+
+let sparse _ =
+  let keys = List.range 0 257
+  let table = HashDict.fromList (List.map (fun x -> (x, x + 1)) keys)
+  let set = HashSet.fromList keys
+  let except = List.filter (fun key -> key <> 17 && key <> 256) keys
+  let d = List.foldl (fun acc k -> HashDict.remove k acc) table except
+  let s = List.foldl (fun acc k -> HashSet.remove k acc) set except
+  let last = HashSet.remove 17 (HashSet.remove 256 s)
+  let none = HashDict.remove 17 (HashDict.remove 256 d)
+  Expect.all [
+    Expect.isTrue "deletions preserve the dictionary's enumeration" (HashDict.foldl (fun k v acc ->
+      (k, v) :: acc) [] d = List.reverse (HashDict.toList d)),
+    Expect.isTrue "deletions preserve the set's enumeration" (HashSet.foldl (fun k acc ->
+      k :: acc) [] s = List.reverse (HashSet.toList s)),
+    Expect.equal Int.toString 42 (HashSet.foldl (fun _ _ -> 0) 42 last),
+    Expect.equal Int.toString 42 (HashDict.foldl (fun _ _ _ -> 0) 42 none)
+  ]
+
+tests : Test.Suite Test.Context { Env, ProcessHost.Process }
+let tests = Test.describe "direct collection reads" [
+  Test.property "projections and folds follow the original iteration order" (Test.list Test.int) matches,
+  Test.test "fold sparse and emptied tables with retained capacity" sparse,
+  Test.test "ordered keys avoid entry pairs" (ordered "orderedKeys" 1),
+  Test.test "ordered values avoid entry pairs" (ordered "orderedValues" 3),
+  Test.test "hashed keys need only the result list" (hashed "hashTable" "hashKeys" 1 false 1),
+  Test.test "hashed values need only the result list" (hashed "hashTable" "hashValues" 3 false 1),
+  Test.test "fold an owned hash dictionary directly" (hashed "hashTable" "hashDictFold" 4 false 0),
+  Test.test "fold a retained hash dictionary directly" (hashed "hashTable" "sharedHashDictFold" 4 true 0),
+  Test.test "fold an owned hash set directly" (hashed "hashElements" "hashSetFold" 1 false 0),
+  Test.test "fold a retained hash set directly" (hashed "hashElements" "sharedHashSetFold" 1 true 0)
+]

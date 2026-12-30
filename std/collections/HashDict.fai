@@ -343,13 +343,37 @@ let second pair =
 
 /// The keys, in unspecified order.
 public keys : HashDict 'k 'v -> List 'k
-let keys d = List.map first (toList d)
+let keys (HD _ slots) =
+  let add acc entry =
+    match entry with
+    | Empty -> acc
+    | Full k _ -> k :: acc
+  Array.foldl add [] slots
 example: List.sort (keys (fromList [(2, 20), (1, 10)])) = [1, 2]
 
 /// The values, in unspecified order.
 public values : HashDict 'k 'v -> List 'v
-let values d = List.map second (toList d)
+let values (HD _ slots) =
+  let add acc entry =
+    match entry with
+    | Empty -> acc
+    | Full _ v -> v :: acc
+  Array.foldl add [] slots
 example: List.sort (values (fromList [(2, 20), (1, 10)])) = [10, 20]
+
+// toList prepends entries. Visit high slots first to keep its callback
+// order. A slot remains live during later callbacks, so only use this
+// reader for keys and values without native resource lifetimes.
+let foldSlots f acc slots i =
+  if i < 0 then
+    acc
+  else
+    match Array.unsafeGet i slots with
+    | Empty -> foldSlots f acc slots (i - 1)
+    | Full k v -> foldSlots f (f k v acc) slots (i - 1)
+
+internal foldDirect : ('k -> 'v -> 'acc -> 'acc / 'e) -> 'acc -> HashDict 'k 'v -> 'acc / 'e
+let foldDirect f acc (HD _ slots) = foldSlots f acc slots (Array.length slots - 1)
 
 /// Fold the entries in unspecified order.
 public foldl : ('k -> 'v -> 'acc -> 'acc / 'e) -> 'acc -> HashDict 'k 'v -> 'acc / 'e

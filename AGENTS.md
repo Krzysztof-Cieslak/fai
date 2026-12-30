@@ -139,6 +139,12 @@ Ordered `Dict`/`Set` bulk operations join arbitrarily shrunken subtrees with the
 general weight-balanced join. Ordering, cached sizes, and balance hold at every
 node; the internal tree shape can change while logical contents remain identical.
 
+`Dict.keys` and `Dict.values` select the requested field in ascending key
+order. `HashDict.keys` and `HashDict.values` follow the table's enumeration.
+Each builds just its output list. A saturated `HashDict.foldl` or `HashSet.foldl`
+over proven resource-free entries can read the occupied slots backwards in
+`toList` order. Unknown element lifetimes keep the original per-item releases.
+
 `PriorityQueue` uses a leftist heap. Each node caches size and the distance
 to its nearest empty subtree. Merge follows right spines, recycling unique
 nodes and preserving snapshots. Size saturates at the largest Int if repeated

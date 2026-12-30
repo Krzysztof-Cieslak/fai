@@ -301,24 +301,16 @@ let toListOnto d acc =
   | DictNode _ l k v r -> toListOnto l ((k, v) :: toListOnto r acc)
 example: toList (fromList [(2, 20), (1, 10)]) = [(1, 10), (2, 20)]
 
+// Consume entries in the same order as projecting toList, including the
+// last use of the discarded field. Only the result links need storage.
 /// The keys in ascending order.
 public keys : Dict 'k 'v -> List 'k
-let keys d = List.map first (toList d)
-
-first : ('a * 'b) -> 'a
-let first pair =
-  match pair with
-  | (a, _) -> a
+let keys d = List.reverse (foldl (fun k _ acc -> k :: acc) [] d)
 example: keys (fromList [(2, 20), (1, 10)]) = [1, 2]
 
 /// The values, ordered by their keys.
 public values : Dict 'k 'v -> List 'v
-let values d = List.map second (toList d)
-
-second : ('a * 'b) -> 'b
-let second pair =
-  match pair with
-  | (_, b) -> b
+let values d = List.reverse (foldl (fun _ v acc -> v :: acc) [] d)
 example: values (fromList [(2, 20), (1, 10)]) = [10, 20]
 
 /// Transform every value (with its key); the shape is preserved, so a uniquely

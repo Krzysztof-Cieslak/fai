@@ -895,8 +895,46 @@ let treeCallback rt path temp =
   | Fork (Fork (Tip a) (Tip b)) (Fork (Tip c) (Tip d)) -> Expect.all [a, b, c, d]
   | _ -> Expect.fail "unexpected mapped shape"
 
+hashOwner : Bool -> Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let hashOwner shared rt path temp =
+  let table = HashDict.singleton 1 temp
+  let step key item _ =
+    let read = rt.fs.temporaryPath item
+    Expect.all [
+      Expect.isTrue "the callback sees its argument" (key = 1 && read = Ok path),
+      exists rt.fs path shared
+    ]
+  if shared then
+    let seen = HashDict.foldl step Test.pass table
+    let retained = HashDict.member 1 table
+    Expect.all [seen, Expect.isTrue "the table survived the fold" retained]
+  else
+    HashDict.foldl step Test.pass table
+
+setOwner : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let setOwner rt path temp =
+  let step item _ =
+    let read = rt.fs.temporaryPath item
+    Expect.all [Expect.isTrue "the callback sees its key" (read = Ok path), exists rt.fs path false]
+  HashSet.foldl step Test.pass (HashSet.singleton temp)
+
+// The callback is still retained by the fold while its final invocation
+// executes. A partial application can observe that owner from its body.
+hashStep : FileSystem -> Path -> Io.Temporary -> Int -> Int -> Test.Check -> Test.Check / { FileSystem }
+let hashStep fs path temp k v _ =
+  let read = fs.temporaryPath temp
+  Expect.all [Expect.isTrue "last entry" (read = Ok path && k + v = 42), exists fs path true]
+
+hashCallback : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let hashCallback rt path temp =
+  HashDict.foldl (hashStep rt.fs path temp) Test.pass (HashDict.singleton 2 40)
+
 tests : Test.Suite Test.Context { Clock, Concurrency, FileSystem, Net, Tls }
 let tests = Test.describe "last use of native resources" [
+  Test.test "an owned hash dictionary transfers the final value to its callback" (withOwner (hashOwner false)),
+  Test.test "a retained hash dictionary keeps its value alive" (withOwner (hashOwner true)),
+  Test.test "an owned hash set transfers the final key to its callback" (withOwner setOwner),
+  Test.test "a direct hash fold keeps its partial callback through the final call" (withOwner hashCallback),
   Test.test "the final leaf takes the last owner of a partial callback" (withOwner treeCallback),
   Test.test "a pending right subtree does not retain a consumed left handle" (withOwner (treeOwner false)),
   Test.test "a retained tree keeps the left handle through the right callback" (withOwner (treeOwner true)),
