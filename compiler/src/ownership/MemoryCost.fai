@@ -119,6 +119,7 @@ internal type Requirement =
 internal type Reason =
   | FreshCell Int
   | RecycledCell Int
+  | FallbackCell Int
   | UniqueCell Int Int Requirement
   | RetainedCell Int Int
   | UncertainCell Int

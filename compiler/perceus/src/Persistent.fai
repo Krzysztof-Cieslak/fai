@@ -122,6 +122,44 @@ let rotateSnapshot n =
   let x = rotate n q
   x + Option.withDefault (-1) (Deque.peekBack q)
 
+let checkAppend n joined =
+  let step i x =
+    let expected = if i < 0 then -i - 1 else i
+    if x = expected then i + 1 else -2147483648
+  n + Deque.foldl step (-n) joined
+
+let appendLeft n = checkAppend n (Deque.append (Deque.reverse (alternating n)) (deque (n + 1)))
+
+let appendRight n =
+  checkAppend (n + 1) (Deque.append (Deque.reverse (alternating (n + 1))) (deque n))
+
+let appendTwice n =
+  let both = alternating n
+  let result = Deque.append (Deque.reverse both) both
+  checkAppend n result + Deque.length both
+
+let even x = x % 2 = 0
+
+let everyOther q =
+  let filtered = Deque.filter even (Deque.reverse q)
+  Deque.foldr (fun x i -> if i >= 0 && x = 2 * i then i + 1 else -1) 0 filtered
+
+let kept n = everyOther (alternating n)
+
+let keptShared n =
+  let input = alternating n
+  let count = everyOther input
+  count + Deque.length input
+
+let discardShared n =
+  let input = alternating n
+  let rejected = Deque.filter (fun _ -> false) input
+  Deque.length rejected + Deque.length input
+
+again : Int -> Deque Int -> Int
+let again n q =
+  if n < 1 then Deque.length q else again (n - 1) (Deque.filter (fun _ -> true) (Deque.reverse q))
+
 let grow n i v = if i >= n then v else grow n (i + 1) (Vector.push i v)
 
 let vector n = grow n 0 Vector.empty
@@ -242,6 +280,13 @@ let select name =
   | "dequeRotateShared" -> Some rotateSnapshot
   | "dequeRotateTwo" -> Some (fun n -> rotate n (Deque.reverse (deque 2)))
   | "dequeRotateOne" -> Some (fun n -> rotate n (deque 1))
+  | "dequeAppendLeft" -> Some appendLeft
+  | "dequeAppendRight" -> Some appendRight
+  | "dequeAppendTwice" -> Some appendTwice
+  | "dequeFilter" -> Some kept
+  | "dequeFilterShared" -> Some keptShared
+  | "dequeRejectShared" -> Some discardShared
+  | "dequeFilterLoop" -> Some (fun n -> again n (deque 127))
   | "vectorBuild" -> Some (fun n -> scan 0 0 n (vector n))
   | "vectorInit" -> Some (fun n -> scan 0 0 n (Vector.init n identity))
   | "vectorUpdate" -> Some (fun n -> overwrite n 0 (vector n))

@@ -119,38 +119,42 @@ let candidate uses site op typed =
     | _ -> typed
   | _ -> typed
 
-// A direct hash fold can read the bucket array in reverse instead of
-// first collecting a list. The original list transfers each item to its
-// callback and can release it there. Keep that path for unknown lifetimes.
-let hashFold id = id.binding = "foldl" && (id.scope = "HashDict" || id.scope = "HashSet")
+// Reading buckets directly can retain entries through later fold calls.
+// Consuming a deque digit can release an item before a later predicate.
+// Only choose these traversals for elements without observable finalizers.
+let traversal id =
+  match (id.scope, id.binding) with
+  | ("HashDict", "foldl") -> Some (3, 2, "foldDirect")
+  | ("HashSet", "foldl") -> Some (3, 1, "foldDirect")
+  | ("Deque", "filter") -> Some (2, 1, "filterDirect")
+  | _ -> None
 
 let plainSlot ty = ty = Poly.atom "Float" || Anf.resourceFree ty
 
-let directFold _ op typed =
+let directTraversal _ op typed =
   let body = typed.body
   match op with
-  | Functional.Application head [_, _, source] ->
+  | Functional.Application head ([_, _, source] | [_, source] as args) ->
     match Dict.get head body.nodes with
     | Some (Functional.Reference id) ->
-      if not (hashFold id) then
-        typed
-      else
+      match traversal id with
+      | Some (arity, count, worker) ->
         match (Dict.get source typed.types, Dict.get id typed.targets) with
         | (Some (Poly.Apply name items), Some (FunctionInfo.Function sig)) ->
-          let count = if id.scope = "HashDict" then 2 else 1
-          if sig.arity = 3 && name = id.scope ++ "." ++ id.scope && List.length items = count && List.all plainSlot items then
-            let target = Global.name id.scope "foldDirect"
-            let worker = FunctionInfo.Function { sig with visibility = Ast.Internal }
+          if List.length args = arity && sig.arity = arity && name = id.scope ++ "." ++ id.scope && List.length items = count && List.all plainSlot items then
+            let target = Global.name id.scope worker
+            let signature = FunctionInfo.Function { sig with visibility = Ast.Internal }
             { typed with
               body = { body with
                 globals = target :: body.globals,
                 nodes = Dict.insert head (Functional.Reference target) body.nodes
               },
-              targets = Dict.insert target worker typed.targets
+              targets = Dict.insert target signature typed.targets
             }
           else
             typed
         | _ -> typed
+      | _ -> typed
     | _ -> typed
   | _ -> typed
 
@@ -161,12 +165,12 @@ let expose options typed =
   if not (options.collections && options.fusion) || Dict.size body.nodes > 512 then
     typed
   else
-    let reads = List.any hashFold body.globals
+    let reads = List.any (fun id -> Option.isSome (traversal id)) body.globals
     let moves = options.niche && List.any pop body.globals
     if not (reads || moves) || Library.reserved (Global.file body.id.scope) then
       typed
     else
-      let folds = if reads then Dict.foldl directFold typed body.nodes else typed
+      let folds = if reads then Dict.foldl directTraversal typed body.nodes else typed
       if moves then
         let uses = Dict.foldl count Dict.empty body.nodes
         Dict.foldl (candidate uses) folds body.nodes

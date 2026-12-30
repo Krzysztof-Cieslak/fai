@@ -266,6 +266,54 @@ let dequeOwner rt path temp =
     ]
   | _ -> Expect.fail "the inner pair lost its handle"
 
+dequeAppend : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let dequeAppend rt path temp =
+  let source = Deque.fromArray (Array.init 129 (fun i -> if i = 63 then Some temp else None))
+  let suffix = Deque.fromArray (Array.repeat 257 None)
+  let joined = Deque.append (Deque.reverse source) suffix
+  let live = exists rt.fs path true
+  match Deque.popFront (skipFront 65 joined) with
+  | Some (Some owner, rest) ->
+    let valid = rt.fs.temporaryPath owner = Ok path
+    let gone = exists rt.fs path false
+    Expect.all [
+      live,
+      Expect.isTrue "append passed on the file at the right position" valid,
+      gone,
+      Expect.equal Int.toString 320 (Deque.length rest)
+    ]
+  | _ -> Expect.fail "a transferred block lost its payload"
+
+// A three-item digit keeps its outer elements while the middle item
+// is visited. Observe the lifetime at each subsequent predicate.
+dequeFilter : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let dequeFilter rt path temp =
+  let source = Deque.reverse (Deque.fromList [(3, None), (2, None), (1, None), (0, Some temp)])
+  let keep (_, x) =
+    match x with
+    | Some _ -> false
+    | None -> exists rt.fs path true = Test.pass
+  let kept = Deque.filter keep source
+  let trace = List.map (fun (i, _) -> i) (Deque.toList kept)
+  Expect.all [
+    Expect.equal (List.map Int.toString >> String.join ",") [1, 2] trace,
+    exists rt.fs path false
+  ]
+
+dequeKeep : FileSystem -> Path -> Io.Temporary -> Int -> Bool / { FileSystem }
+let dequeKeep fs path temp _ =
+  let ready = fs.temporaryPath temp = Ok path
+  ready && exists fs path true = Test.pass
+
+dequeCallback : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let dequeCallback rt path temp =
+  let q = Deque.fromList (List.range 0 66)
+  let kept = Deque.filter (dequeKeep rt.fs path temp) q
+  Expect.all [
+    Expect.isTrue "the final predicate call still has a saved owner" (Deque.toList kept = List.range 0 66),
+    exists rt.fs path false
+  ]
+
 vectorOwner : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
 let vectorOwner rt path temp =
   let values = Vector.init 67 (fun i -> if i = 66 then Some temp else None)
@@ -970,6 +1018,9 @@ let tests = Test.describe "last use of native resources" [
   Test.test "sorting retains the pivot through its last comparison and output slot" (withOwner pivot),
   Test.test "popping a priority queue releases the handle before the remaining heap" (withOwner priorityOwner),
   Test.test "deque spares release a removed handle while the rest stays live" (withOwner dequeOwner),
+  Test.test "deque append moves a file through a reversed inner block" (withOwner dequeAppend),
+  Test.test "deque filter preserves resource lifetimes within a digit" (withOwner dequeFilter),
+  Test.test "deque filter retains its predicate through the final call" (withOwner dequeCallback),
   Test.test "vector pop removes the last owner from the shortened buffer" (withOwner vectorOwner),
   Test.test "replacing the first item of a shortened vector leaf clears the spare slots" (withOwner vectorPadding),
   Test.test "a vector slice releases both excluded edge values" (withOwner vectorSlice),

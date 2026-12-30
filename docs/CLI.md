@@ -1214,6 +1214,9 @@ Use `kind` to interpret a finding. A `freshCell` requires a fresh object
 choices. `integerBox`, `fieldBox`, `fallbackBox`, `conversion` and
 `callingConvention` can explain why reusing all the data cells still
 allows other allocations.
+`staticFallback` means a construction reuses a local cell or takes its
+constant fields from a permanent object if the input is shared. The resulting
+value can still require a copy at its next update.
 `nativeResult` accounts for the Fai objects produced by a native operation,
 including error returns. For example, `Headers.fromList` can store the list
 in one table; `Headers.toList` can build a pair and list link per field

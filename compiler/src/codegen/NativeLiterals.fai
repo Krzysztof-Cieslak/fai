@@ -5,6 +5,7 @@ internal type Reference =
   | Address String
 
 internal type Objects = {
+  alternatives : Dict Int String,
   classes : Dict Int (String * Option NativeClasses.Intervals),
   data : List Machine.Data,
   slots : Dict Int Reference
@@ -39,7 +40,7 @@ let block calls fn table item =
     | _ -> Set.empty
   List.foldl (observe calls fn writable) table item.steps
 
-let empty = { classes = Dict.empty, data = [], slots = Dict.empty }
+let empty = { alternatives = Dict.empty, classes = Dict.empty, data = [], slots = Dict.empty }
 
 let slot id value objects = { objects with slots = Dict.insert id value objects.slots }
 
@@ -93,12 +94,64 @@ let store prefix id value objects =
     | Some (words, refs) -> save words refs
     | None -> objects
 
-internal collect : String -> CallFacts.Table -> Owned.Function -> List Anf.Binding -> Objects
-let collect name calls fn bindings =
+// Require the projection and its reset on this path before the store.
+// The ownership verifier checks the token width on every use. These
+// local reads also establish the compact header needed by direct stores.
+let localReset compact owner width dest seen budget steps =
+  if budget <= 0 then
+    false
+  else
+    match steps with
+    | [] -> false
+    | Owned.Reset source :: rest ->
+      if source = owner then seen else localReset compact owner width dest seen (budget - 1) rest
+    | Owned.Eval { id, op = Anf.Field source _ n | _ } _ :: rest ->
+      let found = seen || (source = owner && n = width && Dict.member id compact)
+      localReset compact owner width dest found (budget - 1) rest
+    | Owned.Eval binding _ :: rest ->
+      binding.id <> dest && localReset compact owner width dest seen (budget - 1) rest
+    | _ :: rest -> localReset compact owner width dest seen (budget - 1) rest
+
+// A small cell of immediate constants can still use its reset. If the
+// original owner was shared, a null token selects a read-only fallback.
+// Keep this address out of slots: the reconstructed value can be local
+// and must participate in reference counting and later resets.
+let alternative prefix compact steps objects step =
+  match step with
+  | Owned.Eval { id, op = Anf.Make tag ids | _ } (Some (Owned.Recycled owner)) ->
+    let width = List.length ids
+    if not (NativeLayout.compact tag width) || Dict.size objects.alternatives >= 16 then
+      objects
+    else
+      let header = Int.or (NativeLayout.header tag width - 1) NativeLayout.immortal
+      match fields objects.slots ids 8 [header] [] with
+      | Some (words, []) ->
+        if localReset compact owner width id false 128 steps then
+          let label = prefix ++ Int.toString id
+          { objects with
+            alternatives = Dict.insert id label objects.alternatives,
+            data = image label words [] :: objects.data
+          }
+        else
+          objects
+      | _ -> objects
+  | _ -> objects
+
+internal collect : Bool -> String -> CallFacts.Table -> Owned.Function -> List Anf.Binding -> Objects
+let collect native name calls fn bindings =
   let table = List.foldl (block calls fn) Dict.empty fn.blocks
   let classes = List.foldl (NativeClasses.collect name table) NativeClasses.empty bindings
   let initial = { empty with classes = classes.names, data = classes.data }
-  Dict.foldl (store ("lit_" ++ name ++ "_")) initial table
+  let prefix = "lit_" ++ name ++ "_"
+  let objects = Dict.foldl (store prefix) initial table
+  let scan found row =
+    match row.exit with
+    | Anf.Link _ _ -> found
+    | _ -> List.foldl (alternative prefix fn.original.compactFields row.steps) found row.steps
+  if native && Option.isNone fn.original.traversal && not (Dict.isEmpty fn.original.compactFields) then
+    List.foldl scan objects fn.blocks
+  else
+    objects
 
 internal disabled : Objects
 let disabled = empty

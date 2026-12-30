@@ -433,11 +433,14 @@ let traversal source params sizes =
     let storage = Dict.insert (pending, loop.width) (compact loop.width) sizes
     (Dict.insert pending MemoryCost.Fresh tree, Dict.foldl inherit storage sizes)
 
-internal analyze : Owned.Definition -> Owned.Function -> List Poly.Ty -> Set Int -> List Anf.Binding -> Inputs
-let analyze definition fn inputs fixed bindings =
+internal analyze : Owned.Definition -> Owned.Function -> List Poly.Ty -> Set Int -> Set Int -> List Anf.Binding -> Inputs
+let analyze definition fn inputs fixed alternatives bindings =
   let source = fn.original
   let ops = Dict.fromList (List.map (fun b -> (b.id, b.op)) bindings)
-  let copied = List.foldl (fun acc b -> List.foldl duplicated acc b.steps) Set.empty fn.blocks
+  let copied =
+    // A conditional literal is neither guaranteed private nor always
+    // permanent. It cannot supply unconditional storage to another reset.
+    List.foldl (fun acc b -> List.foldl duplicated acc b.steps) alternatives fn.blocks
   let (spines, initial) = layouts definition source inputs
   let scan = exposed definition.calls source (temporary fn ops bindings)
   let escaped = List.foldl (fun acc b -> List.foldl scan acc b.steps) Set.empty fn.blocks

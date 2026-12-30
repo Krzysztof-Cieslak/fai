@@ -91,7 +91,7 @@ let initializers = group "initializer total" [
 ]
 
 let traversals = group "function traversal" [
-  ("Deque", "append digitCount foldl foldr fromList rightBlock rightMiddle toList visit visitBlock visitDigit visitMiddle"),
+  ("Deque", "append digitCount foldl foldr fromList give giveBlock giveElement giveLast giveMiddle giveThree giveTwo rightBlock rightMiddle toList visit visitBlock visitDigit visitMiddle"),
   ("Dict", "foldl foldr fromList getOrElse"),
   ("Expect", "all andThen"),
   ("HashDict", "foldDirect foldSlots getOrElse getOrElseFrom"),
