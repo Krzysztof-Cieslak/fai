@@ -39,6 +39,7 @@ let gather options names remaining reversed =
     | Some fn ->
       let input = {
         callback = ReturnPlan.callback typed,
+        conditional = false,
         fn = fn,
         members = names,
         name = typed.body.id

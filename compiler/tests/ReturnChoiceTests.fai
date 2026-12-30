@@ -1,0 +1,161 @@
+module ReturnChoiceTests
+
+let tree = "type Tree = Tip Int | Fork Tree Tree\n"
+
+let contains = tree ++ "let f k t = match t with | Tip x -> x = k | Fork l r -> f k l || f k r"
+
+let positive =
+  tree ++ "let f t =\n  match t with\n  | Tip x -> x\n  | Fork l r ->\n    let n = f l\n    if n > 0 then n else f r"
+
+let any = tree ++ "let f p t = match t with | Tip x -> p x | Fork l r -> f p l || f p r"
+
+let every = tree ++ "let f p t = match t with | Tip x -> p x | Fork l r -> f p r && f p l"
+
+let resource =
+  "type Tree = Tip Int | Fork Tree Tree | Reader (Unit -> Int)\nlet f p t = match t with | Tip x -> p x | Fork l r -> f p l || f p r | Reader read -> p (read ())"
+
+let name = Global.name "M" "f"
+
+let settings = FunctionalOptimize.enabled
+
+let inspect options code check =
+  let db = FunctionalBackend.configure options (DataTests.source code)
+  let (_, answer) = Query.get (FunctionalBackend.OwnershipOf name) db
+  match answer.result with
+  | Ok (FunctionalBackend.Function def) -> Expect.all [
+    Expect.isTrue "the schedule is valid" (OwnershipVerify.check def = Ok ()),
+    Expect.isTrue "the complete entry is emitted" (Result.isOk (NativeBatch.emit def)),
+    check def
+  ]
+  | _ ->
+    let result = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db
+    Expect.fail (code ++ ": " ++ String.join "; " (List.map (fun d ->
+      d.issue.message) result.output.diagnostics))
+
+let selected options code callback =
+  let check def =
+    let fn = def.entry
+    match fn.original.traversal with
+    | Some { down, kind = Anf.Returning plan | _ } ->
+      match (plan.points, Dict.toList plan.tails) with
+      | ([point], [(source, (dest, child))]) ->
+        let arm block =
+          match block.exit with
+          | Anf.Branch _ yes no -> block.label.id = point.resume && (source = yes || source = no)
+          | _ -> false
+        Expect.all [
+          Expect.isTrue "the first call saves only its sibling" (List.map (fun (_, id) ->
+            id) point.saved = [child]),
+          Expect.isTrue "the sibling is selected directly by the result" (dest = down.id && List.any arm fn.blocks),
+          Expect.isTrue "a possible visit needs the callback" (plan.callback = callback && point.needsCallback = callback)
+        ]
+      | _ -> Expect.fail "expected a single return point and a single tail transfer"
+    | _ -> Expect.fail "missing conditional return"
+  inspect options code check
+
+let ordinary options source =
+  let call b =
+    match b.op with
+    | Anf.Direct target _ -> name = target
+    | _ -> false
+  inspect options source (fun def ->
+    Expect.isTrue "the ordinary call must survive" (Option.isNone def.entry.original.traversal && List.any (fun block ->
+      List.any call block.bindings) def.entry.original.blocks))
+
+let evidence _ =
+  let (_, reply) = Query.get (FunctionalBackend.MemoryOf name) (DataTests.source any)
+  match reply.result with
+  | Ok (FunctionalBackend.Memory report) ->
+    Expect.isTrue "the predicate has an independent stack cost" (report.cost.total.always.stack = MemoryCost.UnknownDepth && report.cost.traversal.always.stack = MemoryCost.Constant && report.cost.traversal.unique.cells = MemoryCost.AtMost 0)
+  | _ -> Expect.fail any
+
+let corrupt change =
+  let check def =
+    let fn = def.entry
+    match fn.original.traversal with
+    | Some { kind = Anf.Returning plan | _ } ->
+      match (plan.points, Dict.keys plan.tails) with
+      | ([point], [tail]) ->
+        match List.find (fun b -> b.label.id = point.resume) fn.blocks with
+        | Some { exit = Anf.Branch _ yes no | _ } ->
+          let skip = if yes = tail then no else yes
+          let blocks = List.map (change point tail skip) fn.blocks
+          let broken = { def with entry = { fn with blocks = blocks } }
+          Expect.isTrue "an unchecked choice cannot reach native code" (OwnershipVerify.check broken = Err "invalid reusable traversal context" && Result.isErr (NativeBatch.emit broken))
+        | _ -> Expect.fail "missing decision"
+      | _ -> Expect.fail "missing sibling"
+    | _ -> Expect.fail "missing return"
+  inspect settings any check
+
+let shift visit _ tail skip block =
+  let edit step =
+    match step with
+    | Owned.Eval ({ op = Anf.Literal (-1) | _ } as b) None ->
+      Owned.Eval { b with op = Anf.Literal 0 } None
+    | _ -> step
+  if block.label.id = (if visit then tail else skip) then
+    { block with steps = List.map edit block.steps }
+  else
+    block
+
+let tested point _ _ block =
+  match (block.exit, point.saved) with
+  | (Anf.Branch _ a b, [(_, child)]) ->
+    if block.label.id = point.resume then { block with exit = Anf.Branch child a b } else block
+  | _ -> block
+
+let edited _ =
+  let run payload db =
+    let body =
+      "type Tree = Tip Int | Fork Tree Tree | Hold " ++ payload ++ "\nlet f p t = match t with | Tip x -> p x | Fork l r -> f p l || f p r | Hold _ -> false\nlet steady n = n + 1"
+    let source = Bytes.fromString ("module M\n" ++ body)
+    let updated = FunctionalBackend.put "M" source db
+    let result = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] updated
+    let (_, answer) = Query.get (FunctionalBackend.OwnershipOf name) result.db
+    let chosen =
+      match answer.result with
+      | Ok (FunctionalBackend.Function def) -> Option.isSome def.entry.original.traversal
+      | _ -> false
+    (chosen, result)
+  let db = FunctionalBackend.empty 4096
+  let (first, old) = run "Int" db
+  let (withResource, changed) = run "(Unit -> Int)" old.db
+  let (_, fresh) = run "(Unit -> Int)" db
+  let (last, restored) = run "Int" changed.db
+  let steady = FunctionalBackend.Object (Global.name "M" "steady")
+  Expect.all [
+    Expect.isTrue "the unvisited variant also contributes to lifetime evidence" (first && not withResource && last),
+    Expect.isTrue "both valid variants match fresh compilation" (List.isEmpty old.output.diagnostics && List.isEmpty changed.output.diagnostics && changed.output = fresh.output && old.output = restored.output),
+    Expect.isTrue "an unrelated function stays warm" (not (List.member steady changed.trace.runs))
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "conditional sibling traversal" [
+  Test.test "a search can discard the remaining branch" (fun _ -> selected settings contains false),
+  Test.test "an integer result can choose the next child" (fun _ ->
+    selected settings positive false),
+  Test.test "a disjunction keeps a possible callback" (fun _ -> selected settings any true),
+  Test.test "a conjunction can evaluate the right child first" (fun _ ->
+    selected settings every true),
+  Test.test "ordinary callback dispatch preserves the demand" (fun _ ->
+    selected { settings with callbacks = false } every true),
+  Test.test "ownership without reuse still supports early exit" (fun _ ->
+    selected { settings with reuse = false } any true),
+  Test.test "the report separates the predicate's costs" evidence,
+  Test.test "skipping the sibling must consume a pending demand" (fun _ -> corrupt (shift false)),
+  Test.test "taking the sibling must consume a pending demand" (fun _ -> corrupt (shift true)),
+  Test.test "the choice must test the returned result" (fun _ -> corrupt tested),
+  Test.test "editing an unused alternative updates the lifetime proof" edited,
+  Test.test "a repeated child cannot pay for its own continuation" (fun _ ->
+    ordinary settings (tree ++ "let f p t = match t with | Tip x -> p x | Fork l _ -> f p l || f p l")),
+  Test.test "a changing key keeps the original call" (fun _ ->
+    ordinary settings (tree ++ "let f k t = match t with | Tip x -> x = k | Fork l r -> f k l || f (k + 1) r")),
+  Test.test "a skipped child with an unknown resource lifetime keeps its order" (fun _ ->
+    ordinary settings resource),
+  Test.test "a generic payload may still hold a resource" (fun _ ->
+    ordinary settings "type T 'a = Leaf 'a | Branch (T 'a) (T 'a)\nlet f p t = match t with | Leaf x -> p x | Branch a b -> f p a && f p b"),
+  Test.test "a call on the early exit keeps the original callback lifetime" (fun _ ->
+    ordinary settings (tree ++ "let f p t = match t with | Tip x -> p x | Fork l r -> if f p l then p 0 else f p r")),
+  Test.test "disabling return contexts retains the first recursive call" (fun _ ->
+    ordinary { settings with returnContexts = false } any)
+]

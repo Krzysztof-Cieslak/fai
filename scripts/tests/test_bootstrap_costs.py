@@ -154,7 +154,7 @@ class NativeControls(unittest.TestCase):
 
     def visits(self, extra, recursive):
         entries = {"ReturnVisits." + name: {"selfCalls": int(recursive)}
-                   for name in ("value", "height", "run", "combine", "count")}
+                   for name in ("value", "height", "run", "combine", "count", "any")}
         return {"native": entries, "signatures": "t", "locals": "l",
                 "counters": {"allocations": 24599 + extra}}
 
@@ -168,6 +168,12 @@ class NativeControls(unittest.TestCase):
     def test_a_recursive_call_cannot_claim_the_buffer_savings(self):
         with self.assertRaisesRegex(ValueError, "private jumps"):
             verify.controls("ReturnVisits", self.visits(8160, True), self.visits(0, True))
+
+    def test_a_sibling_search_must_remove_the_first_call(self):
+        changed = self.visits(8160, False)
+        changed["native"]["ReturnVisits.any"]["selfCalls"] = 1
+        with self.assertRaisesRegex(ValueError, "ReturnVisits.any"):
+            verify.controls("ReturnVisits", changed, self.visits(0, True))
 
     def rotations(self, supplied, cost):
         def entry(arity):

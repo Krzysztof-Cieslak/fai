@@ -129,6 +129,33 @@ let twice left n =
   let k = 9223372036854775807
   count k tree + count k tree
 
+type Search =
+  | Item Int
+  | Either Search Search
+
+let any predicate tree =
+  match tree with
+  | Item x -> predicate x
+  | Either a b -> any predicate a || any predicate b
+
+let choices left n t =
+  if n <= 0 then
+    t
+  else if left then
+    choices left (n - 1) (Either t (Item n))
+  else
+    choices left (n - 1) (Either (Item n) t)
+
+let first x = if x = 0 then true else 1 / 0 = x
+
+let early n = if any first (choices true n (Item 0)) then n else -1
+
+let repeatedSearch left n =
+  let tree = choices left n (Item 0)
+  let found = if left then any first tree else any (fun x -> x = 0) tree
+  let other = any (fun x -> x = n) tree
+  if found && other then n else -1
+
 internal select : String -> Option (Int -> Int)
 let select key =
   match key with
@@ -148,4 +175,7 @@ let select key =
   | "returnPartial" -> Some partial
   | "returnCountLeft" -> Some (twice true)
   | "returnCountRight" -> Some (twice false)
+  | "returnFirst" -> Some early
+  | "returnSharedFirst" -> Some (repeatedSearch true)
+  | "returnSharedLast" -> Some (repeatedSearch false)
   | _ -> None

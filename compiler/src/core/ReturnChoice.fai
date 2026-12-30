@@ -1,0 +1,57 @@
+module ReturnChoice
+
+// The first result can select an early return or one tail descent.
+// A skipped sibling may die before the final callback handoff, so its
+// complete input type must be free of resource lifetimes.
+internal eligible : FunctionInfo.Typed -> Bool
+let eligible typed =
+  match Poly.split typed.signature.arity typed.signature.scheme with
+  | Some (args, _, result) ->
+    match List.reverse args with
+    | input :: _ ->
+      (result = Poly.bool || result = Poly.int) && Set.member input typed.layouts.plain
+    | _ -> false
+  | None -> false
+
+internal type Choice = { args : List Int, target : Int }
+
+let test call flag binding =
+  match binding.op with
+  | Anf.Field _ _ _ | Anf.Literal _ | Anf.Immediate _ -> binding.id <> flag
+  | Anf.Compare _ x y -> binding.id = flag && (x = call || y = call)
+  | _ -> binding.id = call
+
+let immediate call result work =
+  match work with
+  | [] -> result = call
+  | [{ id, op = (Anf.Literal _ | Anf.Immediate _) | _ }] -> id = result
+  | _ -> false
+
+let arms call stop more =
+  match (stop.exit, more.exit) with
+  | (Anf.Return result, Anf.Recur args) ->
+    if List.isEmpty more.bindings && immediate call result stop.bindings then
+      Some { args = args, target = more.label.id }
+    else
+      None
+  | _ -> None
+
+internal select : Bool -> Anf.Function -> Anf.Block -> List Anf.Binding -> Option Choice
+let select enabled fn block calls =
+  match (enabled, calls, block.exit) with
+  | (true, [call], Anf.Branch flag yes no) ->
+    let find id = List.find (fun b -> b.label.id = id) fn.blocks
+    let alone id =
+      let enters b = List.member id (Anf.targets b.exit)
+      List.length (List.filter enters fn.blocks) = 1
+    let local = List.any (fun b -> b.id = flag) block.bindings
+    if yes = no || not (local && List.all (test call.id flag) block.bindings && alone yes && alone no) then
+      None
+    else
+      match (find yes, find no) with
+      | (Some a, Some b) ->
+        match arms call.id a b with
+        | None -> arms call.id b a
+        | choice -> choice
+      | _ -> None
+  | _ -> None

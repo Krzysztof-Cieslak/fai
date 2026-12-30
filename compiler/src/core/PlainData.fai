@@ -216,8 +216,15 @@ let requests typed =
   let (parameters, plain, rendered) =
     match Poly.split typed.signature.arity typed.signature.scheme with
     | Some (args, effect, result) ->
+      // A short-circuit predicate can discard its unvisited sibling
+      // before releasing the callback. Check the input even when the
+      // predicate itself performs effects.
+      let predicate =
+        match args with
+        | [Poly.Apply "->" _, Poly.Apply _ []] -> result = Poly.bool || result = Poly.int
+        | _ -> false
       let plain =
-        if effect = Poly.pure && List.member typed.body.id typed.body.globals then
+        if (effect = Poly.pure || predicate) && List.member typed.body.id typed.body.globals then
           List.foldl scan facts.plain args
         else
           facts.plain

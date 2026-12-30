@@ -27,6 +27,7 @@ internal type Plan = {
 
 internal type Input = {
   callback : Bool,
+  conditional : Bool,
   fn : Anf.Function,
   members : Set Global.Name,
   name : Global.Name
@@ -204,7 +205,7 @@ let exclusive cells children before after =
   let indices = List.concatMap column before
   Set.size (Set.fromList indices) = List.length indices && List.all safe before && not (List.any reserved after)
 
-let route input live block work =
+let route input live block work choice =
   let fn = input.fn
   let root = last fn.arguments
   let call = recursive input.members
@@ -213,13 +214,22 @@ let route input live block work =
   let constants = Dict.fromList (List.map (fun b -> (b.id, b)) (List.filter literal block.bindings))
   let rest = List.drop (List.length before) block.bindings
   let used binding = if call binding then [] else Anf.inputs binding.op
-  let ending = tail block.exit
+  let ending =
+    match choice with
+    | Some selected -> Some selected.args
+    | None -> tail block.exit
   let after =
-    List.append (List.concatMap used rest) (if Option.isSome ending then
+    List.append (List.concatMap used rest) (if Option.isSome (tail block.exit) then
       []
     else
       Anf.operands block.exit)
-  let inherited dest = Set.toList (Dict.getOr Set.empty dest live.entries)
+  let inherited dest =
+    // A conditional tail's operands have already been charged as a
+    // distinct visit. They still count towards the suspension's live set.
+    if Option.map (fun c -> c.target) choice = Some dest then
+      []
+    else
+      Set.toList (Dict.getOr Set.empty dest live.entries)
   let later = List.concatMap inherited (Anf.targets block.exit)
   let changed =
     match ending with
@@ -241,9 +251,14 @@ let route input live block work =
         let count = List.length item.live
         if n > count then n else count
       let overlaps id = Dict.member id cells
+      let saved =
+        match (choice, steps) with
+        | (None, _) -> true
+        | (Some selected, [visit]) -> visit.live = [last selected.args]
+        | _ -> false
       if changed then
         Err Anf.ContextArguments
-      else if Set.size children <> List.length ids || List.any overlaps ids || not (exclusive cells children before (List.append after later)) then
+      else if not saved || Set.size children <> List.length ids || List.any overlaps ids || not (exclusive cells children before (List.append after later)) then
         Err Anf.ContextOwner
       else if List.isEmpty steps then
         Ok { cells = [], visits = [] }
@@ -265,7 +280,7 @@ let compatible input b =
 // The callback is forwarded unchanged and used only as a callee. A
 // terminal segment can consume it at its original last application. Keep
 // joins that might bypass that segment or retain the callback ordinary.
-let callbackPath input block work =
+let callbackPath input block work choice =
   let callee = last (prefix input.fn.arguments)
   let use binding =
     match binding.op with
@@ -279,7 +294,8 @@ let callbackPath input block work =
     match block.exit with
     | Anf.Return id -> id <> callee
     | Anf.Recur _ -> true
-    | Anf.Branch _ _ _ -> List.isEmpty work && List.all test block.bindings
+    | Anf.Branch _ _ _ ->
+      Option.isSome choice || (List.isEmpty work && List.all test block.bindings)
     | Anf.Trap -> List.isEmpty block.bindings
     | _ -> false
   valid && List.all use block.bindings
@@ -301,26 +317,35 @@ let tested root block =
 // A region starts at entry or just after a recursive call. Its branches
 // may rejoin, but cannot bypass a suspension. Only a trap is independent
 // of the region which reached it.
-let collect input live regions plan blocks =
+let collect input live regions tailArms plan blocks =
   match blocks with
   | [] -> Ok plan
   | block :: rest ->
     let id = block.label.id
     let region = Dict.getOr (-1) id regions
     let work = List.filter (recursive input.members) block.bindings
+    let choice = ReturnChoice.select input.conditional input.fn block work
     let advance updated next =
       let assign table dest =
         Dict.insert dest (if Dict.getOr next dest table = next then next else -2) table
       let following = List.foldl assign regions (Anf.targets block.exit)
-      collect input live following updated rest
+      let checked =
+        match choice with
+        | Some selected -> Set.insert selected.target tailArms
+        | None -> tailArms
+      collect input live following checked updated rest
     let other =
       match block.exit with
       | Anf.Link _ _ -> true
       | _ -> false
     if other || (region = -2 && block.exit <> Anf.Trap) || not (List.all (compatible input) block.bindings) then
       Err Anf.ContextControl
-    else if input.callback && not (callbackPath input block work) then
+    else if input.callback && not (callbackPath input block work choice) then
       Err Anf.ContextCallback
+    else if Set.member id tailArms then
+      // The predecessor proved this empty arm's arguments against the
+      // same projections as the preceding call.
+      advance plan region
     else if List.isEmpty work && Option.isNone (tail block.exit) then
       if Set.member id live.recursive && not (tested (last plan.fn.arguments) block) then
         Err Anf.ContextOwner
@@ -329,7 +354,7 @@ let collect input live regions plan blocks =
     else if region <> -1 || reconstruction block then
       Err Anf.ContextControl
     else
-      match route input live block work with
+      match route input live block work choice with
       | Err why -> Err why
       | Ok found ->
         let length = List.length work
@@ -395,4 +420,4 @@ let analyze original =
     if not live.valid || (Dict.isEmpty live.calls && Dict.isEmpty tails) then
       Err Anf.ContextControl
     else
-      collect input live Dict.empty initial fn.blocks
+      collect input live Dict.empty Set.empty initial fn.blocks

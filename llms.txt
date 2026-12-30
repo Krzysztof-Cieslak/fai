@@ -3400,6 +3400,9 @@ Build/run it with `fai run Tasks.fai`; check the laws with `fai test Tasks.fai`.
   bound. See `samples/Postorder.fai`. A `stackContexts` finding shows
   the bounded frame space available for shared nodes. A `contextRejected`
   finding explains why a candidate kept the recursive calls.
+  A search such as `Postorder.anyNumber` can also stop after the first
+  operand. An unvisited subtree runs no predicate. The compiler checks
+  every alternative for resource lifetimes before choosing this loop.
   Small same-file mutually recursive functions can also share a traversal
   frame, as in `size` and `sizeForest` in `samples/Trees.fai`.
   A single recursive result added to an evaluated `Int` can also use a hidden

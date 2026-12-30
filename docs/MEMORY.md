@@ -213,6 +213,17 @@ retired; IDs are not reused).
   and each step into a second child. A repeated result, other arithmetic
   or Float addition keeps the original return contexts.
 
+  A conditional tail visit can follow a single suspension. Its handler
+  tests the returned Bool or an Int comparison. One edge returns that
+  value or a literal; the other immediately visits the saved sibling.
+  Both edges have a single predecessor. The remaining child must come
+  from a different path in the input. An early return can release that
+  child before the callback, so even an effectful predicate requires
+  evidence that all input alternatives are free of resource lifetimes.
+  A possible sibling visit counts as a pending callback demand. Both
+  taking and skipping it discharge that demand. Only the call path
+  forwards the child. Each path retains the enclosing link.
+
 - A fold over a user tree can use the same context technique when it
   threads a uniform accumulator through two children in either order.
   The first child supplies the state for an optional callback, the second
