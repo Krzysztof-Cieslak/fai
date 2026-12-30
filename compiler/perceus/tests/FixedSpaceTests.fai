@@ -86,6 +86,17 @@ let prefix n = if n % 2 = 0 then 496 else 6490
 
 let swapped n = if n % 2 = 0 then 42 else 24
 
+let comparisons (bits, start, offsets) =
+  let fixed = Float.toBits bits
+  let xs = List.map (fun n -> fixed + n) offsets
+  let conflict (i, offset) = offset = 0 || offset = start + i || offset = 0 - (start + i)
+  let indexed = List.zip (List.range 0 (List.length offsets)) offsets
+  Expect.all [
+    Expect.isTrue "each distance belongs to the current node" (FixedSpace.scan fixed start xs = not (List.any conflict indexed)),
+    Expect.isTrue "the shared input still contains every word" (List.map (fun x ->
+      x - fixed) xs = offsets)
+  ]
+
 tests : Test.Suite Test.Context { Env, ProcessHost.Process }
 let tests = Test.describe "space at fixed state size" [
   Test.test "row offsets preserve an open record through repeated updates" (fixed "openRecord" (fun n ->
@@ -127,5 +138,7 @@ let tests = Test.describe "space at fixed state size" [
     7 + updates n) 1 (array 16)),
   Test.test "an immediately deconstructed optional pair adds no loop storage" (scalar "even" evens),
   Test.test "two affine differences need no per-element allocation" (list "affine" identity),
+  Test.test "repeated head comparisons keep just the links and three wide boxes" (fixed "wideHeads" identity 7 (4 * cell 2 + 3 * 32)),
+  Test.property "comparisons at arbitrary signed origins agree with relative offsets" (Test.tuple3 Test.floatAll Test.int (Test.list Test.int)) comparisons,
   Test.test "a strict literal fold needs no temporary spine" (scalar "literals" (fun n -> 22 * n))
 ]

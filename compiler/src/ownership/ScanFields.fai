@@ -1,0 +1,115 @@
+module ScanFields
+
+// A borrowed cursor keeps its node and all its scalar fields alive for
+// the current visit. Keep the first conversion in the projection block:
+// after liveness it will be the word's last read, so native emission can
+// decode under the parent without acquiring a temporary box.
+let first owner field budget bindings =
+  match bindings with
+  | { id, op = Anf.Unbox source | _ } :: _ -> if source = field then Some id else None
+  | { op = Anf.Field base _ _ | _ } :: rest ->
+    if base = owner && budget > 0 then first owner field (budget - 1) rest else None
+  | _ -> None
+
+// Only follow unambiguous branch edges. A jump can introduce a new
+// cursor, and a recurrence starts a fresh visit even with the same IDs.
+let incoming prior block =
+  let edge table target =
+    let parent = if Dict.member target table then -1 else block.label.id
+    Dict.insert target parent table
+  match block.exit with
+  | Anf.Branch _ yes no -> edge (edge prior yes) no
+  | Anf.Jump dest _ -> Dict.insert dest (-1) prior
+  | _ -> prior
+
+let dominated prior start dest fuel =
+  if dest = start then
+    true
+  else if dest <= 0 || fuel <= 0 then
+    false
+  else
+    match Dict.get dest prior with
+    | Some parent -> dominated prior start parent (fuel - 1)
+    | None -> false
+
+// Include either operand of a wrapping difference used only by a test.
+// Its arithmetic and the tests themselves stay at their original sites.
+let comparisons uses bindings =
+  let test seen b =
+    match b.op with
+    | Anf.Compare _ x y -> Set.insert x (Set.insert y seen)
+    | _ -> seen
+  let direct = List.foldl test Set.empty bindings
+  let difference seen b =
+    match b.op with
+    | Anf.Arithmetic "-" x y ->
+      if Set.member b.id direct && Dict.get b.id uses = Some 1 then
+        Set.insert x (Set.insert y seen)
+      else
+        seen
+    | _ -> seen
+  List.foldl difference direct bindings
+
+type Facts = { prior : Dict Int Int, reads : Dict Int (List (Int * Int)), uses : Dict Int Int }
+
+facts : Anf.Function -> Facts
+let facts fn =
+  let uses = BooleanFlow.uses fn.blocks
+  let tested = comparisons uses (List.concatMap (fun b -> b.bindings) fn.blocks)
+  let read label table b =
+    match b.op with
+    | Anf.Unbox source ->
+      if Dict.get b.id fn.repr = Some Anf.Raw && Set.member b.id tested && Dict.get b.id uses = Some 1 then
+        Dict.insert source ((label, b.id) :: Dict.getOr [] source table) table
+      else
+        table
+    | _ -> table
+  let visit table b = List.foldl (read b.label.id) table b.bindings
+  {
+    prior = List.foldl incoming Dict.empty fn.blocks,
+    reads = List.foldl visit Dict.empty fn.blocks,
+    uses = uses
+  }
+
+// Account for every use, including arguments and exits. A field which
+// also supplies an owned result must keep its original word.
+let share info label owner field rest aliases =
+  match Dict.get field info.reads with
+  | Some (_ :: _ :: _ as reads) ->
+    let reached (dest, _) = dominated info.prior label dest 8
+    if Dict.get field info.uses = Some (List.length reads) && List.all reached reads then
+      match first owner field 8 rest with
+      | Some raw ->
+        let replace table (_, id) = if id = raw then table else Dict.insert id raw table
+        List.foldl replace aliases reads
+      | None -> aliases
+    else
+      aliases
+  | _ -> aliases
+
+let scan info fields label aliases pending =
+  match pending with
+  | [] -> aliases
+  | { id, op = Anf.Field owner _ _ | _ } :: rest ->
+    let next = if fields owner id then share info label owner id rest aliases else aliases
+    scan info fields label next rest
+  | _ :: rest -> scan info fields label aliases rest
+
+let rewrite aliases fn =
+  let keep b rest =
+    if Dict.member b.id aliases then rest else { b with op = Anf.substitute aliases b.op } :: rest
+  let block b = { b with bindings = List.foldr keep [] b.bindings }
+  let repr = Dict.foldl (fun id _ table -> Dict.remove id table) fn.repr aliases
+  { fn with blocks = List.map block fn.blocks, repr = repr }
+
+internal optimize : Set Int -> Anf.Function -> Anf.Function
+let optimize cursors fn =
+  if Set.isEmpty cursors || not (List.member ValueShape.Integer (Dict.values fn.compactFields)) then
+    fn
+  else
+    let info = facts fn
+    let eligible owner id =
+      Set.member owner cursors && Dict.get id fn.compactFields = Some ValueShape.Integer
+    let visit aliases block = scan info eligible block.label.id aliases block.bindings
+    let aliases = List.foldl visit Dict.empty fn.blocks
+    if Dict.isEmpty aliases then fn else rewrite aliases fn

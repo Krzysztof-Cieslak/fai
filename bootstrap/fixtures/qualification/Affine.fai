@@ -8,6 +8,21 @@ let scan fixed distance xs =
       1
     else if fixed - x = distance then 2 else scan fixed (distance + 1) rest
 
+let conflict fixed distance xs =
+  match xs with
+  | [] -> 0
+  | x :: rest ->
+    if x = fixed then
+      1
+    else if x - fixed = distance then
+      2
+    else if fixed - x = distance then 3 else conflict fixed (distance + 1) rest
+
+let guarded n xs =
+  match xs with
+  | [] -> false
+  | x :: rest -> if x = n then true else if x < 1 / n then false else guarded n rest
+
 let decreasing fixed n xs =
   match xs with
   | [] -> 0
@@ -34,4 +49,17 @@ let main rt =
   let _ = print (scan 1 4 [])
   let _ = print (decreasing min 2 [0, min + 1])
   let _ = print (changing 4 1 [0, 7])
-  print (changing 4 1 [-1, 6])
+  let _ = print (changing 4 1 [-1, 6])
+  let lo = -4611686018427387904
+  let hi = 4611686018427387903
+  let shared = [lo, hi, hi + 1, lo - 1]
+  let _ = print (conflict 0 1 [])
+  let _ = print (conflict lo 1 shared)
+  let _ = print (conflict hi 1 shared)
+  let _ = print (conflict (hi + 1) 1 shared)
+  let _ = print (conflict (lo - 1) 2 shared)
+  let _ = print (conflict 0 1 shared)
+  let _ = print (conflict max 1 [min])
+  let _ = print (conflict min 1 [max])
+  let _ = print (conflict 2 1 [min, 0])
+  print (if guarded 0 [0, 1] then 1 else 0)

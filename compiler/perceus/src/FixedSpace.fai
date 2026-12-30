@@ -222,11 +222,14 @@ let evenLoop n total =
 
 let even n = evenLoop n 0
 
+internal scan : Int -> Int -> List Int -> Bool
 let scan fixed distance xs =
   match xs with
   | [] -> true
   | x :: rest ->
-    if x - fixed = distance then
+    if x = fixed then
+      false
+    else if x - fixed = distance then
       false
     else if fixed - x = distance then false else scan fixed (distance + 1) rest
 
@@ -234,6 +237,10 @@ let affineLoop n xs total =
   if n <= 0 then total else affineLoop (n - 1) xs (if scan 1000 1 xs then total + 1 else total)
 
 let affine n = affineLoop n (List.range 0 32) 0
+
+let wideHeads n =
+  let xs = [9223372036854775807 - n, -9223372036854775808 + n, 0, 4611686018427387904 + n]
+  affineLoop n xs 0
 
 let foldLoop n total =
   if n <= 0 then
@@ -289,5 +296,6 @@ let select name =
   | "states" -> Some states
   | "even" -> Some even
   | "affine" -> Some affine
+  | "wideHeads" -> Some wideHeads
   | "literals" -> Some literals
   | _ -> None

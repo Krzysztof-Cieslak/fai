@@ -60,7 +60,7 @@ CASES = {
     "BufferLoops": ("5050\n0\n6\n30\n27\n-9223372036854775808\n-9223372036854775807\n"
                     "3.5\nλabλab\noriginal\nbxyxyxyxy\n305\n1234!\n53\n36\n111\n86\n50\n",
                     "no-loops"),
-    "Affine": ("1\n2\n1\n2\n1\n0\n1\n1\n1\n", "no-loops"),
+    "Affine": ("1\n2\n1\n2\n1\n0\n1\n1\n1\n0\n1\n1\n1\n1\n0\n2\n3\n3\n1\n", "no-loops"),
     "ArrayGrowth": ("-4\n-10000\n-8\n-30\n-30\n-31\n-8192\n41\n6\n-2\n83\n"
                     "9223372036854775807\n-9223372036854775808\n-1024\n-256\n", "no-native"),
     "ArrayLayouts": ("1\n1\n1\n1\n1\n-9223372036854775808\n1\n-9223372036854775808\n1\n"
@@ -115,7 +115,7 @@ CASES = {
     "OptionalTuples": ("-1\n-1\n43\n100020000\nkept:0kept\nλ!!:0λ!!\n"
                        "1\n2\n12\n12\n3\n4\n14\n14\n0\n0\n14\n", "no-constructors"),
     "RowCallbacks": ("42\n42\n42\n42\n42\n84\nonce\n82\n", "no-inline"),
-    "TreeReaders": ("9223372036854775807\n42\n-9223372036854775808\n-1\n-1\n"
+    "TreeReaders": ("9223372036854775807\n42\n-9223372036854775808\n-1\n-1\n3\n1\n-1\n-1\n"
                     "2\n200000\n-1\n199998\n10\n20\n30\n", "no-borrow"),
     "SequenceOrder": ("100\n0\n1\n2\n3\n13\n12\n11\n321\n21\n48\n123\n0\n"
                       "1\n2\n3\n101\n111\n103\n113\n428\n64\n1\n8256\n8256\n128\n0\n", "no-fusion"),
@@ -293,6 +293,9 @@ def controls(name, enabled, disabled):
         check(active["selfCalls"] == 0 and baseline["selfCalls"] > 0
               and active["entry"] == baseline["entry"],
               "the auxiliary counters must stay private to the loop")
+        conflict = enabled["native"]["Affine.conflict"]
+        check(conflict["dupCalls"] == conflict["dropCalls"] == conflict["selfCalls"] == 0,
+              "the compared list head should remain under the borrowed cursor")
     elif name == "ArrayGrowth":
         required = {"fai_pool_heads", "fai_alloc_array", "fai_note_alloc", "fai_allocation_size_panic"}
         entry = "ArrayGrowth.build"
@@ -537,10 +540,10 @@ def controls(name, enabled, disabled):
               "literal producer survived its single immediate fold")
     elif name == "TreeReaders":
         find = "TreeReaders.find"
-        # Both full-width integer loads have a guarded box acquisition.
-        # Disabling borrowing also acquires the left and right subtrees.
+        # Only the returned Int needs a guarded box acquisition. Without
+        # the root loan, both subtrees and the key need owners too.
         dynamic = {"fai_data_peek", "fai_data_field"}
-        for result, suffix, expected in ((enabled, "_ib_n", 2), (disabled, "_iv_n", 4)):
+        for result, suffix, expected in ((enabled, "_ib_n", 1), (disabled, "_iv_n", 4)):
             search = result["native"][find]
             check(search["entry"]["name"].endswith(suffix) and dynamic.isdisjoint(search["imports"])
                   and search["dupCalls"] == expected,

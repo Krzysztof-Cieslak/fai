@@ -1,0 +1,188 @@
+module ScanFieldTests
+
+let name = Global.name "M" "f"
+
+let enabled = FunctionalOptimize.enabled
+
+let list tests =
+  "f : Int -> Int -> List Int -> Bool\nlet f c d xs = match xs with | [] -> true | q :: rest -> " ++ tests
+
+let advance = "f c (d + 1) rest"
+
+let scan =
+  list ("if q = c then false else if q - c = d then false else if c - q = d then false else " ++ advance)
+
+let search result =
+  "type Tree = | End | Node Tree Int Int Tree\nlet f key t = match t with | End -> None | Node l k v r -> if key < k then f key l else if key > k then f key r else Some " ++ result
+
+let run text db =
+  let input = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+  FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] input
+
+let inspect result =
+  let target = NativeTarget.LinuxX64
+  let (db, owned) = Query.get (FunctionalBackend.OwnershipOf name) result.db
+  let (_, worker) = Query.get (FunctionalBackend.WorkerUnit target name) db
+  match (owned.result, worker.result, Dict.get "M.f" result.output.objects) with
+  | (Ok (FunctionalBackend.Function def), Ok (FunctionalBackend.Encoded unit), Some ({ functions = entry :: _ | _ } as batch)) ->
+    if List.isEmpty result.output.diagnostics && OwnershipVerify.check def = Ok () && unit = MachineJson.jitUnit target batch then
+      Some (def.entry, entry)
+    else
+      None
+  | _ -> None
+
+let check options source assertion =
+  let result = run source (FunctionalBackend.configure options (FunctionalBackend.empty 4096))
+  match inspect result with
+  | Some (fn, code) -> assertion fn code
+  | None ->
+    Expect.fail (source ++ ": " ++ String.join "; " (List.map (fun d ->
+      d.issue.message) result.output.diagnostics))
+
+let bindings fn = List.concatMap (fun b -> b.bindings) fn.original.blocks
+
+let conversions fn =
+  let read b =
+    match b.op with
+    | Anf.Unbox source -> [(source, b.id)]
+    | _ -> []
+  List.concatMap read (bindings fn)
+
+let shifts code =
+  let shift op =
+    match op with
+    | Machine.Imm Machine.Shr _ 1 -> true
+    | _ -> false
+  List.length (List.filter shift (ScalarCodeTests.operations code))
+
+let head _ =
+  let verify fn code =
+    let body = fn.original
+    let all = bindings fn
+    let limits = NativeAffine.analyze body (NativeScalar.inspect body all) all
+    let wide op =
+      match op with
+      | Machine.Load Machine.I64 _ 24 -> true
+      | _ -> false
+    match conversions fn with
+    | [(_, raw)] -> Expect.all [
+      Expect.isTrue "all three tests share the same raw head" (Dict.get raw (BooleanFlow.uses body.blocks) = Some 3 && Dict.get raw body.repr = Some Anf.Raw),
+      Expect.isTrue "both wrapping differences retain their affine counters" (List.map (fun p ->
+        (p.operand, p.step)) limits = [(raw, 1), (raw, -1)]),
+      Expect.isTrue "one immediate shift and one possible wide payload read" (shifts code = 1 && List.length (List.filter wide (ScalarCodeTests.operations code)) = 1),
+      Expect.isTrue "no conversion or reference-count calls on any path" (List.isEmpty (ScalarCodeTests.calls code))
+    ]
+    | _ -> Expect.fail "expected one decoded list head"
+  check enabled scan verify
+
+let key _ =
+  let verify fn code =
+    let keyField b = b.op = Anf.Field 1 1 4
+    let calls = ScalarCodeTests.calls code
+    match List.find keyField (bindings fn) with
+    | Some field ->
+      let reads = List.filter (fun (source, _) -> source = field.id) (conversions fn)
+      Expect.all [
+        Expect.isTrue "exactly one raw key for both directions" (List.length reads = 1 && shifts code = 1 && not (List.member "fai_marshal_int" calls)),
+        Expect.isTrue "only the result can acquire a box" (List.length (List.filter (fun n ->
+          n = "fai_dup") calls) = 1 && not (List.member "fai_box_int" calls)),
+        Expect.isTrue "the tree loan and unwrapped return convention are unchanged" (fn.tree = Some 1 && fn.signature.shape.output = Anf.Niche)
+      ]
+    | None -> Expect.fail "missing tree key"
+  check enabled (search "v") verify
+
+let conversionCount options text count =
+  check options text (fun fn _ -> Expect.isTrue text (List.length (conversions fn) = count))
+
+let depth count expected =
+  let tests = List.map (fun _ -> "if q = c then false else ") (List.range 0 count)
+  let text = list (String.join "" tests ++ "if q < d then true else " ++ advance)
+  check enabled text (fun fn _ ->
+    Expect.isTrue "only a bounded branch chain can share the first read" (Set.member 2 fn.cursors && List.length (conversions fn) = expected))
+
+let barriers _ =
+  let verify fn _ =
+    let source = fn.original
+    let optimize = ScanFields.optimize fn.cursors
+    let untyped = { source with compactFields = Dict.empty }
+    let later block =
+      match block.bindings with
+      | { op = Anf.Unbox _ | _ } :: _ -> true
+      | _ -> false
+    match List.find later source.blocks with
+    | Some target ->
+      let extra exit = { source with
+        blocks = List.append source.blocks [
+          { bindings = [], exit = exit, label = { id = 1000, params = [] } }
+        ]
+      }
+      let join = extra (Anf.Branch 0 target.label.id 1)
+      let jump = extra (Anf.Jump target.label.id [])
+      Expect.all [
+        Expect.isTrue "the original chain qualifies" (optimize source <> source),
+        Expect.isTrue "compact Int evidence is required" (optimize untyped = untyped),
+        Expect.isTrue "a second incoming branch revokes the proof" (optimize join = join),
+        Expect.isTrue "a jump cannot restart with an old head" (optimize jump = jump)
+      ]
+    | None -> Expect.fail "missing second comparison"
+  check { enabled with native = false } scan verify
+
+let released _ =
+  let drops b = List.member (Owned.Drop 2) b.steps
+  check { enabled with
+    borrow = false
+  } scan (fun fn _ ->
+    Expect.isTrue "the head has to survive the list's release" (Set.isEmpty fn.cursors && List.any drops fn.blocks && List.length (conversions fn) = 3))
+
+let reset _ =
+  let text =
+    "type Pair = | Pair Int Int\nlet f c (Pair k v) = if k < c then Pair c v else if k > c then Pair v c else Pair k c"
+  let recycled b = List.member (Owned.Reset 1) b.steps
+  check enabled text (fun fn _ ->
+    Expect.isTrue "a recycled parent keeps its independently owned fields" (Set.isEmpty fn.cursors && List.any recycled fn.blocks && List.length (conversions fn) >= 2))
+
+let resource _ =
+  let text =
+    "type Tree = | End | Node Tree Int (Unit -> Int) Tree\nlet f key t = match t with | End -> false | Node l k _ r -> if key < k then f key l else if key > k then f key r else true"
+  check enabled text (fun fn _ ->
+    Expect.isTrue "an ignored closure can own a resource" (Set.isEmpty fn.cursors && List.length (conversions fn) = 2))
+
+let edit _ =
+  let initial = search "v"
+  let changed = search "k"
+  let empty = FunctionalBackend.empty 4096
+  let first = run initial empty
+  let invalid = run (search "unknown") first.db
+  let after = run changed invalid.db
+  let clean = run changed empty
+  let restored = run initial after.db
+  let warm = run initial restored.db
+  let same a b = a.output = b.output && Option.isSome (inspect a) && inspect a = inspect b
+  Expect.all [
+    Expect.isTrue "a failed edit agrees with fresh diagnostics" (not (List.isEmpty invalid.output.diagnostics) && invalid.output = (run (search "unknown") empty).output),
+    Expect.isTrue "an escaping key changes the worker and object" (same after clean && after.output.objects <> first.output.objects),
+    Expect.isTrue "restoring the original field recovers its proof" (same restored first && List.isEmpty warm.trace.runs)
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "integer comparisons under borrowed cursors" [
+  Test.test "a list head supplies equality and both diagonal tests" head,
+  Test.test "a tree key is decoded once across a short circuit" key,
+  Test.test "both sides can reuse an earlier comparison" (fun _ ->
+    conversionCount enabled (list ("if q = c then q < d else if q > d then false else " ++ advance)) 1),
+  Test.test "the eighth branch edge retains the read" (fun _ -> depth 8 1),
+  Test.test "a ninth edge exceeds the proof budget" (fun _ -> depth 9 10),
+  Test.test "a lost layout or new predecessor blocks sharing" barriers,
+  Test.test "disabling native loads preserves ordinary conversions" (fun _ ->
+    conversionCount { enabled with native = false } scan 3),
+  Test.test "the parent can die before either comparison" released,
+  Test.test "a parent reset prevents a cursor loan" reset,
+  Test.test "a resource-bearing tree keeps its release schedule" resource,
+  Test.test "a key also returned in Some needs its own word" (fun _ ->
+    conversionCount enabled (search "k") 3),
+  Test.test "sibling reads have no common first conversion" (fun _ ->
+    conversionCount enabled (list ("if d = 0 then q = c else if q < c then false else " ++ advance)) 2),
+  Test.test "a scalar going around the loop keeps its own conversion" (fun _ ->
+    conversionCount enabled (list "if q = c then false else f q d rest") 2),
+  Test.test "an edit can revoke and restore scalar sharing" edit
+]

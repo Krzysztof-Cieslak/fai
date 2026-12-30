@@ -2771,6 +2771,15 @@ server:
   while the parent is live. Only sibling projections and the parent's own
   release may intervene. The full-width box remains owned by the parent.
   Complete field transfers retain priority over individual loads.
+  Once a scan has a borrowed root, an Int field of a borrowed cursor
+  can have several conversions feeding comparisons, including a wrapping
+  difference followed by a comparison. The first conversion must follow
+  the projection and any sibling reads in the same block. Each later read
+  needs a unique chain of branch predecessors back to that block. Jumps,
+  loop back-edges and ambiguous joins carry no evidence. Sharing the raw
+  register before liveness leaves just one word read and lets the usual
+  last-use rule handle both immediate and full-width values. A field used
+  for storage or transfer keeps its ordinary ownership schedule.
   A bounded multi-array tail loop reuses entry layout predicates when every
   back-edge preserves its origin through aliases, set/put or unique-copy
   operations. Growth and unknown replacements retain per-iteration reads, and
