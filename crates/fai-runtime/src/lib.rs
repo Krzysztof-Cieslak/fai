@@ -1760,33 +1760,42 @@ unsafe fn release_array(p: *mut u8, work: &mut DropWork) {
     }
 }
 
-/// A drop worklist: boxed values whose reference count is still to be decremented.
-/// A fixed inline buffer keeps shallow drops allocation-free; deeper structures
-/// spill onto the heap. Either way the walk is iterative, so no structure
-/// overflows the native stack when it is freed.
+/// A fixed inline buffer keeps shallow walks allocation-free; deeper structures
+/// spill onto the heap. Traversal entries have no Rust destructor.
 /// Only `inline[..len]` is initialized and readable. Spill entries are newer
 /// than every inline entry and are always popped first.
 // Keep initialized bookkeeping together, ahead of the uninitialized payload, so
 // aggregate initialization does not coalesce its zero stores across the buffer.
 #[repr(C)]
-struct DropWork {
+struct Work<T: Copy, const N: usize> {
     len: usize,
-    spill: Vec<Value>,
-    inline: [MaybeUninit<Value>; DROP_INLINE],
+    spill: Vec<T>,
+    inline: [MaybeUninit<T>; N],
 }
 
 /// The inline worklist capacity before spilling to the heap.
 const DROP_INLINE: usize = 32;
+type DropWork = Work<Value, DROP_INLINE>;
 
 impl DropWork {
     fn new() -> Self {
         #[cfg(test)]
         drop_work_tests::note_initialization();
-        Self { len: 0, spill: Vec::new(), inline: [MaybeUninit::uninit(); DROP_INLINE] }
+        Self::empty()
+    }
+}
+
+impl<T: Copy, const N: usize> Work<T, N> {
+    fn empty() -> Self {
+        Self { len: 0, spill: Vec::new(), inline: [MaybeUninit::uninit(); N] }
     }
 
-    fn push(&mut self, v: Value) {
-        if self.len < DROP_INLINE {
+    fn depth(&self) -> usize {
+        self.len + self.spill.len()
+    }
+
+    fn push(&mut self, v: T) {
+        if self.len < N {
             self.inline[self.len].write(v);
             self.len += 1;
         } else {
@@ -1794,14 +1803,14 @@ impl DropWork {
         }
     }
 
-    fn pop(&mut self) -> Option<Value> {
+    fn pop(&mut self) -> Option<T> {
         if let Some(v) = self.spill.pop() {
             return Some(v);
         }
         if self.len > 0 {
             self.len -= 1;
             // SAFETY: before decrementing, this slot belonged to the initialized
-            // prefix written by push. Value is Copy and has no Rust destructor.
+            // prefix written by push. T is Copy and has no Rust destructor.
             return Some(unsafe { self.inline[self.len].assume_init() });
         }
         None
@@ -2938,70 +2947,6 @@ pub extern "C" fn fai_array_push(arr: Value, value: Value) -> Value {
             fai_drop(arr);
         }
         from_obj(q)
-    }
-}
-
-/// Structural equality of two boxed arrays (equal length, elementwise equal).
-///
-/// # Safety
-/// `a` and `b` are boxed arrays.
-unsafe fn array_equal(a: Value, b: Value) -> bool {
-    // SAFETY: both are boxed arrays; only `0..length` is live.
-    unsafe {
-        let n = array_len(a);
-        if n != array_len(b) {
-            return false;
-        }
-        // Both share a type; a non-empty array is self-tagged, so read the
-        // raw-`f64` flag from `a` (consulted only when the loop runs — n > 0 — where
-        // `a` is non-empty and therefore stamped).
-        let is_float = n > 0 && array_obj_is_float(as_obj(a));
-        for i in 0..n {
-            let ea = read_i64(as_obj(a), ARRAY_ELEMS_OFFSET + i * 8);
-            let eb = read_i64(as_obj(b), ARRAY_ELEMS_OFFSET + i * 8);
-            if is_float {
-                // Raw `f64` slots: compare by bits (as a boxed `Float` does).
-                if ea != eb {
-                    return false;
-                }
-            } else if !values_equal(ea, eb) {
-                return false;
-            }
-        }
-        true
-    }
-}
-
-/// Lexicographic ordering of two boxed arrays — element by element, and on a
-/// shared prefix the shorter array is less (matching `List`/`String`).
-///
-/// # Safety
-/// `a` and `b` are boxed arrays.
-unsafe fn array_compare(a: Value, b: Value) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    // SAFETY: both are boxed arrays; only `0..length` is live.
-    unsafe {
-        let (na, nb) = (array_len(a), array_len(b));
-        let m = na.min(nb);
-        // Both share a type; consult the raw-`f64` flag from a non-empty operand
-        // (the loop runs only when m > 0, where `a` has ≥ m ≥ 1 elements and is
-        // therefore self-tagged).
-        let is_float = m > 0 && array_obj_is_float(as_obj(a));
-        for i in 0..m {
-            let ea = read_i64(as_obj(a), ARRAY_ELEMS_OFFSET + i * 8);
-            let eb = read_i64(as_obj(b), ARRAY_ELEMS_OFFSET + i * 8);
-            let ord = if is_float {
-                // Raw `f64` slots: IEEE-754 total order (as a boxed `Float` does).
-                f64::from_bits(ea as u64).total_cmp(&f64::from_bits(eb as u64))
-            } else {
-                values_compare(ea, eb)
-            };
-            match ord {
-                Ordering::Equal => {}
-                other => return other,
-            }
-        }
-        na.cmp(&nb)
     }
 }
 
@@ -5333,98 +5278,7 @@ fn values_equal(a: Value, b: Value) -> bool {
     {
         return left[0] == right[0] && left[1] == right[1];
     }
-    match (comparable_kind(a), comparable_kind(b)) {
-        (None, None) => a == b,
-        (Some(ka), Some(kb)) => {
-            // SAFETY: both are boxed values.
-            unsafe {
-                // An inline `String` and a borrowing slice are both `String` values:
-                // compare them by content regardless of representation (so a sliced
-                // `"abc"` equals an inline `"abc"`, e.g. as `Dict` keys).
-                if is_string_kind(ka) && is_string_kind(kb) {
-                    return string_bytes(a) == string_bytes(b);
-                }
-                // Different kinds are never equal (comparison is between same-typed
-                // values, so two data cells share a kind regardless of per-shape
-                // descriptor identity).
-                if ka != kb {
-                    return false;
-                }
-                match ka {
-                    KIND_INT => {
-                        read_i64(as_obj(a), INT_VALUE_OFFSET)
-                            == read_i64(as_obj(b), INT_VALUE_OFFSET)
-                    }
-                    KIND_FLOAT => {
-                        read_u64(as_obj(a), FLOAT_VALUE_OFFSET)
-                            == read_u64(as_obj(b), FLOAT_VALUE_OFFSET)
-                    }
-                    KIND_DATA => data_equal(a, b),
-                    KIND_ARRAY => array_equal(a, b),
-                    // Two `Bytes` buffers: equal byte content (both are `KIND_BYTES`
-                    // here, the `ka != kb` guard having returned for a mismatch).
-                    KIND_BYTES => bytes_bytes(a) == bytes_bytes(b),
-                    // Two niche `None` sentinels (the single shared object): equal.
-                    // A `None` and a `Some` differ in kind, handled by `ka != kb`.
-                    KIND_NONE => true,
-                    KIND_REGEX => regex_engine::compare(a, b).is_eq(),
-                    KIND_COMPRESSION => compression::compare(a, b).is_eq(),
-                    KIND_TEXT_PAIRS => text_pairs::compare(a, b).is_eq(),
-                    kind if is_resource_kind(kind) => resource_identity(a) == resource_identity(b),
-                    _ => false,
-                }
-            }
-        }
-        // A small immediate Int can never equal a boxed (overflowed) one, and a
-        // nullary constructor (immediate) never equals a non-nullary one (boxed).
-        _ => false,
-    }
-}
-
-/// Structural equality of two boxed data values (same tag and equal fields). A
-/// scalar `f64` slot is compared by its bits (the same equality a boxed `Float`
-/// uses); a uniform slot recurses through [`values_equal`].
-unsafe fn data_equal(a: Value, b: Value) -> bool {
-    // SAFETY: `a` and `b` are boxed data values.
-    unsafe {
-        let shape_a = DataShape::read(as_obj(a));
-        let shape_b = DataShape::read(as_obj(b));
-        if shape_a.tag != shape_b.tag {
-            return false;
-        }
-        let n = shape_a.fields;
-        if n != shape_b.fields {
-            return false;
-        }
-        // Generic construction can box a Float that concrete construction stores
-        // raw. Equal logical types need not share a physical scalar bitmap.
-        let scalar_a = shape_a.scalars;
-        let scalar_b = shape_b.scalars;
-        let offset_a = shape_a.offset;
-        let offset_b = shape_b.offset;
-        for i in 0..n {
-            let fa = read_i64(as_obj(a), offset_a + i * 8);
-            let fb = read_i64(as_obj(b), offset_b + i * 8);
-            let raw_a = i < 64 && scalar_a & (1u64 << i) != 0;
-            let raw_b = i < 64 && scalar_b & (1u64 << i) != 0;
-            if raw_a || raw_b {
-                if float_slot_bits(fa, raw_a) != float_slot_bits(fb, raw_b) {
-                    return false;
-                }
-            } else if !is_boxed(fa) && !is_boxed(fb) {
-                // Both immediate (a small `Int`, `Bool`, `Char`, or nullary tag):
-                // word equality is value equality. Inline `values_equal`'s immediate
-                // fast path here so a field of immediates costs no recursive call —
-                // the common case for tuple/record keys of `Int` coordinates.
-                if fa != fb {
-                    return false;
-                }
-            } else if !values_equal(fa, fb) {
-                return false;
-            }
-        }
-        true
-    }
+    structural::compare::<false>(a, b).is_eq()
 }
 
 /// The logical bits of a Float field. If one operand's descriptor marks a Float,
@@ -5459,103 +5313,12 @@ pub extern "C" fn fai_compare_borrowed(a: Value, b: Value) -> Value {
 }
 
 fn values_compare(a: Value, b: Value) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    // Ordering uses only one boxed kind after the immediate and sentinel
-    // cases. Avoid carrying two kinds through that decision.
-    let _ = comparable_kind(a);
-    let _ = comparable_kind(b);
-    if !is_boxed(a) && !is_boxed(b) {
-        return (a >> 1).cmp(&(b >> 1));
+    if let Some(left) = immediate_pair(a)
+        && let Some(right) = immediate_pair(b)
+    {
+        return left.cmp(&right);
     }
-    // A niche Scheme-B `None` (the sentinel) sorts before any `Some` (matching the
-    // constructor-tag order None=0 < Some=1); two `None`s are equal.
-    let a_none = is_none_sentinel(a);
-    let b_none = is_none_sentinel(b);
-    if a_none || b_none {
-        return match (a_none, b_none) {
-            (true, true) => Ordering::Equal,
-            (true, false) => Ordering::Less,
-            (false, _) => Ordering::Greater,
-        };
-    }
-    let boxed = if is_boxed(a) { a } else { b };
-    // SAFETY: at least one operand is boxed, and both have the same Fai type.
-    let kind = unsafe { object_kind(as_obj(boxed)) };
-    if is_resource_kind(kind) {
-        return resource_identity(a).cmp(&resource_identity(b));
-    }
-    if kind == KIND_REGEX {
-        return regex_engine::compare(a, b);
-    }
-    if kind == KIND_COMPRESSION {
-        return compression::compare(a, b);
-    }
-    if kind == KIND_TEXT_PAIRS {
-        return text_pairs::compare(a, b);
-    }
-    if kind == KIND_FLOAT {
-        return unbox_float(a).total_cmp(&unbox_float(b));
-    }
-    if is_string_kind(kind) {
-        // SAFETY: both are boxed string-like values; ordering is by content,
-        // regardless of inline-vs-slice representation.
-        return unsafe { string_bytes(a).cmp(string_bytes(b)) };
-    }
-    if kind == KIND_BYTES {
-        // SAFETY: both are boxed `Bytes` buffers (same type); ordered by content.
-        return unsafe { bytes_bytes(a).cmp(bytes_bytes(b)) };
-    }
-    if kind == KIND_ARRAY {
-        // SAFETY: both are boxed arrays (same type).
-        return unsafe { array_compare(a, b) };
-    }
-    if kind == KIND_DATA {
-        let ta = data_tag(a) >> 1;
-        let tb = data_tag(b) >> 1;
-        match ta.cmp(&tb) {
-            Ordering::Equal => {
-                // Same constructor (both boxed): compare fields lexicographically.
-                if is_boxed(a) && is_boxed(b) {
-                    // SAFETY: both are boxed data values with equal field counts.
-                    unsafe {
-                        let shape_a = DataShape::read(as_obj(a));
-                        let shape_b = DataShape::read(as_obj(b));
-                        let n = shape_a.fields;
-                        let scalar_a = shape_a.scalars;
-                        let scalar_b = shape_b.scalars;
-                        let offset_a = shape_a.offset;
-                        let offset_b = shape_b.offset;
-                        for i in 0..n {
-                            let fa = read_i64(as_obj(a), offset_a + i * 8);
-                            let fb = read_i64(as_obj(b), offset_b + i * 8);
-                            let raw_a = i < 64 && scalar_a & (1u64 << i) != 0;
-                            let raw_b = i < 64 && scalar_b & (1u64 << i) != 0;
-                            let ord = if raw_a || raw_b {
-                                f64::from_bits(float_slot_bits(fa, raw_a))
-                                    .total_cmp(&f64::from_bits(float_slot_bits(fb, raw_b)))
-                            } else if !is_boxed(fa) && !is_boxed(fb) {
-                                // Both immediate: inline `values_compare`'s immediate
-                                // fast path so an `Int`/nullary field costs no
-                                // recursive call (the common tuple/record-key case).
-                                (fa >> 1).cmp(&(fb >> 1))
-                            } else {
-                                values_compare(fa, fb)
-                            };
-                            match ord {
-                                Ordering::Equal => {}
-                                other => return other,
-                            }
-                        }
-                    }
-                }
-                Ordering::Equal
-            }
-            other => other,
-        }
-    } else {
-        // Boxed `Int` (possibly versus an immediate `Int`).
-        unbox_int(a).cmp(&unbox_int(b))
-    }
+    structural::compare::<true>(a, b)
 }
 
 /// Reads a data value's tag as an immediate `Int`, without consuming it.
@@ -5589,22 +5352,6 @@ fn hash_combine(acc: u64, child: u64) -> u64 {
     (acc.rotate_left(5) ^ child).wrapping_mul(0x517c_c1b7_2722_0a95)
 }
 
-/// Numeric leaves contribute their logical word directly inside an aggregate.
-/// Other children contribute their recursively finalized structural hash.
-fn hash_field_word(value: Value) -> u64 {
-    if !is_boxed(value) {
-        return (value >> 1) as u64;
-    }
-    // SAFETY: boxed fields own live values; numeric leaves have one payload word.
-    unsafe {
-        match object_kind(as_obj(value)) {
-            KIND_INT => unbox_int(value) as u64,
-            KIND_FLOAT => read_u64(as_obj(value), FLOAT_VALUE_OFFSET),
-            _ => values_hash(value),
-        }
-    }
-}
-
 /// FNV-1a over the bytes, then avalanched, so two strings of equal content hash
 /// the same whether each is an inline buffer or a borrowing slice view.
 fn hash_bytes(bytes: &[u8]) -> u64 {
@@ -5616,15 +5363,20 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     mix64(h)
 }
 
+#[inline]
+fn hash_immediate_pair([first, second]: [Value; 2]) -> u64 {
+    let seed = mix64(2u64.rotate_left(32));
+    let first = (first >> 1) as u64;
+    let second = (second >> 1) as u64;
+    mix64(hash_combine(hash_combine(seed, first), second))
+}
+
 /// A structural hash of `v`, mirroring [`values_equal`] exactly so that equal
 /// values hash equally (`a = b` ⇒ `hash a = hash b`). Undefined on functions
 /// (rejected by the type checker; this guards the residual polymorphic case).
 fn values_hash(v: Value) -> u64 {
-    if let Some([first, second]) = immediate_pair(v) {
-        let seed = mix64(2u64.rotate_left(32));
-        let first = (first >> 1) as u64;
-        let second = (second >> 1) as u64;
-        return mix64(hash_combine(hash_combine(seed, first), second));
+    if let Some(pair) = immediate_pair(v) {
+        return hash_immediate_pair(pair);
     }
     if !is_boxed(v) {
         // An immediate: an `Int` that fits the 63-bit payload, a `Bool`, a `Char`,
@@ -5636,6 +5388,13 @@ fn values_hash(v: Value) -> u64 {
     }
     // SAFETY: `v` is boxed, so it has a valid descriptor.
     let kind = unsafe { object_kind(as_obj(v)) };
+    match kind {
+        KIND_DATA | KIND_ARRAY => structural::hash(v, kind),
+        _ => hash_leaf(v, kind),
+    }
+}
+
+fn hash_leaf(v: Value, kind: u64) -> u64 {
     if function_kind(kind) {
         terminal::restore_on_fault();
         process::restore_on_fault();
@@ -5657,49 +5416,6 @@ fn values_hash(v: Value) -> u64 {
         // A boxed `Float` compares by its raw bits, so hash the same bits.
         // SAFETY: `v` is a boxed float.
         KIND_FLOAT => mix64(unsafe { read_u64(as_obj(v), FLOAT_VALUE_OFFSET) }),
-        KIND_DATA => {
-            // SAFETY: `v` is a boxed data value.
-            unsafe {
-                let shape = DataShape::read(as_obj(v));
-                let tag = shape.tag;
-                let n = shape.fields;
-                // Hash each field according to this cell's physical layout;
-                // raw and boxed Float fields contribute identical logical bits.
-                let scalar = shape.scalars;
-                let offset = shape.offset;
-                // Seed with the tag and arity so two constructors of the same type
-                // with differently-positioned identical fields do not collide.
-                let mut h = mix64(tag ^ (n as u64).rotate_left(32));
-                for i in 0..n {
-                    let f = read_i64(as_obj(v), offset + i * 8);
-                    let fh = if i < 64 && scalar & (1u64 << i) != 0 {
-                        // Scalar float slot: hash its raw bits (the same equality a
-                        // boxed `Float` uses).
-                        f as u64
-                    } else {
-                        hash_field_word(f)
-                    };
-                    h = hash_combine(h, fh);
-                }
-                mix64(h)
-            }
-        }
-        KIND_ARRAY => {
-            // SAFETY: `v` is a boxed array.
-            unsafe {
-                let n = array_len(v);
-                // A non-empty array is self-tagged: a float array's slots are raw
-                // `f64` bits, hashed like a boxed `Float` (and a scalar float field).
-                let is_float = n > 0 && array_obj_is_float(as_obj(v));
-                let mut h = mix64((n as u64).rotate_left(17) ^ 0xA5A5_A5A5_A5A5_A5A5);
-                for i in 0..n {
-                    let e = read_i64(as_obj(v), ARRAY_ELEMS_OFFSET + i * 8);
-                    let eh = if is_float { e as u64 } else { hash_field_word(e) };
-                    h = hash_combine(h, eh);
-                }
-                mix64(h)
-            }
-        }
         // The niche `None` sentinel must hash identically to a standard `None`
         // (the immediate nullary tag-0, which hits the immediate path above as
         // `mix64(0)`), since the two compare equal.
@@ -6372,6 +6088,7 @@ pub mod native_libraries;
 #[cfg(test)]
 mod prefix_tests;
 mod random;
+mod structural;
 #[cfg(feature = "native-libraries")]
 pub mod worker_limits;
 pub use data_header::{

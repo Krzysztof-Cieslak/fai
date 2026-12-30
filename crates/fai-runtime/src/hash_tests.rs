@@ -32,6 +32,180 @@ fn arr(elems: &[Value]) -> Value {
     a
 }
 
+#[cfg(not(miri))]
+#[track_caller]
+fn small_stack(test: fn()) {
+    // A stack overflow aborts the process. Isolate the constrained stack
+    // even when running this module with the standard Rust test harness.
+    const CHILD: &str = "FAI_STRUCTURAL_WALK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let current = std::thread::current();
+        let name = current.name().unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stdout).contains("walk completed"), "{result:?}");
+        return;
+    }
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            let before = (live_count(), live_bytes());
+            test();
+            assert_eq!((live_count(), live_bytes()), before);
+            println!("walk completed");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[cfg(not(miri))]
+fn list(last: i64) -> Value {
+    let mut tail = data(1, &[imm_int(last), imm_int(0)]);
+    for i in (0..31_752).rev() {
+        tail = data(1, &[imm_int(i), tail]);
+    }
+    tail
+}
+
+#[cfg(not(miri))]
+#[test]
+fn deep_equality_on_a_small_stack() {
+    small_stack(|| {
+        let left = list(31_752);
+        let right = list(31_752);
+        let different = list(-1);
+        let allocated = allocations();
+        assert_eq!(fai_equal_borrowed(left, right), from_bool(true));
+        assert_eq!(fai_equal(left, different), from_bool(false));
+        assert_eq!(allocations(), allocated);
+        fai_drop(right);
+    });
+}
+
+#[cfg(not(miri))]
+#[test]
+fn ordering_reaches_the_last_element_on_a_small_stack() {
+    small_stack(|| {
+        let left = list(-1);
+        let right = list(0);
+        assert_eq!(fai_compare_borrowed(left, right), imm_int(-1));
+        assert_eq!(fai_compare(right, left), imm_int(1));
+    });
+}
+
+#[cfg(not(miri))]
+#[test]
+fn hashing_finishes_each_list_link_in_reverse_on_a_small_stack() {
+    small_stack(|| {
+        let seed = mix64(1 ^ 2u64.rotate_left(32));
+        let expected =
+            (0..31_753).rev().fold(0, |tail, x| mix64(hash_combine(hash_combine(seed, x), tail)));
+        let value = list(31_752);
+        assert_eq!(values_hash(value), expected);
+        assert_eq!(fai_hash(value), hash_to_imm(expected));
+    });
+}
+
+#[cfg(not(miri))]
+#[test]
+fn nested_arrays_resume_unfinished_fields_after_deep_descent() {
+    small_stack(|| {
+        let build = |outer| {
+            let mut tree = imm_int(0);
+            for i in 0..31_753 {
+                tree = data(1, &[arr(&[tree, imm_int(0)]), imm_int(i)]);
+            }
+            data(1, &[arr(&[tree]), imm_int(outer)])
+        };
+        let a = build(0);
+        let b = build(1);
+        assert_eq!(fai_equal_borrowed(a, b), from_bool(false));
+        assert_eq!(fai_compare_borrowed(a, b), imm_int(-1));
+        assert_ne!(fai_hash(a), fai_hash(b));
+    });
+}
+
+#[test]
+fn array_lengths_break_ties_only_after_an_equal_nested_prefix() {
+    let _guard = lock();
+    let before = live_count();
+    let first = data(1, &[imm_int(9)]);
+    let short = arr(&[fai_dup(first)]);
+    let long = arr(&[first, imm_int(0)]);
+    let smaller = arr(&[data(1, &[imm_int(8)]), imm_int(0)]);
+    assert_eq!(fai_compare_borrowed(short, long), imm_int(-1));
+    assert_eq!(fai_compare(short, smaller), imm_int(1));
+    fai_drop(long);
+    assert_eq!(live_count(), before);
+}
+
+#[test]
+fn a_mismatch_skips_the_function_in_the_next_sibling() {
+    let _guard = lock();
+    let before = live_count();
+    let function = (&raw const FAI_INT_SUB_CLOSURE) as usize as Value;
+    let left = data(2, &[arr(&[imm_int(1)]), function]);
+    let right = data(2, &[arr(&[imm_int(2)]), function]);
+    assert!(!values_equal(left, right));
+    assert_eq!(fai_compare(left, right), imm_int(-1));
+    assert_eq!(live_count(), before);
+}
+
+#[test]
+fn nested_immediate_pairs_compare_signed_fields_before_their_siblings() {
+    let _guard = lock();
+    let before = live_count();
+    let left = data(2, &[data(0, &[imm_int(-1), imm_int(-3)]), imm_int(9)]);
+    let right = data(2, &[data(0, &[imm_int(-1), imm_int(2)]), imm_int(-2)]);
+    let pair_hash = mix64(hash_combine(hash_combine(mix64(2u64 << 32), u64::MAX), -3_i64 as u64));
+    assert_eq!(
+        values_hash(left),
+        mix64(hash_combine(hash_combine(mix64((2u64 << 32) ^ 2), pair_hash), 9))
+    );
+    assert!(!values_equal(left, right));
+    assert_eq!(fai_compare(left, right), imm_int(-1));
+    assert_eq!(live_count(), before);
+}
+
+#[test]
+fn a_nontrivial_first_field_retains_unequal_immediate_siblings() {
+    let _guard = lock();
+    let before = live_count();
+    let wrap = |x| data(1, &[arr(&[imm_int(42)]), imm_int(x)]);
+    let a = wrap(-5);
+    let b = wrap(-4);
+    assert!(!values_equal(a, b));
+    assert_eq!(fai_compare(b, a), imm_int(1));
+    assert_eq!(live_count(), before);
+}
+
+#[test]
+fn raw_slots_after_a_saved_cursor_match_boxed_float_bits() {
+    let _guard = lock();
+    let before = live_count();
+    let bits = 0xfff8_0000_0000_0002_u64 as i64;
+    let mut fields = [imm_int(0); 66];
+    fields[0] = data(2, &[imm_int(4)]);
+    fields[63] = bits;
+    fields[65] = make_int(i64::MIN);
+    let descriptor = intern_data_descriptor(1 << 63);
+    // SAFETY: slot 63 holds raw bits and all other fields are owned uniform values.
+    let raw = unsafe { fai_make_data_scalar(descriptor, 3, 66, fields.as_ptr()) };
+    fields[0] = data(2, &[imm_int(4)]);
+    fields[63] = fai_box_float(bits);
+    fields[65] = make_int(i64::MIN);
+    let boxed = data(3, &fields);
+    assert!(values_equal(raw, boxed));
+    assert_eq!(values_compare(raw, boxed), std::cmp::Ordering::Equal);
+    assert_eq!(fai_hash(raw), fai_hash(boxed));
+    assert_eq!(live_count(), before);
+}
+
 #[test]
 fn hash_result_is_a_nonnegative_immediate() {
     let _g = lock();
@@ -170,6 +344,10 @@ fn polymorphic_key_worker() {
     match mode.as_str() {
         "hash" => _ = fai_hash_borrowed(function),
         "equal" => _ = fai_equal_borrowed(imm_int(0), function),
+        "nested" => {
+            let root = data(1, &[arr(&[imm_int(0)]), function]);
+            _ = fai_equal_borrowed(root, root);
+        }
         "order" => _ = fai_compare_borrowed(function, imm_int(0)),
         _ => panic!("unknown operation"),
     }
@@ -198,6 +376,12 @@ fn a_function_key_cannot_be_hashed() {
 #[test]
 fn equality_checks_a_function_on_the_right_of_an_immediate() {
     check_function_error("equal", "equality/ordering");
+}
+
+#[cfg(not(miri))]
+#[test]
+fn equality_rejects_a_function_even_under_identical_roots() {
+    check_function_error("nested", "equality/ordering");
 }
 
 #[cfg(not(miri))]
