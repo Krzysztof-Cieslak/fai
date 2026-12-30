@@ -277,6 +277,47 @@ let pop v =
 example: pop empty = None
 example: pop (singleton 9) = Some (9, empty)
 
+// A push immediately followed by a pop preserves all visible elements,
+// but can leave a new spare slot. If the push grows the root, compact
+// discards the whole new level and the old root is already the result.
+// Otherwise inspect the actual right edge, including a slice's offset.
+let needsPadding v =
+  match v with
+  | Empty -> false
+  | Leaf n xs -> n < 32 && n = Array.length xs
+  | Branch n shift offset nodes ->
+    let end = n + offset
+    let k = slot shift end
+    if k = 32 then
+      false
+    else if Int.and end (span shift - 1) = 0 then
+      k = Array.length nodes
+    else
+      needsPadding (Array.unsafeGet k nodes)
+
+// Only the first new slot survives shrink. For a child that slot
+// contains Empty; in a leaf it retains the first live element.
+let pad v =
+  match v with
+  | Empty -> Empty
+  | Leaf n xs -> Leaf n (Array.push (Array.unsafeGet 0 xs) xs)
+  | Branch n shift offset nodes ->
+    let end = n + offset
+    let k = slot shift end
+    if Int.and end (span shift - 1) = 0 then
+      Branch n shift offset (Array.push Empty nodes)
+    else
+      let child = Array.unsafeGet k nodes
+      let detached = Array.unsafeSet k Empty nodes
+      Branch n shift offset (Array.unsafeSet k (pad child) detached)
+
+internal pushPop : 'a -> Vector 'a -> Option ('a * Vector 'a)
+let pushPop x v = Some (x, if needsPadding v then pad v else v)
+
+// In a pipeline the vector is evaluated before the argument to push.
+internal pushPopOn : Vector 'a -> 'a -> Option ('a * Vector 'a)
+let pushPopOn v x = pushPop x v
+
 // Insert an entire leaf on an aligned boundary. A full root gains a
 // level; otherwise just the rightmost path needs new lengths. This
 // descent stops at the parent of a leaf, unlike single-element growth.
@@ -555,6 +596,7 @@ forall commands: checkHistory commands empty
 forall v x: match pop (push x v) with
 | None -> false
 | Some (lastItem, rest) -> lastItem = x && valid rest && toList rest = toList v
+forall v x: pushPop x v = pop (push x v)
 forall v i x: match set i x v with
 | None -> i < 0 || i >= length v
 | Some next -> valid next && length next = length v && get i next = Some x

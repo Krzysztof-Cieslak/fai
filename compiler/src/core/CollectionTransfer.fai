@@ -158,6 +158,109 @@ let directTraversal _ op typed =
     | _ -> typed
   | _ -> typed
 
+let vectorPush = Global.name "Vector" "push"
+
+let vectorPop = Global.name "Vector" "pop"
+
+let node typed site = Dict.get (FunctionalOptimize.bare typed.body site) typed.body.nodes
+
+// The pipe evaluates its left operand first, including when the right
+// operand is a partial application. Select a worker with the same order.
+let pushed typed site =
+  match Pipeline.application typed site with
+  | Some ("Vector", "push", [x, v]) -> Some (false, x, v)
+  | Some ("Prelude", "|>", [v, op]) ->
+    match node typed op with
+    | Some (Functional.Application head [x]) ->
+      if FunctionalOptimize.direct typed.body head = Some vectorPush then
+        Some (true, x, v)
+      else
+        None
+    | _ -> None
+  | _ -> None
+
+let popped typed site =
+  match Pipeline.application typed site with
+  | Some ("Vector", "pop", [input]) -> Some input
+  | Some ("Prelude", "|>", [input, op]) ->
+    if FunctionalOptimize.direct typed.body op = Some vectorPop then Some input else None
+  | _ -> None
+
+let ordered piped x v = if piped then [v, x] else [x, v]
+
+let option item vector = Poly.Apply "Prelude.Option" [Poly.Apply "*" [item, vector]]
+
+// Keep the generic declaration for ABI selection and the instantiated
+// type for the use site. In particular, an Int element still crosses
+// the worker's uniform argument boundary.
+let roundTrip typed pop push =
+  let body = typed.body
+  let input = FunctionalOptimize.bare body push
+  match (pushed typed input, Dict.get input typed.types, Dict.get pop typed.types) with
+  | (Some (piped, x, v), Some (Poly.Apply "Vector.Vector" [item] as vector), Some output) ->
+    if Dict.get x typed.types <> Some item || Dict.get v typed.types <> Some vector || output <> option item vector then
+      None
+    else
+      let target = Global.name "Vector" (if piped then "pushPopOn" else "pushPop")
+      let scheme element source =
+        Poly.function (ordered piped element source) Poly.pure (option element source)
+      let element = Poly.Parameter 0
+      let signature = {
+        arity = 2,
+        forcing = Poly.pure,
+        scheme = scheme element (Poly.Apply "Vector.Vector" [element]),
+        visibility = Ast.Internal
+      }
+      let refs = Dict.insert input (Functional.Reference target) body.nodes
+      let call = Functional.Application input (ordered piped x v)
+      Some { typed with
+        body = { body with globals = target :: body.globals, nodes = Dict.insert pop call refs },
+        targets = Dict.insert target (FunctionInfo.Function signature) typed.targets,
+        types = Dict.insert input (scheme item vector) typed.types
+      }
+  | _ -> None
+
+// A final binding can be consumed immediately by the tail expression
+// or its match scrutinee. An intervening statement or another reference
+// keeps the materialized vector and the original release points.
+let vectorUse uses site op typed =
+  match op with
+  | Functional.Application _ _ ->
+    match popped typed site with
+    | Some push -> Option.withDefault typed (roundTrip typed site push)
+    | _ -> typed
+  | Functional.Sequence statements tail ->
+    let body = typed.body
+    let source =
+      match node typed tail with
+      | Some (Functional.Match input _) -> input
+      | _ -> tail
+    let pop = FunctionalOptimize.bare body source
+    match (List.reverse statements, popped typed pop) with
+    | ({ body = push, pattern = Functional.Pattern _ (Functional.Bind slot) } :: rest, Some read) ->
+      if Dict.get slot uses <> Some 1 || node typed read <> Some (Functional.Local slot) then
+        typed
+      else
+        match roundTrip typed pop push with
+        | None -> typed
+        | Some revised ->
+          let outer =
+            if List.isEmpty rest then
+              Functional.Alias tail
+            else
+              Functional.Sequence (List.reverse rest) tail
+          { revised with
+            body = { revised.body with nodes = Dict.insert site outer revised.body.nodes }
+          }
+    | _ -> typed
+  | _ -> typed
+
+let vectors typed =
+  match (Dict.get vectorPush typed.targets, Dict.get vectorPop typed.targets) with
+  | (Some (FunctionInfo.Function push), Some (FunctionInfo.Function pop)) ->
+    push.arity = 2 && pop.arity = 1 && push.forcing = Poly.pure && pop.forcing = Poly.pure
+  | _ -> false
+
 internal expose : FunctionalOptimize.Options -> FunctionInfo.Typed -> FunctionInfo.Typed
 let expose options typed =
   let body = typed.body
@@ -167,12 +270,14 @@ let expose options typed =
   else
     let reads = List.any (fun id -> Option.isSome (traversal id)) body.globals
     let moves = options.niche && List.any pop body.globals
-    if not (reads || moves) || Library.reserved (Global.file body.id.scope) then
+    let ends = vectors typed
+    if not (reads || moves || ends) || Library.reserved (Global.file body.id.scope) then
       typed
     else
       let folds = if reads then Dict.foldl directTraversal typed body.nodes else typed
-      if moves then
+      if moves || ends then
         let uses = Dict.foldl count Dict.empty body.nodes
-        Dict.foldl (candidate uses) folds body.nodes
+        let revised = if ends then Dict.foldl (vectorUse uses) folds body.nodes else folds
+        if moves then Dict.foldl (candidate uses) revised revised.body.nodes else revised
       else
         folds

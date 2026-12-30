@@ -256,6 +256,19 @@ let dequeTrace =
     List.map (fun x -> x + 48) evens
   ]
 
+let vectorEnd log =
+  let source = Vector.init 1024 identity
+  let direct = Vector.pop (Vector.push (mark log 1 10) (mark log 2 source))
+  let piped = mark log 3 source |> Vector.push (mark log 4 20) |> Vector.pop
+  let grown = Vector.push (mark log 5 12) (mark log 6 source)
+  match Vector.pop grown with
+  | Some (z, rest) ->
+    match (direct, piped) with
+    | (Some (x, a), Some (y, b)) ->
+      if a = source && b = source && rest = source then mark log 7 (x + y + z) else -1
+    | _ -> -1
+  | None -> -1
+
 let vectorUpdates log =
   let v = Vector.init 33 (fun i -> mark log i i)
   let _ = Vector.init (-1) (fun i -> mark log 99 i)
@@ -318,6 +331,7 @@ let tests = Test.describe "observable evaluation order" [
   ]),
   Test.test "mapping crosses an unaligned vector boundary and skips the spare slot" (observe vectorEdge 40 (List.reverse (List.range 1001 1041))),
   Test.test "vector initialization and update call only valid indices" (observe vectorUpdates 42 (List.range 0 34)),
+  Test.test "direct and piped vector transfers evaluate both operands once in source order" (observe vectorEnd 42 (List.range 1 8)),
   Test.test "vector callbacks visit exactly the visible slots of a reversed slice" (observe vectorTraversal 0 vectorTrace),
   Test.test "reversed deque callbacks cross both fingers and inner pairs in order" (observe dequeOrder 0 dequeTrace),
   Test.test "array partitions break equal-size ties to the right" partitionOrder,

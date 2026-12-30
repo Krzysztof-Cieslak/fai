@@ -41,6 +41,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- An immediate `Vector.pop` after `Vector.push` can skip building a temporary
+  tree level. The result keeps the same alignment and spare slots as the two
+  separate operations, including on slices and shared vectors.
 - Eligible binary folds over user trees now run in constant traversal stack
   space. A consumed node can hold the next branch. Shared branches use
   bounded frame storage at the first 32 pending levels and heap storage

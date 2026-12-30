@@ -328,6 +328,35 @@ let vectorOwner rt path temp =
     ]
   | _ -> Expect.fail "missing last element"
 
+vectorTransfer : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let vectorTransfer rt path temp =
+  let input = Vector.repeat 1024 None
+  match Vector.pop (Vector.push (Some temp) input) with
+  | Some (Some handle, rest) ->
+    let ok = rt.fs.temporaryPath handle = Ok path
+    let gone = exists rt.fs path false
+    Expect.all [
+      Expect.isTrue "the result owns the file" ok,
+      gone,
+      Expect.isTrue "neither version retains the file" (Vector.length rest = 1024 && Vector.last rest = Some None && Vector.last input = Some None)
+    ]
+  | _ -> Expect.fail "lost the pushed owner"
+
+vectorTransferPadding : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let vectorTransferPadding rt path temp =
+  let values = Vector.init 35 (fun i -> if i = 32 then Some temp else None)
+  match Vector.pop (Vector.push None values) with
+  | Some (None, rest) ->
+    let live = exists rt.fs path true
+    let changed = Vector.set 32 None rest
+    let gone = exists rt.fs path false
+    Expect.all [
+      live,
+      gone,
+      Expect.isTrue "all padding follows the live first element" (Option.map Vector.length changed = Some 35)
+    ]
+  | _ -> Expect.fail "the padded leaf lost its new slot"
+
 vectorPadding : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
 let vectorPadding rt path temp =
   let values = Vector.init 36 (fun i -> if i = 32 then Some temp else None)
@@ -1119,6 +1148,8 @@ let tests = Test.describe "last use of native resources" [
   Test.test "deque filter preserves resource lifetimes within a digit" (withOwner dequeFilter),
   Test.test "deque filter retains its predicate through the final call" (withOwner dequeCallback),
   Test.test "vector pop removes the last owner from the shortened buffer" (withOwner vectorOwner),
+  Test.test "a full vector transfers a newly pushed file to the pop result" (withOwner vectorTransfer),
+  Test.test "pushing then popping keeps only the right leaf's original padding owner" (withOwner vectorTransferPadding),
   Test.test "replacing the first item of a shortened vector leaf clears the spare slots" (withOwner vectorPadding),
   Test.test "a vector slice releases both excluded edge values" (withOwner vectorSlice),
   Test.test "array reversal transfers each resource into its new position" (withOwner reversed),

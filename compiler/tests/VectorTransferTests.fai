@@ -1,0 +1,126 @@
+module VectorTransferTests
+
+let vector = Library.key "Vector"
+
+let prelude = Library.key "Prelude"
+
+let core =
+  "module Prelude\npublic type Option 'a = None | Some 'a\npublic (|>) : 'a -> ('a -> 'b / 'e) -> 'b / 'e\nlet (|>) x f = f x"
+
+let api =
+  "module Vector\npublic opaque type Vector 'a = Empty | Node 'a (Vector 'a)\npublic push : 'a -> Vector 'a -> Vector 'a\nlet push x v = Node x v\npublic pop : Vector 'a -> Option ('a * Vector 'a)\nlet pop v = match v with | Empty -> None | Node x t -> Some (x,t)\ninternal pushPop : 'a -> Vector 'a -> Option ('a * Vector 'a)\nlet pushPop x v = Some (x,v)\ninternal pushPopOn : Vector 'a -> 'a -> Option ('a * Vector 'a)\nlet pushPopOn v x = Some (x,v)"
+
+let enabled = FunctionalOptimize.enabled
+
+let initial options =
+  let db = FunctionalBackend.configure options (FunctionalBackend.empty 4096)
+  let base = FunctionalBackend.put prelude (Bytes.fromString core) db
+  FunctionalBackend.put vector (Bytes.fromString api) base
+
+let root = Global.name "M" "f"
+
+let compile code db =
+  let content = Bytes.fromString ("module M\n" ++ code ++ "\nlet unchanged x = x + 1")
+  FunctionalWorkspace.run ScalarWorkspace.Objects [
+    prelude,
+    vector,
+    "M"
+  ] (FunctionalBackend.put "M" content db)
+
+let direct = "let f x v = Vector.pop (Vector.push x v)"
+
+let adjacent = "let f x v =\n  let next = Vector.push x v\n  Vector.pop next"
+
+let shared = "let f x v =\n  let next = Vector.push x v\n  (Vector.pop next, next)"
+
+let inspect settings result target =
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf root) result.db
+  match reply.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let calls name = Dict.member (Global.name "Vector" name) def.calls
+    let selected =
+      if calls "pushPop" then
+        Some "pushPop"
+      else if calls "pushPopOn" then Some "pushPopOn" else None
+    let layout =
+      match target with
+      | None -> true
+      | Some name ->
+        let output =
+          if not settings.niche then
+            Anf.Word
+          else if settings.results && settings.spread then
+            Anf.OptionalFields 2
+          else
+            Anf.PointerOption
+        match Dict.get (Global.name "Vector" name) def.calls with
+        | Some sig -> sig.shape.inputs = Anf.words 2 && sig.shape.output = output
+        | _ -> false
+    Expect.all [
+      Expect.isTrue "the program verifies" (List.isEmpty result.output.diagnostics && OwnershipVerify.check def = Ok () && Result.isOk (NativeBatch.emit def)),
+      Expect.equal (Option.withDefault "ordinary") target selected,
+      Expect.isTrue "a combined call consumes both operands" (Option.isNone target || not (calls "push" || calls "pop")),
+      Expect.isTrue "both worker arguments and returned owners keep the declaration ABI" layout
+    ]
+  | _ ->
+    Expect.fail (String.join "; " (List.map (fun d -> d.issue.message) result.output.diagnostics))
+
+let check settings source expected = inspect settings (compile source (initial settings)) expected
+
+let updated _ =
+  let db = initial enabled
+  let first = compile adjacent db
+  let same = compile (adjacent ++ "\n") first.db
+  let changed = compile shared same.db
+  let invalid = compile "let f x v = Vector.pop (Vector.push x absent)" changed.db
+  let restored = compile adjacent invalid.db
+  Expect.all [
+    inspect enabled first (Some "pushPop"),
+    inspect enabled changed None,
+    inspect enabled restored (Some "pushPop"),
+    Expect.isTrue "spacing retains lowering" (not (List.member (FunctionalBackend.Lower root) same.trace.runs)),
+    Expect.isTrue "another use retains the actual intermediate vector" (changed.output = (compile shared db).output && first.output.objects <> changed.output.objects),
+    Expect.isTrue "an unrelated function remains cached" (not (List.member (FunctionalBackend.Object (Global.name "M" "unchanged")) changed.trace.runs)),
+    Expect.isTrue "repair restores the original machine code" (not (List.isEmpty invalid.output.diagnostics) && restored.output = first.output)
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "vector push followed by pop" [
+  Test.test "a generic round trip retains the worker's declared argument layouts" (fun _ ->
+    check enabled direct (Some "pushPop")),
+  Test.test "an Int in a matched result can stay in the return registers" (fun _ ->
+    check enabled "let f n v = match Vector.pop (Vector.push (n + 1) v) with | Some (x, _) -> x | _ -> 0" (Some "pushPop")),
+  Test.test "a Float still goes through a uniform argument" (fun _ ->
+    check enabled "let f v = Vector.pop (Vector.push 1.5 v)" (Some "pushPop")),
+  Test.test "a pipeline can pass a pushed input to pop" (fun _ ->
+    check enabled "let f x v = Vector.push x v |> Vector.pop" (Some "pushPop")),
+  Test.test "a piped push evaluates the vector first" (fun _ ->
+    check enabled "let f x v = v |> Vector.push x |> Vector.pop" (Some "pushPopOn")),
+  Test.test "a single-use binding can supply a match" (fun _ ->
+    check enabled "let f x v =\n  let new = Vector.push x v\n  match Vector.pop new with | Some (y, _) -> y | _ -> x" (Some "pushPop")),
+  Test.test "an inlined helper keeps the combined operation" (fun _ ->
+    check enabled "let turn x v = Vector.pop (Vector.push x v)\nlet f n v = turn (n + 1) v" (Some "pushPop")),
+  Test.test "a later observation keeps the materialized vector" (fun _ ->
+    check enabled shared None),
+  Test.test "a previous statement and a final piped binding keep their order" (fun _ ->
+    check enabled "let f x v =\n  let item = 41 / x\n  let grown = v |> Vector.push item\n  Vector.pop grown" (Some "pushPopOn")),
+  Test.test "a different module's pop cannot consume the pending push" (fun _ ->
+    check enabled "module Other =\n  let pop v = Vector.pop v\nlet f x v = Other.pop (Vector.push x v)" None),
+  Test.test "a captured vector must survive the pop" (fun _ ->
+    check enabled "let f x v =\n  let grown = Vector.push x v\n  match Vector.pop grown with | Some _ -> fun _ -> grown | _ -> fun _ -> v" None),
+  Test.test "an intervening trap prevents movement" (fun _ ->
+    check enabled "let f x v =\n  let grown = Vector.push x v\n  let _ = 10 / x\n  Vector.pop grown" None),
+  Test.test "an unknown inserter keeps its own invocation" (fun _ ->
+    check enabled "let f add x v = Vector.pop (add x v)" None),
+  Test.test "a retained partial application does not move" (fun _ ->
+    check enabled "let f x v =\n  let add = Vector.push x\n  Vector.pop (add v)" None),
+  Test.test "disabling fusion preserves both operations" (fun _ ->
+    check { enabled with fusion = false } direct None),
+  Test.test "disabling collections preserves both operations" (fun _ ->
+    check { enabled with collections = false } direct None),
+  Test.test "the worker also supports a boxed optional return" (fun _ ->
+    check { enabled with niche = false } direct (Some "pushPop")),
+  Test.test "the worker also supports a single payload pointer" (fun _ ->
+    check { enabled with results = false } direct (Some "pushPop")),
+  Test.test "new aliases and repairs agree with a clean build" updated
+]

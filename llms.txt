@@ -1835,6 +1835,9 @@ invalid index. The original remains available. `get`, `set`, `update`,
 `push`, and `pop` follow a logarithmic path in a 32-way tree; `length`
 is constant time. `pop` removes the last element, returning `None` on empty.
 `init` and `repeat` treat nonpositive lengths as zero.
+`Vector.pop (Vector.push x v)` can skip a temporary tree level. It returns
+`Some (x, rest)` with the same elements as `v`. On a partial block, `rest`
+can have an extra padding slot, just as with separate calls.
 
 `slice start end v` uses clamped zero-based bounds `[start, end)` and returns
 empty for a reversed interval. Slices share complete subtrees. `splitAt`
