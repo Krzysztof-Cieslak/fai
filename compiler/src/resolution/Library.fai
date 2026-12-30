@@ -13,7 +13,7 @@ let item folder name digest = {
 internal modules : List Module
 let modules = [
   item "collections" "Array" "e2db5b3572252abc125c87da10ae3c6e854b29acf5eb7ea025e1cbcff171ccaf",
-  item "collections" "List" "d88cc43a67e7a4e75dfedd281321e87b3a646ed8a0ac2d931edaa7a23632f397",
+  item "collections" "List" "925951a3b18bd180e7b78a5670ac6f8cd004135dc10db781e13a6b097b9e555a",
   item "primitives" "Int" "c42a92aec5615b9cd051cf66d500b0f757e29e19eac613e7cff071701ebdbc72",
   item "primitives" "Float" "e1d0224afa6820b5e649cb9d5658be57f96a94d4d30f331699fb3870c941c0b3",
   item "primitives" "Char" "6f79db4c6de9bb75ccc922c2ffc68a8b62ff4e75d47120e50854e941b79fc8b7",

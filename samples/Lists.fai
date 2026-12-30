@@ -21,6 +21,14 @@ public reverse : List 'a -> List 'a
 let reverse xs = foldl (fun acc x -> x :: acc) [] xs
 forall xs: reverse (reverse xs) = xs
 
+/// The predicate runs from right to left. Each result keeps its original order.
+public evenOdd : List Int -> List Int * List Int
+let evenOdd xs = List.partition (fun x -> x % 2 = 0) xs
+example: evenOdd [3, 2, 4, 3, 1] = ([2, 4], [3, 3, 1])
+example: evenOdd [] = ([], [])
+example: evenOdd [4, 2] = ([4, 2], [])
+example: evenOdd [5, 1] = ([], [5, 1])
+
 /// Stable sorting keeps equal-key elements in their original order.
 public byRemainder : List Int -> List Int
 let byRemainder xs = List.sortBy (fun a b -> compare (a % 3) (b % 3)) xs

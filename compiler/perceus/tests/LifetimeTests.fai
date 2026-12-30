@@ -800,8 +800,63 @@ let keepSuffix rt path temp =
     exists rt.fs path false
   ]
 
+// On the last call a partial application can transfer its saved file to
+// the predicate. The file then disappears immediately after its last read.
+predicate : FileSystem -> Path -> Io.Temporary -> Int -> Bool / { FileSystem }
+let predicate fs path temp x =
+  let valid = fs.temporaryPath temp = Ok path
+  let live = exists fs path (x <> 1)
+  valid && live = Test.pass
+
+partitionPredicate : List Int -> Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let partitionPredicate xs rt path temp =
+  let (yes, no) = List.partition (predicate rt.fs path temp) xs
+  Expect.all [
+    Expect.isTrue "the first input consumes the last predicate owner" (yes = xs && no = []),
+    exists rt.fs path false
+  ]
+
+retainedPredicate : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let retainedPredicate rt path temp =
+  let pred = predicate rt.fs path temp
+  let (yes, no) = List.partition pred [2, 3]
+  let live = exists rt.fs path true
+  let final = pred 1
+  Expect.all [
+    Expect.isTrue "a retained predicate keeps its saved argument" (yes = [
+      2,
+      3
+    ] && no = [] && final),
+    live,
+    exists rt.fs path false
+  ]
+
+partitionOwner : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let partitionOwner rt path temp =
+  let pred x = Option.isSome x || exists rt.fs path true <> Test.pass
+  let (yes, no) = List.partition pred [None, Some temp, None]
+  let read =
+    match yes with
+    | [Some owner] -> rt.fs.temporaryPath owner = Ok path
+    | _ -> false
+  let gone = exists rt.fs path false
+  Expect.all [
+    Expect.isTrue "the matching list retains the temporary through both neighboring callbacks" read,
+    gone,
+    Expect.isTrue "the other list owns only the two absent values" (no = [None, None])
+  ]
+
 tests : Test.Suite Test.Context { Clock, Concurrency, FileSystem, Net, Tls }
 let tests = Test.describe "last use of native resources" [
+  Test.test "partition transfers each file to its selected list" (withOwner partitionOwner),
+  Test.test "a singleton supplies the final predicate owner" (withOwner (partitionPredicate [1])),
+  Test.test "the last predicate call consumes its saved argument" (withOwner (partitionPredicate [
+    1,
+    2,
+    3,
+    4
+  ])),
+  Test.test "a later predicate use keeps its saved argument live" (withOwner retainedPredicate),
   Test.test "sorting retains the pivot through its last comparison and output slot" (withOwner pivot),
   Test.test "popping a priority queue releases the handle before the remaining heap" (withOwner priorityOwner),
   Test.test "deque spares release a removed handle while the rest stays live" (withOwner dequeOwner),

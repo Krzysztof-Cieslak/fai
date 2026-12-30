@@ -49,6 +49,15 @@ let shared f n =
   let changed = f input
   check changed + List.sum input
 
+let partition input =
+  let (evens, odds) = List.partition (fun x -> x % 2 = 0) input
+  List.sum evens + List.length odds
+
+let partitionRetained n =
+  let input = build n []
+  let suffix = List.tail input
+  partition input + List.sum suffix
+
 // The root remains uniquely owned. The loan to tail creates an
 // independent owner of the suffix before reversal starts.
 let savedTail input =
@@ -205,6 +214,8 @@ let select name =
   | "sharedReverse" -> Some (fun n -> shared reverse n)
   | "libraryReverse" -> Some (fun n -> unique List.reverse n)
   | "sharedLibraryReverse" -> Some (fun n -> shared List.reverse n)
+  | "partition" -> Some (fun n -> partition (build n []))
+  | "partitionRetained" -> Some partitionRetained
   | "sharedElements" -> Some sharedElements
   | "savedTail" -> Some (fun n -> savedTail (build n []))
   | "sharedDrop" -> Some (sharedSuffix false)

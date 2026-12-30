@@ -211,15 +211,29 @@ let find pred xs =
 example: find (fun x -> x > 1) [1, 2, 3] = Some 2
 example: find (fun x -> x > 9) [1, 2, 3] = None
 
-/// Split a list into the elements satisfying `pred` and those that do not.
+/// Split into matches and nonmatches, preserving input order in each list.
+/// Call `pred` once per element from right to left using constant stack space.
 public partition : ('a -> Bool / 'e) -> List 'a -> List 'a * List 'a / 'e
 let partition pred xs =
   match xs with
   | [] -> ([], [])
-  | x :: rest ->
-    let (yes, no) = partition pred rest
-    if pred x then (x :: yes, no) else (yes, x :: no)
+  | _ -> partitionOnto pred [] [] (reverse xs)
 example: partition (fun x -> x > 1) [1, 2, 3] = ([2, 3], [1])
+
+// A reversed link can move into either result after the predicate returns.
+// The final call consumes the predicate, including any saved arguments.
+partitionOnto : ('a -> Bool / 'e) -> List 'a -> List 'a -> List 'a -> List 'a * List 'a / 'e
+let partitionOnto pred yes no xs =
+  match xs with
+  | [] -> (yes, no)
+  | x :: rest ->
+    match rest with
+    | [] -> if pred x then (x :: yes, no) else (yes, x :: no)
+    | _ ->
+      if pred x then
+        partitionOnto pred (x :: yes) no rest
+      else
+        partitionOnto pred yes (x :: no) rest
 
 /// The longest prefix of elements satisfying `pred`.
 public takeWhile : ('a -> Bool / 'e) -> List 'a -> List 'a / 'e
