@@ -73,6 +73,21 @@ retired; IDs are not reused).
 
 ## Decision log
 
+- `Dict` and `Set` updates use the zipper technique of [Lorenzen, Leijen
+  and Swierstra, §4.1](https://doi.org/10.1145/3607840). They retain the
+  weight-balanced rotation rules. The selected child slot stores a parent
+  link, and a single-key edit changes every cached path size by the same
+  amount. The search, minimum extraction, join descent and reconstructions
+  all use tail loops. A padded pivot carries storage for the promoted key.
+  Bulk joins recalculate sizes from both children after descending the
+  heavier side. Their callers can still use recursion.
+  A final direct call without a storage parameter can consume a freshly
+  reconstructed argument. For loop arguments rebuilt on different edges,
+  every reset yielding that token must have complete compact slot evidence
+  before native code can store directly. A sole local owner transfers the
+  fields and clears the count, retaining size metadata for a possible free.
+  Shared and immortal inputs take the runtime path.
+
 - Ordered key and value projections consume entries from least to greatest,
   then reverse their private list. Hash projections prepend entries from
   low to high slots. Neither needs temporary key/value pairs. Hash folds

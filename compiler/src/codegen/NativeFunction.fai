@@ -20,6 +20,7 @@ type Context = {
   lifted : Dict Int Int,
   literals : NativeLiterals.Objects,
   locals : Dict Int NativeCount.Local,
+  paths : NativeFields.Paths,
   permanent : Set Int,
   prefix : List Int,
   pushUses : Dict Int Int,
@@ -213,8 +214,10 @@ let operation ctx state binding reuse =
     | Some fields -> one (NativeUpdate.emit fields (reg base) index (reg replacement) builder)
     | None -> one (NativeUpdate.ordinary (reg base) index (reg replacement) builder)
   | Anf.Make tag fields ->
-    match (Set.member binding.id ctx.cells.pairs, fields) with
-    | (true, [x, y]) ->
+    match (reuse, Set.member binding.id ctx.paths.builds, Set.member binding.id ctx.cells.pairs, fields) with
+    | (Some cell, true, _, _) ->
+      one (NativeFields.reconstruct cell tag (List.map reg fields) builder)
+    | (_, _, true, [x, y]) ->
       let base = if ctx.cells.carry then List.head ctx.prefix else None
       one (NativeCells.construct base tag (reg x) (reg y) reuse builder)
     | _ ->
@@ -631,10 +634,18 @@ let emitBlock ctx state block =
       None
   let code =
     match rebuilding with
-    | None -> steps ctx initial block.steps
+    | None ->
+      match Dict.get block.label.id ctx.paths.opens with
+      | None -> steps ctx initial block.steps
+      | Some group ->
+        let (loaded, token, ready) =
+          NativeFields.detach true group (slot table group.owner) table initial.builder
+        let saved = Dict.insert (Owned.Recycled group.owner) token initial.tokens
+        steps ctx { initial with builder = ready, registers = loaded, tokens = saved } group.rest
     | Some plan ->
       let owner = slot table plan.group.owner
-      let (loaded, token, started) = NativeFields.detach plan.group owner table initial.builder
+      let (loaded, token, started) =
+        NativeFields.detach false plan.group owner table initial.builder
       let ready = steps ctx { initial with builder = started, registers = loaded } plan.work
       let fields = List.map (slot ready.registers) plan.fields
       let rebuilt = NativeFields.reconstruct token plan.tag fields ready.builder
@@ -828,6 +839,7 @@ let emit definition fn =
     lifted = List.foldl lifted Dict.empty all,
     literals = literals,
     locals = List.foldl (NativeCount.local fn.original.repr) Dict.empty all,
+    paths = NativeFields.paths definition.native fn,
     permanent = permanent,
     prefix = carried,
     pushUses = if definition.native then NativePush.uses fn else Dict.empty,

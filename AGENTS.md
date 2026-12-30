@@ -138,6 +138,11 @@ publication, including a newly created personal override file.
 Ordered `Dict`/`Set` bulk operations join arbitrarily shrunken subtrees with the
 general weight-balanced join. Ordering, cached sizes, and balance hold at every
 node; the internal tree shape can change while logical contents remain identical.
+Insertion and removal keep their search path in nodes of the original width,
+then rebalance from the bottom up with a constant traversal stack. A promoted
+minimum carries a full node through the join. Shared paths copy on demand.
+Compact path transfers require every reset of the owner to have compatible
+layout evidence before a loop can reconstruct its nodes directly.
 
 `Dict.keys` and `Dict.values` select the requested field in ascending key
 order. `HashDict.keys` and `HashDict.values` follow the table's enumeration.

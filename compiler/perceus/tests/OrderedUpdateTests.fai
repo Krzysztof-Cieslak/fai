@@ -1,0 +1,120 @@
+module OrderedUpdateTests
+
+// A descending build of 2^k - 2 keys makes the middle removal promote
+// a minimum from a long left spine. The neighbouring perfect size can
+// remove a leaf and miss the entire reconstruction.
+let n = 65534
+
+let contents = n * (n + 1) / 2 - n / 2
+
+let path name width answer ctx =
+  RuntimeStats.measure ctx name n answer (fun stats -> Expect.all [
+    RuntimeStats.count "one original node per key" n stats.allocations,
+    RuntimeStats.count "no tuple or path allocations" ((width + 1) * 8 * n) stats.allocatedBytes,
+    RuntimeStats.count "only the original tree at peak" n stats.peakLiveObjects
+  ])
+
+let shared ctx =
+  RuntimeStats.measure ctx "orderedSnapshot" n (2 * (n - 1)) (fun stats ->
+    Expect.isTrue "copy both affected paths, keep the other subtrees" (stats.allocations > 2 * n && stats.allocations < 2 * n + 64))
+
+let exhausted ctx =
+  RuntimeStats.measure ctx "orderedExhausted" 4094 0 (fun stats ->
+    RuntimeStats.count "no temporary triple for an empty split" (2 * 4094) stats.allocations)
+
+let cycle =
+  RuntimeStats.bounded "orderedCycle" 255 8193 (fun _ ->
+    2044) (fun count stats ->
+    RuntimeStats.count "one new node per replacement after removal" (2044 + 2 * count) stats.allocations)
+
+let retained (values, k) =
+  let pairs = List.map (fun x -> (x, Int.toString x)) values
+  let d = Dict.fromList pairs
+  let s = Set.fromList values
+  let include xs x = if List.member x xs then xs else x :: xs
+  let normalized = List.sort (List.foldl include [] values)
+  let fewer = List.filter (fun x -> x <> k) normalized
+  let more = List.sort (k :: fewer)
+  let before = Dict.toList d
+  let after = Dict.remove k d
+  let changed = Dict.insert k "updated" after
+  let smaller = Set.remove k s
+  let larger = Set.insert k smaller
+  let keys table expected =
+    Dict.keys table = expected && Dict.size table = List.length expected && List.all (fun x ->
+      Dict.member x table) expected
+  let entries set expected =
+    Set.toList set = expected && Set.size set = List.length expected && List.all (fun x ->
+      Set.member x set) expected
+  Expect.all [
+    Expect.isTrue "replacement reached the chosen key" (keys changed more && Dict.get k changed = Some "updated"),
+    Expect.isTrue "removal left every other binding" (keys after fewer && Dict.toList after = List.filter (fun (x, _) ->
+      x <> k) before),
+    Expect.isTrue "the input tree still contains its own bindings" (keys d normalized && Dict.toList d = before),
+    Expect.isTrue "set snapshots keep their sizes and elements" (entries smaller fewer && entries larger more && entries s normalized)
+  ]
+
+let bulk (xs, ys) =
+  let keys = List.map (fun x -> Int.floorMod x 41)
+  let a = Set.fromList (keys xs)
+  let b = Set.fromList (keys ys)
+  let entries base s = Dict.fromList (List.map (fun k -> (k, k + base)) (Set.toList s))
+  let left = entries 100 a
+  let right = entries 200 b
+  let universe = List.range 0 41
+  let union = List.filter (fun x -> Set.member x a || Set.member x b) universe
+  let both = List.filter (fun x -> Set.member x a && Set.member x b) universe
+  let diff = List.filter (fun x -> Set.member x a && not (Set.member x b)) universe
+  let verify expected d set =
+    let entry k = (k, k + (if Set.member k a then 100 else 200))
+    Dict.size d = List.length expected && Dict.toList d = List.map entry expected && Set.size set = List.length expected && Set.toList set = expected
+  Expect.all [
+    Expect.isTrue "a union keeps left values" (verify union (Dict.union left right) (Set.union a b)),
+    Expect.isTrue "a join may need several steps on either side" (verify both (Dict.intersection left right) (Set.intersection a b)),
+    Expect.isTrue "difference can shrink a subtree to empty" (verify diff (Dict.difference left right) (Set.difference a b))
+  ]
+
+let wide _ =
+  let low = -9223372036854775808
+  let high = 9223372036854775807
+  let keys = [low, -1, 0, 1, high]
+  let d = Dict.fromList (List.map (fun k -> (k, k)) keys)
+  let s = Set.fromList keys
+  let survivors = [low, -1, 1, high]
+  let new = Dict.insert high low (Dict.remove 0 d)
+  Expect.all [
+    Expect.isTrue "a full-width replacement keeps all key bits" (Dict.keys new = survivors && Dict.get high new = Some low),
+    Expect.isTrue "a shared key and value keep their old box" (Dict.get high d = Some high && Dict.values d = keys),
+    Expect.isTrue "removing an absent key keeps the tree" (Set.remove 17 s = s && Dict.remove 17 d = d),
+    Expect.isTrue "the ordered set retains both extrema" (Set.toList (Set.remove 0 s) = survivors)
+  ]
+
+let parallel ctx =
+  let keys = List.range 0 257
+  let d = Dict.fromList (List.map (fun k -> (k, k)) keys)
+  let s = Set.fromList keys
+  let edit key = (Dict.insert 300 key (Dict.remove key d), Set.insert 300 (Set.remove key s))
+  let (a, b) = Async.parallel2 ctx.runtime.concurrency (fun _ -> edit 31) (fun _ -> edit 127)
+  let matches k (table, items) =
+    let next = List.append (List.filter (fun x -> x <> k) keys) [300]
+    Dict.get 300 table = Some k && Dict.keys table = next && Set.toList items = next
+  Expect.all [
+    Expect.isTrue "left edit" (matches 31 a),
+    Expect.isTrue "right edit" (matches 127 b),
+    Expect.isTrue "the published trees keep every entry" (Dict.keys d = keys && Set.toList s = keys)
+  ]
+
+tests : Test.Suite Test.Context { Concurrency, Env, ProcessHost.Process }
+let tests = Test.describe "weight-balanced updates" [
+  Test.test "promote a dictionary minimum without fresh nodes" (path "dictInterior" 5 (11 * contents)),
+  Test.test "promote a set minimum without fresh nodes" (path "setInterior" 4 contents),
+  Test.test "replace every dictionary binding in place" (path "dictOverwrite" 5 0),
+  Test.test "insert every existing set element in place" (path "setExisting" 4 n),
+  Test.test "a retained tree copies only changed paths" shared,
+  Test.test "an exhausted intersection side needs no split storage" exhausted,
+  Test.test "fixed-size edits recycle ancestors through changing rotations" cycle,
+  Test.test "full-width keys survive minimum promotion and replacement" wide,
+  Test.test "workers edit the same ordered trees independently" parallel,
+  Test.property "bulk joins keep key order, sizes and left bias" (Test.tuple2 (Test.list Test.int) (Test.list Test.int)) bulk,
+  Test.property "retained versions preserve all keys through deletion and reinsertion" (Test.tuple2 (Test.list Test.int) Test.int) retained
+]

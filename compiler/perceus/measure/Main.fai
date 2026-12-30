@@ -252,6 +252,7 @@ let select key =
     CollectionReads.select,
     FieldReaders.select,
     MapOwners.select,
+    OrderedUpdates.select,
     Persistent.select,
     TreeTraversal.select,
     Rebuild.select,

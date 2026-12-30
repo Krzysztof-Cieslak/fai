@@ -294,8 +294,8 @@ let rebuild repr group saved steps =
     if List.length saved < 16 then rebuild repr group (step :: saved) rest else None
   | _ -> None
 
-internal traversal : Owned.Function -> List Owned.Step -> Option Rebuild
-let traversal fn steps =
+complete : Owned.Function -> List Owned.Step -> Option Group
+let complete fn steps =
   match steps with
   | Owned.Eval { op = Anf.Field owner 0 width | _ } None :: _ ->
     if width <= 0 || width > 8 || Set.member owner fn.loans then
@@ -304,27 +304,96 @@ let traversal fn steps =
       let uniform id =
         Dict.get id fn.original.repr = Some Anf.Word && Dict.member id fn.original.compactFields && not (Set.member id fn.loans)
       match collect owner width 0 [] steps with
-      | Some group ->
-        if group.reset && List.all uniform group.fields then
-          rebuild fn.original.repr group [] group.rest
-        else
-          None
+      | Some group -> if group.reset && List.all uniform group.fields then Some group else None
       | _ -> None
   | _ -> None
 
+internal traversal : Owned.Function -> List Owned.Step -> Option Rebuild
+let traversal fn steps =
+  match complete fn steps with
+  | Some group -> rebuild fn.original.repr group [] group.rest
+  | None -> None
+
+// A loop can consume a node, choose a direction, and rebuild it as a
+// path on either edge. A token named by the same owner can originate in
+// several blocks. Require a complete compact transfer at *every* reset of
+// that owner before relying on the width checked by the ownership pass.
+internal type Paths = { builds : Set Int, opens : Dict Int Group }
+
+let empty = { builds = Set.empty, opens = Dict.empty }
+
+let exclude blocked step =
+  match step with
+  | Owned.Reset owner -> Set.insert owner blocked
+  | _ -> blocked
+
+let collectPath fn (opened, blocked) block =
+  match complete fn block.steps with
+  | Some group ->
+    if List.length group.fields >= 3 && List.member group.owner fn.original.arguments then
+      (Dict.insert block.label.id group opened, List.foldl exclude blocked group.rest)
+    else
+      (opened, Set.insert group.owner (List.foldl exclude blocked group.rest))
+  | None -> (opened, List.foldl exclude blocked block.steps)
+
+let pathBuild repr owners args builds step =
+  match step with
+  | Owned.Eval { id, op = Anf.Make tag fields | _ } (Some (Owned.Recycled owner)) ->
+    if Set.member owner owners && List.member id args && tag >= 0 && tag <= 2047 && List.length fields <= 8 && List.all (fun field ->
+      Dict.get field repr = Some Anf.Word) fields then
+      Set.insert id builds
+    else
+      builds
+  | _ -> builds
+
+internal paths : Bool -> Owned.Function -> Paths
+let paths enabled fn =
+  let loop block =
+    match block.exit with
+    | Anf.Recur _ -> true
+    | _ -> false
+  if not enabled || Dict.isEmpty fn.original.compactFields || List.length fn.blocks > 64 || not (List.any loop fn.blocks) then
+    empty
+  else
+    let (opens, blocked) = List.foldl (collectPath fn) (Dict.empty, Set.empty) fn.blocks
+    if Dict.isEmpty opens || Dict.size opens > 8 then
+      empty
+    else
+      let owners = Dict.foldl (fun _ group found -> Set.insert group.owner found) Set.empty opens
+      let chosen = Set.difference owners blocked
+      let collect builds block =
+        match block.exit with
+        | Anf.Recur args -> List.foldl (pathBuild fn.original.repr chosen args) builds block.steps
+        | _ -> builds
+      let builds = List.foldl collect Set.empty fn.blocks
+      if Set.isEmpty builds || Set.size builds > 8 then
+        empty
+      else
+        {
+          builds = builds,
+          opens = Dict.filter (fun _ group -> Set.member group.owner chosen) opens
+        }
+
 // A local count of one transfers every slot without touching its count.
-// Only a private register still refers to the shell; no one can scan it
-// before the matching reconstruction. Shared or immortal owners use the
-// runtime to acquire their children before releasing the parent.
-internal detach : Group -> Int -> Dict Int (List Int) -> Flow.Builder -> Dict Int (List Int) * Int * Flow.Builder
-let detach group value registers builder =
+// A token crossing a branch can be freed or forwarded to a helper: clear
+// its count just like fai_reset_fields. An immediate reconstruction can
+// overwrite the header directly. Shared and immortal owners use the runtime.
+internal detach : Bool -> Group -> Int -> Dict Int (List Int) -> Flow.Builder -> Dict Int (List Int) * Int * Flow.Builder
+let detach delayed group value registers builder =
   let (loaded, a) = read value 8 registers group.fields builder
   let (header, b) = Flow.emit Machine.I64 (Machine.AtomicLoad value) a
   let (count, c) = bits Machine.BitAnd header 0xffffffffff b
   let (own, d) = Flow.emit Machine.I8 (Machine.Imm Machine.Equal count 1) c
   let (shared, e) = Flow.reserve [] d
   let (ready, f) = Flow.reserve [Machine.I64] e
-  let g = Flow.close (Machine.Branch own (Flow.edge ready [value]) (Flow.edge shared [])) f
+  let g =
+    if delayed then
+      let (local, start) = Flow.reserve [] f
+      let fast = Flow.enter local (Flow.branch own local shared start)
+      let (dead, next) = bits Machine.Add header (-1) fast
+      Flow.jump ready [value] (NativeOps.store dead value 0 next)
+    else
+      Flow.close (Machine.Branch own (Flow.edge ready [value]) (Flow.edge shared [])) f
   let (token, h) = NativeOps.call "fai_reset_fields" [value] (Flow.enter shared g)
   (loaded, parameter ready, Flow.enter ready (Flow.jump ready [token] h))
 
