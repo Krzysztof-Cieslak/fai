@@ -17,36 +17,40 @@ let brackets depth kind =
     if depth > 0 then depth - 1 else 0
   | _ -> depth
 
+type Line =
+  | SameLine
+  | NewLine
+
 // Each byte is visited once. A column counts scalar starts since LF,
 // including trivia. The next token begins on a UTF-8 boundary.
-let advance bytes i end column newline =
+let advance bytes i end column line =
   if i >= end then
-    (column, newline)
+    (column, line)
   else
     let b = Bytes.unsafeGet i bytes
     if b = 10 then
-      advance bytes (i + 1) end 1 true
+      advance bytes (i + 1) end 1 NewLine
     else
-      advance bytes (i + 1) end (if b < 128 || b >= 192 then column + 1 else column) newline
+      advance bytes (i + 1) end (if b < 128 || b >= 192 then column + 1 else column) line
 
 let close at column contexts tokens =
   match contexts with
   | current :: parent :: rest ->
     if current > column then
-      close at column (parent :: rest) (Syntax.token Syntax.LayoutClose at at :: tokens)
+      close at column (parent :: rest) (Array.push (Syntax.token Syntax.LayoutClose at at) tokens)
     else
       (current, contexts, tokens)
   | current :: [] -> (current, contexts, tokens)
   | [] -> (0, contexts, tokens)
 
-transition : Syntax.Token -> Int -> Bool -> List Int -> List Syntax.Token -> List Syntax.Issue -> List Int * List Syntax.Token * List Syntax.Issue
+transition : Syntax.Token -> Int -> Bool -> List Int -> Array Syntax.Token -> List Syntax.Issue -> List Int * Array Syntax.Token * List Syntax.Issue
 let transition token column pending contexts tokens errors =
   let at = token.span.start
   match contexts with
   | [] -> ([column], tokens, errors)
   | current :: _ ->
     if pending && column > current then
-      (column :: contexts, Syntax.token Syntax.LayoutOpen at at :: tokens, errors)
+      (column :: contexts, Array.push (Syntax.token Syntax.LayoutOpen at at) tokens, errors)
     else
       let issues =
         if pending then
@@ -55,27 +59,37 @@ let transition token column pending contexts tokens errors =
           errors
       let (reference, remaining, closed) = close at column contexts tokens
       if column < reference || (column = reference && not (continues token.kind)) then
-        (remaining, Syntax.token Syntax.LayoutSep at at :: closed, issues)
+        (remaining, Array.push (Syntax.token Syntax.LayoutSep at at) closed, issues)
       else
         (remaining, closed, issues)
 
-loop : Bytes -> Array Syntax.Token -> Int -> Int -> Int -> Int -> Bool -> List Int -> List Syntax.Token -> List Syntax.Issue -> Syntax.Layout
+loop : Bytes -> Array Syntax.Token -> Int -> Int -> Int -> Int -> Bool -> List Int -> Array Syntax.Token -> List Syntax.Issue -> Syntax.Layout
 let loop bytes input i offset column depth pending contexts tokens errors =
   let token = Array.unsafeGet i input
   let at = token.span.start
   if token.kind = Syntax.Eof then
     let (_, _, closed) = close at 0 contexts tokens
-    { diagnostics = List.reverse errors, tokens = Array.fromList (List.reverse (token :: closed)) }
+    { diagnostics = List.reverse errors, tokens = Array.push token closed }
   else
-    let (col, newline) = advance bytes offset at column false
-    let (stack, before, issues) =
-      if i = 0 || (depth = 0 && newline) then
-        transition token col pending contexts tokens errors
-      else
-        (contexts, tokens, errors)
+    let (col, line) = advance bytes offset at column SameLine
     let updated = brackets depth token.kind
-    loop bytes input (i + 1) at col updated (updated = 0 && opener token.kind) stack (token :: before) issues
+    let next = updated = 0 && opener token.kind
+    if i = 0 || (depth = 0 && line = NewLine) then
+      let (stack, before, issues) = transition token col pending contexts tokens errors
+      loop bytes input (i + 1) at col updated next stack (Array.push token before) issues
+    else
+      loop bytes input (i + 1) at col updated next contexts (Array.push token tokens) errors
 
 /// Insert virtual separators and block delimiters into the EOF-terminated token stream.
 internal apply : Bytes -> Syntax.Lexed -> Syntax.Layout
-let apply bytes lexed = loop bytes lexed.tokens 0 0 1 0 false [] [] []
+let apply bytes lexed =
+  let count = Array.length lexed.tokens
+  if count <= 2 then
+    // Layout needs a boundary between two real tokens. EOF closes only
+    // nested contexts, so the initial token and EOF can pass through.
+    { diagnostics = [], tokens = lexed.tokens }
+  else
+    // Reserve one extra position per four real tokens for layout. A file
+    // with more newlines can grow the same private buffer as needed.
+    let out = Array.withCapacity (count + count / 4)
+    loop bytes lexed.tokens 0 0 1 0 false [] out []

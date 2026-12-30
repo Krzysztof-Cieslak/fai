@@ -41,6 +41,10 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The compiler writes tokens directly into arrays and releases temporary
+  layout data after parsing. Ordinary checks keep the standard library's
+  syntax and referenced names without retaining its token buffers. Type
+  inference reads expression and binder dictionaries without temporary pairs.
 - Tree maps and folds can keep a captured callback or partial application
   in the caller's stack frame through the traversal. Callbacks stored in
   the result or applied to too few arguments retain heap storage.

@@ -7,6 +7,7 @@ internal type Key =
   | Index
   | Providers String
   | Scope String
+  | Scan String
   | Identifiers String
   | FileScope String
   | Document String Bool
@@ -56,6 +57,7 @@ internal type Value =
   | HostPrelude Bool
   | DirectoryOf PackageScope.Directory
   | Paths (List String)
+  | Scanned Ast.Parsed (Set String)
   | Names (Set String)
   | Scoped PackageScope.Scope
   | Indexed String String
@@ -148,18 +150,46 @@ let scope path value =
     | None -> Query.Done Absent
   | _ -> Query.Done Absent
 
-// Use a lexical superset: bare constructors, type/effect paths, patterns
-// and incomplete editor input can all depend on an upper-case name. Tokens
-// alone carry ranges, so read the source too for equal-length renames.
-let identifiers content value =
-  match (content, unwrap value) with
-  | (Some (ScalarQueries.Content bytes), ScalarQueries.SyntaxValue (SyntaxQueries.Lexed lexed)) ->
-    let collect found token =
-      if token.kind = Syntax.UpperIdent then
-        Set.insert (Syntax.spelling bytes token.span) found
-      else
-        found
-    Query.Done (Names (Array.foldl collect Set.empty lexed.tokens))
+// Bare constructors, type paths and incomplete editor input can all
+// depend on upper-case names. Collect this lexical superset from the
+// same bytes as the parse, even if a rename leaves every range intact.
+let scanned bytes lexed =
+  let collect found token =
+    if token.kind = Syntax.UpperIdent then
+      Set.insert (Syntax.spelling bytes token.span) found
+    else
+      found
+  let names = Array.foldl collect Set.empty lexed.tokens
+  let tree = Parser.parse bytes lexed (Layout.apply bytes lexed)
+  Query.Done (Scanned tree names)
+
+// The parser is the last reader of the layout buffer. Keep raw tokens
+// for editable files, where formatting and navigation share them. SDK
+// keys lie outside the native path domain; their tokens can be requested
+// separately if the editor later opens a library document.
+let scan path source =
+  match source with
+  | Some (ScalarQueries.Content bytes) ->
+    if String.take 1 path = "\0" then
+      scanned bytes (Lex.scan bytes)
+    else
+      Query.Demand (Source (ScalarQueries.SyntaxOf (SyntaxQueries.Tokens path))) (fun raw ->
+        match unwrap raw with
+        | ScalarQueries.SyntaxValue (SyntaxQueries.Lexed lexed) -> scanned bytes lexed
+        | _ -> Query.Done Absent)
+  | _ -> Query.Done Absent
+
+// Keep independent cutoffs for the item tree and the names used by a file.
+let parsed value =
+  let syntax =
+    match value with
+    | Scanned tree _ -> SyntaxQueries.Parsed tree
+    | _ -> SyntaxQueries.Absent
+  Query.Done (SourceValue (ScalarQueries.SyntaxValue syntax))
+
+let identifiers value =
+  match value with
+  | Scanned _ names -> Query.Done (Names names)
   | _ -> Query.Done Absent
 
 // Navigation needs the full scope for completions. Ordinary resolution
@@ -1293,15 +1323,15 @@ let navigation doc = Navigated (IndexDocument.prepare doc)
 internal evaluate : Key -> Step
 let evaluate key =
   match key with
+  | Scan path -> Query.Input (ScalarQueries.Source path) (scan path)
+  | Source (ScalarQueries.SyntaxOf (SyntaxQueries.Parse path)) -> Query.Demand (Scan path) parsed
   | Source request -> QueryLift.lift embedding (ScalarQueries.evaluate request)
   | Standard -> Query.Input ScalarQueries.Members prelude
   | Directory -> Query.Input ScalarQueries.Packages workspace
   | Index -> Query.Demand Directory index
   | Providers root -> Query.Demand Index (providers root)
   | Scope path -> Query.Demand Directory (scope path)
-  | Identifiers path ->
-    Query.Input (ScalarQueries.Source path) (fun source ->
-      Query.Demand (Source (ScalarQueries.SyntaxOf (SyntaxQueries.Tokens path))) (identifiers source))
+  | Identifiers path -> Query.Demand (Scan path) identifiers
   | FileScope path -> Query.Demand (Scope path) (fileScope path)
   | DisplayType id -> Query.Demand (Written id) (displayType id)
   | Navigation path detailed -> readDocument navigation path detailed

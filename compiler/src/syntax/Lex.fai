@@ -66,13 +66,13 @@ let quote bytes start tokens errors =
   else if first = 92 || (first >= 0 && first <> 10 && at bytes following = 39) then
     let (end, issues) = if first = 92 then escape bytes (start + 2) errors else (following, errors)
     if at bytes end = 39 then
-      (end + 1, Syntax.token Syntax.Character start (end + 1) :: tokens, issues)
+      (end + 1, Array.push (Syntax.token Syntax.Character start (end + 1)) tokens, issues)
     else
       let message = "unterminated character literal; expected closing `'`"
       (end, tokens, Syntax.issue "FAI1004" start end message :: issues)
   else if LexNumber.identifierStart first then
     let end = LexNumber.identifierEnd bytes (start + 2)
-    (end, Syntax.token Syntax.TypeVar start end :: tokens, errors)
+    (end, Array.push (Syntax.token Syntax.TypeVar start end) tokens, errors)
   else
     let message = "expected a type-variable name or a character literal after `'`"
     (start + 1, tokens, Syntax.issue "FAI1004" start (start + 1) message :: errors)
@@ -108,7 +108,7 @@ let punctuation b next =
   | 124 -> if next = 93 then Some (Syntax.RArrayBracket, 2) else None
   | _ -> None
 
-loop : Bytes -> Int -> List Syntax.Token -> List Syntax.Comment -> List Syntax.Issue -> Syntax.Lexed
+loop : Bytes -> Int -> Array Syntax.Token -> List Syntax.Comment -> List Syntax.Issue -> Syntax.Lexed
 let loop bytes i tokens comments errors =
   let b = at bytes i
   let next = at bytes (i + 1)
@@ -116,7 +116,7 @@ let loop bytes i tokens comments errors =
     {
       comments = List.reverse comments,
       diagnostics = List.reverse errors,
-      tokens = Array.fromList (List.reverse (Syntax.token Syntax.Eof i i :: tokens))
+      tokens = Array.push (Syntax.token Syntax.Eof i i) tokens
     }
   else if b = 32 || b = 9 || b = 10 || b = 13 then
     loop bytes (i + 1) tokens comments errors
@@ -131,7 +131,7 @@ let loop bytes i tokens comments errors =
     loop bytes end tokens ({ kind = Syntax.Block, span = Syntax.span i end } :: comments) issues
   else if b = 34 then
     let (end, issues) = stringEnd bytes i (i + 1) errors
-    loop bytes end (Syntax.token Syntax.Text i end :: tokens) comments issues
+    loop bytes end (Array.push (Syntax.token Syntax.Text i end) tokens) comments issues
   else if b = 39 then
     let (end, output, issues) = quote bytes i tokens errors
     loop bytes end output comments issues
@@ -141,25 +141,24 @@ let loop bytes i tokens comments errors =
       match error with
       | Some problem -> problem :: errors
       | None -> errors
-    loop bytes token.span.finish (token :: tokens) comments issues
+    loop bytes token.span.finish (Array.push token tokens) comments issues
   else if LexNumber.identifierStart b then
     let end = LexNumber.identifierEnd bytes (i + 1)
+    let span = Syntax.span i end
     let kind =
       if b >= 65 && b <= 90 then
         Syntax.UpperIdent
-      else if end - i > 9 then
-        Syntax.LowerIdent
-      else
-        Syntax.keyword (Syntax.spelling bytes (Syntax.span i end))
-    loop bytes end (Syntax.token kind i end :: tokens) comments errors
+      else if end - i > 9 then Syntax.LowerIdent else Syntax.keyword (Syntax.spelling bytes span)
+    loop bytes end (Array.push { kind = kind, span = span } tokens) comments errors
   else
     match punctuation b next with
-    | Some (kind, n) -> loop bytes (i + n) (Syntax.token kind i (i + n) :: tokens) comments errors
+    | Some (kind, n) ->
+      loop bytes (i + n) (Array.push (Syntax.token kind i (i + n)) tokens) comments errors
     | None ->
       if symbol b then
         let end = symbolEnd bytes (i + 1)
         let kind = operator b next (end - i)
-        loop bytes end (Syntax.token kind i end :: tokens) comments errors
+        loop bytes end (Array.push (Syntax.token kind i end) tokens) comments errors
       else
         let end = i + width b
         let text = Syntax.spelling bytes (Syntax.span i end)
@@ -168,4 +167,4 @@ let loop bytes i tokens comments errors =
 
 /// Source text has passed UTF-8 validation before tokenization.
 internal scan : Bytes -> Syntax.Lexed
-let scan bytes = loop bytes 0 [] [] []
+let scan bytes = loop bytes 0 (Array.withCapacity 1) [] []

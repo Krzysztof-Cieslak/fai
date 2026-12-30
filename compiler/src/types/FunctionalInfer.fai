@@ -311,13 +311,23 @@ type Output = {
   solver : Unify.State
 }
 
+// Generalization preserves root order. Prepend in descending key order,
+// then consume the solved types in ascending order, first for expression
+// sites and then for locals. Neither pass needs a list of keys or pairs.
+let prepend _ id rest = id :: rest
+
+let assign key _ (pending, result) =
+  match pending with
+  | [] -> ([], result)
+  | ty :: rest -> (rest, Dict.insert key ty result)
+
 freeze : Dict Global.Name Poly.Id -> Output -> Draft -> Output
 let freeze declarations acc draft =
   let body = draft.ctx.body
   let entry = draft.entry
   let root = Dict.getOr entry.value body.id declarations
-  let roots =
-    root :: entry.effect :: List.append (Dict.values draft.terms) (Dict.values draft.binders)
+  let binders = Dict.foldr prepend [] draft.binders
+  let roots = root :: entry.effect :: Dict.foldr prepend binders draft.terms
   match Unify.generalize (-1) roots acc.solver with
   | Ok (scheme :: effect :: nodes, solver) ->
     let signature = {
@@ -326,9 +336,8 @@ let freeze declarations acc draft =
       scheme = scheme,
       visibility = draft.header.visibility
     }
-    let terms = Dict.fromList (List.zip (Dict.keys draft.terms) nodes)
-    let locals =
-      Dict.fromList (List.zip (Dict.keys draft.binders) (List.drop (Dict.size draft.terms) nodes))
+    let (remaining, terms) = Dict.foldl assign (nodes, Dict.empty) draft.terms
+    let (_, locals) = Dict.foldl assign (remaining, Dict.empty) draft.binders
     let definition = {
       body = body,
       layouts = FunctionInfo.unknownLayouts,

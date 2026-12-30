@@ -90,6 +90,91 @@ let dependency _ =
   let (_, clean) = Query.get (parse key) (load "2" (empty [key]))
   Expect.isTrue "only replacing the dependency invalidates its syntax" (Result.isOk old.result && old.result = stable.result && List.isEmpty stable.trace.runs && old.result <> edited.result && edited.result = clean.result && List.member (parse key) edited.trace.runs)
 
+let identifiers key = FunctionalBackend.Frontend (FunctionalQueries.Identifiers key)
+
+let names result =
+  match result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Names found)) -> Set.toList found
+  | _ -> []
+
+let tokenLifetime key cached =
+  let text = "module TextCells\n// Ignored\nlet item =\n  Left.value\n"
+  let bytes = Bytes.fromString text
+  let raw = Lex.scan bytes
+  let laid = Layout.apply bytes raw
+  let expected answer =
+    Ok (FunctionalBackend.Semantic (FunctionalQueries.SourceValue (ScalarQueries.SyntaxValue answer)))
+  let tokens = syntax (SyntaxQueries.Tokens key)
+  let layout = syntax (SyntaxQueries.Layout key)
+  let (parsed, tree) = Query.get (parse key) (put key text (empty [key]))
+  let (seen, upper) = Query.get (identifiers key) parsed
+  let (requested, actual) = Query.get tokens seen
+  let (placed, virtual) = Query.get layout requested
+  let (_, again) = Query.get (parse key) placed
+  Expect.all [
+    Expect.isTrue "the parser uses the full original input" (tree.result = expected (SyntaxQueries.Parsed (Parser.parse bytes raw laid))),
+    Expect.isTrue "name lookup needs no second token stream" (names upper.result = [
+      "Left",
+      "TextCells"
+    ] && not (List.member tokens upper.trace.runs)),
+    Expect.isTrue "raw tokens stay warm only for editable inputs" (List.member tokens tree.trace.runs = cached && actual.result = expected (SyntaxQueries.Lexed raw) && List.isEmpty actual.trace.runs = cached),
+    Expect.isTrue "layout is retained only on explicit demand" (not (List.member layout tree.trace.runs) && virtual.trace.runs = [
+      layout
+    ] && virtual.result = expected (SyntaxQueries.Laid laid)),
+    Expect.isTrue "the original syntax remains warm" (again.result = tree.result && List.isEmpty again.trace.runs)
+  ]
+
+let scanEdits key =
+  let code tail = "module TextCells\n(* λ *)\nlet item = " ++ tail
+  let load text db =
+    let (a, references) = Query.get (identifiers key) (put key (code text) db)
+    let (b, tree) = Query.get (parse key) a
+    (b, (names references.result, tree.result))
+  let original = empty [key]
+  let (before, first) = load "Alpha.value" original
+  let (renamed, second) = load "Gamma.value" before
+  let (broken, failed) = load "Gamma." renamed
+  let (repaired, after) = load "Alpha.value" broken
+  let (_, clean) = load "Gamma.value" original
+  let (_, damaged) = load "Gamma." original
+  let (_, old) = Query.get (identifiers key) before
+  let (_, warm) = Query.get (parse key) repaired
+  let (newNames, _) = second
+  let (partial, syntax) = failed
+  let invalid =
+    match syntax with
+    | Ok (FunctionalBackend.Semantic (FunctionalQueries.SourceValue (ScalarQueries.SyntaxValue (SyntaxQueries.Parsed parsed)))) ->
+      not (List.isEmpty parsed.diagnostics)
+    | _ -> false
+  Expect.all [
+    Expect.isTrue "a same-width rename changes both observations" (newNames = [
+      "Gamma",
+      "TextCells"
+    ] && first <> second && second = clean),
+    Expect.isTrue "incomplete code still contributes its lexical references" (invalid && partial = newNames && failed = damaged),
+    Expect.isTrue "repair and the retained snapshot remain independent" (after = first && names old.result = [
+      "Alpha",
+      "TextCells"
+    ] && old.trace.runs = [] && warm.trace.runs = [])
+  ]
+
+let scopeCutoff _ =
+  let base = FunctionalBackend.packages Dict.empty (empty ["A", "Alpha", "Gamma"])
+  let provider name db = put name ("module " ++ name ++ "\npublic x : Int\nlet x = 0") db
+  let initial = provider "Gamma" (provider "Alpha" base)
+  let key = FunctionalBackend.Frontend (FunctionalQueries.FileScope "A")
+  let read value db = Query.get key (put "A" ("module A\nlet a = " ++ value) db)
+  let (first, before) = read "Alpha.x + 1" initial
+  let (same, body) = read "Alpha.x + 2" first
+  let (changed, rename) = read "Gamma.x + 2" same
+  let (_, clean) = read "Gamma.x + 2" initial
+  let (_, revert) = read "Alpha.x + 1" changed
+  Expect.all [
+    Expect.isTrue "a different term can use the same set of modules" (before.result = body.result && not (List.member key body.trace.runs)),
+    Expect.isTrue "a rename with unchanged ranges selects the new provider" (List.member key rename.trace.runs && rename.result <> body.result && rename.result = clean.result),
+    Expect.isTrue "the original module set is restored" (revert.result = before.result)
+  ]
+
 let movement _ =
   let path = "src/M.fai"
   let text = "let x =\n  1\n"
@@ -169,6 +254,14 @@ let tests = Test.describe "source database observations" [
   Test.test "a first demand after an edit preserves other files" independent,
   Test.test "removing all sources and reactivating them preserves identities" reactivation,
   Test.test "a library dependency changes independently of user inputs" dependency,
+  Test.test "a standard parse releases its temporary token arrays" (fun _ ->
+    tokenLifetime (Library.key "TextCells") false),
+  Test.test "a user document keeps the original tokens for editing" (fun _ ->
+    tokenLifetime "<std>/TextCells.fai" true),
+  Test.test "an embedded name and parse agree after a same-width edit and repair" (fun _ ->
+    scanEdits (Library.key "TextCells")),
+  Test.test "editable token ranges do not hide a same-width rename" (fun _ -> scanEdits "M"),
+  Test.test "file scope observes only the upper-case names in the scan" scopeCutoff,
   Test.test "resolve multibyte source locations after movement" movement,
   Test.test "line index revisions agree with fresh indexes" lineCount,
   Test.test "comment edits stop at the item tree" (fun _ -> cutoff ("// comment\n" ++ plain)),

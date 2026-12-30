@@ -76,6 +76,32 @@ let incremental _ =
   let (_, same) = Query.get (SyntaxQueries.Layout "file") (Query.set "other" Bytes.empty warm)
   Expect.isTrue "no work for an unrelated source" (same.trace.runs = [])
 
+let growth _ =
+  let n = 4097
+  let bytes = Bytes.fromString (String.joinArray "" (Array.repeat n "x\r\n"))
+  let raw = Lex.scan bytes
+  let placed = Layout.apply bytes raw
+  let token i = Syntax.token Syntax.LowerIdent (3 * i) (3 * i + 1)
+  let end = Syntax.token Syntax.Eof (3 * n) (3 * n)
+  let next i =
+    if i = 2 * n - 1 then
+      end
+    else if i % 2 = 0 then
+      token (i / 2)
+    else
+      let at = 3 * ((i + 1) / 2)
+      Syntax.token Syntax.LayoutSep at at
+  Expect.all [
+    Expect.isTrue "crossing the reserved capacity keeps every separator" (placed.diagnostics = [] && placed.tokens = Array.init (2 * n) next),
+    Expect.isTrue "the original token array remains unchanged" (raw.tokens = Array.push end (Array.init n token))
+  ]
+
+let shortLayout text =
+  let bytes = Bytes.fromString text
+  let raw = Lex.scan bytes
+  let laid = Layout.apply bytes raw
+  Expect.isTrue "only boundaries between real tokens can introduce layout" (laid.tokens = raw.tokens && laid.diagnostics = [])
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "lexical analysis" [
   Test.test "empty input" (fun _ -> Expect.isTrue "EOF" (kinds "" = [Syntax.Eof])),
@@ -90,6 +116,10 @@ let tests = Test.describe "lexical analysis" [
   Test.test "nested block trivia" trivia,
   Test.test "columns across multibyte characters and CRLF" lines,
   Test.test "layout around an array literal" layout,
+  Test.test "successive lines can outgrow the initial layout buffer" growth,
+  Test.test "a comment without code leaves only EOF" (fun _ -> shortLayout "(* 😀 *)\r\n"),
+  Test.test "an opener followed only by trivia has no layout boundary" (fun _ ->
+    shortLayout "\n  = // λ\n"),
   Test.test "virtual token depends on indentation" (fun _ ->
     Expect.isTrue "dedent" (List.length (badIndent ()).diagnostics = 1)),
   Test.test "maximum magnitude" (fun _ ->
