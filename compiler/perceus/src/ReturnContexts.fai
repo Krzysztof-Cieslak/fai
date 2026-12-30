@@ -72,6 +72,37 @@ let nested retain n =
   let tree = deep n (End n)
   if retain then total tree + total tree else total tree
 
+type Wide =
+  | Seed Int
+  | Split Row3 Row3 Row3
+
+type Row3 =
+  | Part Float Wide Int
+
+// Between visits eight words survive: three Floats, three Int fields,
+// and two unvisited children or completed results. The three products and
+// their parent can each hold two words and one private link.
+let evaluateWide tree =
+  match tree with
+  | Seed n -> n
+  | Split (Part f a i) (Part g b j) (Part h c k) ->
+    let z = evaluateWide c
+    let x = evaluateWide a
+    let y = evaluateWide b
+    x - y + z + i - j + k + Float.toBits f - Float.toBits g + Float.toBits h
+
+let layers n t =
+  if n <= 0 then
+    t
+  else
+    let v = Float.fromBits (9223372036854775807 - n)
+    let row = Split (Part v t n) (Part v (Seed n) n) (Part (Float.fromBits n) (Seed n) n)
+    layers (n - 1) row
+
+let fourCells keep n =
+  let t = layers n (Seed n)
+  if keep then evaluateWide t + evaluateWide t else evaluateWide t
+
 let simplify left right =
   match (left, right) with
   | (Num 0, _) -> right
@@ -169,6 +200,8 @@ let select key =
   | "returnAgain" -> Some (fun n -> repeat n 0 (build true 65 (Num n)))
   | "returnNested" -> Some (nested false)
   | "returnNestedShared" -> Some (nested true)
+  | "returnLayers" -> Some (fourCells false)
+  | "returnSharedLayers" -> Some (fourCells true)
   | "returnSimplify" -> Some simplifyDeep
   | "returnRebuilt" -> Some rebuilt
   | "returnCaptured" -> Some captured

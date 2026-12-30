@@ -319,13 +319,7 @@ let emit entry plans =
 internal optimize : FunctionInfo.Typed -> Anf.Function -> Result Anf.Function Anf.ContextFailure
 let optimize typed fn =
   let name = typed.body.id
-  let input = {
-    callback = ReturnPlan.callback typed,
-    conditional = ReturnChoice.eligible typed,
-    fn = fn,
-    members = Set.singleton name,
-    name = name
-  }
+  let input = ReturnPlan.input typed (Set.singleton name) fn
   match ReturnPlan.analyze input with
   | Ok ordinary ->
     let plan = ReturnSum.select ordinary

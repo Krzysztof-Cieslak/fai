@@ -1,18 +1,6 @@
 module ReturnChoice
 
 // The first result can select an early return or one tail descent.
-// A skipped sibling may die before the final callback handoff, so its
-// complete input type must be free of resource lifetimes.
-internal eligible : FunctionInfo.Typed -> Bool
-let eligible typed =
-  match Poly.split typed.signature.arity typed.signature.scheme with
-  | Some (args, _, result) ->
-    match List.reverse args with
-    | input :: _ ->
-      (result = Poly.bool || result = Poly.int) && Set.member input typed.layouts.plain
-    | _ -> false
-  | None -> false
-
 internal type Choice = { args : List Int, target : Int }
 
 let test call flag binding =

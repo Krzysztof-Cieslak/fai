@@ -158,6 +158,15 @@ retired; IDs are not reused).
   positions. If one visit fails the proof, the original lowering remains
   available, including any existing partial sum or tail loops.
 
+  A nested pattern can finish reading one inner product while the parent
+  still owns it. Borrow inference can then lend that product, and dropping
+  an acquired reference could not recover its storage either. `ReturnPaths`
+  checks the last read of every ancestor on a recursive path, even one
+  that supplies no storage. On resource-free inputs it can group the
+  leading field and tag reads by parent, preserving their dependencies.
+  It checks the resulting order again. Calls and other operations stay
+  in place. A path requiring unsafe movement keeps its original calls.
+
   A traversal can carry an invariant callback separately. The live set
   at a call says whether the suspended continuation needs that callback.
   A counter tracks exactly those pending uses. Returning from one child

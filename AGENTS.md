@@ -338,6 +338,10 @@ cells with a private parent link per cell. Invariant arguments remain in
 loop parameters. Scalar slots preserve all Int and Float bits. `ReturnFrames`
 and `ReturnTransfer` verify the layouts, dispatch, parent and child paths.
 An inlined helper can reuse a resumed cell across its result branches.
+Every ancestor on a recursive input path must finish its reads before
+the inner cell does. On resource-free inputs the compiler can group
+consecutive pattern projections by parent. Other work stays in order.
+An unproved path retains ordinary lowering.
 An invariant postorder callback stays in the loop arguments. Its pending
 count includes only continuations that will need the callback. The final
 application can consume its saved arguments before the traversal returns.

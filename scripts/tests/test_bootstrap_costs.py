@@ -154,7 +154,7 @@ class NativeControls(unittest.TestCase):
 
     def visits(self, extra, recursive):
         entries = {"ReturnVisits." + name: {"selfCalls": int(recursive)}
-                   for name in ("value", "height", "run", "combine", "count", "any")}
+                   for name in ("value", "height", "run", "combine", "count", "any", "nested")}
         return {"native": entries, "signatures": "t", "locals": "l",
                 "counters": {"allocations": 24599 + extra}}
 
@@ -173,6 +173,12 @@ class NativeControls(unittest.TestCase):
         changed = self.visits(8160, False)
         changed["native"]["ReturnVisits.any"]["selfCalls"] = 1
         with self.assertRaisesRegex(ValueError, "ReturnVisits.any"):
+            verify.controls("ReturnVisits", changed, self.visits(0, True))
+
+    def test_nested_products_cannot_silently_lose_their_loop(self):
+        changed = self.visits(8160, False)
+        changed["native"]["ReturnVisits.nested"]["selfCalls"] = 3
+        with self.assertRaisesRegex(ValueError, "ReturnVisits.nested"):
             verify.controls("ReturnVisits", changed, self.visits(0, True))
 
     def rotations(self, supplied, cost):

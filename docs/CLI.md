@@ -1245,6 +1245,9 @@ the input cells; retained paths can require temporary copies. A saved
 helper can still allocate. `contextRejected` explains why a candidate
 kept recursive calls, for example when the live values and their links
 would exceed the available storage. The stack bound includes those calls.
+For nested patterns the compiler also checks that an enclosing cell can
+be released before its inner products. A possible resource finalizer can
+prevent reordering those reads.
 `stackContexts` gives the frame space reserved for a shared input. For
 example, `Postorder.eval` can keep 32 pending binary nodes in 768 bytes.
 The prefix ends at the first reused heap cell or when all rows are full.

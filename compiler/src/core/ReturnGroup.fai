@@ -37,13 +37,7 @@ let gather options names remaining reversed =
     match FunctionalLower.memberBody options typed with
     | None -> Err Anf.ContextControl
     | Some fn ->
-      let input = {
-        callback = ReturnPlan.callback typed,
-        conditional = false,
-        fn = fn,
-        members = names,
-        name = typed.body.id
-      }
+      let input = ReturnPlan.input typed names fn
       match ReturnPlan.analyze input with
       | Err why -> Err why
       | Ok plan -> gather options names rest (plan :: reversed)

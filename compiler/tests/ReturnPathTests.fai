@@ -1,0 +1,127 @@
+module ReturnPathTests
+
+let name = Global.name "M" "f"
+
+let settings = FunctionalOptimize.enabled
+
+let types = "type T = Tip Int | Fork Box Box\ntype Box = | Wrap T Int\n"
+
+let sum = "let f t = match t with | Tip n -> n | Fork (Wrap a x) (Wrap b y) -> f a - f b + x - y"
+
+let paired = types ++ sum
+
+let sparse =
+  types ++ "let f t = match t with | Tip n -> n | Fork (Wrap a _) (Wrap b _) -> f b - f a"
+
+let wide =
+  "type T = End Int | Branch Row Row Row\ntype Row = | Part Float T Int\nlet f t =\n  match t with\n  | End i -> i\n  | Branch (Part u a i) (Part v b j) (Part w c k) ->\n    let z = f c\n    let x = f a\n    let y = f b\n    if u - v = w then x - y + z + i - j + k else z - y + x - k + i + j"
+
+let hidden =
+  "type T = Tip Int | Fork Box Box | Delayed (Unit -> Int)\ntype Box = | Wrap T Int\n" ++ sum ++ " | Delayed g -> g ()"
+
+let inspect settings source check =
+  let db = FunctionalBackend.configure settings (DataTests.source source)
+  let (_, answer) = Query.get (FunctionalBackend.OwnershipOf name) db
+  match answer.result with
+  | Ok (FunctionalBackend.Function def) -> Expect.all [
+    Expect.isTrue "ownership and native emission agree on the projected paths" (OwnershipVerify.check def = Ok () && Result.isOk (NativeBatch.emit def)),
+    check def.entry
+  ]
+  | _ ->
+    let result = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db
+    Expect.fail (source ++ ": " ++ String.join "; " (List.map (fun d ->
+      d.issue.message) result.output.diagnostics))
+
+let active options source points cells =
+  let paid step =
+    match step with
+    | Owned.Eval { op = Anf.Make _ _ | _ } (Some (Owned.Recycled _)) -> true
+    | _ -> false
+  let check fn =
+    match fn.original.traversal with
+    | Some { kind = Anf.Returning plan | _ } ->
+      let steps = List.concatMap (fun b -> b.steps) fn.blocks
+      let credit = if options.reuse then points * cells else 0
+      Expect.all [
+        Expect.equal Int.toString points (List.length plan.points),
+        Expect.isTrue "every return can reuse its own storage" (List.all (fun p ->
+          List.length p.cells = cells) plan.points),
+        Expect.equal Int.toString credit (List.length (List.filter paid steps)),
+        Expect.isTrue "no intermediate node is a loan" (Dict.isEmpty fn.peeks)
+      ]
+    | _ -> Expect.fail "the nested traversal should use the consumed input paths"
+  inspect options source check
+
+let retained _ =
+  inspect settings hidden (fun fn ->
+    Expect.isTrue "an unobserved resource can still have a finalizer" (Option.isNone fn.original.traversal && Option.isSome fn.original.contextFailure))
+
+let alreadyOrdered =
+  "type T = Tip Int | Fork Int Box | Delayed (Unit -> Int)\ntype Box = | Wrap T T\nlet f t = match t with | Tip n -> n | Fork x (Wrap a b) -> f a - f b + x | Delayed g -> g ()"
+
+let projections barrier expected =
+  let bind id op = { id = id, op = op, origin = id }
+  let first = [bind 1 (Anf.Field 0 0 2), bind 2 (Anf.Field 1 0 1)]
+  let later = [bind 4 (Anf.Field 0 1 2), bind 5 (Anf.Field 4 0 1)]
+  let middle = if barrier then [bind 3 (Anf.Direct (Global.name "M" "tick") [])] else []
+  let work = List.concat [first, middle, later]
+  let fields = Dict.fromList (List.map (fun b -> (b.id, b.op)) work)
+  let cells = Dict.fromList [(0, 2), (1, 1), (4, 1)]
+  let block = { bindings = work, exit = Anf.Return 2, label = { id = 0, params = [0] } }
+  let order b = List.map (fun step -> step.id) b.bindings
+  let scheduled = ReturnPaths.prepare true 0 cells fields work [] block
+  Expect.isTrue "only the leading pattern projections may move" (Option.map order scheduled = expected)
+
+let edit _ =
+  let run payload db =
+    let code =
+      "module M\ntype T = Tip Int | Fork Box Box | Hold " ++ payload ++ "\ntype Box = | Wrap T Int\n" ++ sum ++ " | Hold _ -> 0\nlet steady x = x + 1"
+    let input = FunctionalBackend.put "M" (Bytes.fromString code) db
+    let built = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] input
+    let (_, answer) = Query.get (FunctionalBackend.OwnershipOf name) built.db
+    let loop =
+      match answer.result with
+      | Ok (FunctionalBackend.Function def) -> Option.isSome def.entry.original.traversal
+      | _ -> false
+    (loop, built)
+  let db = FunctionalBackend.empty 4096
+  let (active, initial) = run "Int" db
+  let (held, changed) = run "(Unit -> Int)" initial.db
+  let (_, clean) = run "(Unit -> Int)" db
+  let (back, restored) = run "Int" changed.db
+  let steady = FunctionalBackend.Object (Global.name "M" "steady")
+  Expect.all [
+    Expect.isTrue "an unused resource changes the scheduling proof" (active && not held && back),
+    Expect.isTrue "incremental and clean loads agree" (List.isEmpty initial.output.diagnostics && List.isEmpty changed.output.diagnostics && changed.output = clean.output && restored.output = initial.output),
+    Expect.isTrue "the other object stays warm" (not (List.member steady changed.trace.runs))
+  ]
+
+let memory _ =
+  let (_, reply) = Query.get (FunctionalBackend.MemoryOf name) (DataTests.source wide)
+  match reply.result with
+  | Ok (FunctionalBackend.Memory report) ->
+    Expect.isTrue "all four input cells cover the pending state" (report.cost.total.unique.allocation = MemoryCost.AtMost 0 && report.cost.total.always.stack = MemoryCost.Constant && List.any (fun s ->
+      s.reason = MemoryCost.ReturnLoop 1 3 4 false) report.sites)
+  | _ -> Expect.fail wide
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "nested return paths" [
+  Test.test "both nested products are released after the enclosing fork" (fun _ ->
+    active settings paired 2 3),
+  Test.test "even a path that supplies no storage must transfer its child" (fun _ ->
+    active settings sparse 2 1),
+  Test.test "four equal-width cells carry mixed references and scalar slots" (fun _ ->
+    active settings wide 3 4),
+  Test.test "disabling borrowing preserves all four storage credits" (fun _ ->
+    active { settings with borrow = false } wide 3 4),
+  Test.test "disabling reuse does not turn a path into an invalid loan" (fun _ ->
+    active { settings with reuse = false } paired 2 3),
+  Test.test "a hidden resource preserves the original release schedule" retained,
+  Test.test "an already ordered resource-bearing type needs no movement" (fun _ ->
+    active settings alreadyOrdered 2 2),
+  Test.test "the enclosing projections run before the inner fields" (fun _ ->
+    projections false (Some [1, 4, 2, 5])),
+  Test.test "a forced initializer blocks movement" (fun _ -> projections true None),
+  Test.test "editing an alternative can withdraw and restore the ordering proof" edit,
+  Test.test "the memory proof accounts for every row" memory
+]

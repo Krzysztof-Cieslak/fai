@@ -85,6 +85,21 @@ let repeated =
     RuntimeStats.count "the final traversal consumes the input" (131 + 33 * n) stats.allocations
   ])
 
+let layers shared ctx =
+  let n = 50001
+  let amount = n + n * (n + 1)
+  let job = if shared then "returnSharedLayers" else "returnLayers"
+  let copies = if shared then 4 * n else 0
+  let bytes = 160 * n + 16 + 32 * copies
+  RuntimeStats.measure ctx job n (if shared then
+    2 * amount
+  else
+    amount) (fun stats -> Expect.all [
+    RuntimeStats.count "each shared level needs exactly four copies" (6 * n + 1 + copies) stats.allocations,
+    RuntimeStats.count "all scalar slots retain their bits without boxes" bytes stats.allocatedBytes,
+    RuntimeStats.count "resuming a sibling needs no additional storage" bytes stats.peakLiveBytes
+  ])
+
 let simplified ctx =
   let n = 100001
   RuntimeStats.measure ctx "returnSimplify" n n (fun stats ->
@@ -347,6 +362,8 @@ let tests = Test.describe "return context storage" [
   Test.test "every pending left result can exceed the tagged range" wide,
   Test.test "two differently sized cells cover all live operands" (nested false),
   Test.test "shared products copy each consumed layer only once" (nested true),
+  Test.test "three nested products and their parent can all be reused" (layers false),
+  Test.test "four copied cells preserve the retained input" (layers true),
   Test.test "repeated evaluation retains a bounded working set" repeated,
   Test.test "a helper can select an existing child after both recursive calls" simplified,
   Test.test "a conditional helper can spend the pending cell on its result" rebuilt,

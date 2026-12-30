@@ -1,0 +1,49 @@
+module ReturnPaths
+
+// Destructuring two products can finish the first while the enclosing
+// constructor still owns it. Such a read can become a loan, and even an
+// acquired reference cannot supply a reset while the parent survives.
+// Check every intermediate owner, including those whose cells are not
+// needed for the continuation itself.
+let base binding =
+  match binding.op with
+  | Anf.Field parent _ _ | Anf.Tag parent _ -> parent
+  | _ -> -1
+
+let ordered root cells fields reads =
+  let visit (index, ends) binding =
+    let parent = base binding
+    (index + 1, if Dict.member parent cells then Dict.insert parent index ends else ends)
+  let (_, ends) = List.foldl visit (0, Dict.empty) reads
+  let available owner _ valid =
+    if owner = root then
+      valid
+    else
+      match Dict.get owner fields with
+      | Some (Anf.Field parent _ _) ->
+        match (Dict.get parent ends, Dict.get owner ends) with
+        | (Some outer, Some inner) -> valid && outer < inner
+        | _ -> false
+      | _ -> false
+  Dict.foldl available true cells
+
+// The only movable operations are consecutive, total field and tag reads
+// of the proven input path. Each product is defined after its parent.
+// Grouping by that register order therefore opens outer cells first and
+// preserves the order of reads within each cell. A resource finalizer,
+// an intervening computation or missing evidence keeps ordinary lowering.
+internal prepare : Bool -> Int -> Dict Int Int -> Dict Int Anf.Operator -> List Anf.Binding -> List Anf.Binding -> Anf.Block -> Option Anf.Block
+let prepare plain root cells fields before rest block =
+  if Dict.size cells <= 1 || ordered root cells fields before then
+    Some block
+  else if plain then
+    let movable b = Dict.member (base b) cells && base b < b.id
+    let reads = List.takeWhile movable before
+    let sorted = List.sortBy (fun x y -> base x - base y) reads
+    let next = List.append sorted (List.drop (List.length reads) before)
+    if ordered root cells fields next then
+      Some { block with bindings = List.append next rest }
+    else
+      None
+  else
+    None
