@@ -1,0 +1,150 @@
+module NestedArrayTests
+
+let library =
+  "module Array\npublic init : Int -> (Int -> 'a / 'e) -> Array 'a / 'e\nlet init n f = [| f n |]\npublic length : Array 'a -> Int\nlet length xs = Prim.arrayLength xs\npublic unsafeGet : Int -> Array 'a -> 'a\nlet unsafeGet i xs = Prim.arrayGet xs i\npublic unsafeSet : Int -> 'a -> Array 'a -> Array 'a\nlet unsafeSet i x xs = Prim.arraySet xs i x\npublic foldl : ('b -> 'a -> 'b / 'e) -> 'b -> Array 'a -> 'b / 'e\nlet foldl f seed xs = f seed (Prim.arrayGet xs 0)"
+
+let base =
+  FunctionalBackend.put (Library.key "Array") (Bytes.fromString library) (FunctionalBackend.empty 4096)
+
+let run = ArrayElementTests.run
+
+let enabled = FunctionalOptimize.enabled
+
+let dot =
+  "dot : Int -> Int -> Array Int -> Array Int -> Int\nlet dot i acc xs ys =\n  if i >= Array.length xs then acc else dot (i + 1) (acc + Array.unsafeGet i xs * Array.unsafeGet i ys) xs ys\n"
+
+let row =
+  "let row n i = Array.init n (fun j -> (i + j) % 7)\nlet left n = Array.init n (fun i -> row n i)\n"
+
+let col =
+  "let col n j = Array.init n (fun i -> (i * j + 1) % 5)\nlet right n = Array.init n (fun j -> col n j)\n"
+
+let fold operation =
+  "Array.foldl (fun acc xs -> acc + Array.foldl (fun s ys -> s + " ++ operation ++ ") 0 b) 0 a"
+
+let program left right =
+  dot ++ row ++ col ++ "public total : Int -> Int\nlet total n =\n  let a = " ++ left ++ "\n  let b = " ++ right ++ "\n  " ++ fold "dot 0 0 xs ys"
+
+let matrix = program "left n" "right n"
+
+let tagged = DataOp.TaggedInt DataOp.Proven
+
+let wide = DataOp.Integer
+
+let read op =
+  match op with
+  | Anf.Native (DataOp.Get kind policy) _ -> [(kind, policy)]
+  | _ -> []
+
+let tags fn =
+  let mask op =
+    match op with
+    | Machine.Imm Machine.BitAnd _ 1 -> true
+    | _ -> false
+  List.length (List.filter mask (ScalarCodeTests.operations fn))
+
+let accesses result =
+  match ArrayElementTests.inspect result "M.dot" with
+  | Some (ops, entry) -> Some (List.concatMap read ops, tags entry, ScalarCodeTests.calls entry)
+  | _ -> None
+
+let check text a b masks =
+  let result = run text base
+  let expected = ([(a, DataOp.Proven), (b, DataOp.Checked)], masks, ["fai_array_index_panic"])
+  let message = String.join "; " (List.map (fun d -> d.issue.message) result.output.diagnostics)
+  Expect.isTrue (text ++ message) (accesses result = Some expected)
+
+let shadow _ =
+  let result = run matrix (FunctionalBackend.configure { enabled with shadow = true } base)
+  let kind = DataOp.TaggedInt DataOp.Shadow
+  match accesses result with
+  | Some (ops, masks, calls) ->
+    let count name = List.length (List.filter (fun s -> s = name) calls)
+    Expect.isTrue "one index proof and two independent slot proofs" (ops = [
+      (kind, DataOp.Shadow),
+      (kind, DataOp.Checked)
+    ] && masks = 2 && count "fai_bce_unsound_panic" = 3 && count "fai_array_index_panic" = 1)
+  | _ -> Expect.fail matrix
+
+let lifted _ =
+  let text =
+    row ++ col ++ "let total n =\n  let a = left n\n  let b = right n\n  " ++ fold "(Array.unsafeGet 0 xs + Array.unsafeGet 0 ys)"
+  let result = run text base
+  let (_, reply) = Query.get (FunctionalBackend.CheckedAccess (Global.name "M" "total")) result.db
+  match reply.result with
+  | Ok (FunctionalBackend.Body def) ->
+    let ops fn =
+      List.concatMap (fun b -> List.concatMap (fun item -> read item.op) b.bindings) fn.blocks
+    let actual = List.concatMap ops (Dict.values def.lambdas)
+    Expect.isTrue "the lifted reader gets the captured row and current column" (actual = [
+      (tagged, DataOp.Checked),
+      (tagged, DataOp.Checked)
+    ] && Option.isSome (ArrayElementTests.inspect result "M.total"))
+  | _ -> Expect.fail text
+
+let changed _ =
+  let mixed = program "left n" "Array.unsafeSet 0 [| 9223372036854775807 |] (right n)"
+  let initial = run matrix base
+  let revised = run mixed initial.db
+  let clean = run mixed base
+  let restored = run matrix revised.db
+  let same a b = a.output = b.output && accesses a = accesses b
+  Expect.isTrue "a captured array edit changes only the applicable slot proof" (accesses initial <> accesses revised && same revised clean && same restored initial)
+
+let reader =
+  "scan : Int -> Array Int -> Int\nlet scan i xs = if i <= 0 then Array.unsafeGet 0 xs else scan (i - 1) xs\n"
+
+let scan use expected =
+  let source = reader ++ row ++ "let total n =\n  let rows = left n\n  " ++ use
+  match ArrayElementTests.inspect (run source base) "M.scan" with
+  | Some (ops, _) ->
+    Expect.isTrue source (List.map (fun (kind, _) -> kind) (List.concatMap read ops) = [expected])
+  | _ -> Expect.fail source
+
+let mixed = "[| [| 1 |], [| -9223372036854775808 |] |]"
+
+// Expression duplication can put the same lifted body at two creation
+// sites, even if each individual closure appears in just one fold.
+let duplicate _ =
+  let shape = { inputs = [Anf.Word, Anf.Word], output = Anf.Word }
+  let fold = Global.name "Array" "foldl"
+  let step source seed before =
+    let (fn, a) = Anf.add 0 Anf.Word (Anf.Closure 3 []) before
+    Anf.add 0 Anf.Word (Anf.Direct fold [fn, seed, source]) a
+  let (seed, a) = Anf.add 0 Anf.Word (Anf.Immediate 1) (Anf.begin shape.inputs)
+  let (left, b) = step 0 seed a
+  let (right, c) = step 1 left b
+  match Anf.function (-1) shape [] [0, 1] (Anf.finish (Anf.Return right) c) with
+  | Err reason -> Expect.fail reason
+  | Ok entry ->
+    let lifted = { entry with blocks = [], id = 3 }
+    let links = FoldArguments.collect entry [lifted]
+    Expect.isTrue "one construction cannot justify both callers" (Dict.get 3 links = Some None)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "integer elements in nested folds" [
+  Test.test "the two lifted callbacks preserve both array facts" (fun _ ->
+    check matrix tagged tagged 0),
+  Test.test "two constructions of the same lifted function are ambiguous" duplicate,
+  Test.test "a shorter column still checks its own length" (fun _ ->
+    check (program "left n" "right (n - 1)") tagged tagged 0),
+  Test.test "one wide row weakens only the captured input" (fun _ ->
+    check (program mixed "right n") wide tagged 1),
+  Test.test "one wide column weakens only the callback argument" (fun _ ->
+    check (program "left n" mixed) tagged wide 1),
+  Test.test "replacing a row can introduce a box" (fun _ ->
+    check (program "Array.unsafeSet 0 [| 4611686018427387904 |] (left n)" "right n") wide tagged 1),
+  Test.test "an extra caller with unrelated arrays remains conservative" (fun _ ->
+    check (matrix ++ "\nlet other x y = dot 0 0 x y") wide wide 2),
+  Test.test "a typed access inside a lifted body has its own register map" lifted,
+  Test.test "an ordinary generated fold reads the inner buffer" (fun _ ->
+    scan "Array.foldl (fun acc xs -> acc + scan 0 xs) 0 rows" tagged),
+  Test.test "a saved callback also has another caller" (fun _ ->
+    scan "let add = fun acc xs -> acc + scan 0 xs\n  Array.foldl add 0 rows + add 0 [| 9223372036854775807 |]" wide),
+  Test.test "the accumulator is independent of the source elements" (fun _ ->
+    scan "let advance = fun acc xs -> if scan 0 acc = 1 then xs else [| 9223372036854775807 |]\n  Array.foldl advance [| 0 |] rows" wide),
+  Test.test "a different fold cannot supply the element argument" (fun _ ->
+    scan "let foldl = fun f xs -> f 0 [| 9223372036854775807 |]\n  foldl (fun acc row -> acc + scan 0 row) rows" wide),
+  Test.test "shadow checks cover both slots and the left index" shadow,
+  Test.test "a captured input edit and revert agree with fresh workers" changed
+]

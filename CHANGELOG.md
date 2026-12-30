@@ -43,7 +43,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Integer array builders and scans can skip boxing and tag checks when
   every stored value fits the signed immediate range. This includes
-  materialized zero-based ranges and small signed remainders.
+  materialized zero-based ranges and small signed remainders. Nested
+  `Array.foldl` callbacks can carry this information for each inner array.
 - On Linux x86-64, standalone `Array.range` and `Array.repeat` can prepare
   writable pages in batches or use transparent huge pages for large fills.
   Capacity hints remain lazy and large mappings still release at final drop.

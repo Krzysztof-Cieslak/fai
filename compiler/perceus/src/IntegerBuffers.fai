@@ -10,8 +10,27 @@ let traverse n total =
 
 let shared n = traverse n 0
 
+let row width i = Array.init width (fun j -> (i + j) % 4)
+
+let rows width = Array.init width (fun i -> row width i)
+
+let product i total xs ys =
+  if i >= Array.length xs then
+    total
+  else
+    product (i + 1) (total + Array.unsafeGet i xs * Array.unsafeGet i ys) xs ys
+
+let multiply width =
+  let left = rows width
+  let right = rows width
+  Array.foldl (fun acc xs ->
+    acc + Array.foldl (fun inner ys -> inner + product 0 0 xs ys) 0 right) 0 left
+
+let products n total = if n <= 0 then total else products (n - 1) (total + multiply 8)
+
 internal select : String -> Option (Int -> Int)
 let select key =
   match key with
   | "sharedRange" -> Some shared
+  | "rowProducts" -> Some (fun n -> products n 0)
   | _ -> None

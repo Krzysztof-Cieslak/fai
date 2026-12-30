@@ -322,10 +322,10 @@ let ranges bodies eligible =
     let proposed = propose { ctx with table = lengths } lengths 6
     verify { ctx with table = proposed } 16
 
-internal type Proof = { elements : Set Int, indices : IndexProof.Proof }
+internal type Proof = { elements : ArrayElements.Sites, indices : IndexProof.Proof }
 
 internal none : Proof
-let none = { elements = Set.empty, indices = IndexProof.none }
+let none = { elements = Dict.empty, indices = IndexProof.none }
 
 // Use the same closed set of callers for both analyses. Project only the
 // decisions needed by this definition into its individual query result.
@@ -340,12 +340,13 @@ let solve elements bodies contracts =
   let prepare name b =
     let extra = List.map (fun f -> (f.fn, f.evidence)) b.extra
     ArrayElements.body (local name b) (at name) b.entry.fn b.entry.evidence extra
+  let needed b =
+    ArrayElements.needed b.entry.fn || List.any (fun f -> ArrayElements.needed f.fn) b.extra
   let sites =
-    if elements && not (Dict.isEmpty table) && List.any (fun b ->
-      ArrayElements.needed b.entry.fn) (Dict.values bodies) then
+    if elements && not (Dict.isEmpty table) && List.any needed (Dict.values bodies) then
       ArrayElements.solve (Dict.map prepare bodies)
     else
       Dict.empty
   let project name shape =
-    (shape, { elements = Dict.getOr Set.empty name sites, indices = at name })
+    (shape, { elements = Dict.getOr Dict.empty name sites, indices = at name })
   Dict.map project table

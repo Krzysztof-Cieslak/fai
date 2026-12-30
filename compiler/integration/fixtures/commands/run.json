@@ -16,6 +16,23 @@
     "stderr": "fai runtime error: array index out of bounds\n",
     "trap": true
   },
+  "a shorter nested array traps after the first product in native code": {
+    "files": {"Main.fai": "module Main\nlet dot i acc xs ys = if i >= Array.length xs then acc else dot (i + 1) (acc + Array.unsafeGet i xs * Array.unsafeGet i ys) xs ys\npublic main : Runtime -> Unit / { Console }\nlet main r =\n  let rows = [| [| 2, 3 |] |]\n  let cols = [| [| 4, 5 |], [| 4 |] |]\n  Array.foldl (fun _ xs -> Array.foldl (fun _ ys -> r.console.writeLine (Int.toString (dot 0 0 xs ys))) () cols) () rows\n"},
+    "args": ["build", "Main.fai"],
+    "execute": true,
+    "exit": 134,
+    "stdout": "23\n",
+    "stderr": "fai runtime error: array index out of bounds\n",
+    "trap": true
+  },
+  "a shorter nested array traps after the first product in the worker": {
+    "files": {"Main.fai": "module Main\nlet dot i acc xs ys = if i >= Array.length xs then acc else dot (i + 1) (acc + Array.unsafeGet i xs * Array.unsafeGet i ys) xs ys\npublic main : Runtime -> Unit / { Console }\nlet main r =\n  let rows = [| [| 2, 3 |] |]\n  let cols = [| [| 4, 5 |], [| 4 |] |]\n  Array.foldl (fun _ xs -> Array.foldl (fun _ ys -> r.console.writeLine (Int.toString (dot 0 0 xs ys))) () cols) () rows\n"},
+    "args": ["run", "Main.fai"],
+    "exit": 134,
+    "stdout": "23\n",
+    "stderr": "fai runtime error: array index out of bounds\n",
+    "trap": true
+  },
   "build json envelope reports the artifact": {
     "files": {"Calc.fai": "module Calc\n\npublic main : Runtime -> Unit / { Console }\nlet main runtime = runtime.console.writeLine \"ok\"\n"},
     "args": ["build", "Calc.fai"],

@@ -31,9 +31,22 @@ let residue bits =
   let reference = List.map (fun i -> (x * (i + 1)) % 7) (List.range 0 37)
   Expect.isTrue "signed remainders after wrapping" (Array.toList xs = reference && Array.sum xs = List.sum reference)
 
+let products ctx =
+  // In each column every residue occurs twice. The sum of all inner
+  // products equals the sum of the products of the column totals.
+  let answer n = n * 8 * 12 * 12
+  let check n stats = Expect.all [
+    count "two outer arrays and sixteen rows per iteration" (18 * n) stats.allocations,
+    count "all rows stay live through multiplication" 18 stats.peakLiveObjects,
+    count "each row is borrowed" 0 stats.arrayCopies,
+    count "no retained callback allocation" 0 stats.closureAllocations
+  ]
+  RuntimeStats.bounded "rowProducts" 2 256 answer check ctx
+
 tests : Test.Suite Test.Context { Env, ProcessHost.Process }
 let tests = Test.describe "integer array storage" [
   Test.test "two traversals retain exactly one source" ranges,
+  Test.test "a nested fold retains and releases both matrices" products,
   Test.property "one wide write preserves both snapshots" (Test.tuple2 Test.int Test.bool) mixed,
   Test.property "a wrapped initializer can produce negative residues" Test.floatAll residue
 ]
