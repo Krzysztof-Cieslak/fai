@@ -1,0 +1,118 @@
+module ReturnContextTests
+
+let triangular n = n * (n + 1) / 2
+
+let deep left ctx =
+  let n = 100001
+  let name = if left then "returnLeft" else "returnRight"
+  let expected = if left then n - triangular n else (n + 1) / 2 - n
+  RuntimeStats.measure ctx name n expected (fun stats -> Expect.all [
+    RuntimeStats.count "only input nodes" (2 * n + 1) stats.allocations,
+    RuntimeStats.count "one leaf and one binary cell per level" (40 * n + 16) stats.allocatedBytes
+  ])
+
+let shared ctx =
+  let n = 100001
+  RuntimeStats.measure ctx "returnShared" n (2 * (n - triangular n)) (fun stats -> Expect.all [
+    RuntimeStats.count "one independent frame per shared fork" (3 * n + 1) stats.allocations,
+    RuntimeStats.count "both visits use the same pending cell" (64 * n + 16) stats.allocatedBytes,
+    RuntimeStats.count "the first traversal retains every input node" (3 * n + 1) stats.peakLiveObjects
+  ])
+
+let wide ctx =
+  let n = 4096
+  RuntimeStats.measure ctx "returnWide" n (0 - triangular n) (fun stats ->
+    RuntimeStats.count "only the input leaf holds a boxed wide integer" (2 * n + 2) stats.allocations)
+
+let nested shared ctx =
+  let n = 100001
+  let job = if shared then "returnNestedShared" else "returnNested"
+  let count = 3 * n + 1 + (if shared then 2 * n else 0)
+  let bytes = 72 * n + 16 + (if shared then 56 * n else 0)
+  RuntimeStats.measure ctx job n (if shared then
+    6 * n
+  else
+    3 * n) (fun stats -> Expect.all [
+    RuntimeStats.count "separate credits for the pair and the outer node" count stats.allocations,
+    RuntimeStats.count "each layer keeps its physical width" bytes stats.allocatedBytes,
+    RuntimeStats.count "a second visit needs no replacement path" bytes stats.peakLiveBytes
+  ])
+
+let repeated =
+  RuntimeStats.bounded "returnAgain" 3 4097 (fun n ->
+    (n + 1) * (n - triangular 65)) (fun n stats -> Expect.all [
+    RuntimeStats.count "temporary path released between calls" 196 stats.peakLiveObjects,
+    RuntimeStats.count "the final traversal consumes the input" (131 + 65 * n) stats.allocations
+  ])
+
+let simplified ctx =
+  let n = 100001
+  RuntimeStats.measure ctx "returnSimplify" n n (fun stats ->
+    RuntimeStats.count "no work list or discarded sums" (n + 1) stats.allocations)
+
+let rebuilt ctx =
+  let n = 100001
+  RuntimeStats.measure ctx "returnRebuilt" n (n + triangular n) (fun stats -> Expect.all [
+    RuntimeStats.count "no separate output nodes" (2 * n + 1) stats.allocations,
+    RuntimeStats.count "the result fits in the input" (40 * n + 16) stats.peakLiveBytes
+  ])
+
+type Tree =
+  | Leaf Int
+  | Minus Tree Tree
+  | Times Tree Tree
+  | Plus Tree Tree
+
+let evaluate tree =
+  match tree with
+  | Leaf n -> n
+  | Minus l r -> evaluate l - evaluate r
+  | Times l r -> evaluate l * evaluate r
+  | Plus l r -> evaluate l + evaluate r
+
+let arithmetic values =
+  let step (tree, answer) x =
+    match x % 4 with
+    | 0 -> (Plus tree (Leaf x), answer + x)
+    | 1 -> (Minus (Leaf x) tree, x - answer)
+    | 2 -> (Times tree (Leaf x), answer * x)
+    | _ -> (Minus tree (Leaf x), answer - x)
+  let (input, expected) = List.foldl step (Leaf 17, 17) values
+  let both = Minus (Plus input (Leaf 1)) (Times (Leaf 3) input)
+  let first = evaluate both
+  let second = evaluate input
+  Expect.all [
+    Expect.equal Int.toString (expected + 1 - 3 * expected) first,
+    Expect.equal Int.toString expected second
+  ]
+
+type Choice =
+  | Number Float
+  | Prefer Choice Choice
+
+let choose tree =
+  match tree with
+  | Number x -> x
+  | Prefer l r ->
+    let x = choose l
+    let y = choose r
+    if y = 0.0 then x else y
+
+let floating x =
+  let result = choose (Prefer (Number x) (Number 0.0))
+  Expect.equal Int.toString (Float.toBits x) (Float.toBits result)
+
+tests : Test.Suite Test.Context { Concurrency, Env, ProcessHost.Process }
+let tests = Test.describe "return context storage" [
+  Test.test "left-deep subtraction uses the consumed forks" (deep true),
+  Test.test "right-deep subtraction preserves operand order" (deep false),
+  Test.test "a retained tree is intact for a second evaluation" shared,
+  Test.test "every pending left result can exceed the tagged range" wide,
+  Test.test "two differently sized cells cover all live operands" (nested false),
+  Test.test "shared products copy each consumed layer only once" (nested true),
+  Test.test "repeated evaluation retains a bounded working set" repeated,
+  Test.test "a helper can select an existing child after both recursive calls" simplified,
+  Test.test "a conditional helper can spend the pending cell on its result" rebuilt,
+  Test.property "shared subtrees preserve operation order and wrapping" (Test.list Test.int) arithmetic,
+  Test.property "a saved Float retains its exact bits" Test.floatAll floating
+]

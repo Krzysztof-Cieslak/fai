@@ -169,6 +169,8 @@ let answer = 1 / 0
 let alias bytes = (Bytes.slice 0 128 bytes, Bytes.toString bytes)
 let clean cc f = Wire.cleanup cc f
 let allocating cc x = Wire.cleanup cc (fun _ -> [x])
+type Expr = Number Int | Minus Expr Expr
+let value tree = match tree with | Number x -> x | Minus a b -> value a - value b
 """
         write(self.source, source)
         info = json.loads(self.invoke("build-info").stdout)
@@ -209,6 +211,12 @@ let allocating cc x = Wire.cleanup cc (fun _ -> [x])
         assert tree["total"]["stack"] == "unknown", tree
         assert any(row["kind"] == "contextLoop" and row["symbol"] == "Dict.map"
                    for row in tree["findings"]), tree
+        value = self.compare("query", "memory", "Main.value", "--explain")
+        assert value["total"]["stack"] == "constant" and value["total"]["dataCells"]["kind"] == "mayRepeat"
+        assert value["conditions"][0]["kind"] == "uniqueGraph"
+        assert value["assuming"]["total"]["allocation"]["maxObjects"] == 0
+        assert any(row["kind"] == "contextLoop" and "2 return points" in row["message"]
+                   for row in value["findings"]), value
         length = self.compare("query", "memory", "Array.length")
         assert length["total"]["allocation"]["maxObjects"] == 0
         cleanup = self.compare("query", "memory", "Main.clean")
@@ -229,11 +237,17 @@ let allocating cc x = Wire.cleanup cc (fun _ -> [x])
         assert b"List.singletons" in human.stdout and b"24 B" in human.stdout and b"[x]" in human.stdout
         assert self.source.read_text(encoding="utf-8") == source
         pid = self.pid()
+        write(self.source, source.replace("value a - value b", "value a - value a"))
+        rejected = self.compare("query", "memory", "Main.value", "--explain")
+        assert rejected["total"]["stack"] == "mayGrow"
+        assert any(row["kind"] == "contextRejected" and "still needed" in row["message"]
+                   for row in rejected["findings"]), rejected
         write(self.source, source.replace("let reverse xs = List.reverse xs", "let reverse xs = [xs]"))
         edited = self.compare("query", "memory", "Main.reverse")
         assert edited["total"]["allocation"]["maxObjects"] == 1 and not edited["conditions"]
         write(self.source, source)
         assert self.compare("query", "memory", "Main.reverse", "--explain") == reverse
+        assert self.compare("query", "memory", "Main.value", "--explain") == value
         assert self.pid() == pid
 
     def standard_memory(self):

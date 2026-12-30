@@ -235,9 +235,9 @@ immutable value semantics. Sequence fusion removes intermediate collections,
 further reducing allocations—all without manual frees or a tracing collector.
 
 Fai also draws on [*FP²: Fully in-Place Functional Programming*](https://doi.org/10.1145/3607840)
-by Anton Lorenzen, Daan Leijen, and Wouter Swierstra. For `Dict.map`, the
-[compiler](compiler/src/core/ReusableContexts.fai) can track unvisited branches
-in the tree itself (§3), keeping the traversal's stack use constant.
+by Anton Lorenzen, Daan Leijen, and Wouter Swierstra. For `Dict.map` and
+[recursive expression evaluation](samples/Postorder.fai), the compiler can
+store pending work in the tree itself (§3), keeping stack use constant.
 [`Deque`](std/collections/Deque.fai) adapts the paper's finger tree (§4.3) to
 reuse storage when moving an item from one end to the other. Both techniques
 copy shared nodes as needed to preserve earlier versions.

@@ -140,14 +140,27 @@ let unknown _ =
 let tree _ =
   let source =
     "type Tree = | Leaf Int | Add Tree Tree | Mul Tree Tree\nlet f tree = match tree with | Leaf n -> n | Add a b -> f a + f b | Mul a b -> f a * f b"
-  ScalarCodeTests.inspect source (fun fn ->
-    count "fai_take_fields" fn = 2 && count "fai_data_field" fn = 0 && count "fai_dup" fn = 0)
+  let ordinary = { FunctionalOptimize.enabled with returnContexts = false }
+  // Each branch transfers the input and then its first pending cell.
+  // The last pop also reads a scalar and acquires only the parent link.
+  Expect.all [
+    ScalarCodeTests.configured ordinary source (fun fn ->
+      count "fai_take_fields" fn = 2 && count "fai_data_field" fn = 0 && count "fai_dup" fn = 0),
+    ScalarCodeTests.inspect source (fun fn ->
+      count "fai_reset_fields" fn = 4 && count "fai_data_field" fn = 0 && count "fai_dup" fn = 2)
+  ]
 
 let partial _ =
   let source =
     "type T = | End | A String String | B T T\nlet f v = match v with | End -> \"\" | A a _ -> a | B a b -> f a ++ f b"
-  ScalarCodeTests.inspect source (fun fn ->
-    count "fai_take_fields" fn = 1 && count "fai_data_field" fn = 0 && count "fai_dup" fn = 1)
+  let complete fn =
+    count "fai_take_fields" fn = 1 && count "fai_data_field" fn = 0 && count "fai_dup" fn = 1
+  Expect.all [
+    ScalarCodeTests.configured { FunctionalOptimize.enabled with
+      returnContexts = false
+    } source complete,
+    ScalarCodeTests.inspect source (fun fn -> complete fn && count "fai_reset_fields" fn = 2)
+  ]
 
 let borrowed _ =
   let source =

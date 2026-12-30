@@ -335,6 +335,129 @@ class TraversalTests(unittest.TestCase):
             ownership.traversal(self.fn, self.types, self.blocks)
 
 
+class ReturnTraversalTests(unittest.TestCase):
+    def setUp(self):
+        self.points = [
+            {"push": 9, "resume": 5, "target": 1, "child": 17,
+             "cells": [[1, 2]], "saved": [[18, 21]]},
+            {"push": 5, "resume": 6, "target": 1, "child": 21,
+             "cells": [[4, 2]], "saved": [[3, 26]]},
+        ]
+        self.fn = {
+            "parameters": [0], "loans": [], "signature": {"arguments": ["word"], "result": "int"},
+            "compactFields": [[i, "uniform"] for i in (17, 18, 20, 21, 24)],
+            "traversal": ["return", 1, 2, {"entries": [1], "points": self.points}],
+        }
+        self.types = {i: "word" for i in range(28)}
+        self.types.update({i: "int" for i in (3, 6, 7, 9, 11, 12, 14, 26, 27)})
+        self.types.update({22: "float", 25: "float"})
+
+        def block(exit, *steps, params=()):
+            return {"exit": exit, "params": list(params), "inherited": [],
+                    "steps": [["eval", reg, 0, op, operands, None] for reg, op, operands in steps]}
+
+        self.blocks = {
+            0: block(["jump", 1, [0, 5]], (5, ["immediate", 1], []), params=[0]),
+            2: block(["branch", 8, 3, 4], (6, ["tag", ["mixed"]], [4]),
+                     (7, ["literal", 0], []), (8, ["compare", "="], [7, 6]), params=[3, 4]),
+            3: block(["return", 3]),
+            4: block(["branch", 10, 5, 6], (9, ["literal", 1], []), (10, ["compare", "="], [9, 6])),
+            1: block(["branch", 13, 7, 9], (11, ["tag", ["mixed"]], [1]),
+                     (12, ["literal", 0], []), (13, ["compare", "="], [12, 11]), params=[1, 2]),
+            7: block(["jump", 2, [14, 2]], (14, ["literal", 1], [])),
+            9: block(["jump", 1, [17, 19]], (17, ["field", 0, 2], [1]),
+                     (18, ["field", 1, 2], [1]), (19, ["make", 1], [2, 18])),
+            5: block(["jump", 1, [21, 23]], (20, ["field", 0, 2], [4]),
+                     (21, ["field", 1, 2], [4]), (22, ["native", ["fromBits"]], [3]),
+                     (23, ["make", 2], [20, 22])),
+            6: block(["jump", 2, [27, 24]], (24, ["field", 0, 2], [4]),
+                     (25, ["field", 1, 2], [4]), (26, ["native", ["toBits"]], [25]),
+                     (27, ["arithmetic", "-"], [26, 3])),
+        }
+
+    def verify(self):
+        ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_pending_input_and_full_width_result(self):
+        self.verify()
+
+    def test_missing_second_handler(self):
+        self.points.pop()
+        with self.assertRaisesRegex(ValueError, "misdirected return point"):
+            self.verify()
+
+    def test_swapped_branches(self):
+        self.blocks[4]["exit"][2:] = [6, 5]
+        with self.assertRaisesRegex(ValueError, "misdirected return point"):
+            self.verify()
+
+    def test_branch_into_a_handler(self):
+        self.blocks[7]["exit"] = ["jump", 6, []]
+        with self.assertRaisesRegex(ValueError, "unguarded return dispatch"):
+            self.verify()
+
+    def test_changed_width(self):
+        self.points[1]["cells"][0][1] = 3
+        with self.assertRaisesRegex(ValueError, "invalid private constructor"):
+            self.verify()
+
+    def test_missing_second_bitcast(self):
+        self.blocks[6]["steps"][2][3] = ["native", ["toInt"]]
+        with self.assertRaisesRegex(ValueError, "invalid saved integer"):
+            self.verify()
+
+    def test_missing_first_bitcast(self):
+        self.blocks[5]["steps"][2][3] = ["native", ["toFloat"]]
+        with self.assertRaisesRegex(ValueError, "invalid saved integer"):
+            self.verify()
+
+    def test_link_cannot_become_a_pending_child(self):
+        self.points[1]["child"] = 20
+        self.blocks[5]["exit"][2][0] = 20
+        with self.assertRaisesRegex(ValueError, "invalid return arguments"):
+            self.verify()
+
+    def test_input_cannot_become_the_parent_link(self):
+        self.blocks[9]["steps"][-1][4][0] = 17
+        with self.assertRaisesRegex(ValueError, "wrong saved return link"):
+            self.verify()
+
+    def test_result_cannot_skip_a_parent(self):
+        self.blocks[6]["exit"][2][1] = 4
+        with self.assertRaisesRegex(ValueError, "wrong enclosing return link"):
+            self.verify()
+
+    def test_integer_payload_cannot_be_scanned_as_an_owner(self):
+        self.types[25] = "word"
+        with self.assertRaisesRegex(ValueError, "invalid return load"):
+            self.verify()
+
+    def test_private_link_cannot_escape(self):
+        self.blocks[5]["steps"].append(["eval", 31, 0, ["call", ["M", "g"]], [20], None])
+        with self.assertRaisesRegex(ValueError, "private return link escaped"):
+            self.verify()
+
+    def test_unverified_restore(self):
+        self.points[0]["saved"] = []
+        with self.assertRaisesRegex(ValueError, "invalid return padding"):
+            self.verify()
+
+    def test_copied_child_does_not_prove_unique_descent(self):
+        self.blocks[9]["steps"].append(["dup", 18])
+        with self.assertRaisesRegex(ValueError, "invalid pending child"):
+            self.verify()
+
+    def test_unknown_input_layout(self):
+        self.fn["compactFields"].pop(0)
+        with self.assertRaisesRegex(ValueError, "invalid pending child"):
+            self.verify()
+
+    def test_repeated_register_cannot_forge_a_private_load(self):
+        self.blocks[7]["steps"].append(["eval", 25, 0, ["field", 1, 2], [4], None])
+        with self.assertRaisesRegex(ValueError, "repeated return register"):
+            self.verify()
+
+
 class FoldTraversalTests(unittest.TestCase):
     def setUp(self):
         self.fn = {"traversal": ["fold", 1, 2, [[1, 3, [0, 2], None]]],

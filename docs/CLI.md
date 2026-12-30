@@ -1237,6 +1237,15 @@ The first 32 pending levels have bounded frame storage for shared nodes.
 Deeper shared paths can need temporary heap cells. The unconditional bound
 accounts for this possibility even when a particular input fits in the frame.
 
+For a postorder reduction, `contextLoop` gives the number of return points
+and the most cells used by one pending call. Try `fai -C samples query
+memory Postorder.eval --explain`. The `uniqueGraph` condition covers
+the input cells; retained paths can require temporary copies. A saved
+`Int` or `Float` uses a scalar slot. Constructing an output or calling a
+helper can still allocate. `contextRejected` explains why a candidate
+kept recursive calls, for example when the live values and their links
+would exceed the available storage. The stack bound includes those calls.
+
 The analyzer counts the base case once when at most one call into the same
 recursive group is possible along each path. Work before descent or after
 return can still repeat. A branch that makes two recursive calls can reach

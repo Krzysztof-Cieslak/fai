@@ -192,7 +192,9 @@ let operation ctx state binding reuse =
     | _ -> one (NativeOps.discriminant layout (reg base) builder)
   | Anf.Field base index _ ->
     let borrowed = Set.member binding.id ctx.fn.loans
-    if rep binding.id = Anf.Real then
+    if rep binding.id = Anf.Real && ctx.definition.native && NativeFields.pending ctx.fn.original base then
+      one (Flow.emit Machine.F64 (Machine.Load Machine.F64 (reg base) (8 + 8 * index)) builder)
+    else if rep binding.id = Anf.Real then
       one (NativeFields.floating (reg base) index builder)
     else
       match Dict.get binding.id ctx.compactFields with
@@ -671,7 +673,12 @@ let emitBlock ctx state block =
         NativeFields.detach false plan.group owner table initial.builder
       let ready = steps ctx { initial with builder = started, registers = loaded } plan.work
       let fields = List.map (slot ready.registers) plan.fields
-      let rebuilt = reconstruct ctx ready.registers None token plan.tag fields ready.builder
+      let mask = NativeLayout.bitmap ctx.fn.original.repr plan.fields
+      let rebuilt =
+        if mask = 0 then
+          reconstruct ctx ready.registers None token plan.tag fields ready.builder
+        else
+          NativeFields.scalar mask token plan.tag fields ready.builder
       steps ctx (computed ready plan.id rebuilt) plan.rest
   let cleaned =
     match block.exit with

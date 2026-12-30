@@ -34,6 +34,7 @@ def scalar_answers():
 
 
 CASES = {
+    "ReturnVisits": ("4097\n9223372036846385152\n9223372036846385151\n9\n2\n3\n4\n", "no-return-contexts"),
     "TextValidation": ("1\n0\n-1\n-6\n-1\n-200\n20000\n100\n", "no-fusion"),
     "MapArguments": ("30006\n6\n-9223372036854775808\n42\n42\n-9223372036854775808\n-9223372036854775808\n"
                      "λ🦀\nsource\n3\n4\n17\nprefix\n0\n27\n", "no-callbacks"),
@@ -175,7 +176,16 @@ def controls(name, enabled, disabled):
     check(enabled["signatures"] == disabled["signatures"] and enabled["locals"] == disabled["locals"],
           f"{name}: control changed inference")
     savings = disabled["counters"]["allocations"] - enabled["counters"]["allocations"]
-    if name == "TextValidation":
+    if name == "ReturnVisits":
+        for member in ("value", "height", "run"):
+            key = "ReturnVisits." + member
+            on, off = (run["native"][key] for run in (enabled, disabled))
+            check(on["selfCalls"] == 0 and off["selfCalls"] > 0,
+                  f"{key}: expected private jumps and an ordinary recursive control")
+        # Height and the first evaluation retain the input. The second
+        # evaluation consumes it. No pending integer needs a separate box.
+        check(savings == -8192, "expected one pending cell per retained fork and evaluation")
+    elif name == "TextValidation":
         on = enabled["native"]["TextValidation.inspect"]["imports"]
         off = disabled["native"]["TextValidation.inspect"]["imports"]
         check("fai_string_bytes_all_table" in on and "fai_string_bytes_all_table" not in off
@@ -241,8 +251,12 @@ def controls(name, enabled, disabled):
               and savings >= 10_000, "checked slices must avoid one Result cell per iteration")
     elif name == "BranchFields":
         for run in (enabled, disabled):
-            check("fai_take_fields" in run["native"]["BranchFields.eval"]["imports"],
-                  "recursive branch lost its child transfers")
+            entry = run["native"]["BranchFields.eval"]
+            # Each branch transfers its children into a pending cell;
+            # only the final scalar pop acquires the parent separately.
+            check("fai_reset_fields" in entry["imports"] and "fai_data_field" not in entry["imports"]
+                  and entry["selfCalls"] == 0 and entry["dupCalls"] == 2,
+                  "recursive branch lost its reusable child transfers")
         check(savings > 0, "the constant tree did not exercise permanent storage")
     elif name == "DecimalSlots":
         temporary = "fai_format_int_in_slot"

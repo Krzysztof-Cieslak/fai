@@ -129,6 +129,7 @@ let array _ =
     blocks = [{ bindings = [inspect], exit = Anf.Return 2, label = { id = 0, params = [0, 1] } }],
     captures = [],
     compactFields = Dict.empty,
+    contextFailure = None,
     counts = Dict.empty,
     id = -1,
     projections = Dict.empty,

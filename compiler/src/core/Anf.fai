@@ -77,9 +77,32 @@ internal type Shell = { index : Int, tag : Int, width : Int }
 
 internal type Path = { children : List Int, shell : Option Shell, tag : Int, width : Int }
 
+// Each suspended call has one constructor tag and one resume block.
+// Cells pair an available owner with its width, outermost first. A saved
+// value names the original register and its fresh binding on resumption.
+internal type ReturnPoint = {
+  cells : List (Int * Int),
+  child : Int,
+  push : Int,
+  resume : Int,
+  saved : List (Int * Int),
+  target : Int
+}
+
+internal type ReturnLoop = { entries : List Label, points : List ReturnPoint }
+
+internal type ContextFailure =
+  | ContextLayout
+  | ContextOwner
+  | ContextSpace
+  | ContextArguments
+  | ContextControl
+  | ContextBudget
+
 internal type TraversalKind =
   | Mapping
   | Folding
+  | Returning ReturnLoop
 
 // Private tags start at one. A map resumes once per child. A fold
 // transfers its last child directly, resuming only between visits.
@@ -91,6 +114,7 @@ internal type Function = {
   blocks : List Block,
   captures : List Int,
   compactFields : Dict Int ValueShape.Field,
+  contextFailure : Option ContextFailure,
   counts : Dict Int ValueShape.Count,
   id : Int,
   projections : Dict Int Bool,
@@ -389,6 +413,45 @@ let inputs op =
   | Apply head args | ApplyBorrowed head args -> head :: args
   | External _ args -> args
 
+// Replace only value operands. Tags, widths, field positions, lifted
+// function indices and source origins belong to separate name spaces.
+internal substitute : Dict Int Int -> Operator -> Operator
+let substitute aliases op =
+  let one id = Dict.getOr id id aliases
+  let many = List.map one
+  match op with
+  | Box id -> Box (one id)
+  | Unbox id -> Unbox (one id)
+  | Encode id -> Encode (one id)
+  | Decode id -> Decode (one id)
+  | First id -> First (one id)
+  | Payload id -> Payload (one id)
+  | OptionCast id -> OptionCast (one id)
+  | Part id index -> Part (one id) index
+  | Unpack id tag -> Unpack (one id) tag
+  | Component id index -> Component (one id) index
+  | Tag id layout -> Tag (one id) layout
+  | Field id index width -> Field (one id) index width
+  | FieldAt base index -> FieldAt (one base) (one index)
+  | Negate id -> Negate (one id)
+  | Arithmetic symbol x y -> Arithmetic symbol (one x) (one y)
+  | Compare symbol x y -> Compare symbol (one x) (one y)
+  | Tagged tag id -> Tagged tag (one id)
+  | Pair cursor owner -> Pair (one cursor) (one owner)
+  | Pack args -> Pack (many args)
+  | Bundle args -> Bundle (many args)
+  | Make tag args -> Make tag (many args)
+  | Update base index field -> Update (one base) index (one field)
+  | UpdateAt base index field -> UpdateAt (one base) (one index) (one field)
+  | Direct name args -> Direct name (many args)
+  | Closure site args -> Closure site (many args)
+  | Apply head args -> Apply (one head) (many args)
+  | ApplyBorrowed head args -> ApplyBorrowed (one head) (many args)
+  | Intrinsic code args -> Intrinsic code (many args)
+  | Native code args -> Native code (many args)
+  | External call args -> External call (many args)
+  | Literal _ | Immediate _ | StringValue _ | EmptyOption | GlobalValue _ -> op
+
 internal operands : Exit -> List Int
 let operands exit =
   match exit with
@@ -668,6 +731,7 @@ let function id shape captures arguments builder =
         blocks = live,
         captures = captures,
         compactFields = builder.compactFields,
+        contextFailure = None,
         counts = Dict.empty,
         id = id,
         projections = builder.projections,

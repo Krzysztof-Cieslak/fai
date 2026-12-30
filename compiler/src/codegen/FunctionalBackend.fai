@@ -126,6 +126,7 @@ let settings key input =
       native = opts.native,
       niche = opts.niche,
       results = opts.results,
+      returnContexts = opts.returnContexts,
       shadow = opts.shadow,
       spread = opts.spread
     })

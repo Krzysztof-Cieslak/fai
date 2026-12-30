@@ -1403,8 +1403,11 @@ let checkText ctx locals dest site plan mask builder =
     let (more, fallback) = bindings ctx locals deferred (Anf.enter no good)
     into ctx more dest failure fallback
 
-lower : Context -> Int -> List Int -> List Functional.Pattern -> Int -> TextCheck -> Result (Anf.Function * Dict Global.Name Anf.Function) String
-let lower ctx index captures params root scan =
+// A sum loop can leave non-tail calls in its contribution. Try the
+// original ordered ANF in that case: the artificial accumulator would
+// otherwise have to occupy an additional slot across every descent.
+assemble : Context -> Int -> List Int -> List Functional.Pattern -> Int -> TextCheck -> Bool -> Result (Anf.Function * Anf.Builder * Bool) String
+let assemble ctx index captures params root scan sums =
   let count = List.length captures
   let builder = Anf.begin (List.append (Anf.words count) ctx.shape.inputs)
   let slots = builder.current.params
@@ -1412,7 +1415,7 @@ let lower ctx index captures params root scan =
   let args = List.drop count slots
   let (failure, first) = Anf.reserve [] builder
   let active = { ctx with failure = failure }
-  let (result, inputs, ready) = start active args root first
+  let (result, inputs, ready) = if sums then start active args root first else (Finish, args, first)
   let inherited =
     if index < 0 then 0 else List.length (LocalEvidence.frame ctx.local index).captured
   let evidence = List.drop inherited (OffsetEvidence.slots ctx.keys)
@@ -1426,15 +1429,35 @@ let lower ctx index captures params root scan =
     | Some (plan, mask) -> checkText active locals result root plan mask next
     | None -> into active locals result root next
   let final = Anf.finish Anf.Trap (Anf.enter failure completed)
-  let complete fn =
-    let traversal =
+  Result.map (fun fn -> (fn, final, result <> Finish)) (Anf.function index ctx.shape env args final)
+
+let traversal ctx fn final sum original =
+  let name = ctx.typed.body.id
+  let selected =
+    if List.length fn.arguments = 3 then
+      FoldContexts.optimize ctx.typed final fn
+    else
+      ReusableContexts.optimize ctx.typed final fn
+  if ctx.options.returnContexts && List.member name ctx.typed.body.globals && ReturnPlan.remaining name selected && ReturnPlan.candidate ctx.typed then
+    let candidate = if sum then original () else Ok (fn, final, false)
+    match candidate with
+    | Ok (body, built, _) ->
+      match ReturnContexts.optimize name body with
+      | Ok optimized -> (optimized, built)
+      | Err why -> ({ selected with contextFailure = Some why }, final)
+    | Err _ -> (selected, final)
+  else
+    (selected, final)
+
+lower : Context -> Int -> List Int -> List Functional.Pattern -> Int -> TextCheck -> Result (Anf.Function * Dict Global.Name Anf.Function) String
+let lower ctx index captures params root scan =
+  let build = assemble ctx index captures params root scan
+  let complete (fn, builder, sum) =
+    let (traversal, final) =
       if ctx.self && ctx.options.loops && ctx.options.constructors && Dict.isEmpty ctx.routes then
-        if List.length fn.arguments = 3 then
-          FoldContexts.optimize ctx.typed final fn
-        else
-          ReusableContexts.optimize ctx.typed final fn
+        traversal ctx fn builder sum (fun _ -> build false)
       else
-        fn
+        (fn, builder)
     let known = if index < 0 then parameterCounts ctx.typed traversal else traversal
     let optimized =
       if ctx.self && ctx.options.loops then ScalarLoops.optimize final known else known
@@ -1449,7 +1472,7 @@ let lower ctx index captures params root scan =
       else
         privateCells
     (IndexProof.optimize ctx.options shared, final.generated)
-  Result.map complete (Anf.function index ctx.shape env args final)
+  Result.map complete (build true)
 
 lift : Context -> Int -> FreeVariables.Lambda -> Result (Dict Int Anf.Function) String -> Result (Dict Int Anf.Function) String
 let lift ctx index info acc =

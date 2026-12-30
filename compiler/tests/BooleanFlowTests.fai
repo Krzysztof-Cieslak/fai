@@ -68,6 +68,7 @@ let synthetic steps =
     ],
     captures = [],
     compactFields = Dict.empty,
+    contextFailure = None,
     counts = Dict.empty,
     id = -1,
     projections = Dict.empty,

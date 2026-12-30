@@ -140,6 +140,24 @@ retired; IDs are not reused).
   private frames separately. No proof of exclusivity passes to a callback's
   result. This covers both user trees and `Dict.map`.
 
+- Postorder computations can use the general transformation in
+  [FP² §3.1 and Appendix D](https://doi.org/10.1145/3607840).
+  A backward walk over typed ANF finds the registers live after each
+  recursive call. Invariant arguments remain in the loop. A suspension
+  needs one link per compact input cell plus room for the remaining values.
+  Literal numbers and immediates can be rematerialized. Each resume point
+  pairs the actual stored registers with fresh bindings of the same layout.
+  The scalar bitmap excludes raw slots from reference counting, so an Int
+  can travel by bitcast even outside the tagged range. No user data layout
+  changes. Only private, verified links can reach the return dispatcher.
+  The compiler and the independent snapshot checker trace the loads back
+  to the corresponding stores and the next cursor back to its input field.
+  A tail visit inherits the parent directly. An inlined helper can spend
+  the last frame's storage on a result in one branch and free it in another.
+  The planner bounds each traversal to 16 return points and 128 field
+  positions. If one visit fails the proof, the original lowering remains
+  available, including any existing partial sum or tail loops.
+
 - A fold over a user tree can use the same context technique when it
   threads a uniform accumulator through two children in either order.
   The first child supplies the state for an optional callback, the second

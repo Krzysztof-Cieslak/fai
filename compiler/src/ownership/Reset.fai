@@ -275,9 +275,11 @@ let first pair =
   let (key, _) = pair
   key
 
-let routeSlot calls candidates width nested blocks =
+let routeFrom calls candidates width nested local blocks =
   let needs = List.foldr (needed calls nested) Dict.empty blocks
-  if Option.isNone width && Set.isEmpty (Dict.getOr Set.empty 0 needs) then
+  let active id = not (Set.isEmpty (Dict.getOr Set.empty id needs))
+  let requested = if local then List.any active (Dict.keys candidates) else active 0
+  if Option.isNone width && not requested then
     blocks
   else
     let entry = Option.map (fun size -> (Owned.Incoming, size)) width
@@ -293,13 +295,35 @@ let routeSlot calls candidates width nested blocks =
     let starts = List.foldl saved Dict.empty result.reversed
     List.foldl (fun acc item -> complete starts item acc) [] result.reversed
 
+// A resumed helper can choose whether to rebuild or discard the current
+// node. Keep only the dead storage through its branches. Distinct handler
+// widths share a frame register but never a live token at a join.
+let returnedCells calls candidates up blocks =
+  let frame = Option.withDefault (-1) (List.head (List.reverse up.params))
+  let available groups block =
+    let label = block.label.id
+    match (block.exit, Dict.get frame (Dict.getOr Dict.empty label candidates)) with
+    | (Anf.Branch _ _ _, Some width) ->
+      if List.member (Owned.Drop frame) block.steps then
+        let previous = Dict.getOr Dict.empty width groups
+        Dict.insert width (Dict.insert label (Dict.singleton frame width) previous) groups
+      else
+        groups
+    | _ -> groups
+  let groups = List.foldl available Dict.empty blocks
+  let forward width sources acc = routeFrom calls sources None (Some width) true acc
+  Dict.foldl forward blocks groups
+
 internal route : CallFacts.Table -> Dict Int (Dict Int Int) -> Option Int -> Anf.Function -> List Owned.Block -> List Owned.Block
 let route calls candidates width fn blocks =
   // For a scalar builder the signature proves that the first consumer is
   // either the fresh leaf or the recursive call whose result we rebuild.
   // Forward before that call; its result already supplies the local reset.
   let first = if Option.isSome width && CallFacts.scalarBranches fn then width else None
-  let primary = routeSlot calls candidates width first blocks
+  let primary =
+    match (fn.traversal, width) with
+    | (Some { kind = Anf.Returning _, up | _ }, None) -> returnedCells calls candidates up blocks
+    | _ -> routeFrom calls candidates width first false blocks
   if Option.isNone width || Dict.isEmpty candidates || List.length blocks < 2 then
     primary
   else
@@ -307,7 +331,7 @@ let route calls candidates width fn blocks =
     // neither can be assigned again. Each join keeps only a slot received
     // with the same identity and width from every predecessor.
     List.foldl (fun current _ ->
-      routeSlot calls candidates None width current) primary (List.range 1 Owned.storageLimit)
+      routeFrom calls candidates None width false current) primary (List.range 1 Owned.storageLimit)
 
 // A merge can keep both input lists until it compares their heads. Whichever
 // input it advances dies on the selected edge. Only move that cleanup into a
