@@ -36,7 +36,7 @@ let shape op =
   | DataOp.SetAt elem _ | DataOp.PutSlot elem _ -> sig [v, i, rep elem] v
   | DataOp.Push elem | DataOp.PushReserved elem _ -> sig [v, rep elem] v
   | DataOp.PushImmediate _ -> sig [v, i] v
-  | DataOp.Reserve -> sig [i] v
+  | DataOp.Reserve | DataOp.ReserveForFill -> sig [i] v
   | DataOp.CheckCapacity -> sig [i] i
   | DataOp.Unique -> sig [v] v
   | DataOp.StoreProduct width _ -> sig (v :: i :: List.map (fun _ -> f) (List.range 0 width)) v

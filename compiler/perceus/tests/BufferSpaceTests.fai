@@ -116,6 +116,29 @@ let churn n stats = Expect.all [
   count "equal runs of three allocation classes" (n / 3 * (3 * 32 + 8 * (8 + 128 + 4096))) stats.allocatedBytes
 ]
 
+let ranges name width =
+  let bytes = 32 + 8 * width
+  let answer n = 3 * (width * triangle n + n * triangle (width - 1))
+  let check n stats = Expect.all [
+    count "one source per iteration" n stats.allocations,
+    count "no mapped intermediate" (n * bytes) stats.allocatedBytes,
+    count "both traversals share the source" 0 stats.arrayCopies,
+    count "one live array" 1 stats.peakLiveObjects,
+    count "one array and its alignment prefix" (bytes + 32) (stats.peakBackingBytes - stats.baselineBackingBytes)
+  ]
+  RuntimeStats.bounded name 2 16 answer check
+
+let wideTail _ =
+  let stop = 4611686018427387906
+  let start = stop - 1048577
+  let xs = Array.range start stop
+  Expect.all [
+    count "length" 1048577 (Array.length xs),
+    count "first immediate" start (Array.unsafeGet 0 xs),
+    count "first boxed integer" (stop - 2) (Array.unsafeGet 1048575 xs),
+    count "last boxed integer" (stop - 1) (Array.unsafeGet 1048576 xs)
+  ]
+
 let headers name bytes =
   let check n stats = Expect.all [
     count "each new value keeps the shared prefix intact" n stats.stringCopies,
@@ -162,6 +185,9 @@ let tests = Test.describe "allocator backing after repeated operations" [
   Test.test "alternative constructors transfer both field owners" (RuntimeStats.bounded "transfers" 11 12000 (fun n ->
     if n % 2 = 0 then 4 else 13) (volume 3)),
   Test.test "alternating slab, system and mapped sizes keeps one live buffer" (repeated "churn" triangle churn),
+  Test.test "a repeated dense range needs only its own pages" (ranges "mediumRanges" 100000),
+  Test.test "two traversals release each multi-megabyte range before the next allocation" (ranges "largeRanges" 1048577),
+  Test.test "a large range can cross into boxed integers on the last page" wideTail,
   Test.test "four retained header values bound system storage" (headers "smallHeaders" 8192),
   Test.test "four retained header values release all large mappings" (headers "largeHeaders" 32768)
 ]

@@ -9,6 +9,10 @@ use fai_runtime::{self as rt, allocation_stats as storage};
 
 static LOCK: Mutex<()> = Mutex::new(());
 
+// Multiple huge pages and a partial last page, including both 32-byte prefixes.
+const LARGE_LENGTH: i64 = 1024 * 1024 + 1;
+const LARGE_MAPPING: i64 = 8 * LARGE_LENGTH + 64;
+
 fn array(length: i64) -> rt::Value {
     rt::fai_array_repeat(rt::make_int(length), rt::make_int(7))
 }
@@ -18,7 +22,7 @@ fn empty() {
     assert_eq!((rt::live_count(), rt::live_bytes()), (0, 0));
 }
 
-fn concurrent(iterations: usize) {
+fn concurrent(length: i64, iterations: usize) {
     const WORKERS: usize = 4;
     let start = Barrier::new(WORKERS);
     rt::reset_allocations();
@@ -27,21 +31,29 @@ fn concurrent(iterations: usize) {
             scope.spawn(|| {
                 start.wait();
                 for _ in 0..iterations {
-                    rt::fai_drop(array(4096));
+                    rt::fai_drop(array(length));
                 }
             });
         }
     });
     empty();
     let peak = storage::peak_bytes();
-    assert!(peak > 0 && peak <= WORKERS as i64 * (4096 * 8 + 64), "{peak}");
+    let mapped = length * 8 + 64;
+    assert!((mapped..=WORKERS as i64 * mapped).contains(&peak), "{peak}");
 }
 
 #[test]
 fn fixed_concurrency_keeps_mapping_retention_bounded() {
     let _guard = LOCK.lock().unwrap();
-    concurrent(12);
-    concurrent(12_000);
+    concurrent(4096, 12);
+    concurrent(4096, 12_000);
+}
+
+#[test]
+fn concurrent_multi_megabyte_buffers_release_their_complete_mappings() {
+    let _guard = LOCK.lock().unwrap();
+    concurrent(LARGE_LENGTH, 1);
+    concurrent(LARGE_LENGTH, 16);
 }
 
 fn transfer(length: i64) -> storage::Storage {
@@ -175,6 +187,72 @@ fn an_oversized_reservation_is_released_during_the_task() {
     );
     assert_eq!(rt::read_int(result), 0);
     rt::fai_drop(result);
+    empty();
+}
+
+#[test]
+fn alternating_sizes_keep_only_the_last_cacheable_class_during_the_task() {
+    let _guard = LOCK.lock().unwrap();
+    empty();
+    rt::reset_allocations();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let result = rt::block_on_cancellable(
+        Box::new(move || {
+            // 4,088 slots plus both prefixes fill exactly 32 KiB.
+            for _ in 0..8 {
+                rt::fai_drop(array(4088));
+                rt::fai_drop(array(LARGE_LENGTH));
+                tx.send(storage::current().mapped_bytes).unwrap();
+                rt::fai_drop(array(4089));
+                tx.send(storage::current().mapped_bytes).unwrap();
+            }
+            rt::FAI_UNIT
+        }),
+        None,
+    );
+    assert_eq!(result, rt::FAI_UNIT);
+    assert_eq!(rx.into_iter().collect::<Vec<_>>(), [32 * 1024; 16]);
+    assert_eq!(storage::peak_bytes(), LARGE_MAPPING + 32 * 1024);
+    empty();
+}
+
+#[test]
+fn a_large_string_and_its_independent_bytes_release_one_mapping_at_a_time() {
+    let _guard = LOCK.lock().unwrap();
+    empty();
+    let text = rt::make_str(&"x".repeat((8 * LARGE_LENGTH) as usize));
+    let bytes = rt::fai_bytes_from_string(rt::fai_dup(text));
+    assert_eq!(storage::current().mapped_bytes, 2 * LARGE_MAPPING);
+    rt::fai_drop(text);
+    assert_eq!(storage::current().mapped_bytes, LARGE_MAPPING);
+    assert_eq!(rt::read_int(rt::fai_bytes_length(bytes)), 8 * LARGE_LENGTH);
+    empty();
+}
+
+#[test]
+fn a_live_large_mapping_survives_quiescence_until_its_last_remote_drop() {
+    let _guard = LOCK.lock().unwrap();
+    empty();
+    let held = rt::block_on_cancellable(
+        Box::new(|| {
+            let held = array(LARGE_LENGTH);
+            rt::fai_drop(array(2048));
+            rt::fai_mark_shared(held)
+        }),
+        None,
+    );
+    assert_eq!(storage::current().mapped_bytes, LARGE_MAPPING);
+    let other = rt::fai_dup(held);
+    rt::fai_drop(held);
+    std::thread::spawn(move || {
+        assert_eq!(storage::current().mapped_bytes, LARGE_MAPPING);
+        let last = rt::fai_array_get(other, rt::make_int(LARGE_LENGTH - 1));
+        assert_eq!(rt::read_int(last), 7);
+        rt::fai_drop(last);
+        empty();
+    })
+    .join()
+    .unwrap();
     empty();
 }
 

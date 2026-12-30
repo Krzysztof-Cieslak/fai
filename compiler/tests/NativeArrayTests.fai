@@ -178,7 +178,9 @@ let grow _ =
     | _ -> false
   let lowered entry =
     let calls = ScalarCodeTests.calls entry
-    count atomic entry = 1 && count select entry = 2 && count shape entry = 1 && count (store 32) entry = 2 && count (slot Machine.I64) entry = 1 && List.member "fai_free" calls && List.member "fai_array_push" calls && not (List.member "fai_dup" calls)
+    let grows =
+      List.member "fai_alloc_array" calls && not (List.member "fai_alloc_array_for_fill" calls)
+    grows && count atomic entry = 1 && count select entry = 2 && count shape entry = 1 && count (store 32) entry = 2 && count (slot Machine.I64) entry = 1 && List.member "fai_free" calls && List.member "fai_array_push" calls && not (List.member "fai_dup" calls)
   inspect "f : Int -> Array Int -> Array Int\nlet f x xs = Array.push x xs" lowered
 
 let literal _ =

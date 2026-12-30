@@ -231,6 +231,18 @@ let churnLoop n total =
 
 let churn n = churnLoop n 0
 
+let sumRanges width n total =
+  if n <= 0 then
+    total
+  else
+    let xs = Array.range n (n + width)
+    let doubled = Array.sum (Array.map (fun x -> x * 2) xs)
+    sumRanges width (n - 1) (total + doubled + Array.sum xs)
+
+let mediumRanges n = sumRanges 100000 n 0
+
+let largeRanges n = sumRanges 1048577 n 0
+
 // Four live header sets rotate through different slots. Each owns a
 // distinct value, with a marker unique to its most recent replacement.
 let headerLoop n prefix slots =
@@ -286,6 +298,8 @@ let select name =
   | "concat" -> Some concat
   | "transfers" -> Some transfers
   | "churn" -> Some churn
+  | "mediumRanges" -> Some mediumRanges
+  | "largeRanges" -> Some largeRanges
   | "smallHeaders" -> Some smallHeaders
   | "largeHeaders" -> Some largeHeaders
   | _ -> None

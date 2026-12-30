@@ -202,13 +202,23 @@ fn pool_heads_slot_for_a_size_holds_the_freed_cell() {
 
 #[test]
 fn alloc_array_writes_the_array_header() {
+    check_array_header(fai_alloc_array, 3);
+}
+
+#[test]
+fn preparing_a_mapped_array_for_fill_preserves_its_header() {
+    check_array_header(fai_alloc_array_for_fill, 100_000);
+}
+
+#[track_caller]
+fn check_array_header(allocate: extern "C" fn(Value) -> Value, capacity: usize) {
     let _g = lock();
     let base = live_count();
     // The out-of-line fallback for the inlined construction fast path: it writes
     // the object header (rc, descriptor, size) for an exact byte size, leaving the
     // length for the caller, and counts the allocation.
-    let size = ARRAY_ELEMS_OFFSET + 3 * 8;
-    let v = fai_alloc_array(size as Value);
+    let size = ARRAY_ELEMS_OFFSET + capacity * 8;
+    let v = allocate(size as Value);
     // SAFETY: `v` is a freshly allocated array object.
     unsafe {
         let p = as_obj(v);

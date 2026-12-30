@@ -47,7 +47,7 @@ let guard valid builder =
   let (_, c) = Flow.apply [] (Machine.Call panic []) (Flow.cold fail (Flow.branch valid ok fail b))
   Flow.enter ok (Flow.close Machine.Trap c)
 
-let buffer capacity builder =
+let buffer forFill capacity builder =
   let (bytes, a) = shift Machine.Shl capacity 3 builder
   let (size, b) = shift Machine.Add bytes 32 a
   let (small, c) = test Machine.AtMost size 512 b
@@ -62,16 +62,17 @@ let buffer capacity builder =
   let l = NativeOps.store descriptor cell 8 k
   let m = NativeOps.store size cell 16 l
   let n = Flow.jump join [cell] (note size m)
-  let (large, o) = NativeOps.call "fai_alloc_array" [size] (Flow.enter slow n)
+  let allocator = if forFill then "fai_alloc_array_for_fill" else "fai_alloc_array"
+  let (large, o) = NativeOps.call allocator [size] (Flow.enter slow n)
   (first join, Flow.enter join (Flow.jump join [large] o))
 
-internal reserve : Int -> Flow.Builder -> NativeOps.Emission
-let reserve count builder =
+internal reserve : Bool -> Int -> Flow.Builder -> NativeOps.Emission
+let reserve forFill count builder =
   let (zero, a) = constant 0 builder
   let (negative, b) = test Machine.Less count 0 a
   let (cap, c) = Flow.emit Machine.I64 (Machine.Select negative zero count) b
   let (fits, d) = test Machine.AtMost cap maximum c
-  let (array, e) = buffer cap (guard fits d)
+  let (array, e) = buffer forFill cap (guard fits d)
   (array, NativeOps.store zero array 24 e)
 
 // The old array has one local owner. The new array receives each full
@@ -103,5 +104,5 @@ let grow source length builder =
   let (bounded, g) = Flow.emit Machine.I64 (Machine.Select large limit twice) f
   let (empty, h) = test Machine.Equal length 0 g
   let (capacity, i) = Flow.emit Machine.I64 (Machine.Select empty four bounded) h
-  let (fresh, j) = buffer capacity i
+  let (fresh, j) = buffer false capacity i
   (fresh, move source fresh length zero j)

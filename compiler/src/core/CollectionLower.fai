@@ -343,7 +343,13 @@ let start ctx zero seed input builder =
     let (nil, a) = Anf.add ctx.site Anf.Word (Anf.Immediate 1) builder
     (input.source, nil, a)
   | Pipeline.Collect _ ->
-    let (array, a) = NativeRule.emit ctx.site DataOp.Reserve [input.limit] builder
+    // A standalone range fills its entire reservation without invoking user
+    // code. A filter can leave a sparse prefix and a callback can suspend.
+    let reservation =
+      match (ctx.loop.source, ctx.loop.stages) with
+      | (Pipeline.Range true _ _, []) -> DataOp.ReserveForFill
+      | _ -> DataOp.Reserve
+    let (array, a) = NativeRule.emit ctx.site reservation [input.limit] builder
     (input.source, array, a)
   | Pipeline.Replace _ _ ->
     let (array, a) = NativeRule.emit ctx.site DataOp.Unique [input.source] builder

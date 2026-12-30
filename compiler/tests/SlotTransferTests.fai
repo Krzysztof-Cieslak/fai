@@ -144,7 +144,7 @@ let range _ =
   | Some (caller, loop) ->
     let reserved op =
       match op with
-      | Anf.Native DataOp.Reserve _ -> true
+      | Anf.Native DataOp.ReserveForFill _ -> true
       | _ -> false
     let invokes op =
       match op with

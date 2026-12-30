@@ -1983,6 +1983,18 @@ server:
     blocks retain the existing allocation policy; Miri and unsupported platforms
     use a matching standard-allocator fallback. Ownership and header sizes stay
     unchanged, including cross-thread final release.
+    An unfused `Array.range` reserves through `fai_alloc_array_for_fill`.
+    The caller still sets the initial length to zero and advances it after
+    each store. Like native `Array.repeat`, this builder writes every slot
+    without intervening callbacks. On Linux x86-64, these fills request
+    `MADV_POPULATE_WRITE` on independent reservations above 32 KiB through
+    2 MiB, batching writable faults. Larger reservations use `MADV_HUGEPAGE`
+    only on complete, aligned 2 MiB spans beyond the header. Both hints
+    are optional. A denied or partially satisfied request leaves ordinary
+    writes valid. Capacity hints, growth, filters and callback-driven
+    builders retain demand paging: a single write to an advised span could
+    otherwise make the whole span resident. The original base and length
+    still determine accounting and final release.
     Pool cleanup batches adjacent free-list cells from the same slab into one
     atomic ownership release. The process-terminal native entry shim performs
     value destruction and leak checks, then lets the OS reclaim its dead pool

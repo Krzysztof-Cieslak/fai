@@ -103,6 +103,7 @@ let native value =
   | DataOp.PushImmediate proof -> tag "pushImmediate" [bounds proof]
   | DataOp.PushReserved ty proof -> tag "pushReserved" [element ty, bounds proof]
   | DataOp.Reserve -> tag "reserve" []
+  | DataOp.ReserveForFill -> tag "reserveForFill" []
   | DataOp.Repeat -> tag "repeat" []
   | DataOp.RepeatLeaf -> tag "repeatLeaf" []
   | DataOp.CheckCapacity -> tag "capacity" []

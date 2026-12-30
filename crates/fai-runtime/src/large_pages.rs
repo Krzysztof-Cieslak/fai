@@ -132,6 +132,58 @@ fn failed(size: usize) -> ! {
     )
 }
 
+// A range or bulk repeat is about to write every slot. Batch ordinary page
+// faults for bounded fills and let Linux use transparent huge pages for
+// larger fills. Neither hint changes the allocation or initializes a slot.
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64", not(miri))))]
+#[derive(Debug, PartialEq, Eq)]
+enum Fill {
+    Populate,
+    Huge { offset: usize, length: usize },
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64", not(miri))))]
+fn fill_advice(base: usize, mapped: usize) -> Option<Fill> {
+    const PAGE: usize = 2 * 1024 * 1024;
+    if mapped <= MAX_SPARE {
+        return None;
+    }
+    if mapped <= PAGE {
+        return Some(Fill::Populate);
+    }
+    // The header page was already touched. Only advise complete aligned
+    // spans beyond it, leaving the partial last page alone.
+    let offset = PAGE - base % PAGE;
+    let length = (mapped - offset) / PAGE * PAGE;
+    (length != 0).then_some(Fill::Huge { offset, length })
+}
+
+/// Prepare a fresh array for an immediate, complete fill.
+///
+/// # Safety
+/// `memory` points to a private array allocated with exactly `size` object bytes.
+#[inline]
+pub(super) unsafe fn prepare_fill(memory: *mut u8, size: usize) {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(miri)))]
+    {
+        // Only independent mappings have this prefix. Calculate the address
+        // without dereferencing it until the size check establishes that case.
+        let base = memory.wrapping_sub(BIAS);
+        let mapped = size + BIAS;
+        let (offset, length, advice) = match fill_advice(base.addr(), mapped) {
+            Some(Fill::Populate) => (0, mapped, libc::MADV_POPULATE_WRITE),
+            Some(Fill::Huge { offset, length }) => (offset, length, libc::MADV_HUGEPAGE),
+            None => return,
+        };
+        // SAFETY: both cases exceed MAX_SPARE, so base and mapped recover the
+        // exact reservation. The advised interval is page aligned and inside it.
+        // Unsupported advice or partial population leaves ordinary writes valid.
+        unsafe { libc::madvise(base.add(offset).cast(), length, advice) };
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64", not(miri))))]
+    let _ = (memory, size);
+}
+
 #[cfg(all(unix, not(miri)))]
 fn map(size: usize) -> *mut u8 {
     // SAFETY: a fresh anonymous mapping is writable and page aligned. The kernel
@@ -203,6 +255,63 @@ unsafe fn unmap(memory: *mut u8, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const HUGE: usize = 2 * 1024 * 1024;
+
+    #[test]
+    fn a_reusable_reservation_needs_no_fill_advice() {
+        assert_eq!(fill_advice(4096, MAX_SPARE), None);
+    }
+
+    #[test]
+    fn the_first_independent_size_can_batch_writable_faults() {
+        assert_eq!(fill_advice(4096, MAX_SPARE + 8), Some(Fill::Populate));
+    }
+
+    #[test]
+    fn explicit_population_stops_at_two_mebibytes() {
+        assert_eq!(fill_advice(HUGE, HUGE), Some(Fill::Populate));
+        assert_eq!(fill_advice(HUGE, HUGE + 8), None);
+    }
+
+    #[test]
+    fn an_aligned_header_stays_outside_huge_page_advice() {
+        assert_eq!(fill_advice(HUGE, 2 * HUGE), Some(Fill::Huge { offset: HUGE, length: HUGE }));
+    }
+
+    #[test]
+    fn a_partial_last_page_does_not_qualify_even_with_kernel_rounding() {
+        assert_eq!(fill_advice(HUGE - 4096, 4096 + HUGE - 1), None);
+    }
+
+    #[test]
+    fn all_complete_interior_pages_share_one_hint() {
+        let size = 4096 + 3 * HUGE + 17;
+        assert_eq!(
+            fill_advice(HUGE - 4096, size),
+            Some(Fill::Huge { offset: 4096, length: 3 * HUGE })
+        );
+    }
+
+    #[cfg(not(miri))]
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn advice_covers_exactly_the_full_pages_beyond_the_header(
+                page in 0..512usize,
+                size in prop_oneof![HUGE + 1..16 * HUGE, HUGE + 1..isize::MAX as usize],
+            ) {
+                let base = page * 4096;
+                let start = (base + 1).next_multiple_of(HUGE);
+                let end = (base + size) / HUGE * HUGE;
+                let expected = (start < end).then(|| Fill::Huge { offset: start - base, length: end - start });
+                prop_assert_eq!(fill_advice(base, size), expected);
+            }
+        }
+    }
 
     fn round_trip(size: usize) {
         let memory = super::super::system_alloc(size);
@@ -291,6 +400,36 @@ mod tests {
         cache.put(b);
         cache.trim();
         assert!(cache.take(mapped).is_none());
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn idle_trim_releases_spares_while_a_parked_task_owns_a_large_array() {
+        use crate::scheduler;
+
+        let _guard = crate::tests::lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = scheduler::spawn(Box::new(move || {
+            let held = crate::fai_array_repeat(crate::make_int(1_048_577), crate::make_int(42));
+            crate::fai_drop(crate::fai_array_with_capacity(crate::make_int(2048)));
+            let cache = scheduler::page_spares().unwrap();
+            let populated = cache.blocks.lock().unwrap().iter().flatten().any(Option::is_some);
+            tx.send((scheduler::current_parked(), cache, populated)).unwrap();
+            scheduler::park();
+            crate::fai_array_get(held, crate::make_int(1_048_576))
+        }));
+        let (task, cache, populated) = rx.recv().unwrap();
+        // The parked task prevents a quiescent drain. Only an idle trim can
+        // empty its worker's cache before we wake it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !scheduler::all_workers_waiting() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let trimmed = cache.blocks.lock().unwrap().iter().flatten().all(Option::is_none);
+        scheduler::unpark(task);
+        let result = scheduler::block_on(Box::new(move || scheduler::await_handle(&handle)));
+        assert_eq!(crate::read_int(result), 42);
+        assert!(populated && trimmed);
     }
 
     #[test]

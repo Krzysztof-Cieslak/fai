@@ -176,7 +176,7 @@ let fusion _ =
   history "no-fusion" { enabled with
     fusion = false
   } pipeline (fun on off ->
-    loops on = 1 && loops off = 3 && not (imports "fai_alloc_array" on) && imports "fai_alloc_array" off)
+    loops on = 1 && loops off = 3 && not (imports "fai_alloc_array" on || imports "fai_alloc_array_for_fill" on) && imports "fai_alloc_array_for_fill" off)
 
 let constructors _ =
   let boxed op =
