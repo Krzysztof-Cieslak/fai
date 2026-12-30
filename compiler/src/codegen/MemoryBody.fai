@@ -64,8 +64,7 @@ let overwrite ctx array kind item =
   let write = if kind = DataOp.FloatSlot then MemoryCost.FloatWrite else MemoryCost.WholeBuffer
   let copy = MemoryCost.CopyBuffer (MemoryInputs.argument ctx.inputs array) write
   let boxed = if kind = DataOp.Integer then integer ctx item else []
-  let drops =
-    if kind = DataOp.FloatSlot || kind = DataOp.ImmediateSlot then [] else MemoryEffects.release
+  let drops = if DataOp.ownsSlot kind then MemoryEffects.release else []
   copy :: List.append boxed drops
 
 evaluate : Context -> Anf.Binding -> Option Owned.Token -> List MemoryCost.Action

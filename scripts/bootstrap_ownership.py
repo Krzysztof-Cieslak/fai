@@ -123,11 +123,18 @@ def group(op, args, result, types):
     if (op[0] == "native" and len(op[1]) > 1 and isinstance(op[1][1], list)
             and op[1][1][:1] == ["taggedInt"]):
         name, element, policy = op[1]
+        inputs = ["word", "int", "int"] if name == "set" else ["word", "int"]
         check(element in (["taggedInt", "proven"], ["taggedInt", "shadow"])
-              and name in {"get", "pushReserved"}
-              and policy in ({"checked", "proven", "shadow"} if name == "get" else {"proven", "shadow"})
-              and [types[i] for i in args] == ["word", "int"]
+              and name in {"get", "set", "pushReserved"}
+              and policy in ({"proven", "shadow"} if name == "pushReserved" else {"checked", "proven", "shadow"})
+              and [types[i] for i in args] == inputs
               and result == ("int" if name == "get" else "word"), "invalid tagged integer slot")
+    elif op[0] == "native" and op[1][0] in {"equalAt", "equalIntAt"}:
+        name, different, index, *proof = op[1]
+        check(type(different) is bool and index in {"checked", "proven", "shadow"}
+              and (proof in (["proven"], ["shadow"]) if name == "equalIntAt" else not proof)
+              and [types[i] for i in args] == ["word", "int", "word"] and result == "word",
+              "invalid array comparison")
     elif op[0] == "native" and op[1][0] in {"regexSliceParts", "textPairsParts"}:
         arity = 3 if op[1][0] == "regexSliceParts" else 2
         check(result == "result" and [types[i] for i in args] == ["word"] * arity,
@@ -203,6 +210,7 @@ def access(op, args, calls):
         if op[1][0] in {"textByte", "textEnd", "textClass"}:
             return [True] + [False] * (len(args) - 1)
         return [op[1][0] in {"length", "byteLength", "textLength", "get", "takeSlot", "byte",
+                             "equalAt", "equalIntAt",
                              "payloadBit", "payloadInt",
                              "immediateCompare", "structural", "rawOrder", "hash"}] * len(args)
     if name == "pair":

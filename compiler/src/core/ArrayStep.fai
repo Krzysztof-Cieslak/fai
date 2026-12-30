@@ -1,0 +1,109 @@
+module ArrayStep
+
+// For an array with 0 <= a[k] <= L + k, reading a[i-1] and adding
+// one gives an upper bound L + i. A minimum can retain this bound
+// through either operand. Leave the lower bound and overflow checks
+// to the scalar analysis, and the index checks at their original sites.
+type Graph = {
+  blocks : Dict Int Anf.Block,
+  inputs : Dict Int Int,
+  ops : Dict Int Anf.Operator,
+  ordered : Bool
+}
+
+collect : Graph -> Anf.Block -> Graph
+let collect graph block =
+  let label = block.label.id
+  let blocks = Dict.insert label block graph.blocks
+  let targets = Anf.targets block.exit
+  let count table id = Dict.insert id (Dict.getOr 0 id table + 1) table
+  let add ops item = Dict.insert item.id item.op ops
+  {
+    blocks = blocks,
+    inputs = List.foldl count graph.inputs targets,
+    ops = List.foldl add graph.ops block.bindings,
+    ordered = graph.ordered && not (List.any (fun id -> Dict.member id blocks) targets)
+  }
+
+let arm graph label =
+  if Dict.get label graph.inputs <> Some 1 then
+    None
+  else
+    match Dict.get label graph.blocks with
+    | Some { exit = Anf.Jump target [value] | _ } -> Some (target, value)
+    | _ -> None
+
+let lower op a b yes no =
+  match op with
+  | "<" | "<=" -> yes = a && no = b
+  | ">" | ">=" -> yes = b && no = a
+  | _ -> false
+
+// Only the two arms of the same comparison may supply this join.
+// The compared values are already evaluated and must be raw Ints.
+let minimum graph repr found block =
+  match block.exit with
+  | Anf.Branch flag yes no ->
+    match (Dict.get flag graph.ops, arm graph yes, arm graph no) with
+    | (Some (Anf.Compare op a b), Some (target, x), Some (other, y)) ->
+      if target = other && Dict.get target graph.inputs = Some 2 && Dict.get a repr = Some Anf.Raw && Dict.get b repr = Some Anf.Raw && lower op a b x y then
+        match Dict.get target graph.blocks with
+        | Some { label = { params = [id] | _ } | _ } -> Dict.insert id (a, b) found
+        | _ -> found
+      else
+        found
+    | _ -> found
+  | _ -> found
+
+let increment ops id =
+  let one arg = Dict.get arg ops = Some (Anf.Literal 1)
+  match Dict.get id ops with
+  | Some (Anf.Arithmetic "+" x y) -> if one y then Some x else if one x then Some y else None
+  | _ -> None
+
+// Both indices must have succeeded before a later reader can use
+// the updated array. Two valid indices cannot differ by a wrapped step.
+let previous ops index pos =
+  match Dict.get pos ops with
+  | Some (Anf.Arithmetic "-" base delta) ->
+    base = index && Dict.get delta ops = Some (Anf.Literal 1)
+  | _ -> increment ops index = Some pos
+
+let sources ops minima index value fuel =
+  match Dict.get value minima with
+  | Some (a, b) ->
+    if fuel <= 0 then
+      []
+    else
+      List.append (sources ops minima index a (fuel - 1)) (sources ops minima index b (fuel - 1))
+  | None ->
+    match Option.andThen (fun id -> Dict.get id ops) (increment ops value) with
+    | Some (Anf.Native (DataOp.Get DataOp.Integer _) [array, pos]) ->
+      if previous ops index pos then [array] else []
+    | _ -> []
+
+internal limits : Anf.Function -> Dict Int (List Int)
+let limits fn =
+  let write b =
+    match b.op with
+    | Anf.Native (DataOp.SetAt DataOp.Integer _) [_, index, value] -> [(b.id, index, value)]
+    | _ -> []
+  let stores = List.concatMap (fun b -> List.concatMap write b.bindings) fn.blocks
+  if List.isEmpty stores then
+    Dict.empty
+  else
+    let graph =
+      List.foldl collect {
+        blocks = Dict.empty,
+        inputs = Dict.empty,
+        ops = Dict.empty,
+        ordered = true
+      } fn.blocks
+    if not graph.ordered then
+      Dict.empty
+    else
+      let minima = List.foldl (minimum graph fn.repr) Dict.empty fn.blocks
+      let add table (id, index, value) =
+        let arrays = sources graph.ops minima index value 4
+        if List.isEmpty arrays then table else Dict.insert id arrays table
+      List.foldl add Dict.empty stores

@@ -28,9 +28,48 @@ let multiply width =
 
 let products n total = if n <= 0 then total else products (n - 1) (total + multiply 8)
 
+minimum : Int -> Int -> Int -> Int
+let minimum x y z =
+  let best = if x < y then x else y
+  if best < z then best else z
+
+let fill item right j diagonal cells =
+  if j >= Array.length cells then
+    cells
+  else
+    let old = Array.unsafeGet j cells
+    let cost = if item = Array.unsafeGet (j - 1) right then 0 else 1
+    let next = minimum (Array.unsafeGet (j - 1) cells + 1) (old + 1) (diagonal + cost)
+    fill item right (j + 1) old (Array.unsafeSet j next cells)
+
+let advance i left right cells =
+  if i > Array.length left then
+    cells
+  else
+    let item = Array.unsafeGet (i - 1) left
+    let diagonal = Array.unsafeGet 0 cells
+    let next = fill item right 1 diagonal (Array.unsafeSet 0 i cells)
+    advance (i + 1) left right next
+
+internal distance : Int -> Int -> Bool -> Int
+let distance n m shared =
+  let left = Array.init n (fun i -> i % 7)
+  let right = Array.init m (fun i -> i * 3 % 7)
+  let start = Array.range 0 (m + 1)
+  if shared then
+    let result = advance 1 left right start
+    Array.unsafeGet m result + Array.sum start
+  else
+    Array.unsafeGet m (advance 1 left right start)
+
+let edits n shared total =
+  if n <= 0 then total else edits (n - 1) shared (total + distance 16 16 shared)
+
 internal select : String -> Option (Int -> Int)
 let select key =
   match key with
   | "sharedRange" -> Some shared
   | "rowProducts" -> Some (fun n -> products n 0)
+  | "privateEditRow" -> Some (fun n -> edits n false 0)
+  | "sharedEditRow" -> Some (fun n -> edits n true 0)
   | _ -> None

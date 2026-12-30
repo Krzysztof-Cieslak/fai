@@ -5,6 +5,7 @@ let path = Library.key "Array"
 let standard =
   "module Array\npublic range : Int -> Int -> Array Int\nlet range lo hi = [| lo, hi |]\npublic init : Int -> (Int -> 'a / 'e) -> Array 'a / 'e\nlet init n f = [| f n |]\npublic repeat : Int -> 'a -> Array 'a\nlet repeat n x = Prim.arrayRepeat n x\npublic length : Array 'a -> Int\nlet length xs = Prim.arrayLength xs\npublic unsafeGet : Int -> Array 'a -> 'a\nlet unsafeGet i xs = Prim.arrayGet xs i\npublic unsafeSet : Int -> 'a -> Array 'a -> Array 'a\nlet unsafeSet i x xs = Prim.arraySet xs i x\npublic push : 'a -> Array 'a -> Array 'a\nlet push x xs = Prim.arrayPush xs x\npublic sum : Array Int -> Int\nlet sum xs = Prim.arrayGet xs 0\npublic map : ('a -> 'b / 'e) -> Array 'a -> Array 'b / 'e\nlet map f xs = [| f (Prim.arrayGet xs 0) |]"
 
+internal base : FunctionalBackend.Database
 let base = FunctionalBackend.put path (Bytes.fromString standard) (FunctionalBackend.empty 4096)
 
 internal run : String -> FunctionalBackend.Database -> FunctionalWorkspace.Run

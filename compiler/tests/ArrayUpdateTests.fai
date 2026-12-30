@@ -1,0 +1,252 @@
+module ArrayUpdateTests
+
+let base = ArrayElementTests.base
+
+let run = ArrayElementTests.run
+
+let enabled = FunctionalOptimize.enabled
+
+let tagged = DataOp.TaggedInt DataOp.Proven
+
+let full = DataOp.Integer
+
+let access op =
+  match op with
+  | Anf.Native (DataOp.Get kind _) _ -> [(false, kind)]
+  | Anf.Native (DataOp.SetAt kind _) _ -> [(true, kind)]
+  | _ -> []
+
+let entries result name = ArrayElementTests.inspect result ("M." ++ name)
+
+let check text name facts =
+  let compiled = run text base
+  match entries compiled name with
+  | Some (ops, _) -> Expect.isTrue text (List.concatMap access ops = facts)
+  | None ->
+    Expect.fail (text ++ ": " ++ String.join "; " (List.map (fun d ->
+      d.issue.message) compiled.output.diagnostics))
+
+let first =
+  "min3 : Int -> Int -> Int -> Int\nlet min3 a b c =\n  let m = if a < b then a else b\n  if m < c then m else c\nstart : Int -> Int -> Array Int -> Array Int -> Array Int\nlet start ai idx bs row =\n  let d = Array.unsafeGet 0 row\n  fill ai bs 1 d (Array.unsafeSet 0 idx row)\n"
+
+let advance left min =
+  "let fill ai bs j d row =\n  if j >= Array.length row then row else\n    let up = Array.unsafeGet j row\n    let cost = if ai = Array.unsafeGet (j - 1) bs then 0 else 1\n    let left = " ++ left ++ "\n    let here = " ++ min ++ "\n    fill ai bs (j + 1) up (Array.unsafeSet j here row)\n"
+
+let outer =
+  "rows : Int -> Array Int -> Array Int -> Array Int -> Array Int\nlet rows i a b old =\n  if i > Array.length a then old else rows (i + 1) a b (start (Array.unsafeGet (i - 1) a) i b old)\n"
+
+let previous = "Array.unsafeGet (j - 1) row + 1"
+
+let least = "min3 left (up + 1) (d + cost)"
+
+let initial = "Array.range 0 (Array.length b + 1)"
+
+let program left selection seed =
+  first ++ advance left selection ++ outer ++ "public f : Int -> Array Int\nlet f n =\n  let a = Array.init n (fun i -> i % 7)\n  let b = Array.init n (fun i -> (i * 3) % 7)\n  rows 1 a b (" ++ seed ++ ")"
+
+let distance = program previous least initial
+
+let row kind = [(false, kind), (false, kind), (true, kind)]
+
+let retained source = check source "fill" (row full)
+
+let occurrences name fn = List.length (List.filter (fun s -> s = name) (ScalarCodeTests.calls fn))
+
+let count test fn = List.length (List.filter test (ScalarCodeTests.operations fn))
+
+let slot op =
+  match op with
+  | Machine.Load Machine.I64 _ 32 -> true
+  | _ -> false
+
+let overflow op =
+  match op with
+  | Machine.AddOverflow _ _ -> true
+  | _ -> false
+
+let taggedRead op =
+  match op with
+  | Machine.Imm Machine.BitAnd _ 1 -> true
+  | _ -> false
+
+let header op =
+  match op with
+  | Machine.AtomicLoad _ -> true
+  | _ -> false
+
+let shape _ =
+  match entries (run distance base) "fill" with
+  | Some (ops, fn) -> Expect.all [
+    Expect.isTrue "two reads and the resulting write have independent checked evidence" (List.concatMap access ops = row tagged),
+    Expect.isTrue "the equality still checks the other array" (occurrences "fai_array_index_panic" fn = 1 && List.any (fun op ->
+      match op with
+      | Anf.Native (DataOp.EqualIntAt false DataOp.Checked DataOp.Proven) _ -> true
+      | _ -> false) ops),
+    Expect.isTrue "a shared result must still be copied" (count header fn = 1 && occurrences "fai_array_set" fn = 1),
+    Expect.isTrue "only the three original reads remain" (count slot fn = 3 && count taggedRead fn = 0 && count overflow fn = 0 && occurrences "fai_drop" fn = 0 && occurrences "fai_box_int" fn = 0 && occurrences "fai_equal_borrowed" fn = 0)
+  ]
+  | _ -> Expect.fail "missing cell update"
+
+let shadow _ =
+  let options = { enabled with shadow = true }
+  match entries (run distance (FunctionalBackend.configure options base)) "fill" with
+  | Some (ops, fn) ->
+    let kinds = List.concatMap access ops
+    Expect.all [
+      Expect.isTrue "both array reads and the overwrite are shadowed" (kinds = row (DataOp.TaggedInt DataOp.Shadow)),
+      Expect.isTrue "the old slot is read only to verify its tag" (count slot fn = 4 && count taggedRead fn = 5),
+      Expect.isTrue "one actual bounds fault and independent shadow guards" (occurrences "fai_array_index_panic" fn = 1 && occurrences "fai_bce_unsound_panic" fn = 11)
+    ]
+  | _ -> Expect.fail "missing shadow update"
+
+let edit _ =
+  let changed = program previous least ("Array.unsafeSet 0 9223372036854775807 (" ++ initial ++ ")")
+  let before = run distance base
+  let after = run changed before.db
+  let clean = run changed base
+  let back = run distance after.db
+  let same a b = a.output = b.output && entries a "fill" = entries b "fill"
+  let kinds result = Option.map (fun (ops, _) -> List.concatMap access ops) (entries result "fill")
+  Expect.isTrue "one changing slot revokes the proof through both recurrences" (kinds before = Some (row tagged) && kinds after = Some (row full) && same after clean && same before back)
+
+let overwrite source kind = check source "f" [(true, kind)]
+
+let equal expression calls expected =
+  let source =
+    "let contains n x xs = if n <= 0 then " ++ expression ++ " else contains (n - 1) x xs\n" ++ calls
+  match entries (run source base) "contains" with
+  | Some (ops, fn) ->
+    let specialized op =
+      match op with
+      | Anf.Native (DataOp.EqualIntAt _ _ _) _ -> true
+      | _ -> false
+    Expect.isTrue source (List.any specialized ops = expected && (occurrences "fai_equal_borrowed" fn = 0) = expected)
+  | _ -> Expect.fail source
+
+let equality = "x = Array.unsafeGet 0 xs"
+
+let caller = "let use n = contains n 2 (Array.range 0 n)"
+
+let simple step kind =
+  let source =
+    "let go i xs = if i >= Array.length xs then xs else\n  let value = " ++ step ++ "\n  go (i + 1) (Array.unsafeSet i value xs)\nlet f n = go 1 (Array.range 0 n)"
+  check source "go" [(false, kind), (true, kind)]
+
+let unique _ =
+  let text =
+    "let go i xs = if i >= Array.length xs then xs else go (i + 1) (Array.unsafeSet i (Array.unsafeGet (i - 1) xs + 1) xs)\nlet f n = go 1 (Array.range 0 n)"
+  match entries (run text base) "go" with
+  | Some (_, fn) ->
+    let store op =
+      match op with
+      | Machine.Store _ _ 32 -> true
+      | _ -> false
+    Expect.all [
+      Expect.isTrue "the guarded and ordinary bodies each have a direct store" (count store fn = 2 && count header fn = 2),
+      Expect.isTrue "both paths use the same element proof" (count slot fn = 2 && count overflow fn = 0 && count taggedRead fn = 0),
+      Expect.isTrue "only the shared fallback has a runtime call" (ScalarCodeTests.calls fn = [
+        "fai_array_set"
+      ])
+    ]
+  | _ -> Expect.fail text
+
+let successor _ =
+  let text =
+    "let go i xs = if i + 1 >= Array.length xs then xs else go (i + 1) (Array.unsafeSet (i + 1) (1 + Array.unsafeGet i xs) xs)\nlet f n = go 0 (Array.range 0 n)"
+  check text "go" [(false, tagged), (true, tagged)]
+
+let lateWrite _ =
+  let text =
+    "let go i xs = if i >= Array.length xs then xs else if i = 7 then go (i + 1) (Array.unsafeSet i 4611686018427387904 xs) else go (i + 1) (Array.unsafeSet i (Array.unsafeGet (i - 1) xs + 1) xs)\nlet f n = go 1 (Array.range 0 n)"
+  check text "go" [(true, full), (false, full), (true, full)]
+
+let exceeds sum =
+  let text =
+    "let f i =\n  let xs = [| 4611686018427387903, -4611686018427387904 |]\n  let value = Array.unsafeGet i xs\n  Array.unsafeSet i (" ++ sum ++ ") xs"
+  check text "f" [(false, tagged), (true, full)]
+
+let overshoot _ =
+  let source =
+    "let f i =\n  let xs = Array.repeat 4 1152921504606846976\n  let a = Array.unsafeGet i xs\n  Array.unsafeSet i (a + a) xs"
+  check source "f" [(false, tagged), (true, full)]
+
+let depth n kind =
+  let select (code, value) i =
+    let next = "v" ++ Int.toString i
+    let rhs = "if " ++ value ++ " < up then " ++ value ++ " else up"
+    (code ++ "    let " ++ next ++ " = " ++ rhs ++ "\n", next)
+  let (code, end) = List.foldl select ("", "left") (List.range 0 n)
+  let before = "    let here = "
+  let text = String.join (code ++ before) (String.split before (program previous end initial))
+  check text "fill" (row kind)
+
+let malformed _ =
+  let result = run "let f i = Array.unsafeSet i 1 [| 0 |]" base
+  let key = FunctionalBackend.OwnershipOf (Global.name "M" "f")
+  let (_, reply) = Query.get key result.db
+  let corrupt action =
+    match action with
+    | Owned.Eval ({ op = Anf.Native (DataOp.SetAt (DataOp.TaggedInt _) bounds) args | _ } as b) token ->
+      let op = Anf.Native (DataOp.SetAt (DataOp.TaggedInt DataOp.Checked) bounds) args
+      Owned.Eval { b with op = op } token
+    | _ -> action
+  match reply.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let rewrite b = { b with steps = List.map corrupt b.steps }
+    let changed = { def.entry with blocks = List.map rewrite def.entry.blocks }
+    Expect.isTrue "a tagged store must have representation evidence" (OwnershipVerify.check def = Ok () && Result.isErr (OwnershipVerify.check { def with
+      entry = changed
+    }))
+  | _ -> Expect.fail "missing owned store"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "bounded integer updates" [
+  Test.test "a minimum bounded by the predecessor preserves the row" shape,
+  Test.test "shadow checks include both compared words and the old and new slots" shadow,
+  Test.test "the left cell may supply either arm of a minimum" (fun _ ->
+    check (program previous "if up <= left then up else left" initial) "fill" (row tagged)),
+  Test.test "a reversed comparison selecting the minimum still works" (fun _ ->
+    check (program previous "if up >= left then left else up" initial) "fill" (row tagged)),
+  Test.test "a changed arm cannot inherit the comparison" (fun _ ->
+    retained (program previous "if up <= left then up + 1 else left" initial)),
+  Test.test "four nested minimum joins can carry the bound" (fun _ -> depth 4 tagged),
+  Test.test "an exhausted minimum search gives no evidence" (fun _ -> depth 5 full),
+  Test.test "a maximum does not bound the next position" (fun _ ->
+    retained (program previous "if left < up then up else left" initial)),
+  Test.test "a polymorphic minimum keeps its uniform comparisons" (fun _ ->
+    retained (String.join "" (String.split "min3 : Int -> Int -> Int -> Int\n" distance))),
+  Test.test "an increment of two can outgrow the position" (fun _ ->
+    retained (program "Array.unsafeGet (j - 1) row + 2" least initial)),
+  Test.test "an unbounded alternative can write a box" (fun _ ->
+    retained (program previous "if cost = 0 then left else 9223372036854775807" initial)),
+  Test.test "a different element on a back edge can be wide" edit,
+  Test.test "the unique-buffer fast path and the shared path agree on tags" unique,
+  Test.test "a store can explicitly name the successor index" successor,
+  Test.test "a second recursive edge can insert a box" lateWrite,
+  Test.test "adding one can exceed the upper immediate boundary" (fun _ -> exceeds "value + 1"),
+  Test.test "subtracting one can exceed the lower immediate boundary" (fun _ ->
+    exceeds "value - 1"),
+  Test.test "the sum of two independent row bounds can exceed the payload" overshoot,
+  Test.test "the verifier rejects a missing store proof" malformed,
+  Test.test "the immediately preceding slot bounds the next one" (fun _ ->
+    simple "1 + Array.unsafeGet (i - 1) xs" tagged),
+  Test.test "a same-position increment has no inductive upper bound" (fun _ ->
+    simple "Array.unsafeGet i xs + 1" full),
+  Test.test "a previous box still needs releasing" (fun _ ->
+    overwrite "let f i = Array.unsafeSet i 0 [| 9223372036854775807 |]" full),
+  Test.test "a known input cannot justify a wide replacement" (fun _ ->
+    overwrite "let f i = Array.unsafeSet i (-9223372036854775808) [| 0 |]" full),
+  Test.test "a small negative replacement fits a signed immediate" (fun _ ->
+    overwrite "let f i = Array.unsafeSet i (-4611686018427387904) [| 0 |]" tagged),
+  Test.test "both integer operands can use tagged equality" (fun _ -> equal equality caller true),
+  Test.test "the inverse predicate uses the same evidence" (fun _ ->
+    equal "Array.unsafeGet 0 xs <> x" caller true),
+  Test.test "a possible wide needle keeps structural comparison" (fun _ ->
+    equal equality "let use n = contains n n (Array.range 0 n)" false),
+  Test.test "a possible wide slot keeps structural comparison" (fun _ ->
+    equal equality "let use n = contains n 2 [| n |]" false),
+  Test.test "a second caller may supply raw floats" (fun _ ->
+    equal equality (caller ++ "\nlet other n = contains n 1.0 [| 1.0 |]") false),
+  Test.test "first-class comparison can receive other values" (fun _ ->
+    equal equality (caller ++ "\nlet saved () = contains") false)
+]

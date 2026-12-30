@@ -48,6 +48,8 @@ let tests = Test.describe "InstalledCommand" [
     "a negative range index traps after construction in the worker",
     "a shorter nested array traps after the first product in native code",
     "a shorter nested array traps after the first product in the worker",
+    "an invalid integer update evaluates its value first in native code",
+    "an invalid integer update evaluates its value first in the worker",
     "build json envelope reports the artifact",
     "build produces a runnable binary",
     "build rejects integer overflow",

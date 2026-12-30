@@ -85,6 +85,24 @@ class OwnerPredicateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "tagged integer slot"):
             ownership.group(store, [2, 1], "word", self.registers)
 
+    def test_an_immediate_overwrite_still_consumes_its_array(self):
+        store = ["native", ["set", ["taggedInt", "proven"], "checked"]]
+        ownership.group(store, [2, 0, 1], "word", self.registers)
+        self.assertEqual(ownership.access(store, [2, 0, 1], {}), [False, False, False])
+        with self.assertRaisesRegex(ValueError, "tagged integer slot"):
+            ownership.group(store, [2, 0, 3], "word", self.registers)
+
+    def test_array_comparisons_borrow_the_needle_and_the_buffer(self):
+        op = ["native", ["equalAt", True, "checked"]]
+        fast = ["native", ["equalIntAt", True, "checked", "shadow"]]
+        args = [2, 0, 3]
+        ownership.group(op, args, "word", self.registers)
+        ownership.group(fast, args, "word", self.registers)
+        self.assertEqual(ownership.access(op, args, {}), [True] * 3)
+        self.assertEqual(ownership.access(fast, args, {}), [True] * 3)
+        with self.assertRaisesRegex(ValueError, "array comparison"):
+            ownership.group(fast, [2, 0, 1], "word", self.registers)
+
     def test_borrowed_application_transfers_every_argument(self):
         inputs = [2, 3, 4]
         ownership.group(["applyBorrowed"], inputs, "word", self.registers)

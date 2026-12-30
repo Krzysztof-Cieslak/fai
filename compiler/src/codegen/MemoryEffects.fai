@@ -93,7 +93,7 @@ let native code =
   | DataOp.TextWidth -> release
   | DataOp.TagInteger _ -> []
   | DataOp.Get DataOp.Dynamic _ | DataOp.TakeSlot DataOp.Dynamic _ -> field
-  | DataOp.Get _ _ | DataOp.EqualAt _ _ -> []
+  | DataOp.Get _ _ | DataOp.EqualAt _ _ | DataOp.EqualIntAt _ _ _ -> []
   | DataOp.TakeSlot DataOp.Integer _ -> release
   | DataOp.TakeSlot _ _ -> []
   | DataOp.PutSlot DataOp.Integer _ | DataOp.PushReserved DataOp.Integer _ -> wrap Anf.Raw

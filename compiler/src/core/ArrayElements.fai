@@ -7,9 +7,10 @@ module ArrayElements
 type Fact =
   | Pending
   | Unknown
-  | Zero
+  | Nonnegative Int
   | Immediate
   | Empty
+  | Indexed
   | Integers
   | IntegerArrays
 
@@ -19,30 +20,69 @@ let join left right =
   else
     match (left, right) with
     | (Pending, x) | (x, Pending) -> x
-    | (Zero, Immediate) | (Immediate, Zero) -> Immediate
+    | (Nonnegative x, Nonnegative y) -> if x >= y then left else right
+    | (Nonnegative _, Immediate) | (Immediate, Nonnegative _) -> Immediate
+    | (Empty, Indexed) | (Indexed, Empty) -> Indexed
+    | (Indexed, Integers) | (Integers, Indexed) -> Integers
     | (Empty, Integers) | (Integers, Empty) -> Integers
     | (Empty, IntegerArrays) | (IntegerArrays, Empty) -> IntegerArrays
     | _ -> Unknown
 
-let small value = value = Zero || value = Immediate
+let small value =
+  match value with
+  | Nonnegative _ | Immediate -> true
+  | _ -> false
+
+// Use a finite set of upper bounds. L exceeds every valid index and
+// includes a one-past-the-end counter. All sums of two tracked bounds
+// fit an Int; only values that also fit the immediate payload qualify.
+let limit = Bounds.lengthLimit
+
+let bound high =
+  if high < 0 then
+    Unknown
+  else if high <= 1 then
+    Nonnegative high
+  else if high <= limit then
+    Nonnegative limit
+  else if high <= 2 * limit then
+    Nonnegative (2 * limit)
+  else if high = 2 * limit + 1 then
+    Nonnegative high
+  else if Bounds.tagged Bounds.empty (Bounds.Literal high) then Immediate else Unknown
 
 let element array =
   match array with
+  | Indexed -> Nonnegative (2 * limit)
   | Integers -> Immediate
   | IntegerArrays -> Integers
   | Empty | Pending -> Pending
   | _ -> Unknown
 
+// Indexed additionally means 0 <= array[k] <= L + k for every live
+// position k. A value bounded by L establishes it at any valid index.
 let store array value =
   if array = Pending || value = Pending then
     Pending
-  else if small value then
-    join array Integers
-  else if value = Integers || value = Empty then join array IntegerArrays else Unknown
+  else
+    match value with
+    | Nonnegative n -> join array (if n <= limit then Indexed else Integers)
+    | Immediate -> join array Integers
+    | Indexed | Integers | Empty -> join array IntegerArrays
+    | _ -> Unknown
+
+let replace frame lookup id array value =
+  match (array, value) with
+  | (Indexed, Nonnegative _) ->
+    // A preceding read can impose a tighter upper bound even when
+    // another alternative supplies the minimum on this iteration.
+    let indexed source = lookup source = Indexed
+    if List.any indexed (Dict.getOr [] id frame.limits) then Indexed else store array value
+  | _ -> store array value
 
 let literal n =
-  if n = 0 then
-    Zero
+  if n >= 0 then
+    bound n
   else if Bounds.tagged Bounds.empty (Bounds.Literal n) then Immediate else Unknown
 
 // A signed remainder can be negative even when both source indices
@@ -54,14 +94,17 @@ let remainder e divisor =
   | _ -> Unknown
 
 let plus a b =
-  if a = Pending || b = Pending then
-    Pending
-  else if a = Zero then b else if b = Zero then a else Unknown
+  match (a, b) with
+  | (Pending, _) | (_, Pending) -> Pending
+  | (Nonnegative 0, x) | (x, Nonnegative 0) -> x
+  | (Nonnegative x, Nonnegative y) -> bound (x + y)
+  | _ -> Unknown
 
 type Frame = {
   evidence : IndexProof.Evidence,
   fn : Anf.Function,
-  incoming : Dict Int (List (List Int))
+  incoming : Dict Int (List (List Int)),
+  limits : Dict Int (List Int)
 }
 
 internal opaque type Body = {
@@ -77,7 +120,12 @@ let frame fn evidence =
     match block.exit with
     | Anf.Jump label args -> Dict.insert label (args :: Dict.getOr [] label table) table
     | _ -> table
-  { evidence = evidence, fn = fn, incoming = List.foldl edge Dict.empty fn.blocks }
+  {
+    evidence = evidence,
+    fn = fn,
+    incoming = List.foldl edge Dict.empty fn.blocks,
+    limits = ArrayStep.limits fn
+  }
 
 // The independent index analysis can prove, for example, that a raw
 // cursor equals the length of a partially initialized buffer. This says
@@ -85,8 +133,8 @@ let frame fn evidence =
 let scalar fn facts known id =
   let x = Bounds.Register id
   if Dict.get id fn.repr = Some Anf.Raw && Bounds.tagged facts x then
-    let zero = Bounds.minimum facts x = 0 && Bounds.maximum facts x = 0
-    Dict.insert id (if zero then Zero else Immediate) known
+    let fact = if Bounds.minimum facts x >= 0 then bound (Bounds.maximum facts x) else Immediate
+    Dict.insert id fact known
   else
     known
 
@@ -154,8 +202,9 @@ let step table frame state binding =
     if raw id then record (remainder frame.evidence divisor) else state
   | Anf.Box x -> if raw x then record (value x) else state
   | Anf.Unbox x -> if raw id then record (value x) else state
-  | Anf.Native (DataOp.TagInteger (DataOp.Proven | DataOp.Shadow) | DataOp.Length | DataOp.ByteAt _) _ ->
-    record Immediate
+  | Anf.Native (DataOp.Length | DataOp.ByteAt _) _ -> record (Nonnegative limit)
+  | Anf.Native (DataOp.TagInteger (DataOp.Proven | DataOp.Shadow)) [x] ->
+    record (if small (value x) then value x else Immediate)
   | Anf.Native (DataOp.UnsignedPower false shift _) _ ->
     if shift >= 0 && shift <= 62 then record Immediate else state
   | Anf.Native (DataOp.Reserve | DataOp.ReserveForFill) _ -> record Empty
@@ -166,13 +215,21 @@ let step table frame state binding =
   | Anf.Native (DataOp.Push DataOp.Integer) [xs, x] -> record (store (value xs) (value x))
   | Anf.Native (DataOp.PushReserved DataOp.Integer _) [xs, x] ->
     save state id (store (value xs) (value x)) (small (value x))
-  | Anf.Native (DataOp.SetAt DataOp.Integer _) [xs, _, x] -> record (store (value xs) (value x))
+  | Anf.Native (DataOp.SetAt DataOp.Integer _) [xs, _, x] ->
+    let source = value xs
+    let item = value x
+    let safe = small (element source) && small item
+    save state id (replace frame value id source item) safe
   | Anf.Native (DataOp.Push DataOp.Uniform | DataOp.PushReserved DataOp.Uniform _) [xs, x] | Anf.Native (DataOp.SetAt DataOp.Uniform _) [xs, _, x] ->
     record (store (value xs) (value x))
   | Anf.Native (DataOp.Get DataOp.Uniform _) [xs, _] -> record (element (value xs))
   | Anf.Native (DataOp.Get DataOp.Integer _) [xs, _] ->
     let item = element (value xs)
     save state id item (small item)
+  | Anf.Native (DataOp.EqualAt _ _) [xs, _, other] ->
+    // A polymorphic reader can see raw Float slots. Require real
+    // integer producers for both the array and the uniform operand.
+    save state id Unknown (small (element (value xs)) && small (value other))
   | Anf.Direct name args -> save (call state name args) id (result table name) false
   | _ -> state
 
@@ -272,14 +329,16 @@ internal needed : Anf.Function -> Bool
 let needed fn =
   let candidate b =
     match b.op with
-    | Anf.Native (DataOp.Get DataOp.Integer _ | DataOp.PushReserved DataOp.Integer _) _ -> true
+    | Anf.Native (DataOp.Get DataOp.Integer _ | DataOp.SetAt DataOp.Integer _ | DataOp.PushReserved DataOp.Integer _ | DataOp.EqualAt _ _) _ ->
+      true
     | _ -> false
   List.any (fun b -> List.any candidate b.bindings) fn.blocks
 
 applyFrame : Bool -> Sites -> Anf.Function -> Anf.Function
 let applyFrame shadow all fn =
   let sites = Dict.getOr Set.empty fn.id all
-  let kind = DataOp.TaggedInt (DataOp.checked true shadow)
+  let proof = DataOp.checked true shadow
+  let kind = DataOp.TaggedInt proof
   let update b =
     if not (Set.member b.id sites) then
       b
@@ -287,6 +346,12 @@ let applyFrame shadow all fn =
       match b.op with
       | Anf.Native (DataOp.Get DataOp.Integer bounds) args -> { b with
         op = Anf.Native (DataOp.Get kind bounds) args
+      }
+      | Anf.Native (DataOp.SetAt DataOp.Integer bounds) args -> { b with
+        op = Anf.Native (DataOp.SetAt kind bounds) args
+      }
+      | Anf.Native (DataOp.EqualAt different bounds) args -> { b with
+        op = Anf.Native (DataOp.EqualIntAt different bounds proof) args
       }
       | Anf.Native (DataOp.PushReserved DataOp.Integer reservation) args -> { b with
         op = Anf.Native (DataOp.PushReserved kind reservation) args

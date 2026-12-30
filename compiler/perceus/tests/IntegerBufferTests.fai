@@ -43,10 +43,53 @@ let products ctx =
   ]
   RuntimeStats.bounded "rowProducts" 2 256 answer check ctx
 
+// The reference retains the complete previous list until its successor
+// has been computed, so it never reads an updated array slot.
+let least a b = if a <= b then a else b
+
+let columns i j left above =
+  match above with
+  | diagonal :: (top :: _ as more) ->
+    let cost = if i % 7 = (j * 3) % 7 then 0 else 1
+    let next = least (diagonal + cost) (1 + least top left)
+    left :: columns i (j + 1) next more
+  | _ -> [left]
+
+let rows i n previous =
+  if i = n then
+    Option.withDefault (-1) (List.head (List.reverse previous))
+  else
+    rows (i + 1) n (columns i 0 (i + 1) previous)
+
+let reference n m = rows 0 n (List.range 0 (m + 1))
+
+let distance (a, b) =
+  let n = Int.and a 31
+  let m = Int.and b 31
+  let expected = reference n m
+  Expect.all [
+    count "single row" expected (IntegerBuffers.distance n m false),
+    count "retained starting row" (expected + m * (m + 1) / 2) (IntegerBuffers.distance n m true)
+  ]
+
+let edits name copies =
+  let answer n = n * (reference 16 16 + copies * 136)
+  let check n stats = Expect.all [
+    count "only the sequences, row and any snapshot" ((3 + copies) * n) stats.allocations,
+    count "a retained starting row costs one copy" (copies * n) stats.arrayCopies,
+    count "all later cells reuse the current row" (3 + copies) stats.peakLiveObjects
+  ]
+  RuntimeStats.bounded name 2 512 answer check
+
 tests : Test.Suite Test.Context { Env, ProcessHost.Process }
 let tests = Test.describe "integer array storage" [
   Test.test "two traversals retain exactly one source" ranges,
   Test.test "a nested fold retains and releases both matrices" products,
+  Test.test "the dynamic program updates one private row" (edits "privateEditRow" 0),
+  Test.test "the dynamic program copies a shared row once" (edits "sharedEditRow" 1),
+  Test.property "different sequence lengths agree with the linked reference" (Test.tuple2 Test.int Test.int) distance,
+  Test.test "two empty sequences use just the initial cell" (fun _ -> distance (0, 0)),
+  Test.test "a zero-length right sequence updates only the first cell" (fun _ -> distance (31, 0)),
   Test.property "one wide write preserves both snapshots" (Test.tuple2 Test.int Test.bool) mixed,
   Test.property "a wrapped initializer can produce negative residues" Test.floatAll residue
 ]
