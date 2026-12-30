@@ -68,8 +68,10 @@ same loop. It checks a closed-form answer and accounts for the initial state
 separately. For instance, mapping 16 four-Float records 4,097 times allocates
 the original array plus 16 records, including the odd final iteration.
 Repeated calls through a captured closure or a nested field keep their
-initial storage for a million iterations. Each retained use of an array
-prefix requires a copy; its last application must update in place.
+initial storage for a million iterations. Repeated comparisons over a
+mixed-width list keep just the four links and three original integer boxes.
+Each retained use of an array prefix requires a copy; its last application
+must update in place.
 [BufferSpaceTests](tests/BufferSpaceTests.fai) exercises defensive copies,
 boxed builder elements, byte growth, slice lifetimes and mixed size classes.
 Its rolling window of four `Headers` values uses the public constructor.

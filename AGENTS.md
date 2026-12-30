@@ -598,7 +598,10 @@ the conservative resource-free type fact; opaque/native handles, unknown generic
 payloads, calls, construction and escaping cursors keep ordinary ownership.
 A bounded scalar-only tail scan over a primitive-element list can borrow its
 root directly from the caller. Its tail projections remain borrowed throughout
-the loop; scalar field conversions retain their normal owned boundaries.
+the loop. In a borrowed list or tree scan, comparisons can share the first
+raw Int read from a compact field. A full-width box stays with its parent.
+The read applies only to dominated tests in the same visit; a new cursor,
+an uncertain join or a field that escapes keeps its own conversion.
 Representation-preserving data aliases are coalesced before ownership insertion,
 after borrow signatures are fixed. The surviving local retains its type metadata;
 generic/scalar or niche conversion bindings remain explicit.

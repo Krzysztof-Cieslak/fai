@@ -42,6 +42,11 @@ let main rt =
   let _ = print (read 9 small)
   let _ = print (read 5 small)
   let _ = print (read 1 End)
+  let wide = Node (Node End smallest 1 End) 0 2 (Node End largest 3 End)
+  let _ = print (read largest wide)
+  let _ = print (read smallest wide)
+  let _ = print (read (smallest + 1) wide)
+  let _ = print (read (largest - 1) wide)
   let long = grow 100000 End
   let (early, late) =
     Async.parallel2 rt.concurrency (fun _ -> read 1 long) (fun _ -> read 100000 long)

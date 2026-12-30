@@ -296,18 +296,24 @@ class NativeControls(unittest.TestCase):
     def tree_readers(self):
         def sample(borrow):
             search = {"entry": {"name": "search_ib_n" if borrow else "search_iv_n"},
-                      "imports": ["fai_dup"], "dupCalls": 2 if borrow else 4}
+                      "imports": ["fai_dup"], "dupCalls": 1 if borrow else 4}
             escaping = {"entry": {"name": "escape_iv_v"}, "imports": ["fai_dup"], "dupCalls": 3}
             return {"native": {"TreeReaders.find": search, "TreeReaders.subtree": escaping},
                     "counters": {"allocations": 23}, "signatures": "t", "locals": "l"}
         return sample(True), sample(False)
 
-    def test_only_full_width_integers_need_references_in_a_borrowed_search(self):
+    def test_only_the_returned_integer_needs_a_reference_in_a_borrowed_search(self):
         verify.controls("TreeReaders", *self.tree_readers())
 
-    def test_a_borrowed_search_cannot_acquire_a_child(self):
+    def test_a_borrowed_search_cannot_acquire_the_key(self):
         enabled, disabled = self.tree_readers()
         enabled["native"]["TreeReaders.find"]["dupCalls"] += 1
+        with self.assertRaisesRegex(ValueError, "borrow its descendants"):
+            verify.controls("TreeReaders", enabled, disabled)
+
+    def test_a_borrowed_search_must_acquire_the_returned_integer(self):
+        enabled, disabled = self.tree_readers()
+        enabled["native"]["TreeReaders.find"]["dupCalls"] = 0
         with self.assertRaisesRegex(ValueError, "borrow its descendants"):
             verify.controls("TreeReaders", enabled, disabled)
 

@@ -157,6 +157,7 @@ let function options calls analysis profiles scan descendants signature fn =
     match scan with
     | Some info -> if Set.member info.root parameters then info.cursors else Set.empty
     | None -> Owned.invariantLoans fn parameters
+  let fn = if options.native && Option.isSome scan then ScanFields.optimize cursors fn else fn
   let loans =
     Dict.foldl (fun id _ acc -> Set.insert id acc) (Set.union parameters cursors) descendants
   let ctx = { calls = calls, cursors = cursors, fn = fn, loans = loans, signature = signature }
