@@ -154,7 +154,8 @@ class NativeControls(unittest.TestCase):
 
     def visits(self, extra, recursive):
         entries = {"ReturnVisits." + name: {"selfCalls": int(recursive)}
-                   for name in ("value", "height", "run", "combine", "count", "any", "nested")}
+                   for name in ("value", "height", "run", "combine", "count", "any", "nested", "difference")}
+        entries["ReturnVisits.difference"]["dupCalls"] = 0 if recursive else 2
         return {"native": entries, "signatures": "t", "locals": "l",
                 "counters": {"allocations": 24599 + extra}}
 
@@ -179,6 +180,12 @@ class NativeControls(unittest.TestCase):
         changed = self.visits(8160, False)
         changed["native"]["ReturnVisits.nested"]["selfCalls"] = 3
         with self.assertRaisesRegex(ValueError, "ReturnVisits.nested"):
+            verify.controls("ReturnVisits", changed, self.visits(0, True))
+
+    def test_overflow_needs_both_owner_acquisitions(self):
+        changed = self.visits(8160, False)
+        changed["native"]["ReturnVisits.difference"]["dupCalls"] = 1
+        with self.assertRaisesRegex(ValueError, "retained traversal overflow"):
             verify.controls("ReturnVisits", changed, self.visits(0, True))
 
     def rotations(self, supplied, cost):

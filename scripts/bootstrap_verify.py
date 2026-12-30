@@ -35,7 +35,7 @@ def scalar_answers():
 
 CASES = {
     "MutualReturns": ("4196352\n6294531\n9223372036854775807\n-9223372036854775807\n", "no-return-contexts"),
-    "ReturnVisits": ("4097\n9223372036846385152\n9223372036846385151\n-8390656\n4097\n1\n524800\n9\n2\n3\n4\n",
+    "ReturnVisits": ("4097\n9223372036846385152\n9223372036846385151\n-8390656\n4097\n1\n524800\n39\n9\n2\n3\n4\n",
                      "no-return-contexts"),
     "TextValidation": ("1\n0\n-1\n-6\n-1\n-200\n20000\n100\n", "no-fusion"),
     "MapArguments": ("30006\n6\n-9223372036854775808\n42\n42\n-9223372036854775808\n-9223372036854775808\n"
@@ -189,11 +189,13 @@ def controls(name, enabled, disabled):
                 if on:
                     check(a["selfCalls"] == b["selfCalls"] == 0, "a recursive call survived the group")
     elif name == "ReturnVisits":
-        for member in ("value", "height", "run", "combine", "count", "any", "nested"):
+        for member in ("value", "height", "run", "combine", "count", "any", "nested", "difference"):
             key = "ReturnVisits." + member
             on, off = (run["native"][key] for run in (enabled, disabled))
             check(on["selfCalls"] == 0 and off["selfCalls"] > 0,
                   f"{key}: expected private jumps and an ordinary recursive control")
+        check(enabled["native"]["ReturnVisits.difference"]["dupCalls"] == 2,
+              "missing cursor or sibling acquisition on retained traversal overflow")
         # Height can hold its first 32 shared forks in the frame. The first
         # evaluation starts with a unique Sum, so its remaining shared path
         # follows a heap link. The second evaluation consumes the input.

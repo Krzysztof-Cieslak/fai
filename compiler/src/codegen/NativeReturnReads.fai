@@ -1,0 +1,179 @@
+module NativeReturnReads
+
+// A second local reference can lend the entire tree to a scalar reader.
+// No other argument owns anything and no call, callback or publication
+// can release that reference. Keep just the borrowed siblings and scalar
+// results in the existing frame. On overflow acquire the actual owners
+// needed by the ordinary loop, preserving all work already performed.
+internal type Plan = { cursor : Int, down : Int, frame : Int, scalar : Bool, slot : Int }
+
+let last ids = Option.withDefault (-1) (List.head (List.reverse ids))
+
+let first ids = Option.withDefault (-1) (List.head ids)
+
+let prefix ids = List.take (List.length ids - 1) ids
+
+// Every word is an immediate, a field under the retained root, or a
+// private link. In particular no helper can consume a projected owner.
+let supported fn plan pushes block =
+  let raw id = Dict.get id fn.original.repr = Some Anf.Raw
+  let private id =
+    match block.exit with
+    | Anf.Jump target args ->
+      target = plan.down && last args = id && Set.member block.label.id pushes
+    | _ -> false
+  let step action =
+    match action with
+    | Owned.Drop _ | Owned.Reset _ -> true
+    | Owned.Dup _ -> false
+    | Owned.Eval { id, op | _ } _ ->
+      match op with
+      | Anf.Literal _ | Anf.Immediate _ -> true
+      | Anf.Tag base _ -> base = plan.cursor || base = plan.frame
+      | Anf.Field base _ _ ->
+        base = plan.frame || (base = plan.cursor && Dict.get id fn.original.repr = Some Anf.Word && Dict.member id fn.original.compactFields)
+      | Anf.Unbox _ | Anf.Negate _ -> raw id
+      | Anf.Arithmetic symbol _ _ -> raw id && List.member symbol ["+", "-", "*"]
+      | Anf.Compare _ x y -> raw x && raw y
+      | Anf.Native (DataOp.FromBits | DataOp.ToBits) [_] -> true
+      | Anf.Make _ [_, _] -> private id
+      | _ -> false
+  List.isEmpty block.storage && List.isEmpty block.freeYes && List.isEmpty block.freeNo && List.all step block.steps
+
+internal select : NativeReturnBuffer.Buffer -> Owned.Function -> Option Plan
+let select buffer fn =
+  let original = fn.original
+  let shape = original.shape
+  match original.traversal with
+  | Some { down, kind = Anf.Returning loop | _ } ->
+    let kind point =
+      match point.saved with
+      | [(id, _)] -> Dict.get id original.repr
+      | _ -> None
+    let payloads = List.map kind loop.points
+    let second = payloads = [Some Anf.Word, Some Anf.Raw]
+    let plan = {
+      cursor = last (prefix down.params),
+      down = down.id,
+      frame = buffer.frame,
+      scalar = second,
+      slot = buffer.slot
+    }
+    let inputs = List.all (fun rep -> rep = Anf.Raw) (prefix shape.inputs)
+    let reader =
+      shape.output = Anf.Raw && inputs && Set.isEmpty fn.loans && Option.isNone fn.signature.reuse
+    let single = loop.entries = [down] && not loop.callback
+    let rows = second || payloads = [Some Anf.Word]
+    let cost n b = n + 1 + List.length b.steps
+    if not (reader && single && rows) || List.foldl cost 0 fn.blocks > 64 then
+      None
+    else
+      let pushes = Set.fromList (List.map (fun point -> point.push) loop.points)
+      if List.all (supported fn plan pushes) fn.blocks then Some plan else None
+  | _ -> None
+
+// Only the local non-final decrement can start this path. The caller
+// keeps its other reference for the entire synchronous, read-only scan.
+internal start : Flow.Label -> Flow.Label -> List Int -> Flow.Builder -> Flow.Builder
+let start normal fast args builder =
+  let root = last args
+  let (check, a) = Flow.reserve [] builder
+  let (read, b) = Flow.reserve [] a
+  let (bit, c) = Flow.emit Machine.I64 (Machine.Imm Machine.BitAnd root 1) b
+  let (boxed, d) = Flow.emit Machine.I8 (Machine.Imm Machine.Equal bit 0) c
+  let choose flag label = Machine.Branch flag (Flow.edge label []) (Flow.edge normal args)
+  let checking = Flow.enter check (Flow.close (choose boxed check) d)
+  let (header, e) = Flow.emit Machine.I64 (Machine.AtomicLoad root) checking
+  let (local, f) = NativeCount.retained header e
+  let reading = Flow.enter read (Flow.close (choose local read) f)
+  let (next, g) = Flow.emit Machine.I64 (Machine.Imm Machine.Add header (-1)) reading
+  Flow.jump fast args (NativeOps.store next root 0 g)
+
+let stride = NativeReturnBuffer.stride
+
+let top plan link builder =
+  let (offset, a) = Flow.emit Machine.I64 (Machine.Imm Machine.Add link (-1 - stride)) builder
+  NativeReturnBuffer.address plan.slot offset a
+
+// A transfer starts only at capacity. The cursor gets one owner. A
+// uniform row gets one for its saved field; a scalar row keeps its bits.
+// Parent links are tagged offsets and never need reference counts.
+let promote plan ordinary args builder =
+  let (scan, a) = Flow.reserve [Machine.I64] builder
+  let (acquire, b) = Flow.reserve [] a
+  let (advance, c) = Flow.reserve [] b
+  let (more, d) = Flow.reserve [] c
+  let (done, e) = Flow.reserve [] d
+  let (end, f) = NativeOps.constant NativeReturnBuffer.bytes e
+  let (zero, j) = NativeOps.constant 0 (NativeOps.dup (last (prefix args)) f)
+  let index = first scan.params
+  let (ptr, k) =
+    NativeReturnBuffer.address plan.slot index (Flow.enter scan (Flow.jump scan [zero] j))
+  let (header, l) = Flow.emit Machine.I64 (Machine.Load Machine.I64 ptr 0) k
+  let (word, n) =
+    Flow.emit Machine.I8 (Machine.Imm Machine.Equal header (NativeFields.header 0 1 2)) l
+  let (invalid, o) = Flow.reserve [] n
+  let check =
+    if plan.scalar then
+      let (bits, p) = Flow.reserve [] o
+      let scalar = Machine.Imm Machine.Equal header (NativeFields.header 2 2 2)
+      let (valid, r) =
+        Flow.emit Machine.I8 scalar (Flow.enter bits (Flow.branch word acquire bits p))
+      Flow.branch valid advance invalid r
+    else
+      Flow.branch word acquire invalid o
+  let s = Flow.close Machine.Trap (Flow.cold invalid check)
+  let (child, t) = Flow.emit Machine.I64 (Machine.Load Machine.I64 ptr 16) (Flow.enter acquire s)
+  let u = Flow.enter advance (Flow.jump advance [] (NativeOps.dup child t))
+  let (next, v) = Flow.emit Machine.I64 (Machine.Imm Machine.Add index stride) u
+  let (again, w) = Flow.emit Machine.I8 (Machine.Bin Machine.UnsignedLess next end) v
+  let x = Flow.innerJump scan [next] (Flow.enter more (Flow.branch again more done w))
+  Flow.jump ordinary args (Flow.enter done x)
+
+// Each descent adds at most one row. A resumed visit replaces that same
+// row. Check the next depth before any operations on the new cursor.
+internal limit : Plan -> Flow.Label -> List Int -> Flow.Builder -> Flow.Builder
+let limit plan ordinary args builder =
+  let (fits, a) = Flow.reserve [] builder
+  let (full, b) = Flow.reserve [] a
+  let (end, c) = NativeOps.constant NativeReturnBuffer.bytes b
+  let (space, d) = Flow.emit Machine.I8 (Machine.Bin Machine.UnsignedLess (last args) end) c
+  let slow = Flow.cold full (Flow.branch space fits full d)
+  Flow.enter fits (promote plan ordinary args slow)
+
+let tag plan link builder =
+  let (empty, a) = Flow.reserve [] builder
+  let (present, b) = Flow.reserve [] a
+  let (done, c) = Flow.reserve [Machine.I64] b
+  let (none, d) = Flow.emit Machine.I8 (Machine.Imm Machine.Equal link 1) c
+  let (zero, e) = NativeOps.constant 0 (Flow.enter empty (Flow.branch none empty present d))
+  let start = Flow.enter present (Flow.jump done [zero] e)
+  let (value, f) =
+    if plan.scalar then
+      let (ptr, g) = top plan link start
+      let (header, h) = Flow.emit Machine.I64 (Machine.Load Machine.I64 ptr 0) g
+      NativeOps.headerTag header h
+    else
+      NativeOps.constant 1 start
+  (first done.params, Flow.enter done (Flow.jump done [value] f))
+
+internal operation : Plan -> Dict Int Anf.Rep -> (Int -> Int) -> Anf.Binding -> Flow.Builder -> Option NativeOps.Emission
+let operation plan repr reg binding builder =
+  match binding.op with
+  | Anf.Tag base _ -> if base = plan.frame then Some (tag plan (reg base) builder) else None
+  | Anf.Field base index _ ->
+    if base <> plan.frame then
+      Some (NativeFields.project ValueShape.Uniform true (reg base) index builder)
+    else if index = 0 then
+      Some (Flow.emit Machine.I64 (Machine.Imm Machine.Add (reg base) (-stride)) builder)
+    else
+      let ty = NativeLayout.machine (Dict.getOr Anf.Word binding.id repr)
+      let (ptr, next) = top plan (reg base) builder
+      Some (Flow.emit ty (Machine.Load ty ptr 16) next)
+  | Anf.Unbox word -> Some (NativeData.readInteger false (reg word) builder)
+  | Anf.Make number ([parent, _] as fields) ->
+    let (offset, a) = Flow.emit Machine.I64 (Machine.Imm Machine.Add (reg parent) (-1)) builder
+    let (ptr, b) = NativeReturnBuffer.address plan.slot offset a
+    let c = NativeFields.fill (NativeLayout.bitmap repr fields) ptr number (List.map reg fields) b
+    Some (Flow.emit Machine.I64 (Machine.Imm Machine.Add (reg parent) stride) c)
+  | _ -> None

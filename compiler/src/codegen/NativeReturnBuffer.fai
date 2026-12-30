@@ -6,6 +6,7 @@ module NativeReturnBuffer
 // A heap cell may point back to this prefix, but only by that ordinal.
 internal type Buffer = { builds : Set Int, frame : Int, opened : Flow.Label, slot : Int }
 
+internal stride : Int
 let stride = 24
 
 internal capacity : Int
@@ -66,8 +67,9 @@ let prepare enabled fn slot builder =
 internal slots : Option Buffer -> List Int -> List Int
 let slots storage sizes = if Option.isSome storage then List.append sizes [bytes] else sizes
 
-let address buffer offset builder =
-  let (base, next) = NativeOps.stack buffer.slot builder
+internal address : Int -> Int -> Flow.Builder -> NativeOps.Emission
+let address slot offset builder =
+  let (base, next) = NativeOps.stack slot builder
   Flow.emit Machine.I64 (Machine.Bin Machine.Add base offset) next
 
 let tagged link builder =
@@ -90,7 +92,7 @@ let shared buffer tag fields builder =
   let (offset, e) = Flow.emit Machine.I64 (Machine.Imm Machine.Add parent (-1)) d
   let (space, f) = inside offset e
   let (fits, g) = Flow.emit Machine.I8 (Machine.Bin Machine.BitAnd small space) f
-  let (ptr, h) = address buffer offset (Flow.enter local (Flow.branch fits local heap g))
+  let (ptr, h) = address buffer.slot offset (Flow.enter local (Flow.branch fits local heap g))
   let i = NativeFields.fill 0 ptr tag fields h
   let (next, j) = Flow.emit Machine.I64 (Machine.Imm Machine.Add parent stride) i
   let (cell, k) = NativeOps.data tag fields None (Flow.enter heap (Flow.jump done [next] j))
@@ -127,7 +129,7 @@ let dispatch buffer link builder =
     Flow.emit Machine.I64 (Machine.Imm Machine.Add link (-1 - stride)) (Flow.enter local k)
   let (fits, m) = inside offset l
   let n = Flow.close Machine.Trap (Flow.cold bad (Flow.branch fits valid bad m))
-  let (ptr, o) = address buffer offset (Flow.enter valid n)
+  let (ptr, o) = address buffer.slot offset (Flow.enter valid n)
   let (header, p) = Flow.emit Machine.I64 (Machine.Load Machine.I64 ptr 0) o
   let (_, shape) = location buffer
   let q = Flow.enter buffer.opened (Flow.jump buffer.opened [ptr, header] p)

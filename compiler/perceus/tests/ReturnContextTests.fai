@@ -100,6 +100,48 @@ let layers shared ctx =
     RuntimeStats.count "resuming a sibling needs no additional storage" bytes stats.peakLiveBytes
   ])
 
+let alternating n extra ctx =
+  let step i x =
+    let value = 9223372036854775807 - i
+    if i % 2 = 0 then x - value else value - x
+  let expected = Int.and (List.foldr step n (List.range 1 (n + 1))) 0x7fffffff
+  let size = n * 72 + 16 + 24 * extra
+  RuntimeStats.measure ctx "returnRead" n expected (fun stats -> Expect.all [
+    RuntimeStats.count "only the original wide integers and overflowing cells" (3 * n + 1 + extra) stats.allocations,
+    RuntimeStats.count "no extra copies of borrowed siblings" size stats.allocatedBytes,
+    RuntimeStats.count "the second read consumes the original input" size stats.peakLiveBytes
+  ])
+
+let retainedReads numbers =
+  let step (tree, total) value =
+    let other = ReturnContexts.Operand value
+    if value % 2 = 0 then
+      (ReturnContexts.Minus tree other, total - value)
+    else
+      (ReturnContexts.Minus other tree, value - total)
+  let (tree, total) = List.foldl step (ReturnContexts.Operand 11, 11) numbers
+  let alias = ReturnContexts.Minus tree (ReturnContexts.Minus tree tree)
+  let first = ReturnContexts.difference alias
+  let second = ReturnContexts.difference alias
+  let last = ReturnContexts.difference tree
+  Expect.all [
+    Expect.equal Int.toString total first,
+    Expect.equal Int.toString total second,
+    Expect.equal Int.toString total last
+  ]
+
+publishedReads : Test.Context -> Test.Check / { Concurrency }
+let publishedReads ctx =
+  let tree = ReturnContexts.alternating 4096 (ReturnContexts.Operand 7)
+  let read _ = ReturnContexts.difference tree
+  let (a, b) = Async.parallel2 ctx.runtime.concurrency read read
+  let c = ReturnContexts.difference tree
+  Expect.all [
+    Expect.equal Int.toString 4103 a,
+    Expect.equal Int.toString 4103 b,
+    Expect.equal Int.toString 4103 c
+  ]
+
 let simplified ctx =
   let n = 100001
   RuntimeStats.measure ctx "returnSimplify" n n (fun stats ->
@@ -364,6 +406,12 @@ let tests = Test.describe "return context storage" [
   Test.test "shared products copy each consumed layer only once" (nested true),
   Test.test "three nested products and their parent can all be reused" (layers false),
   Test.test "four copied cells preserve the retained input" (layers true),
+  Test.test "the final borrowed sibling fits beside raw differences" (alternating 31 0),
+  Test.test "the ordinary loop can inherit a full set of rows" (alternating 32 0),
+  Test.test "a first heap row points back to alternating siblings and scalars" (alternating 33 1),
+  Test.test "a long mixed path promotes its pending owners once" (alternating 100001 99969),
+  Test.test "simultaneous readers keep published references atomic" publishedReads,
+  Test.property "each retained read preserves interior aliases" (Test.list Test.int) retainedReads,
   Test.test "repeated evaluation retains a bounded working set" repeated,
   Test.test "a helper can select an existing child after both recursive calls" simplified,
   Test.test "a conditional helper can spend the pending cell on its result" rebuilt,

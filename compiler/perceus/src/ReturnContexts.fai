@@ -103,6 +103,31 @@ let fourCells keep n =
   let t = layers n (Seed n)
   if keep then evaluateWide t + evaluateWide t else evaluateWide t
 
+internal type Difference =
+  | Operand Int
+  | Minus Difference Difference
+
+internal difference : Difference -> Int
+let difference t =
+  match t with
+  | Operand n -> n
+  | Minus a b -> difference a - difference b
+
+// At the frame limit every other pending row is a raw full-width
+// result. Only the intervening unvisited siblings need owners.
+internal alternating : Int -> Difference -> Difference
+let alternating i t =
+  if i <= 0 then
+    t
+  else
+    let leaf = Operand (9223372036854775807 - i)
+    alternating (i - 1) (if i % 2 = 0 then Minus t leaf else Minus leaf t)
+
+let readTwice n =
+  let t = alternating n (Operand n)
+  let a = difference t
+  if a = difference t then Int.and a 0x7fffffff else -1
+
 let simplify left right =
   match (left, right) with
   | (Num 0, _) -> right
@@ -202,6 +227,7 @@ let select key =
   | "returnNestedShared" -> Some (nested true)
   | "returnLayers" -> Some (fourCells false)
   | "returnSharedLayers" -> Some (fourCells true)
+  | "returnRead" -> Some readTwice
   | "returnSimplify" -> Some simplifyDeep
   | "returnRebuilt" -> Some rebuilt
   | "returnCaptured" -> Some captured

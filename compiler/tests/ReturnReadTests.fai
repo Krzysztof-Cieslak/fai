@@ -1,0 +1,125 @@
+module ReturnReadTests
+
+let enabled = FunctionalOptimize.enabled
+
+let tree = "type T = Item Int | Pair T T\n"
+
+let difference = tree ++ "let f t = match t with | Item n -> n | Pair l r -> f l - f r"
+
+let count = "type T = End | Pair T T\nlet f t = match t with | End -> 0 | Pair l r -> 1 + f l + f r"
+
+let height =
+  tree ++ "let f t =\n  match t with\n  | Item _ -> 0\n  | Pair l r ->\n    let x = f l\n    let y = f r\n    if x > y then x + 1 else y + 1"
+
+let search =
+  tree ++ "let f k t =\n  match t with\n  | Item n -> if n = k then n else -1\n  | Pair l r ->\n    let n = f k l\n    if n >= 0 then n else f k r"
+
+let selected options text expected =
+  let db = FunctionalBackend.configure options (DataTests.source text)
+  let (_, answer) = Query.get (FunctionalBackend.OwnershipOf (Global.name "M" "f")) db
+  match answer.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let fn = def.entry
+    let (_, builder) = Flow.begin []
+    let (storage, _) = NativeReturnBuffer.prepare (def.native && def.stack) fn 2 builder
+    let plan = Option.andThen (fun buffer -> NativeReturnReads.select buffer fn) storage
+    Expect.all [
+      Expect.isTrue "a verified postorder loop remains available" (Option.isSome fn.original.traversal && OwnershipVerify.check def = Ok () && Result.isOk (NativeBatch.emit def)),
+      Expect.isTrue text (Option.map (fun reader -> reader.scalar) plan = expected)
+    ]
+  | _ -> Expect.fail text
+
+let promotion ordinary fn =
+  let guarded op =
+    match op with
+    | Machine.Const Machine.I64 n -> n = NativeLayout.immortal - 2
+    | _ -> false
+  let acquire op =
+    match op with
+    | Machine.Call sig [_] -> sig.name = "fai_dup"
+    | _ -> false
+  let cursor block = List.member Machine.Cold block.ops && List.any acquire block.ops
+  let payload op =
+    match op with
+    | Machine.Load Machine.I64 _ 16 -> true
+    | _ -> false
+  let sibling block = List.any payload block.ops && List.any acquire block.ops
+  let code = ScalarCodeTests.operations fn
+  let exits =
+    List.filter (fun b ->
+      match b.exit with
+      | Machine.Return _ -> true
+      | _ -> false) fn.blocks
+  List.any guarded code && List.length (List.filter acquire code) = 2 + ordinary && List.any cursor fn.blocks && List.any sibling fn.blocks && List.length exits = 2 && List.filter (fun n ->
+    n >= 512) fn.slots = [768]
+
+let conditional _ =
+  // The ordinary leaf uses its integer both in the comparison and as
+  // the result. That single acquisition survives on the original path.
+  let leaf fn =
+    List.length (List.filter (fun name -> name = "fai_dup") (ScalarCodeTests.calls fn)) = 1
+  Expect.all [
+    ScalarCodeTests.configured { enabled with stack = false } search leaf,
+    ScalarCodeTests.inspect search (promotion 1)
+  ]
+
+let large _ =
+  let suffix = String.join "" (List.map (fun _ -> " + 1") (List.range 0 28))
+  selected enabled (tree ++ "let f t = match t with | Item n -> n" ++ suffix ++ " | Pair a b -> f a - f b") None
+
+let revision _ =
+  let compile text db =
+    let source = "module M\n" ++ text ++ "\nlet stable n = n + 1"
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      "M"
+    ] (FunctionalBackend.put "M" (Bytes.fromString source) db)
+  let base = FunctionalBackend.empty 4096
+  let before = compile difference base
+  let changed = tree ++ "let f t = match t with | Item n -> n | Pair l r -> f l / f r"
+  let next = compile changed before.db
+  let restored = compile difference next.db
+  let steady = FunctionalBackend.Object (Global.name "M" "stable")
+  Expect.all [
+    Expect.isTrue "both reader bodies compile" (List.isEmpty before.output.diagnostics && List.isEmpty next.output.diagnostics),
+    Expect.isTrue "the new reader matches a clean build" (next.output = (compile changed base).output && before.output.objects <> next.output.objects),
+    Expect.isTrue "repair restores the previous implementation" (restored.output = before.output && not (List.member steady next.trace.runs))
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "retained postorder reads" [
+  Test.test "one pending sibling needs no scalar row" (fun _ ->
+    selected enabled count (Some false)),
+  Test.test "the second row can hold a full-width difference" (fun _ ->
+    selected enabled difference (Some true)),
+  Test.test "a comparison of both child results stays local" (fun _ ->
+    selected enabled height (Some true)),
+  Test.test "a scalar key and early return preserve the loan" (fun _ ->
+    selected enabled search (Some false)),
+  Test.test "only overflow acquires the cursor and saved sibling words" (fun _ ->
+    ScalarCodeTests.inspect difference (promotion 0)),
+  Test.test "an early return can also transfer a full path" conditional,
+  Test.test "a reader with many arithmetic steps keeps one copy" large,
+  Test.test "different binary operators keep the shared dispatcher" (fun _ ->
+    selected enabled "type T = End | A T T | B T T\nlet f t = match t with | End -> 8 | A l r -> f l + f r | B l r -> f l - f r" None),
+  Test.test "a Boolean result retains the original loop" (fun _ ->
+    selected enabled "type T = Tip Bool | Fork T T\nlet f t = match t with | Tip x -> x | Fork l r -> f l || f r" None),
+  Test.test "a callback may release another owner" (fun _ ->
+    selected enabled (tree ++ "let f g t = match t with | Item n -> g n | Pair l r -> f g l - f g r") None),
+  Test.test "an argument with its own owner stays on the ordinary loop" (fun _ ->
+    selected enabled (tree ++ "let f key t = match t with | Item n -> if key = \"a\" then n else 0 | Pair l r -> f key l - f key r") None),
+  Test.test "a trapping operation stays on the ordinary loop" (fun _ ->
+    selected enabled (tree ++ "let f t = match t with | Item n -> n | Pair l r -> f l / f r") None),
+  Test.test "a returned owner cannot borrow a field" (fun _ ->
+    selected enabled "type T = Leaf String | Pair T T\nlet f t = match t with | Leaf s -> s | Pair l r -> f l ++ f r" None),
+  Test.test "a helper is not a primitive read" (fun _ ->
+    selected { enabled with
+      inline = false
+    } (tree ++ "let use n = n + 1\nlet f t = match t with | Item x -> use x | Pair l r -> f l - f r") None),
+  Test.test "the stack control keeps the owned loop" (fun _ ->
+    selected { enabled with stack = false } difference None),
+  Test.test "the native control keeps the owned loop" (fun _ ->
+    selected { enabled with native = false } difference None),
+  Test.test "the reuse control keeps the owned loop" (fun _ ->
+    selected { enabled with reuse = false } difference None),
+  Test.test "an operator edit withdraws and restores the reader" revision
+]

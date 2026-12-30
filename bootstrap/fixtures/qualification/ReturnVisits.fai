@@ -63,6 +63,19 @@ let nested t =
 let rows n t =
   if n <= 0 then t else rows (n - 1) (Trio (Part t n) (Part (Amount n) n) (Part (Amount n) n))
 
+let alternating i t =
+  if i <= 0 then
+    t
+  else
+    let next = Number (9223372036854775807 - i)
+    alternating (i - 1) (if i % 2 = 0 then Diff t next else Diff next t)
+
+let difference t =
+  match t with
+  | Number x -> x
+  | Diff a b -> difference a - difference b
+  | Sum _ _ -> 0
+
 public main : Runtime -> Unit / { Console }
 let main rt =
   let show n = rt.console.writeLine (Int.toString n)
@@ -80,4 +93,7 @@ let main rt =
   let first n = if n = 0 then true else 1 / 0 = n
   let _ = show (if any first (build 4096 (Number 0)) then 1 else 0)
   let _ = show (nested (rows 1024 (Amount 0)))
+  let mixed = alternating 32 (Number 7)
+  let observed = difference mixed
+  let _ = show (if observed = value mixed then observed else 1 / 0)
   show (run (Subtract (Subtract (read 9) (read 2)) (read 3)))
