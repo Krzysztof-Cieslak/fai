@@ -3257,6 +3257,10 @@ optimized definition without running it. `total` includes callees; `traversal`
 excludes calls through function values. Use `assuming` only when every listed
 input condition holds. A unique list spine includes every tail cell.
 `uniqueInlineString` excludes substring views, even with a single owner.
+`uniqueGraph` also rules out sharing between two subtrees. A recursive
+operation can have a bounded one-time allocation while its stack can still
+grow. `dataCells` counts constructors; `allocation` also includes boxes,
+buffers and other Fai heap objects.
 A `bounded` count is an upper bound, `mayRepeat` identifies potentially repeated
 work, and `unknown` means the compiler could not establish a bound. Unknown
 results succeed; inspect `findings` for reasons. `--explain` adds source text

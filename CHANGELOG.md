@@ -41,6 +41,10 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `fai query memory` can distinguish a one-time base case from repeated work
+  in recursive functions. It also follows ownership through temporary structural
+  comparisons. For example, it can prove a one-node insertion bound on a
+  uniquely owned priority queue, while reporting integer boxes separately.
 - Eligible recursive binary tree maps, including `Dict.map`, now traverse
   with constant native stack space. The compiler reuses consumed nodes for
   unfinished branches and copies shared paths, preserving callback order.

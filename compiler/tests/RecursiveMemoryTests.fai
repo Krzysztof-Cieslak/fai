@@ -1,0 +1,222 @@
+module RecursiveMemoryTests
+
+let subject = Global.name "M" "f"
+
+let zero = MemoryCost.AtMost 0
+
+let one = MemoryCost.AtMost 1
+
+let many = MemoryCost.MayRepeat
+
+let request = FunctionalBackend.MemoryOf subject
+
+let controls = { FunctionalOptimize.enabled with inline = false, loops = false, staticData = false }
+
+let report settings text check =
+  let db = FunctionalBackend.configure settings (DataTests.source text)
+  let (_, reply) = Query.get request db
+  match reply.result with
+  | Ok (FunctionalBackend.Memory result) -> Expect.isTrue text (check result)
+  | Ok (FunctionalBackend.Rejected error) ->
+    let run = FunctionalWorkspace.run ScalarWorkspace.Check ["M"] db
+    Expect.fail (FunctionalReport.rejection error ++ ": " ++ String.join "; " (List.map (fun d ->
+      d.issue.message) run.output.diagnostics))
+  | _ -> Expect.fail ("missing memory report for " ++ text)
+
+let chain =
+  "type Chain = End | More Bool Chain\nlet f x t = match t with | End -> More x End | More y rest -> More y (f x rest)"
+
+let terminal result =
+  let fresh s =
+    match s.reason with
+    | MemoryCost.FreshCell _ -> true
+    | _ -> false
+  let leaves = List.filter fresh result.sites
+  result.cost.total.unique.cells = one && result.cost.total.unique.allocation = one && result.cost.total.always.cells = many && result.cost.total.always.stack = MemoryCost.MayGrow && not (List.isEmpty leaves) && List.all (fun s ->
+    not s.repeated) leaves
+
+let mutual =
+  "type Chain = End | More Bool Chain\nlet f x t = match t with | End -> More x End | More y rest -> More y (g x rest)\nlet g x t = match t with | End -> More x End | More y rest -> More y (f x rest)"
+
+let branches =
+  "type Tree = Empty | Fork Tree Tree\nlet f x t = match t with | Empty -> Fork x x | Fork l r -> Fork (f x l) (f x r)"
+
+let reused =
+  "type Heap 'a = Empty | Node 'a (Heap 'a) (Heap 'a)\nlet join a b =\n  match a with\n  | Empty -> b\n  | Node p _ _ ->\n    match b with\n    | Empty -> a\n    | Node q _ _ -> if p <= q then under a b else under b a\nlet under root other = match root with | Empty -> other | Node p l r -> Node p l (join r other)\n"
+
+let graph index report =
+  List.any (fun site -> site.reason = MemoryCost.UniqueCell index 32 MemoryCost.Graph) report.sites
+
+let insert = reused ++ "let f p q = join (Node p Empty Empty) q"
+
+let box =
+  "type Box = | Box (List Bool)\nlet rev acc xs = match xs with | [] -> acc | x :: rest -> rev (x :: acc) rest\nlet rebuild (Box xs) = rev [] xs\nlet f key (Box xs as input) = "
+
+let reader settings before =
+  let probe = if before then "(xs = key, rebuild input)" else "(rebuild input, xs = key)"
+  report settings (box ++ probe) (fun r ->
+    if before then
+      r.cost.total.unique.cells = one && List.any (fun s ->
+        s.reason = MemoryCost.UniqueCell 1 24 MemoryCost.Graph) r.sites
+    else
+      r.cost.total.unique.cells = many)
+
+let recurrence rows check =
+  let body = {
+    entry = 0,
+    regions = rows,
+    result = MemoryCost.Unproven,
+    shape = { inputs = [], output = Anf.Word }
+  }
+  match MemoryGraph.analyze subject 0 with
+  | MemoryGraph.Read _ supply ->
+    match supply (Some (Dict.singleton (-1) body)) with
+    | MemoryGraph.Complete result -> Expect.isTrue "recursive path accounting" (check result)
+    | _ -> Expect.fail "a self edge must reuse its query instance"
+  | _ -> Expect.fail "missing root"
+
+let region id actions next = { actions = actions, id = id, next = next, repeats = false }
+
+let call = (3, MemoryCost.Direct (subject, -1) [] MemoryCost.Absent false)
+
+let fresh = (4, MemoryCost.Construct 24 MemoryCost.Absent)
+
+let charged report =
+  report.cost.total.always.cells = many && List.any (fun s ->
+    s.origin = 4 && s.repeated) report.sites
+
+let bounded report =
+  report.cost.total.always.cells = one && List.any (fun s ->
+    s.origin = 4 && not s.repeated) report.sites
+
+let exits seed =
+  let a = Int.and seed 15
+  let b = Int.and (Int.shiftRightLogical seed 4) 15
+  let allocation n = List.map (fun _ -> fresh) (List.range 0 n)
+  let rows = [
+    region 1 [call] [],
+    region 2 (allocation a) [],
+    region 3 (allocation b) [],
+    region 0 [] [1, 2, 3]
+  ]
+  let budget = MemoryCost.AtMost (if a > b then a else b)
+  recurrence rows (fun result ->
+    result.cost.total.always.cells = budget && result.cost.traversal.always.allocation = budget)
+
+let explained _ =
+  let source =
+    "type Trail = End | Step Bool Trail\nlet f x t =\n  match t with\n  | End -> Step x End\n  | Step y rest ->\n    let next = f x rest\n    Step y next"
+  let answer = MemoryQueryTests.inspect source "" "A.f"
+  let row = answer.value
+  let sites = ToolData.list (ToolData.get "findings" row)
+  let leaf site = ToolData.text "kind" site = "freshCell"
+  let once site =
+    ToolData.text "source" site = "Step x End" && ToolData.get "inLoop" site = Json.Boolean false && ToolData.get "bytes" site = ToolWire.number 24
+  let reuse site =
+    ToolData.text "kind" site = "conditionalReuse" && ToolData.text "source" site = "Step y next" && ToolData.get "inLoop" site = Json.Boolean true && ToolData.at [
+      "parameter",
+      "index"
+    ] site = ToolWire.number 2
+  let charges = List.filter leaf sites
+  Expect.all [
+    Expect.isTrue answer.output (answer.ok && ToolData.at [
+      "assuming",
+      "total",
+      "dataCells",
+      "maxObjects"
+    ] row = ToolWire.number 1),
+    Expect.isTrue "the terminal charge has its own source and never repeats" (not (List.isEmpty charges) && List.all once charges),
+    Expect.isTrue "the recurring reconstruction names the initial tree" (List.any reuse sites)
+  ]
+
+let invalidation _ =
+  let load code state =
+    let input = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ code)) state
+    Query.get request input
+  let db = FunctionalBackend.configure controls (DataTests.source chain)
+  let (original, before) = Query.get request db
+  let changed = chain ++ "\n"
+  let (spaced, same) = load changed original
+  let expanded =
+    "type Chain = End | More Bool Chain\nlet f x t = match t with | End -> More x End | More y rest -> More y (More y (f x rest))"
+  let (new, after) = load expanded spaced
+  let (_, clean) = load expanded db
+  let brokenText = expanded ++ " missing"
+  let (broken, errors) = load brokenText new
+  let (_, cleanErrors) = load brokenText db
+  let (_, restored) = load chain broken
+  Expect.all [
+    Expect.isTrue "whitespace keeps the report" (same.result = before.result && not (List.member request same.trace.runs)),
+    Expect.isTrue "new work on each descent invalidates the bound" (after.result <> before.result && after.result = clean.result),
+    Expect.isTrue "invalid source withdraws the previous report" (errors.result <> after.result && errors.result = cleanErrors.result),
+    Expect.isTrue "a repaired body restores the leaf budget" (restored.result = before.result)
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "recursive memory budgets" [
+  Test.test "alternatives with one recursive call share a single exit" (fun _ ->
+    recurrence [
+      region 1 [call] [],
+      region 2 [call] [],
+      region 3 [fresh] [],
+      region 0 [] [1, 2, 3]
+    ] bounded),
+  Test.test "a join after a recursive predecessor remains repeatable" (fun _ ->
+    recurrence [region 2 [fresh] [], region 1 [call] [2], region 0 [] [1, 2]] charged),
+  Test.test "a second call in another region can repeat the terminal budget" (fun _ ->
+    recurrence [
+      region 3 [fresh] [],
+      region 2 [call] [],
+      region 1 [call] [2],
+      region 0 [] [1, 3]
+    ] charged),
+  Test.test "a call inside a control flow loop can repeat the terminal budget" (fun _ ->
+    recurrence [
+      region 2 [fresh] [],
+      { (region 1 [call] []) with repeats = true },
+      region 0 [] [1, 2]
+    ] charged),
+  Test.property "a single recursive exit spends at most the larger terminal budget" Test.int exits,
+  Test.test "explain locates a terminal charge and its repeated reuse independently" explained,
+  Test.test "a comparison before ownership transfer permits reuse" (fun _ -> reader controls true),
+  Test.test "an owned projection dropped before the call also permits reuse" (fun _ ->
+    reader { controls with borrow = false } true),
+  Test.test "a field observed after its source moves still blocks a graph proof" (fun _ ->
+    reader controls false),
+  Test.test "one final insertion costs one node on an exclusive chain" (fun _ ->
+    report controls chain terminal),
+  Test.test "a mutually recursive chain reaches only one leaf" (fun _ ->
+    report controls mutual terminal),
+  Test.test "a branching sibling can repeat another member's terminal work" (fun _ ->
+    report controls "let f n x = if n <= 0 then [x] else g n x\nlet g n x =\n  let _ = f (n - 1) x\n  f (n - 1) x" (fun r ->
+      r.cost.total.always.cells = many && List.any (fun s ->
+        s.reason = MemoryCost.FreshCell 24 && s.repeated) r.sites)),
+  Test.test "a helper reached only at the leaf is called once" (fun _ ->
+    report controls "let leaf x = [x]\nlet f n x = if n <= 0 then leaf x else f (n - 1) x" (fun r ->
+      r.cost.total.always.cells = one && List.any (fun s ->
+        s.reason = MemoryCost.FreshCell 24 && s.name = Global.name "M" "leaf" && not s.repeated) r.sites)),
+  Test.test "an unknown callback at the exit leaves a one-cell traversal" (fun _ ->
+    report controls "let f cb n = if n <= 0 then [cb ()] else f cb (n - 1)" (fun r ->
+      r.cost.total.always.allocation = MemoryCost.Unknown && r.cost.traversal.always.cells = one && r.cost.traversal.always.stack = MemoryCost.MayGrow)),
+  Test.test "without reuse the unwind allocates repeatedly" (fun _ ->
+    report { controls with reuse = false } chain (fun r -> r.cost.total.unique.cells = many)),
+  Test.test "two recursive calls can reach arbitrarily many allocating leaves" (fun _ ->
+    report controls branches (fun r -> r.cost.total.unique.cells = many)),
+  Test.test "a construction after the recursive call still repeats" (fun _ ->
+    report controls "type T = End | More T\nlet f n = if n <= 0 then End else More (f (n-1))" (fun r ->
+      r.cost.total.always.cells = many)),
+  Test.test "a transient structural read permits both unshared merge paths" (fun _ ->
+    report controls (reused ++ "let f a b = join a b") (fun r ->
+      r.cost.total.unique.cells = zero && graph 0 r && graph 1 r && r.cost.total.always.cells = many)),
+  Test.test "an immediate child cannot hide an alias" (fun _ ->
+    report controls insert (fun r -> r.cost.total.unique.cells = one && graph 1 r)),
+  Test.test "a newly built parent does not make a saved right subtree private" (fun _ ->
+    report controls (reused ++ "let f p q = (join (Node p Empty q) Empty, q)") (fun r ->
+      r.cost.total.unique.cells = many)),
+  Test.test "a retained root cannot satisfy the merge condition" (fun _ ->
+    report controls (reused ++ "let f p q = (join (Node p Empty Empty) q, q)") (fun r ->
+      r.cost.total.unique.cells = many)),
+  Test.test "repeating the same heap on both sides loses exclusivity" (fun _ ->
+    report controls (reused ++ "let f q = join q q") (fun r -> r.cost.total.unique.cells = many)),
+  Test.test "a changed recurrence is rechecked and repair agrees with a clean run" invalidation
+]

@@ -58,6 +58,33 @@ let partitionRetained n =
   let suffix = List.tail input
   partition input + List.sum suffix
 
+type Trail =
+  | End
+  | Step Bool Trail
+
+let path n tail = if n <= 0 then tail else path (n - 1) (Step (n % 2 = 0) tail)
+
+// The final Step is the only fresh node on a unique path. Keep the
+// recursive call in a binding so construction happens on the way back.
+let extend value current =
+  match current with
+  | End -> Step value End
+  | Step x rest ->
+    let next = extend value rest
+    Step x next
+
+let steps score current =
+  match current with
+  | End -> score
+  | Step value rest -> steps (score + (if value then 2 else 1)) rest
+
+let extendPath n = steps 0 (extend (n > 0) (path n End))
+
+let sharedPath n =
+  let initial = path n End
+  let longer = extend (n > 0) initial
+  steps 0 longer + steps 0 initial
+
 // The root remains uniquely owned. The loan to tail creates an
 // independent owner of the suffix before reversal starts.
 let savedTail input =
@@ -216,6 +243,8 @@ let select name =
   | "sharedLibraryReverse" -> Some (fun n -> shared List.reverse n)
   | "partition" -> Some (fun n -> partition (build n []))
   | "partitionRetained" -> Some partitionRetained
+  | "extendPath" -> Some extendPath
+  | "sharedPath" -> Some sharedPath
   | "sharedElements" -> Some sharedElements
   | "savedTail" -> Some (fun n -> savedTail (build n []))
   | "sharedDrop" -> Some (sharedSuffix false)

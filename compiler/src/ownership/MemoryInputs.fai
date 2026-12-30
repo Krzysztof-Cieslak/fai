@@ -28,10 +28,54 @@ let indexed items = List.zip (List.range 0 (List.length items)) items
 
 let compact width = 8 + 8 * width
 
+// Comparing a priority can temporarily acquire a field from a heap that
+// is passed on intact. A projection used only by structural readers does
+// not expose an alias to a later callee once that projection is dead.
+// Inspect real ownership boundaries, including inherited branch values.
+let structural op =
+  match op with
+  | Anf.Compare _ _ _ | Anf.Native (DataOp.Structural _ _ | DataOp.Hash _) _ -> true
+  | _ -> false
+
+let temporary fn ops bindings =
+  let projected id =
+    match Dict.get id ops with
+    | Some (Anf.Field _ _ _) -> true
+    | _ -> false
+  let candidates acc b =
+    if structural b.op then
+      List.foldl (fun s id -> if projected id then Set.insert id s else s) acc (Anf.inputs b.op)
+    else
+      acc
+  let fields = List.foldl candidates Set.empty bindings
+  let owned =
+    // A borrowed slot never acquired a second owner and has no Drop
+    // instruction. Its parent must outlive every read by construction.
+    Set.difference fields fn.loans
+  let remove ids known = List.foldl (fun s id -> Set.remove id s) known ids
+  let step (known, live) action =
+    match action with
+    | Owned.Drop id -> (known, Set.remove id live)
+    | Owned.Dup id | Owned.Reset id -> (Set.remove id known, live)
+    | Owned.Eval b _ ->
+      if structural b.op then
+        (known, live)
+      else
+        let safe = remove (Anf.inputs b.op) known
+        match b.op with
+        | Anf.Direct _ _ | Anf.Apply _ _ | Anf.ApplyBorrowed _ _ | Anf.External _ _ | Anf.Intrinsic _ _ | Anf.Native _ _ ->
+          (Set.difference safe live, live)
+        | _ -> (safe, if Set.member b.id owned then Set.insert b.id live else live)
+  let block known b =
+    let start = Set.intersection owned b.inherited
+    let (safe, _) = List.foldl step (known, start) b.steps
+    remove (Anf.operands b.exit) safe
+  if Set.isEmpty fields then Set.empty else List.foldl block fields fn.blocks
+
 // A borrowed input can still supply an owned child to a caller. Keeping
 // that child while consuming the original root changes ownership of part
 // of the graph, without a Dup of the root itself.
-let exposed calls fn known step =
+let exposed calls fn temporaryFields known step =
   let read seen pair =
     match pair with
     | (id, CallFacts.Read) -> Set.insert id seen
@@ -41,7 +85,7 @@ let exposed calls fn known step =
     // A borrowed reader may publish a child even with a scalar result.
     List.foldl read known (CallFacts.inputs calls call)
   | Owned.Eval { id, op | _ } _ ->
-    if not (Anf.tracked fn.repr id) then
+    if Set.member id temporaryFields || not (Anf.tracked fn.repr id) then
       known
     else
       match op with
@@ -173,6 +217,18 @@ let producer definition ops name slots =
       MemoryCost.Other
   | _ -> MemoryCost.Other
 
+// A freshly constructed root need not own its descendants. A slot known
+// to contain an immediate, however, cannot conceal a shared subtree.
+// Keep just those positions and the width, never a nested copy of a graph.
+let constructed ops fields =
+  let mark found (index, id) =
+    match Dict.get id ops with
+    | Some (Anf.Immediate _) -> Set.insert index found
+    | _ -> found
+  let width = List.length fields
+  let slots = if width <= 8 then List.foldl mark Set.empty (indexed fields) else Set.empty
+  if Set.isEmpty slots then MemoryCost.Fresh else MemoryCost.FreshNode width slots
+
 let origin definition ops fixed copied args binding =
   let keep value = Dict.insert binding.id value args
   match target definition args binding with
@@ -200,7 +256,9 @@ let origin definition ops fixed copied args binding =
       if Set.member binding.id fixed || Set.member binding.id copied then
         args
       else
-        keep MemoryCost.Fresh
+        match binding.op with
+        | Anf.Make _ fields -> keep (constructed ops fields)
+        | _ -> keep MemoryCost.Fresh
     | _ -> args
 
 // Every linked cell must be private, right down to the returned terminator.
@@ -210,7 +268,8 @@ let spineResult name fn ops args escaped copied =
   let free id = not (Set.member id copied || Set.member id escaped || Set.member id fn.loans)
   let cons id =
     match (Dict.get id args, Dict.get id ops) with
-    | (Some MemoryCost.Fresh, Some (Anf.Make 1 [_, tail])) -> if free id then Some tail else None
+    | (Some (MemoryCost.Fresh | MemoryCost.FreshNode _ _), Some (Anf.Make 1 [_, tail])) ->
+      if free id then Some tail else None
     | _ -> None
   let link hole = hole.index = 1 && Option.isSome (cons hole.cell)
   let valid block =
@@ -334,7 +393,7 @@ let descendants fn spines copied params =
             if index = 1 && width = 2 && Set.member root spines then
               MemoryCost.Formal i
             else
-              MemoryCost.Descendant i
+              MemoryCost.Child i width index
           (owner, Dict.insert id child table)
         else
           (owner, table)
@@ -380,7 +439,7 @@ let analyze definition fn inputs fixed bindings =
   let ops = Dict.fromList (List.map (fun b -> (b.id, b.op)) bindings)
   let copied = List.foldl (fun acc b -> List.foldl duplicated acc b.steps) Set.empty fn.blocks
   let (spines, initial) = layouts definition source inputs
-  let scan = exposed definition.calls source
+  let scan = exposed definition.calls source (temporary fn ops bindings)
   let escaped = List.foldl (fun acc b -> List.foldl scan acc b.steps) Set.empty fn.blocks
   let (params, exposedInputs) = parameters fn spines copied bindings ops fixed escaped
   let small id count (known, layouts) =
@@ -416,7 +475,7 @@ let forward inputs id =
   if Set.member id inputs.exposed then
     match value with
     | MemoryCost.Formal i -> MemoryCost.Retained i
-    | MemoryCost.Descendant _ | MemoryCost.Produced _ -> MemoryCost.Other
+    | MemoryCost.Descendant _ | MemoryCost.Child _ _ _ | MemoryCost.Produced _ -> MemoryCost.Other
     | _ -> value
   else
     value

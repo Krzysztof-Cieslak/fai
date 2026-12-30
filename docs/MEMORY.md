@@ -73,6 +73,20 @@ retired; IDs are not reused).
 
 ## Decision log
 
+- In a recursive group with at most one group call on each path, invocations
+  form a chain. Only its terminal invocation can execute regions that neither
+  reach a group call nor follow one. The cost and evidence passes use both
+  directions of the region graph. Multiple calls on one path, or a group
+  call inside an existing loop, keep the repeated bound for the whole group.
+  Recursive stack growth, callbacks and deallocation remain separate.
+- Inspecting a field solely for structural comparison or hashing can leave
+  the original root available to a subsequent call. The ownership schedule
+  must show that no alias remains when control enters a callee. An unaliased
+  fresh constructor records the positions of immediate fields for a compatible
+  child projection. Other fields can still be shared. This distinction lets
+  the memory query follow a singleton through a merge without assuming that
+  an arbitrary newly constructed parent owns its entire graph.
+
 - Shape-preserving maps can use tail recursion modulo reusable contexts
   ([Lorenzen, Leijen and Swierstra, §3](https://doi.org/10.1145/3607840)).
   A flat match rebuilds the same constructor with two recursive results in

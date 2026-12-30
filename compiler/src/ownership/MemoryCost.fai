@@ -189,6 +189,9 @@ internal type Argument =
   | Formal Int
   | Retained Int
   | Descendant Int
+  | Child Int Int Int
+  | FreshNode Int (Set Int)
+  | PrivateGraph
   | Callable Key Int (List Argument) (List Argument)
   | Constructor Global.Name Int Int Int
   | Intrinsic Global.Name FunctionInfo.Intrinsic Int

@@ -144,6 +144,12 @@ to its nearest empty subtree. Merge follows right spines, recycling unique
 nodes and preserving snapshots. Size saturates at the largest Int if repeated
 self-merges exceed it. `Test.priorityQueue` and `forall` generate entries
 through `fromList` so rank and order remain valid.
+The memory query distinguishes a single exit from repeated work on a
+recursive path. A sibling call in the same recursive group can make the
+exit repeat, as can a call inside a loop. A temporary field used only for
+structural comparisons can stop blocking a graph proof after its last use.
+Known immediate fields of fresh constructors cannot hide shared descendants.
+Heap node bounds remain separate from full-width numeric boxes.
 
 `Deque` keeps one to three items at each end and pairs the interior at each
 successive level. Padded cells saved beside the middle can become pairs on
