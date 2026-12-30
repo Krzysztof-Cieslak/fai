@@ -55,6 +55,37 @@ let sharing _ =
     ] Poly.pure a && Dict.get typed.body.root typed.types = Some a)
   | _ -> Expect.fail "no checked value"
 
+let assignedTypes seed =
+  let literals = [|
+    ("1", Poly.int),
+    ("false", Poly.bool),
+    ("'λ'", Poly.atom "Char"),
+    ("\"text\"", Poly.atom "String")
+  |]
+  let item i = Array.unsafeGet (Int.and (i + seed) 3) literals
+  let ty i =
+    let (_, result) = item i
+    result
+  let name i = "v" ++ Int.toString i
+  let write i =
+    let (literal, _) = item i
+    "  let " ++ name i ++ " = " ++ literal ++ "\n"
+  let indices = List.range 0 (2 + Int.and (Int.shiftRightLogical seed 2) 15)
+  let declarations = String.join "" (List.map write indices)
+  let result = String.join ", " (List.map name (List.reverse indices))
+  let text = "let values =\n" ++ declarations ++ "  (" ++ result ++ ")"
+  let (_, answer) = Query.get (FunctionalQueries.Typed (Global.name "M" "values")) (file text)
+  match answer.result with
+  | Ok (FunctionalQueries.Checked typed) ->
+    let expected = List.map ty indices
+    let check site op ok =
+      match op with
+      | Functional.Local slot ->
+        ok && Dict.member slot typed.locals && Dict.get site typed.types = Dict.get slot typed.locals
+      | _ -> ok
+    Expect.isTrue text (Dict.values typed.locals = expected && Dict.foldl check true typed.body.nodes && Dict.get typed.body.root typed.types = Some (Poly.Apply "*" (List.reverse expected)))
+  | _ -> Expect.fail text
+
 let localPolymorphism _ =
   expected "let value =\n  let id x = x\n  let n = id 1\n  if id true then id n else 0" "value" "Int"
 
@@ -118,6 +149,7 @@ tests : Test.Suite Test.Context { }
 let tests = Test.describe "functional inference" [
   Test.test "identity" (fun _ -> expected "let id x = x" "id" "'a -> 'a"),
   Test.test "local types retain sharing" sharing,
+  Test.property "expression sites and local binders keep their own types in either order" Test.int assignedTypes,
   Test.test "let generalization" localPolymorphism,
   Test.test "a list literal can be used at two element types" (fun _ ->
     expected "let f =\n  let xs = []\n  (1 :: xs, true :: xs)" "f" "List Int * List Bool"),

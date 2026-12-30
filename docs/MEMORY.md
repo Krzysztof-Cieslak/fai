@@ -946,6 +946,11 @@ Initial design decisions (summarized in the locked table in `AGENTS.md` §3):
   and re-exports, including indirect results and complete cycles. Keep the
   full environment for unscoped or very wide selections. A type change
   rechecks the relevant layout proofs before reprocessing typed bodies.
+  A functional source scan projects syntax and upper-case names separately.
+  The scan reads the source bytes even for equal-width edits. The parser
+  consumes the layout array; editable sources keep their raw tokens for
+  formatting and navigation. A request for a standard module's tokens can
+  materialize them separately. Token retention has no bearing on source trust.
 
 - **D15 Runtime topology.** Keep a warm compiler workspace behind the thin client.
   Native services provide local byte streams. The Fai tools handle length-prefixed
