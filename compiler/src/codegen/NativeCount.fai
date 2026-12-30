@@ -96,14 +96,29 @@ internal type Local =
   | Product Int (List Int)
   | LeafBuffer
 
+// A callee may return a shared array. Its physical result type proves
+// whether the slots can own children; the header still decides ownership.
+let returnsImmediateArray targets name =
+  match Dict.get name targets with
+  | Some (FunctionInfo.Function sig) ->
+    match Poly.split sig.arity sig.scheme with
+    | Some (_, _, Poly.Apply "Array" [element]) -> DataOp.element element = DataOp.ImmediateSlot
+    | _ -> false
+  | _ -> false
+
 // Only the newly formatted String is known to have inline bytes. An
 // arbitrary String (including a view) still needs a descriptor-aware drop.
-internal local : Dict Int Anf.Rep -> Dict Int Local -> Anf.Binding -> Dict Int Local
-let local repr known binding =
+internal local : FunctionInfo.Environment -> Dict Int Anf.Rep -> Dict Int Local -> Anf.Binding -> Dict Int Local
+let local targets repr known binding =
   match binding.op with
   | Anf.Native DataOp.ShowInt _ | Anf.Intrinsic FunctionInfo.ShowInt _ ->
     Dict.insert binding.id Decimal known
   | Anf.Native DataOp.RepeatLeaf _ -> Dict.insert binding.id LeafBuffer known
+  | Anf.Direct name _ ->
+    if Dict.get binding.id repr = Some Anf.Word && returnsImmediateArray targets name then
+      Dict.insert binding.id LeafBuffer known
+    else
+      known
   | Anf.Native (DataOp.SetAt _ _ | DataOp.PutSlot _ _ | DataOp.Push _ | DataOp.PushReserved _ _ | DataOp.Unique) (source :: _) ->
     // These operations preserve the element type on both the unique and
     // copying paths. Even an immediate Int initializer is insufficient:

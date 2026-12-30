@@ -2177,7 +2177,11 @@ server:
     into generated loops, where the original parameter type may be unavailable.
     For `Bool`, `Char` and `Unit`, the slot is a tagged word with no child
     owner. A read needs no acquisition, and an in-place replacement can omit
-    the old load and release. A generic read still checks for raw Float
+    the old load and release. A direct call's physical signature can prove
+    that its returned buffer has only immediate slots. At the original
+    release point, an atomic check for one local owner permits freeing it
+    without scanning the slots. Generic and indirect results keep their
+    normal release path. A generic read still checks for raw Float
     storage, and an `Int` slot can still hold a full-width box. Sharing and
     final release of the buffer are independent of the element class.
   - **Array storage primitives.** The original `Prim.array{WithCapacity,Length,

@@ -954,6 +954,9 @@ still wait for their final owner.
 Typed Bool, Char and Unit array reads return tagged words without acquiring
 references. An in-place overwrite can skip reading and releasing the old
 word. The array itself retains its ownership and bounds checks.
+The concrete result type of a direct call can also establish that its
+returned array has only immediate slots. A final local owner can release
+that buffer directly, while other owners use ordinary reference counting.
 Counted Array producers and fresh Array map/filter outputs can append directly
 within their proven reservation. The output buffer stays private to the builder;
 each completed element extends its initialized prefix. Debug/shadow execution

@@ -77,6 +77,9 @@ let main rt =
     Async.parallel2 rt.concurrency (fun _ -> markFlags 0 kept) (fun _ -> markFlags 1 kept)
   let _ = show (countFlags 0 0 even)
   let _ = show (countFlags 0 0 odd)
+  let _ =
+    // A zero-iteration update returns the published buffer to a second owner.
+    show (countFlags 0 0 (markFlags 23 kept))
   let _ = show (countFlags 0 0 kept)
   let _ = flag (Array.map (fun b -> not b) odd = even)
   let _ = flag (Array.unsafeGet 0 (Array.unsafeSet 0 'λ' [| 'a' |]) = 'λ')
