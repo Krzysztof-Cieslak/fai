@@ -151,6 +151,12 @@ overflow or digits on removal. Unique paths recycle these cells while retained
 versions keep their ends. `map`, `filter` and `foldl` follow front-to-back
 order, including on reversed values; `foldr` visits the back first. `Test.deque`
 and `forall` use front-to-back lists to generate and shrink valid trees.
+When a matched pop returns its entire result directly to an opposite-end
+push, the compiler can use the deque's private rotation worker. The empty
+three-slot cell travels to the level where the next carry stops. A priority
+queue can likewise reuse the removed root when reinserting its minimum.
+Only single-use, resource-free results and movable scalar prefixes qualify.
+Other code keeps the ordinary calls and observable evaluation order.
 
 `Vector` uses five index bits per level and arrays of up to 32 entries.
 Detaching a child before updating it lets unique paths reuse their storage.

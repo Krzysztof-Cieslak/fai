@@ -1,0 +1,100 @@
+module CollectionTransferTests
+
+let deque = Library.key "Deque"
+
+let declarations =
+  "module Deque\npublic opaque type Deque 'a = Empty | One 'a\npublic popFront : Deque 'a -> Option ('a * Deque 'a)\nlet popFront q = match q with | Empty -> None | One a -> Some (a,Empty)\npublic pushBack : 'a -> Deque 'a -> Deque 'a\nlet pushBack x _ = One x\ninternal frontToBack : Deque 'a -> Option (Deque 'a)\nlet frontToBack q = match q with | Empty -> None | One _ -> Some q"
+
+let signature =
+  "module M\nf : Int -> Deque.Deque Int -> Deque.Deque Int\nlet f n q = match Deque.popFront q with | None -> q | Some (x, rest) -> "
+
+let body = "f (n - 1) (Deque.pushBack x rest)"
+
+let compile text db =
+  let lib = FunctionalBackend.put deque (Bytes.fromString declarations) db
+  FunctionalWorkspace.run ScalarWorkspace.Objects [
+    deque,
+    "M"
+  ] (FunctionalBackend.put "M" (Bytes.fromString text) lib)
+
+let shifted = Global.name "Deque" "frontToBack"
+
+let inspect run expected =
+  let (_, result) = Query.get (FunctionalBackend.OwnershipOf (Global.name "M" "f")) run.db
+  match result.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let moved = Dict.member shifted def.calls
+    let ordinary = Dict.member (Global.name "Deque" "popFront") def.calls
+    Expect.isTrue "only the selected worker appears in the verified body" (List.isEmpty run.output.diagnostics && OwnershipVerify.check def = Ok () && moved = expected && ordinary <> expected)
+  | _ -> Expect.fail (String.join "; " (List.map (fun d -> d.issue.message) run.output.diagnostics))
+
+let settings = FunctionalOptimize.enabled
+
+let database options = FunctionalBackend.configure options (FunctionalBackend.empty 4096)
+
+let check options text expected = inspect (compile text (database options)) expected
+
+let helper item =
+  "module M\nshift : Deque.Deque Int -> Deque.Deque Int\nlet shift q = match Deque.popFront q with | None -> q | Some (x, rest) -> Deque.pushBack " ++ item ++ " rest\nlet f q = shift q"
+
+let inlined _ =
+  let db = database settings
+  let plain = helper "x"
+  let changed = helper "(x + 1)"
+  let enable = compile plain db
+  let same = compile (plain ++ "\n") enable.db
+  let edit = compile changed same.db
+  let selected = FunctionalBackend.Helpers (Global.name "M" "f")
+  let disabled = { settings with fusion = false }
+  let off = compile plain (FunctionalBackend.configure disabled edit.db)
+  let repair = compile plain (FunctionalBackend.configure settings off.db)
+  Expect.all [
+    inspect enable true,
+    inspect edit false,
+    inspect off false,
+    inspect repair true,
+    Expect.isTrue "a layout-only edit keeps the helper selection warm" (not (List.member selected same.trace.runs) && same.output.objects = enable.output.objects),
+    Expect.isTrue "a change to the element invalidates the helper selection" (List.member selected edit.trace.runs),
+    Expect.isTrue "helper edits agree with fresh compilation" (edit.output = (compile changed db).output),
+    Expect.isTrue "disabling and restoring fusion updates the inlined caller" (off.output = (compile plain (database disabled)).output && repair.output = enable.output)
+  ]
+
+let edit _ =
+  let db = database settings
+  let before = compile (signature ++ body) db
+  let alias = signature ++ "if x = n then Deque.pushBack x rest else rest"
+  let after = compile alias before.db
+  let broken = compile (signature ++ "absent rest") after.db
+  let fixed = compile (signature ++ body) broken.db
+  Expect.all [
+    inspect before true,
+    inspect after false,
+    Expect.isTrue "an additional use withdraws the worker" (after.output = (compile alias db).output && before.output.objects <> after.output.objects),
+    Expect.isTrue "repair restores the initial program" (not (List.isEmpty broken.output.diagnostics) && fixed.output = before.output)
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "storage passed between collection operations" [
+  Test.test "inlining a small helper keeps its rotation and tracks later edits" inlined,
+  Test.test "an unknown element lifetime prevents transfer inside a helper" (fun _ ->
+    check settings "module M\nlet shift q = match Deque.popFront q with | None -> q | Some (x, rest) -> Deque.pushBack x rest\nlet f q = shift q" false),
+  Test.test "an opposite push alone can use the pull cell" (fun _ ->
+    check settings (signature ++ "Deque.pushBack x rest") true),
+  Test.test "a scalar countdown can precede the moved queue" (fun _ ->
+    check settings (signature ++ body) true),
+  Test.test "an intervening trap preserves the separate calls" (fun _ ->
+    check settings (signature ++ "f (1 / n) (Deque.pushBack x rest)") false),
+  Test.test "an observed item cannot be discarded" (fun _ ->
+    check settings (signature ++ "f (x - 1) (Deque.pushBack x rest)") false),
+  Test.test "a different element keeps the original push" (fun _ ->
+    check settings (signature ++ "Deque.pushBack (x + 1) rest") false),
+  Test.test "a different remainder keeps the original push" (fun _ ->
+    check settings (signature ++ "Deque.pushBack x q") false),
+  Test.test "a delayed operation stays behind its closure" (fun _ ->
+    check settings (signature ++ "(fun _ -> Deque.pushBack x rest) n") false),
+  Test.test "disabling fusion selects ordinary calls" (fun _ ->
+    check { settings with fusion = false } (signature ++ body) false),
+  Test.test "disabling collection lowering selects ordinary calls" (fun _ ->
+    check { settings with collections = false } (signature ++ body) false),
+  Test.test "a retained observation and a repair agree with fresh builds" edit
+]

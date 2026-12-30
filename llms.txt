@@ -769,6 +769,9 @@ or `None`; the application decides when to run the task.
 `Deque.pushBack task pending` and `Deque.pushFront urgent pending` likewise
 store values. `Deque.map`, `filter`, and `foldl` run callbacks front to back;
 `foldr` runs them back to front. Each forwards the callback's effects.
+To rotate a deque, match `Deque.popFront` and pass the returned element and
+remainder to `Deque.pushBack`, or swap the ends. The compiler can reuse the
+removed cell when the item and remainder go directly to the other end.
 `Vector.update i f v` calls `f` exactly once when `i` is in bounds. A missing
 index returns `None` without invoking `f`. `Vector.init`, `map`, `filter`
 and `foldl` visit increasing indices; `foldr` visits decreasing indices.
@@ -2015,6 +2018,8 @@ amortized constant time along a sequence of updates, logarithmic worst case.
 `append` pushes the shorter input onto the longer one. Earlier snapshots
 remain valid. Structural equality can see the direction and tree shape;
 compare `toList` results to compare only contents.
+Moving a popped item straight to the opposite end can recycle its storage
+through a carry. The empty case still runs the caller's `None` branch.
 
 ```
 empty     : Deque 'a
@@ -2048,6 +2053,8 @@ tie order. Use a pair such as `(time, sequenceNumber)` to break ties.
 take logarithmic time. `fromList` is linear; `toList` drains in priority order.
 `size` saturates at the largest Int for exponentially shared self-merges.
 Like `Dict`, `=` compares the internal tree shape as well as its contents.
+Reinserting a popped priority and value directly into the returned queue can
+reuse the old root while preserving the same ordering of tied entries.
 
 ```
 empty     : PriorityQueue 'p 'a

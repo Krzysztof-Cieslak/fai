@@ -83,8 +83,32 @@ let releases ctx =
     RuntimeStats.count "no pop triples or intermediate nodes in merge" (1024 * 56) stats.allocatedBytes
   ])
 
+reinsert : PriorityQueue Int Int -> PriorityQueue Int Int
+let reinsert q =
+  match PriorityQueue.pop q with
+  | None -> q
+  | Some (p, x, rest) -> PriorityQueue.insert p x rest
+
+let ordinary pop q =
+  match pop q with
+  | None -> q
+  | Some (p, x, rest) -> PriorityQueue.insert p x rest
+
+let retained xs =
+  let entries = List.map (fun x -> (x % 3, x)) xs
+  let q = PriorityQueue.fromList entries
+  let result = reinsert q
+  Expect.all [
+    Expect.isTrue "including tie order and tree shape" (result = ordinary PriorityQueue.pop q),
+    check entries result,
+    check entries q
+  ]
+
 tests : Test.Suite Test.Context { Env, ProcessHost.Process }
 let tests = Test.describe "persistent priority queue" [
+  Test.property "reinsert preserves the exact ordinary result and the retained heap" (Test.list Test.int) retained,
+  Test.test "reinserting a minimum can reuse the removed root" (RuntimeStats.bounded "priorityReinsert" 128 8192 (fun _ ->
+    128) (fun _ stats -> RuntimeStats.count "initial objects only" 128 stats.allocations)),
   Test.property "merges preserve priorities, duplicate entries and both snapshots" (Test.tuple2 (Test.list Test.int) (Test.list Test.int)) queues,
   Test.property "generated queues have valid metadata and order" (Test.priorityQueue Test.int Test.bool) shape,
   Test.test "empty inputs transfer their peer" identities,

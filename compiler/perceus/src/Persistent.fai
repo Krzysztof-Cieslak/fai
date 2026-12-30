@@ -29,6 +29,15 @@ let cycle n queue =
 
 let repeated n = cycle n (heap 128)
 
+reinsert : Int -> PriorityQueue Int Int -> Int
+let reinsert n q =
+  if n <= 0 then
+    PriorityQueue.size q
+  else
+    match PriorityQueue.pop q with
+    | Some (p, x, rest) -> reinsert (n - 1) (PriorityQueue.insert p x rest)
+    | None -> -1
+
 let fill n i q = if i >= n then q else fill n (i + 1) (Deque.pushBack i q)
 
 let deque n = fill n 0 Deque.empty
@@ -77,6 +86,31 @@ let rotate n q =
     match Deque.popFront q with
     | None -> -1
     | Some (x, rest) -> rotate (n - 1) (Deque.pushBack x rest)
+
+rotateOnce : Deque Int -> Deque Int
+let rotateOnce q =
+  match Deque.popFront q with
+  | None -> Deque.empty
+  | Some (x, rest) -> Deque.pushBack x rest
+
+let rotateWithHelper n q =
+  if n <= 0 then
+    Option.withDefault (-1) (Deque.peekFront q)
+  else
+    rotateWithHelper (n - 1) (rotateOnce q)
+
+let rotateBack n q =
+  if n <= 0 then
+    Option.withDefault (-1) (Deque.peekBack q)
+  else
+    match Deque.popBack q with
+    | Some (x, rest) -> rotateBack (n - 1) (Deque.pushFront x rest)
+    | _ -> -1
+
+let rotateSnapshot n =
+  let q = deque 127
+  let x = rotate n q
+  x + Option.withDefault (-1) (Deque.peekBack q)
 
 let grow n i v = if i >= n then v else grow n (i + 1) (Vector.push i v)
 
@@ -184,12 +218,18 @@ let select name =
   | "priorityShared" -> Some sharedHeap
   | "priorityDrain" -> Some ordered
   | "priorityCycle" -> Some repeated
+  | "priorityReinsert" -> Some (fun n -> reinsert n (heap 128))
   | "dequeBack" -> Some (fun n -> Deque.length (deque n))
   | "dequeBoth" -> Some (fun n -> Deque.length (alternating n))
   | "dequeShared" -> Some sharedDeque
   | "dequeDrain" -> Some dequeue
   | "dequeMap" -> Some mapped
   | "dequeRotate" -> Some (fun n -> rotate n (deque 127))
+  | "dequeRotateHelper" -> Some (fun n -> rotateWithHelper n (deque 127))
+  | "dequeRotateBack" -> Some (fun n -> rotateBack n (Deque.reverse (deque 127)))
+  | "dequeRotateShared" -> Some rotateSnapshot
+  | "dequeRotateTwo" -> Some (fun n -> rotate n (Deque.reverse (deque 2)))
+  | "dequeRotateOne" -> Some (fun n -> rotate n (deque 1))
   | "vectorBuild" -> Some (fun n -> scan 0 0 n (vector n))
   | "vectorInit" -> Some (fun n -> scan 0 0 n (Vector.init n identity))
   | "vectorUpdate" -> Some (fun n -> overwrite n 0 (vector n))

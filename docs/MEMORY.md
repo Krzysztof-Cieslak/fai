@@ -73,6 +73,17 @@ retired; IDs are not reused).
 
 ## Decision log
 
+- A direct match that passes every popped field once and in order to the
+  opposite deque push or the matching priority-queue insertion can use an
+  internal library operation. Each worker runs the same removal and insertion
+  in order, including the direction reset at two deque elements and priority
+  comparisons on ties. The deque's three-slot `Room` contains only padding.
+  It carries the released storage through a carry without extending an element's
+  lifetime. Existing ownership checks recycle the cell or copy shared paths.
+  No raw reuse token crosses a Fai value boundary. A changed item, a second
+  observation, a possible resource or a prefix with effects or traps excludes
+  the rewrite.
+
 - A direct pop can deliver a presence tag and the uniform fields of its
   optional pair or triple. The native convention follows the declared
   collection and element types, including for a polymorphic producer.

@@ -1,0 +1,130 @@
+module CollectionTransfer
+
+// The standard workers move exactly the popped owners back into the same
+// collection. Only fuse a whole use of the tuple. Another observation of
+// the remainder, even in a capture, requires the ordinary two calls.
+type Move = { insert : String, moduleName : String, worker : String }
+
+let operation name =
+  match name with
+  | ("Deque", "popFront") -> Some {
+    insert = "pushBack",
+    moduleName = "Deque",
+    worker = "frontToBack"
+  }
+  | ("Deque", "popBack") -> Some {
+    insert = "pushFront",
+    moduleName = "Deque",
+    worker = "backToFront"
+  }
+  | ("PriorityQueue", "pop") -> Some {
+    insert = "insert",
+    moduleName = "PriorityQueue",
+    worker = "reinsert"
+  }
+  | _ -> None
+
+let count _ op known =
+  match op with
+  | Functional.Local slot -> Dict.insert slot (1 + Dict.getOr 0 slot known) known
+  | _ -> known
+
+let argument body uses (pat, site) =
+  match pat with
+  | Functional.Pattern _ (Functional.Bind slot) ->
+    Dict.get slot uses = Some 1 && Dict.get (FunctionalOptimize.bare body site) body.nodes = Some (Functional.Local slot)
+  | _ -> false
+
+// A surrounding saturated call can consume the rebuilt value as its last
+// argument. Moving the insertion ahead of the prefix is safe only for
+// total scalar expressions. A forced initializer or a trap retains its place.
+let insertion typed move site =
+  let direct id =
+    match Pipeline.application typed id with
+    | Some (scope, name, args) ->
+      if scope = move.moduleName && name = move.insert then Some (id, args) else None
+    | _ -> None
+  match direct site with
+  | Some result -> Some result
+  | None ->
+    match Pipeline.application typed site with
+    | Some (_, _, args) ->
+      match List.reverse args with
+      | last :: before -> if Totality.movable Dict.empty typed before then direct last else None
+      | [] -> None
+    | _ -> None
+
+let choose first second =
+  match (first.pattern, second.pattern) with
+  | (Functional.Pattern site (Functional.Case ({ binding = "Some", scope = "Prelude" } as name) [Functional.Pattern _ (Functional.TuplePattern fields)]), Functional.Pattern _ (Functional.Case { binding = "None", scope = "Prelude" } [] | Functional.Any)) ->
+    Some (site, name, fields)
+  | _ -> None
+
+let present first second =
+  match choose first second with
+  | Some info -> Some (first, second, info, true)
+  | None ->
+    match first.pattern with
+    | Functional.Pattern _ Functional.Any -> None
+    | _ -> Option.map (fun info -> (second, first, info, false)) (choose second first)
+
+rewrite : FunctionInfo.Typed -> Dict Int Int -> Int -> Int -> Int -> Move -> Functional.Arm -> Functional.Arm -> FunctionInfo.Typed
+let rewrite typed uses site input source move first second =
+  let body = typed.body
+  match (present first second, Dict.get input body.nodes, Dict.get source typed.types) with
+  | (Some (yes, no, (pat, name, fields), firstArm), Some (Functional.Application head _), Some state) ->
+    match (insertion typed move yes.body, List.reverse fields) with
+    | (Some (push, args), (Functional.Pattern _ (Functional.Bind slot) as rest) :: _) ->
+      let matching =
+        List.length args = List.length fields && List.all (argument body uses) (List.zip fields args)
+      if not matching || Dict.get push typed.types <> Some state then
+        typed
+      else
+        let target = Global.name move.moduleName move.worker
+        let output = Poly.Apply "Prelude.Option" [state]
+        let scheme = Poly.function [state] Poly.pure output
+        let signature = {
+          arity = 1,
+          forcing = Poly.pure,
+          scheme = scheme,
+          visibility = Ast.Internal
+        }
+        let newArm = { yes with pattern = Functional.Pattern pat (Functional.Case name [rest]) }
+        let arms = if firstArm then [newArm, no] else [no, newArm]
+        let refs = Dict.insert head (Functional.Reference target) body.nodes
+        let replaced = Dict.insert push (Functional.Local slot) refs
+        let nodes = Dict.insert site (Functional.Match input arms) replaced
+        let types = Dict.insert head scheme (Dict.insert input output typed.types)
+        { typed with
+          body = { body with globals = target :: body.globals, nodes = nodes },
+          targets = Dict.insert target (FunctionInfo.Function signature) typed.targets,
+          types = Dict.insert pat output (Dict.insert (Functional.site no.pattern) output types)
+        }
+    | _ -> typed
+  | _ -> typed
+
+let candidate uses site op typed =
+  match op with
+  | Functional.Match input [first, second] ->
+    let source = FunctionalOptimize.bare typed.body input
+    match Pipeline.application typed source with
+    | Some (scope, binding, [queue]) ->
+      match operation (scope, binding) with
+      | Some move ->
+        if Anf.plainCollection (Dict.getOr Poly.unit source typed.types) then
+          rewrite typed uses site source queue move first second
+        else
+          typed
+      | None -> typed
+    | _ -> typed
+  | _ -> typed
+
+internal expose : FunctionalOptimize.Options -> FunctionInfo.Typed -> FunctionInfo.Typed
+let expose options typed =
+  let body = typed.body
+  let pop id = Option.isSome (operation (id.scope, id.binding))
+  if options.collections && options.fusion && options.niche && Dict.size body.nodes <= 512 && List.any pop body.globals && not (Library.reserved (Global.file body.id.scope)) then
+    let uses = Dict.foldl count Dict.empty body.nodes
+    Dict.foldl (candidate uses) typed body.nodes
+  else
+    typed

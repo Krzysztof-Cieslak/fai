@@ -102,16 +102,26 @@ example: peekBack (singleton "one") = Some "one"
 // into the middle. The first Spare becomes the pair. The new cell is
 // needed only where the carry stops. A smaller digit can reuse its own
 // cell and store the new cell for a later carry.
-let grow carry left x tree =
+// A push needs one three-slot cell at the level where the carry stops.
+// A rotation supplies it from the preceding pull. Defer opening it until
+// that level, so the ordinary reset can reuse the storage at the new digit.
+type Room =
+  | Room Unit Unit Unit
+
+let grow carry left x tree room =
   match tree with
-  | End -> Single x () ()
+  | End ->
+    let (Room pad _ _) = room
+    Single x pad ()
   | Single a _ _ ->
-    let center = Saved End () ()
+    let (Room pad _ _) = room
+    let center = Saved End pad ()
     if left then Thin x center a else Thin a center x
   | Thin a credit b ->
     let near = if left then a else b
     let far = if left then b else a
-    let next = Two x near ()
+    let (Room pad _ _) = room
+    let next = Two x near pad
     let (Saved middle _ _) = credit
     let there = One far () ()
     if left then Deep next middle there else Deep there middle next
@@ -121,41 +131,45 @@ let grow carry left x tree =
     match here with
     | One y _ _ ->
       let next = Two x y ()
-      let center = Spare middle () ()
+      let (Room pad _ _) = room
+      let center = Spare middle pad ()
       if left then Deep next center there else Deep there center next
     | Two y z _ ->
       let next = Three x y z
-      let center = Spare middle () ()
+      let (Room pad _ _) = room
+      let center = Spare middle pad ()
       if left then Deep next center there else Deep there center next
     | Three y z w ->
       let next = Two x y ()
-      let center = if left then carry left z w middle else carry left w z middle
+      let center = if left then carry left z w middle room else carry left w z middle room
       if left then Deep next center there else Deep there center next
-  | Spare t _ _ -> Spare (grow carry left x t) () ()
+  | Spare t _ _ -> Spare (grow carry left x t room) () ()
 
-let carryBlocks left a b center =
+let carryBlocks left a b center room =
   match center with
-  | Spare middle _ _ -> grow carryBlocks left (Fork a b ()) middle
-  | _ -> grow carryBlocks left (Fork a b ()) center
+  | Spare middle _ _ -> grow carryBlocks left (Fork a b ()) middle room
+  | _ -> grow carryBlocks left (Fork a b ()) center room
 
-let carryElements left a b center =
+let carryElements left a b center room =
   match center with
-  | Spare middle _ _ -> grow carryBlocks left (Leaves a b ()) middle
-  | _ -> grow carryBlocks left (Leaves a b ()) center
+  | Spare middle _ _ -> grow carryBlocks left (Leaves a b ()) middle room
+  | _ -> grow carryBlocks left (Leaves a b ()) center room
 
 /// Add a new front element.
 public pushFront : 'a -> Deque 'a -> Deque 'a
 let pushFront x q =
   match q with
   | Empty -> singleton x
-  | Queue n flipped tree -> Queue (n + 1) flipped (grow carryElements (not flipped) x tree)
+  | Queue n flipped tree ->
+    Queue (n + 1) flipped (grow carryElements (not flipped) x tree (Room () () ()))
 
 /// Add a new back element.
 public pushBack : 'a -> Deque 'a -> Deque 'a
 let pushBack x q =
   match q with
   | Empty -> singleton x
-  | Queue n flipped tree -> Queue (n + 1) flipped (grow carryElements flipped x tree)
+  | Queue n flipped tree ->
+    Queue (n + 1) flipped (grow carryElements flipped x tree (Room () () ()))
 example: peekFront (pushFront 1 (singleton 2)) = Some 1
 example: peekBack (pushBack 2 (singleton 1)) = Some 2
 
@@ -289,6 +303,26 @@ example: popFront empty = None
 example: popBack empty = None
 example: popFront (singleton "first") = Some ("first", empty)
 example: popBack (pushFront 1 (singleton 2)) = Some (2, singleton 1)
+
+// A pop followed by the opposite push keeps the length. Removing one
+// of two items canonicalizes the direction before the push, just as pop
+// does. Carry the now-empty Taken storage to the other end as Room.
+let move front q =
+  match q with
+  | Empty -> Empty
+  | Queue n flipped tree ->
+    let reversed = n > 2 && flipped
+    match pull borrowElements (front <> flipped) tree with
+    | NoItem -> Empty
+    | Taken x rest pad ->
+      let room = Room pad () ()
+      Queue n reversed (grow carryElements (front = reversed) x rest room)
+
+internal frontToBack : Deque 'a -> Option (Deque 'a)
+let frontToBack q = if isEmpty q then None else Some (move true q)
+
+internal backToFront : Deque 'a -> Option (Deque 'a)
+let backToFront q = if isEmpty q then None else Some (move false q)
 
 /// Build from front to back.
 public fromList : List 'a -> Deque 'a
