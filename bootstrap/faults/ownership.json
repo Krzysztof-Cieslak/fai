@@ -1,5 +1,48 @@
 [
   {
+    "module": "TraversalFlow",
+    "fault": "Accept any adjustment to the pending callback count",
+    "before": "definition change steps = Some (Anf.Literal delta)",
+    "after": "Option.isSome (definition change steps)",
+    "tests": {
+      "FoldContextTests": [
+        "a final child must release one level",
+        "a new frame must advance depth"
+      ],
+      "ReusableContextTests": [
+        "a second child keeps the callback alive",
+        "a sibling consumes exactly one pending visit",
+        "a trailing call tests the decremented count",
+        "a trailing callback is a separate pending group"
+      ]
+    }
+  },
+  {
+    "module": "TraversalFlow",
+    "fault": "Allow an unguarded second entrance to a tag handler",
+    "before": "| [block] -> block.label.id = source\n  | _ -> false",
+    "after": "| [block] -> block.label.id = source\n  | _ -> true",
+    "tests": {
+      "FoldContextTests": [
+        "a second edge cannot bypass the pending tag"
+      ],
+      "ReusableContextTests": [
+        "a second entrance cannot bypass a map tag check"
+      ]
+    }
+  },
+  {
+    "module": "TraversalFlow",
+    "fault": "Allow either arm of the zero test to drop the callback",
+    "before": "tested 0 count check = Some (last.label.id, more.label.id)",
+    "after": "Option.isSome (tested 0 count check)",
+    "tests": {
+      "ReusableContextTests": [
+        "the last invocation alone can stop forwarding the callback"
+      ]
+    }
+  },
+  {
     "module": "FunctionalLower",
     "fault": "Keep recursive calls under constructors instead of linking destinations",
     "before": "then TailCells.analyze helpers typed else Dict.empty",

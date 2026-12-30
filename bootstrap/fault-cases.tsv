@@ -91,6 +91,9 @@ FingerprintTests	test	imported module scope is part of the key
 FingerprintTests	test	the Float parameter and return convention matters
 FingerprintTests	test	the caller depends on the callee's Float convention
 FingerprintTests	test	the caller depends on the callee's Int convention
+FoldContextTests	test	a final child must release one level
+FoldContextTests	test	a new frame must advance depth
+FoldContextTests	test	a second edge cannot bypass the pending tag
 FormatLawTests	property	arbitrary Unicode input has a total formatting decision
 FormatTests	test	a group fits exactly at the width limit
 FormatTests	test	a group one column too wide breaks
@@ -256,6 +259,12 @@ ResetTests	test	different alternatives are checked at each projection
 ResetTests	test	equally wide alternatives both reuse the source
 ResetTests	test	exhausted local search keeps the drop
 ResetTests	test	the incompatible branch frees its incoming token
+ReusableContextTests	test	a second child keeps the callback alive
+ReusableContextTests	test	a second entrance cannot bypass a map tag check
+ReusableContextTests	test	a sibling consumes exactly one pending visit
+ReusableContextTests	test	a trailing call tests the decremented count
+ReusableContextTests	test	a trailing callback is a separate pending group
+ReusableContextTests	test	the last invocation alone can stop forwarding the callback
 RevisionReportTests	test	record work through final emission
 RevisionReportTests	test	report a complete source group and reuse its cached answers
 ScalarCodeTests	test	a cross-module Float initializer returns directly in a Float register

@@ -148,26 +148,41 @@ class PayloadGuardTests(unittest.TestCase):
 class TraversalTests(unittest.TestCase):
     def setUp(self):
         self.fn = {"traversal": ["map", 1, 2, [[1, 2, [0, 1], None]]], "parameters": [0], "loans": []}
-        self.types = {i: "word" for i in range(14)}
+        self.types = {i: "int" if i in (15, 16, 18, 36, 37) else "word" for i in range(39)}
         self.blocks = {
             0: {"steps": [["eval", 1, 0, ["immediate", 1], [], None]], "exit": ["jump", 1, [0, 1]]},
             1: {"params": [2, 3], "inherited": [], "steps": [
+                ["eval", 36, 0, ["tag", ["mixed"]], [2], None],
+                ["eval", 37, 0, ["literal", 1], [], None],
+                ["eval", 38, 0, ["compare", "="], [37, 36], None]], "exit": ["branch", 38, 11, 7]},
+            7: {"steps": [], "exit": ["jump", 2, [2, 3]]},
+            11: {"steps": [
                 ["eval", 4, 0, ["field", 0, 2], [2], None],
                 ["eval", 5, 0, ["field", 1, 2], [2], None],
                 ["eval", 6, 0, ["make", 1], [3, 5], 2]], "exit": ["jump", 1, [4, 6]]},
             2: {"params": [7, 8], "inherited": [], "steps": [
+                ["eval", 15, 0, ["tag", ["mixed"]], [8], None],
+                ["eval", 16, 0, ["literal", 0], [], None],
+                ["eval", 17, 0, ["compare", "="], [16, 15], None]],
+                "exit": ["branch", 17, 4, 5]},
+            4: {"steps": [], "exit": ["return", 7]},
+            5: {"steps": [["eval", 18, 0, ["literal", 1], [], None],
+                          ["eval", 19, 0, ["compare", "="], [18, 15], None]],
+                "exit": ["branch", 19, 6, 3]},
+            6: {"steps": [
                 ["eval", 9, 0, ["field", 0, 2], [8], None],
                 ["eval", 10, 0, ["field", 1, 2], [8], None],
                 ["eval", 11, 0, ["make", 2], [7, 9], 8]], "exit": ["jump", 1, [10, 11]]},
-            3: {"steps": [["eval", 12, 0, ["field", 1, 2], [8], None],
-                          ["eval", 13, 0, ["make", 1], [11, 7], 8]], "exit": ["jump", 2, [13, 12]]},
+            3: {"steps": [["eval", 14, 0, ["field", 0, 2], [8], None],
+                          ["eval", 12, 0, ["field", 1, 2], [8], None],
+                          ["eval", 13, 0, ["make", 1], [14, 7], 8]], "exit": ["jump", 2, [13, 12]]},
         }
 
     def test_each_context_transfers_its_parent(self):
         ownership.traversal(self.fn, self.types, self.blocks)
 
     def test_a_saved_child_cannot_replace_the_parent(self):
-        self.blocks[2]["steps"][-1][4][1] = 10
+        self.blocks[6]["steps"][-1][4][1] = 10
         with self.assertRaisesRegex(ValueError, "continuation link"):
             ownership.traversal(self.fn, self.types, self.blocks)
 
@@ -182,12 +197,12 @@ class TraversalTests(unittest.TestCase):
             ownership.traversal(self.fn, self.types, self.blocks)
 
     def test_never_accept_a_duplicate_read_of_a_pending_child(self):
-        self.blocks[1]["steps"].insert(1, ["eval", 14, 0, ["field", 1, 2], [2], None])
+        self.blocks[11]["steps"].insert(1, ["eval", 39, 0, ["field", 1, 2], [2], None])
         with self.assertRaisesRegex(ValueError, "pending child"):
             ownership.traversal(self.fn, self.types, self.blocks)
 
     def test_a_repeated_parent_is_not_owned(self):
-        self.blocks[1]["steps"].insert(0, ["dup", 3])
+        self.blocks[11]["steps"].insert(0, ["dup", 3])
         with self.assertRaisesRegex(ValueError, "duplicated context"):
             ownership.traversal(self.fn, self.types, self.blocks)
 
@@ -199,6 +214,124 @@ class TraversalTests(unittest.TestCase):
     def test_outer_link_needs_its_own_field(self):
         self.fn["traversal"][3][0][3] = [1, 2, 2]
         with self.assertRaisesRegex(ValueError, "outer cell"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_only_the_empty_link_can_finish_a_map(self):
+        self.blocks[2]["exit"][2:] = [5, 4]
+        with self.assertRaisesRegex(ValueError, "map result"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_swapped_map_handlers_have_the_wrong_slots(self):
+        self.blocks[5]["exit"][2:] = [3, 6]
+        with self.assertRaisesRegex(ValueError, "map handler"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_extra_edge_into_a_map_handler(self):
+        self.blocks[12] = {"steps": [], "exit": ["jump", 6, []]}
+        with self.assertRaisesRegex(ValueError, "unguarded map"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def with_callback(self):
+        self.fn["parameters"].insert(0, 20)
+        self.types.update({i: "int" for i in range(23, 31)})
+        self.blocks[1]["params"] = [21, 2, 3, 23]
+        self.blocks[2]["params"] = [22, 7, 8, 24]
+        self.blocks[0]["steps"].append(["eval", 25, 0, ["literal", 0], [], None])
+        self.blocks[0]["exit"] = ["jump", 1, [20, 0, 1, 25]]
+        self.blocks[11]["steps"].extend([["eval", 26, 0, ["literal", 1], [], None],
+                                         ["eval", 27, 0, ["arithmetic", "+"], [23, 26], None]])
+        self.blocks[11]["exit"] = ["jump", 1, [21, 4, 6, 27]]
+        self.blocks[6]["steps"].extend([["eval", 28, 0, ["literal", -1], [], None],
+                                        ["eval", 29, 0, ["arithmetic", "+"], [24, 28], None]])
+        self.blocks[6]["exit"] = ["jump", 1, [22, 10, 11, 29]]
+        self.blocks[3]["exit"] = ["jump", 2, [22, 13, 12, 24]]
+        self.blocks[7] = {"steps": [["eval", 30, 0, ["literal", 0], [], None],
+                                    ["eval", 31, 0, ["compare", "="], [30, 23], None]],
+                          "exit": ["branch", 31, 8, 9]}
+        self.blocks[8] = {"steps": [["eval", 32, 0, ["immediate", 1], [], None]],
+                          "exit": ["jump", 10, [32]]}
+        self.blocks[9] = {"steps": [["dup", 21]], "exit": ["jump", 10, [21]]}
+        self.blocks[10] = {"params": [33], "steps": [["eval", 34, 0, ["field", 0, 1], [2], None],
+                                                     ["eval", 35, 0, ["apply"], [21, 34], None]],
+                           "exit": ["jump", 2, [33, 35, 3, 23]]}
+
+    def test_map_counts_pending_siblings(self):
+        self.with_callback()
+        ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_map_starts_without_pending_calls(self):
+        self.with_callback()
+        self.blocks[0]["steps"][-1][3][1] = 1
+        with self.assertRaisesRegex(ValueError, "initial map"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_map_cannot_forget_a_pending_sibling(self):
+        self.with_callback()
+        self.blocks[11]["steps"][-2][3][1] = 0
+        with self.assertRaisesRegex(ValueError, "map push"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_map_cannot_skip_a_decrement(self):
+        self.with_callback()
+        self.blocks[6]["exit"][2][-1] = 24
+        with self.assertRaisesRegex(ValueError, "map descent"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_map_cannot_hand_off_unit_early(self):
+        self.with_callback()
+        self.blocks[7]["exit"][2:] = [9, 8]
+        with self.assertRaisesRegex(ValueError, "map callback"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_map_cannot_substitute_the_result_for_the_callback(self):
+        self.with_callback()
+        self.blocks[10]["exit"][2][:2] = [35, 33]
+        with self.assertRaisesRegex(ValueError, "map callback"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def postorder(self):
+        self.with_callback()
+        self.fn["traversal"][3][0][1] = 3
+        self.types.update({i: "int" if i in (42, 43, 44) else "word" for i in range(39, 49)})
+        for block, slot, source in ((11, 39, 2), (6, 40, 8), (3, 41, 8)):
+            steps = self.blocks[block]["steps"]
+            steps[0][3][2] = steps[1][3][2] = 3
+            steps[2][4].append(slot)
+            steps.insert(2, ["eval", slot, 0, ["field", 2, 3], [source], None])
+        self.blocks[11]["steps"][-2][3][1] = 2
+        body = self.blocks[3]["steps"]
+        body[-1][4][-1] = 48
+        body.insert(-1, ["eval", 48, 0, ["apply"], [22, 41], None])
+        self.blocks[3] = {"steps": [["eval", 42, 0, ["literal", -1], [], None],
+                                    ["eval", 43, 0, ["arithmetic", "+"], [24, 42], None],
+                                    ["eval", 44, 0, ["literal", 0], [], None],
+                                    ["eval", 45, 0, ["compare", "="], [44, 43], None]],
+                          "exit": ["branch", 45, 12, 13]}
+        self.blocks[12] = {"steps": [["eval", 46, 0, ["immediate", 1], [], None]],
+                           "exit": ["jump", 14, [46]]}
+        self.blocks[13] = {"steps": [["dup", 22]], "exit": ["jump", 14, [22]]}
+        self.blocks[14] = {"params": [47], "steps": body, "exit": ["jump", 2, [47, 13, 12, 43]]}
+
+    def test_postorder_handoff(self):
+        self.postorder()
+        ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_an_extra_postorder_call_keeps_the_callback_alive(self):
+        self.postorder()
+        self.blocks[11]["steps"][-2][3][1] = 1
+        with self.assertRaisesRegex(ValueError, "map push"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_postorder_zero_test_observes_the_decrement(self):
+        self.postorder()
+        self.blocks[3]["steps"][-1][4][-1] = 24
+        with self.assertRaisesRegex(ValueError, "map callback"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_postorder_consumes_one_group(self):
+        self.postorder()
+        self.blocks[3]["steps"][0][3][1] = -2
+        with self.assertRaisesRegex(ValueError, "map completion"):
             ownership.traversal(self.fn, self.types, self.blocks)
 
 

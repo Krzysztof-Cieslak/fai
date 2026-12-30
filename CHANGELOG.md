@@ -117,6 +117,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The compiler and bootstrap checks now reject a tree map that resumes
+  through the wrong tag, miscounts pending visits or hands off its callback
+  before the last invocation.
 - Structural equality, ordering and hashing now handle long lists and deeply
   nested values without overflowing the native stack. Comparisons keep their
   short-circuit order and hash values are unchanged.

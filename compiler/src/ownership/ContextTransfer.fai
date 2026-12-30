@@ -7,11 +7,7 @@ type Visit = { child : Int, later : List Int, path : Anf.Path, previous : Option
 
 let at index ids = Option.withDefault (-1) (List.head (List.drop index ids))
 
-let definition id steps =
-  match steps with
-  | [] -> None
-  | Owned.Eval binding _ :: tail -> if binding.id = id then Some binding.op else definition id tail
-  | _ :: tail -> definition id tail
+let definition id steps = TraversalFlow.definition id steps
 
 let field block width root index id =
   let expected = Anf.Field root index width
@@ -106,79 +102,89 @@ let up fn loop index block args visit =
       tag = s.tag && fits fn s.width fields && field block s.width shell s.index parent && untouched block s shell fields && finished (at s.index fields) shell
     | _ -> false
 
-// A final callback can have a small branch that hands off its last
-// owner before entering the actual reconstruction block.
-let resume table loop verify fuel id =
-  if fuel <= 0 then
-    false
-  else
-    match Dict.get id table with
-    | None -> false
-    | Some block ->
-      let more = resume table loop verify (fuel - 1)
-      match block.exit with
-      | Anf.Jump dest args ->
-        if dest = loop.up.id || dest = loop.down.id then verify block dest args else more dest
-      | Anf.Branch _ yes no -> more yes && more no
-      | _ -> false
+type Proof = { flow : TraversalFlow.Graph, fn : Owned.Function, index : Int, loop : Anf.Traversal }
 
-let tested state tag block =
-  match block.exit with
-  | Anf.Branch flag yes no ->
-    match definition flag block.steps with
-    | Some (Anf.Compare "=" number observed) ->
-      if observed = tag && definition number block.steps = Some (Anf.Literal state) then
-        Some (yes, no)
+// Every descent forwards the callback. A leaf or a group of calls after
+// the last child can consume it, but only after testing the updated count.
+// The branch before the join identifies the entry of such a group.
+let transfer proof header block args delta finish =
+  let index = proof.index
+  let slot = index + 2
+  let calls = List.concatMap TraversalFlow.application block.steps
+  let callback = at 0 header.params
+  let carry = at 0 args
+  let count = at slot args
+  let before = at slot header.params
+  let correct (_, callee, _) = index = 1 && callee = callback
+  let valid = List.length args = List.length header.params && List.all correct calls
+  if not valid then
+    None
+  else if finish && not (List.isEmpty calls) then
+    match TraversalFlow.handoff proof.flow callback count carry block with
+    | Some test ->
+      if before >= 0 && TraversalFlow.shift test.steps count before delta then
+        Some test.label.id
       else
         None
     | _ -> None
-  | _ -> None
+  else if (index = 0 || carry = callback) && (before < 0 || TraversalFlow.shift block.steps count before delta) then
+    Some block.label.id
+  else
+    None
 
-let dispatch fn table loop index tag state id remaining =
-  match remaining with
-  | [] -> false
-  | visit :: rest ->
-    let valid block dest args =
-      match rest with
-      | next :: _ ->
-        if List.isEmpty visit.later then
-          dest = loop.up.id && up fn loop index block args visit
-        else
-          dest = loop.down.id && down fn loop index block args (state + 1) next
-      | [] -> dest = loop.up.id && up fn loop index block args visit
-    let check = resume table loop valid 4
-    if List.isEmpty rest then
-      check id
-    else
-      match Option.andThen (tested state tag) (Dict.get id table) with
-      | None -> false
-      | Some (branch, more) ->
-        check branch && dispatch fn table loop index tag (state + 1) more rest
-
-let handlers fn table loop index states =
-  match Dict.get loop.up.id table with
-  | Some block ->
-    let frame = at (index + 1) loop.up.params
-    let reads step =
-      match step with
-      | Owned.Eval { id, op = Anf.Tag source TagLayout.Mixed | _ } _ ->
-        if source = frame then [id] else []
-      | _ -> []
-    match List.concatMap reads block.steps with
-    | [tag] ->
-      match tested 0 tag block with
-      | Some (done, rest) ->
-        Option.map (fun b ->
-          b.exit) (Dict.get done table) = Some (Anf.Return (at index loop.up.params)) && dispatch fn table loop index tag 1 rest states
-      | _ -> false
+let opening proof builds tag visit extra =
+  let loop = proof.loop
+  let matches block =
+    match block.exit with
+    | Anf.Jump _ args ->
+      down proof.fn loop proof.index block args tag visit && transfer proof loop.down block args extra false = Some block.label.id
     | _ -> false
-  | _ -> false
+  List.any matches builds
+
+let closing proof returns visit handler =
+  let loop = proof.loop
+  let matches block =
+    match block.exit with
+    | Anf.Jump _ args ->
+      let delta =
+        if List.isEmpty (List.concatMap TraversalFlow.application block.steps) then 0 else -1
+      up proof.fn loop proof.index block args visit && transfer proof loop.up block args delta true = Some handler.label.id
+    | _ -> false
+  List.any matches returns
+
+// Match each tag to both the block which constructs it and the only
+// handler reachable after its test. A postorder group adds one pending
+// use regardless of how many times it invokes the callback.
+let dispatch proof builds returns tag pending =
+  match pending with
+  | [] -> true
+  | (visit, handler) :: rest ->
+    let loop = proof.loop
+    let start =
+      if Option.isSome visit.previous then
+        true
+      else
+        let later = List.length visit.later
+        match List.head (List.drop later pending) with
+        | Some (_, { exit = Anf.Branch _ _ _ | _ }) -> opening proof builds tag visit (later + 1)
+        | Some _ -> opening proof builds tag visit later
+        | None -> false
+    let resume =
+      if List.isEmpty visit.later then
+        closing proof returns visit handler
+      else
+        match (handler.exit, rest) with
+        | (Anf.Jump target args, (next, _) :: _) ->
+          target = loop.down.id && down proof.fn loop proof.index handler args (tag + 1) next && transfer proof loop.up handler args (-1) false = Some handler.label.id
+        | _ -> false
+    start && resume && dispatch proof builds returns (tag + 1) rest
 
 validLoop : Owned.Function -> Anf.Traversal -> Bool
 let validLoop fn loop =
   let n = List.length fn.original.arguments
   let index = n - 1
-  let table = Dict.fromList (List.map (fun b -> (b.label.id, b)) fn.blocks)
+  let flow = TraversalFlow.graph fn.blocks
+  let proof = { flow = flow, fn = fn, index = index, loop = loop }
   let states = stages loop.paths
   let header label =
     let slots = List.take (n + 1) label.params
@@ -201,30 +207,40 @@ let validLoop fn loop =
       | Anf.Make _ fields -> not (List.member frame fields)
       | op -> not (List.any privateSlot (Anf.inputs op))
     | _ -> true
-  let valid block =
+  let valid done block =
     let jump =
       match block.exit with
       | Anf.Jump target args ->
         let link = at n args
         if block.label.id = 0 then
-          target = loop.down.id && List.take n args = fn.original.arguments && definition link block.steps = Some (Anf.Immediate 1)
-        else if target = loop.down.id then
-          match definition link block.steps with
-          | Some (Anf.Make state _) ->
-            match List.head (List.drop (state - 1) states) with
-            | Some visit -> state > 0 && down fn loop index block args state visit
+          let zero =
+            match List.drop (n + 1) args with
+            | [] -> true
+            | [count] -> n = 2 && definition count block.steps = Some (Anf.Literal 0)
             | _ -> false
-          | _ -> false
-        else if target = loop.up.id then
-          link = parent || List.any (fun visit ->
-            List.isEmpty visit.later && up fn loop index block args visit) states
+          zero && target = loop.down.id && List.length args = List.length loop.down.params && List.take n args = fn.original.arguments && definition link block.steps = Some (Anf.Immediate 1)
+        else if target = loop.up.id && link = parent then
+          Option.isSome (transfer proof loop.down block args 0 true)
         else
           not (List.any privateSlot args)
       | Anf.Recur _ | Anf.Link _ _ -> false
-      | Anf.Return result -> result = at index loop.up.params
-      | _ -> true
+      | Anf.Return result -> block.label.id = done && result = at index loop.up.params
+      | _ -> block.label.id <> 0
     jump && List.all safe block.steps
-  n >= 1 && n <= 2 && List.all validPath loop.paths && List.length states <= 16 && loop.down.id <> loop.up.id && List.length loop.down.params = List.length loop.up.params && header loop.down && header loop.up && handlers fn table loop index states && List.all valid fn.blocks
+  let count = List.length states
+  if n < 1 || n > 2 || not (List.all validPath loop.paths) || count > 16 || loop.down.id = loop.up.id || List.length loop.down.params <> List.length loop.up.params || not (header loop.down && header loop.up) then
+    false
+  else
+    match TraversalFlow.handlers flow loop.up.id frame (at index loop.up.params) count with
+    | None -> false
+    | Some (done, handlers) ->
+      let rebuild block =
+        match block.exit with
+        | Anf.Jump _ args -> at n args <> parent
+        | _ -> true
+      let builds = List.filter (fun b -> b.label.id <> 0) (Dict.getOr [] loop.down.id flow.incoming)
+      let returns = List.filter rebuild (Dict.getOr [] loop.up.id flow.incoming)
+      List.length builds = count && List.length returns = List.length loop.paths && List.all (valid done) fn.blocks && dispatch proof builds returns 1 (List.zip states handlers)
 
 internal valid : Owned.Function -> Bool
 let valid fn =
