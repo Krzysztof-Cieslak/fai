@@ -31,6 +31,21 @@ let classify item =
 
 let read key tree = Option.withDefault (-1) (find key tree)
 
+let invoke f key tree = f key tree
+
+let saved n =
+  let result = invoke find 2 (Node End 2 (4611686018427387904 + n) End)
+  let buffer = Array.repeat 16 (9223372036854775807 - n)
+  Option.withDefault 0 result + Array.unsafeGet 0 buffer
+
+let shared c n =
+  let key = 4611686018427387904 + n
+  let tree = Node End key key End
+  let (hit, miss) = Async.parallel2 c (fun _ -> find key tree) (fun _ -> find (key - 1) tree)
+  match (hit, miss) with
+  | (Some value, None) -> value
+  | _ -> -1
+
 public main : Runtime -> Unit / { Concurrency, Console }
 let main rt =
   let print n = rt.console.writeLine (Int.toString n)
@@ -47,6 +62,8 @@ let main rt =
   let _ = print (read smallest wide)
   let _ = print (read (smallest + 1) wide)
   let _ = print (read (largest - 1) wide)
+  let _ = print (saved 41)
+  let _ = print (shared rt.concurrency 42)
   let long = grow 100000 End
   let (early, late) =
     Async.parallel2 rt.concurrency (fun _ -> read 1 long) (fun _ -> read 100000 long)

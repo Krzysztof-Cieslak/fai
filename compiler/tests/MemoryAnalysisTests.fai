@@ -274,6 +274,9 @@ let tests = Test.describe "memory bounds and evidence" [
   Test.test "a full-width Int result can box despite spine reuse" (fun _ ->
     source (step "(x + 1) :: f rest") (fun report ->
       report.cost.total.unique.cells = zero && report.cost.total.unique.allocation = MemoryCost.MayRepeat && has MemoryCost.IntegerBox report)),
+  Test.test "a direct search can return the original integer box" (fun _ ->
+    source "type T = | End | Node T Int Int T\nlet f n t = match t with | End -> None | Node l k v r -> if n < k then f n l else if n > k then f n r else Some v" (fun report ->
+      report.cost.total.always.allocation = zero && not (has MemoryCost.IntegerBox report))),
   Test.test "a rejected link releases the unused storage" (fun _ ->
     source (step "if x then x :: f rest else f rest") (fun report ->
       report.cost.total.unique.deallocation = MemoryCost.MayFree && has MemoryCost.DiscardedStorage report)),
