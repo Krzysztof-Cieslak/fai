@@ -31,6 +31,35 @@ let test text expected =
 
 let pass value = "let f n =\n  let xs = Array.repeat n " ++ value ++ "\n  Array.length xs"
 
+let returned value =
+  "let build n = if n = 0 then Array.repeat 64 " ++ value ++ " else build (n-1)\nlet f n = Array.length (build n)"
+
+let releases run expected =
+  match Dict.get "M.f" run.output.objects with
+  | Some { functions = entry :: _ | _ } ->
+    let calls = ScalarCodeTests.calls entry
+    List.isEmpty run.output.diagnostics && List.member "fai_drop" calls && List.member "fai_free" calls = expected
+  | _ -> false
+
+let direct value expected =
+  let text = returned value
+  Expect.isTrue text (releases (run text base) expected)
+
+let generic _ =
+  let text =
+    "let build n x = if n = 0 then Array.repeat 64 x else build (n-1) x\nlet f n = Array.length (build n false)"
+  Expect.isTrue text (releases (run text base) false)
+
+let resultEdit _ =
+  let compile value db =
+    let built = run (returned value) db
+    FunctionalWorkspace.demand (FunctionalBackend.WorkerUnit NativeTarget.LinuxX64 f) built
+  let (first, flags) = compile "false" base
+  let (changed, numbers) = compile "1" first.db
+  let (restored, again) = compile "false" changed.db
+  let (clean, fresh) = compile "1" base
+  Expect.isTrue "a new return type changes cleanup in the unchanged caller" (releases first true && releases changed false && flags <> numbers && numbers = fresh && clean.output = changed.output && again = flags && restored.output = first.output)
+
 let edited _ =
   let first = run (pass "true") base
   let next = run (pass "1") first.db
@@ -39,6 +68,15 @@ let edited _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "release of repeated array buffers" [
+  Test.test "a returned Boolean array needs only its buffer released" (fun _ ->
+    direct "false" true),
+  Test.test "a returned Char array keeps its immediate elements" (fun _ -> direct "'λ'" true),
+  Test.test "a returned Unit array has no children" (fun _ -> direct "()" true),
+  Test.test "a returned Int array can contain boxes" (fun _ -> direct "9223372036854775807" false),
+  Test.test "a returned String array owns its elements" (fun _ -> direct "\"test\"" false),
+  Test.test "a returned outer array owns its Boolean buffers" (fun _ -> direct "[| false |]" false),
+  Test.test "a generic return keeps the element scan" generic,
+  Test.test "an edit and revert invalidate the caller's buffer release" resultEdit,
   Test.test "a repeated Unit array has no child references" (fun _ -> test (pass "()") true),
   Test.test "a Char array has no child references" (fun _ -> test (pass "'λ'") true),
   Test.test "a Float array stores all of its payload bits inline" (fun _ ->
