@@ -55,7 +55,8 @@ let function index captures args blocks =
     projections = Dict.empty,
     replacedCall = false,
     repr = Dict.fromList (List.map (fun id -> (id, Anf.Word)) (List.append captures args)),
-    shape = shape
+    shape = shape,
+    traversal = None
   }
   let place acc step =
     match step with

@@ -32,6 +32,21 @@ let visit log n =
 
 let mixed log = visit log 4
 
+type Tree 'a =
+  | Tip 'a
+  | Fork (Tree 'a) 'a (Tree 'a)
+
+let transform f tree =
+  match tree with
+  | Tip x -> Tip (f x)
+  | Fork l x r -> Fork (transform f l) (f x) (transform f r)
+
+let treeOrder log =
+  let tree = Fork (Fork (Tip 1) 2 (Tip 3)) 4 (Fork (Tip 5) 6 (Tip 7))
+  match transform (fun n -> mark log n (n + 10)) tree with
+  | Fork (Fork (Tip 11) 12 (Tip 13)) 14 (Fork (Tip 15) 16 (Tip 17)) -> 42
+  | _ -> -1
+
 // Each decimal pair records the exact arguments of one comparator call.
 // The always-positive case exhausts the depth budget on seven elements.
 let sortOrder inconsistent log =
@@ -227,6 +242,7 @@ let vectorEdge log =
 
 tests : Test.Suite Test.Context { Concurrency }
 let tests = Test.describe "observable evaluation order" [
+  Test.test "a branching map completes the left subtree and middle callback before the right subtree" (observe treeOrder 42 (List.range 1 8)),
   Test.test "List.partition calls the predicate once per item from right to left" (observe listPartition 42 [
     5,
     4,

@@ -1222,6 +1222,12 @@ when reading an indexed table. Native scratch space is excluded in both cases.
 `unavailable`, `analysisLimit` and `boundOverflow` identify missing bounds.
 Allow for additional kinds as the compiler gains new optimizations.
 
+`contextLoop` identifies a branching traversal that keeps unfinished work
+in reusable tree nodes. For example, `fai query memory Dict.map --explain`
+reports a constant traversal stack. The `uniqueGraph` condition lets the
+compiler reuse the nodes throughout both descents. A callback can have
+its own allocation and stack costs.
+
 For example, `fai query memory List.map` leaves the total allocation
 `unknown` because its argument `f` can allocate. With a `uniqueSpine`
 condition, `assuming.traversal.allocation.maxObjects` is `0`. Querying a

@@ -3362,8 +3362,11 @@ Build/run it with `fai run Tasks.fai`; check the laws with `fai test Tasks.fai`.
   top-level* helper with an accumulator (local `let`s cannot recurse). The compiler
   handles memory (Perceus reference counting reuses uniquely-owned cells in place,
   so mapping/updating data you own can allocate nothing).
-  Self-tail calls can loop even alongside non-tail recursive calls; the non-tail
-  calls still need stack space and retain their evaluation order.
+  Self-tail calls can loop alongside other recursion. A shape-preserving
+  binary map such as `Node (map f l) (map f r)` can use constant stack
+  space outside the callback, reusing nodes for pending branches. See
+  `samples/BinaryMap.fai` and check for `contextLoop` in `fai query memory
+  --explain`. Other non-tail calls can still grow the stack.
   A single recursive result added to an evaluated `Int` can also use a hidden
   accumulator, relying on exact wrapping integer addition. Float sums retain
   their original grouping.

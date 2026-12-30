@@ -249,6 +249,8 @@ let block item = object [
   ("no", ids item.no)
 ]
 
+let traversal loop = ids [loop.down.id, loop.up.id, loop.width, loop.left, loop.right]
+
 function : Owned.Function -> String
 let function fn = object [
   ("id", number fn.original.id),
@@ -263,6 +265,7 @@ let function fn = object [
   ("loans", ids (Set.toList fn.loans)),
   ("cursors", ids (Set.toList fn.cursors)),
   ("tree", JsonText.option number fn.tree),
+  ("traversal", JsonText.option traversal fn.original.traversal),
   ("closures", table number placement fn.closures),
   ("blocks", array (List.map block fn.blocks))
 ]

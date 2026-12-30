@@ -260,3 +260,84 @@ let transfer group value registers tokens builder =
     let sig = Machine.signature "fai_take_fields" [Machine.I64] []
     let (_, next) = Flow.apply [] (Machine.Call sig [value]) start
     (loaded, tokens, next)
+
+// A tree map repeatedly changes the same compact cell from a node to
+// either pending state and back. Retain the shell in a register across
+// the intervening operations. The ownership schedule must transfer every
+// field, then spend exactly that reset token in this block.
+internal type Rebuild = {
+  fields : List Int,
+  group : Group,
+  id : Int,
+  rest : List Owned.Step,
+  tag : Int,
+  work : List Owned.Step
+}
+
+rebuild : Dict Int Anf.Rep -> Group -> List Owned.Step -> List Owned.Step -> Option Rebuild
+let rebuild repr group saved steps =
+  match steps with
+  | Owned.Eval { id, op = Anf.Make tag fields | _ } (Some (Owned.Recycled owner)) :: rest ->
+    if owner = group.owner && List.length fields = List.length group.fields && tag >= 0 && tag <= 2047 && List.all (fun field ->
+      Dict.get field repr = Some Anf.Word) fields then
+      Some {
+        fields = fields,
+        group = group,
+        id = id,
+        rest = rest,
+        tag = tag,
+        work = List.reverse saved
+      }
+    else
+      None
+  | (Owned.Eval _ None | Owned.Dup _ | Owned.Drop _ as step) :: rest ->
+    if List.length saved < 16 then rebuild repr group (step :: saved) rest else None
+  | _ -> None
+
+internal traversal : Owned.Function -> List Owned.Step -> Option Rebuild
+let traversal fn steps =
+  match steps with
+  | Owned.Eval { op = Anf.Field owner 0 width | _ } None :: _ ->
+    if width <= 0 || width > 8 || Set.member owner fn.loans then
+      None
+    else
+      let uniform id =
+        Dict.get id fn.original.repr = Some Anf.Word && Dict.member id fn.original.compactFields && not (Set.member id fn.loans)
+      match collect owner width 0 [] steps with
+      | Some group ->
+        if group.reset && List.all uniform group.fields then
+          rebuild fn.original.repr group [] group.rest
+        else
+          None
+      | _ -> None
+  | _ -> None
+
+// A local count of one transfers every slot without touching its count.
+// Only a private register still refers to the shell; no one can scan it
+// before the matching reconstruction. Shared or immortal owners use the
+// runtime to acquire their children before releasing the parent.
+internal detach : Group -> Int -> Dict Int (List Int) -> Flow.Builder -> Dict Int (List Int) * Int * Flow.Builder
+let detach group value registers builder =
+  let (loaded, a) = read value 8 registers group.fields builder
+  let (header, b) = Flow.emit Machine.I64 (Machine.AtomicLoad value) a
+  let (count, c) = bits Machine.BitAnd header 0xffffffffff b
+  let (own, d) = Flow.emit Machine.I8 (Machine.Imm Machine.Equal count 1) c
+  let (shared, e) = Flow.reserve [] d
+  let (ready, f) = Flow.reserve [Machine.I64] e
+  let g = Flow.close (Machine.Branch own (Flow.edge ready [value]) (Flow.edge shared [])) f
+  let (token, h) = NativeOps.call "fai_reset_fields" [value] (Flow.enter shared g)
+  (loaded, parameter ready, Flow.enter ready (Flow.jump ready [token] h))
+
+internal reconstruct : Int -> Int -> List Int -> Flow.Builder -> NativeOps.Emission
+let reconstruct token tag values builder =
+  let (reuse, a) = Flow.reserve [] builder
+  let (fresh, b) = Flow.reserve [] a
+  let (done, c) = Flow.reserve [Machine.I64] b
+  let (present, d) = Flow.emit Machine.I8 (Machine.Imm Machine.Different token 0) c
+  let e = Flow.enter reuse (Flow.branch present reuse fresh d)
+  let (header, f) = NativeOps.constant (NativeLayout.header tag (List.length values)) e
+  let store state (i, value) = NativeOps.store value token (8 * i) state
+  let words = header :: values
+  let g = List.foldl store f (List.zip (List.range 0 (List.length words)) words)
+  let (cell, h) = NativeOps.data tag values None (Flow.enter fresh (Flow.jump done [token] g))
+  (parameter done, Flow.enter done (Flow.jump done [cell] h))

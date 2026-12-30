@@ -145,6 +145,42 @@ class PayloadGuardTests(unittest.TestCase):
             ownership.payload_guards(self.blocks)
 
 
+class TraversalTests(unittest.TestCase):
+    def setUp(self):
+        self.fn = {"traversal": [1, 2, 2, 0, 1], "parameters": [0], "loans": []}
+        self.types = {i: "word" for i in range(14)}
+        self.blocks = {
+            0: {"steps": [["eval", 1, 0, ["immediate", 1], [], None]], "exit": ["jump", 1, [0, 1]]},
+            1: {"params": [2, 3], "inherited": [], "steps": [
+                ["eval", 4, 0, ["field", 0, 2], [2], None],
+                ["eval", 5, 0, ["field", 1, 2], [2], None],
+                ["eval", 6, 0, ["make", 1], [3, 5], 2]], "exit": ["jump", 1, [4, 6]]},
+            2: {"params": [7, 8], "inherited": [], "steps": [
+                ["eval", 9, 0, ["field", 0, 2], [8], None],
+                ["eval", 10, 0, ["field", 1, 2], [8], None],
+                ["eval", 11, 0, ["make", 2], [7, 9], 8]], "exit": ["jump", 1, [10, 11]]},
+            3: {"steps": [["eval", 12, 0, ["field", 1, 2], [8], None]], "exit": ["jump", 2, [13, 12]]},
+        }
+
+    def test_each_context_transfers_its_parent(self):
+        ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_a_saved_child_cannot_replace_the_parent(self):
+        self.blocks[2]["steps"][-1][4][1] = 10
+        with self.assertRaisesRegex(ValueError, "second descent"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_the_two_child_slots_must_differ(self):
+        self.fn["traversal"][-1] = 0
+        with self.assertRaisesRegex(ValueError, "traversal headers"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_a_return_cannot_use_the_completed_child_as_its_parent(self):
+        self.blocks[3]["exit"][2][1] = 13
+        with self.assertRaisesRegex(ValueError, "context return"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+
 class ReleaseEvidenceTests(unittest.TestCase):
     def setUp(self):
         self.array = app("Array", app("Bool"))

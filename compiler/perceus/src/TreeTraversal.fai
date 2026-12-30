@@ -1,0 +1,68 @@
+module TreeTraversal
+
+type Tree 'a =
+  | Leaf 'a
+  | Fork (Tree 'a) (Tree 'a)
+
+let map f tree =
+  match tree with
+  | Leaf x -> Leaf (f x)
+  | Fork l r -> Fork (map f l) (map f r)
+
+let grow left i tree =
+  if i <= 0 then
+    tree
+  else if left then
+    grow left (i - 1) (Fork tree (Leaf i))
+  else
+    grow left (i - 1) (Fork (Leaf i) tree)
+
+// Check every off-spine leaf as well as the terminal one. Verification
+// walks the original depth without needing a separate stack.
+let check left n delta i tree =
+  match tree with
+  | Leaf x -> if i = n + 1 && x = n + delta then n else -1
+  | Fork l r ->
+    let leaf = if left then r else l
+    let next = if left then l else r
+    match leaf with
+    | Leaf x -> if x = i + delta then check left n delta (i + 1) next else -1
+    | _ -> -1
+
+let change tree = map (fun x -> x + 17) tree
+
+let unique left n = check left n 17 1 (change (grow left n (Leaf n)))
+
+let retained n =
+  let input = grow true n (Leaf n)
+  let output = change input
+  check true n 17 1 output + check true n 0 1 input
+
+let build depth = if depth <= 0 then Leaf depth else Fork (build (depth - 1)) (build (depth - 1))
+
+let sum tree =
+  match tree with
+  | Leaf x -> x
+  | Fork l r -> sum l + sum r
+
+let balanced n = sum (change (build n))
+
+let sharedBalanced n =
+  let input = build n
+  let output = change input
+  sum output + sum input
+
+let iterate n tree = if n <= 0 then tree else iterate (n - 1) (change tree)
+
+let repeated n = check true 64 (17 * n) 1 (iterate n (grow true 64 (Leaf 64)))
+
+internal select : String -> Option (Int -> Int)
+let select name =
+  match name with
+  | "treeLeft" -> Some (unique true)
+  | "treeRight" -> Some (unique false)
+  | "treeRetained" -> Some retained
+  | "treeBalanced" -> Some balanced
+  | "treeSharedBalanced" -> Some sharedBalanced
+  | "treeRepeated" -> Some repeated
+  | _ -> None

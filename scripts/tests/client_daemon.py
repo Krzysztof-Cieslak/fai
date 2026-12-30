@@ -205,7 +205,10 @@ let allocating cc x = Wire.cleanup cc (fun _ -> [x])
         tree = self.compare("query", "memory", "Dict.map")
         assert tree["conditions"][0]["kind"] == "uniqueGraph", tree
         assert tree["assuming"]["traversal"]["dataCells"]["maxObjects"] == 0
-        assert tree["traversal"]["stack"] == "mayGrow"
+        assert tree["traversal"]["stack"] == "constant", tree
+        assert tree["total"]["stack"] == "unknown", tree
+        assert any(row["kind"] == "contextLoop" and row["symbol"] == "Dict.map"
+                   for row in tree["findings"]), tree
         length = self.compare("query", "memory", "Array.length")
         assert length["total"]["allocation"]["maxObjects"] == 0
         cleanup = self.compare("query", "memory", "Main.clean")

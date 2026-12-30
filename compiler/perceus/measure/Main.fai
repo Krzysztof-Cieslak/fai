@@ -252,6 +252,7 @@ let select key =
     FieldReaders.select,
     MapOwners.select,
     Persistent.select,
+    TreeTraversal.select,
     Rebuild.select,
     TextSpace.select
   ]

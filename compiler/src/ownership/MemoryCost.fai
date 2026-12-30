@@ -153,6 +153,7 @@ internal type Reason =
   | Bridge
   | TailLoop
   | LinkedLoop
+  | ContextLoop
   | MutualLoop
   | RecursiveCall
   | SourceError String

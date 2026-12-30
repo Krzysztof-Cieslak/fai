@@ -202,7 +202,11 @@ let block ctx item =
         | Anf.Link _ _ -> notice MemoryCost.LinkedLoop
         | _ -> []
       List.append (cleanup ctx (-1) true [] item.freeYes) loop
-  List.append (List.reverse steps) (located (-1) end)
+  let context =
+    match ctx.fn.original.traversal with
+    | Some loop -> if loop.down.id = item.label.id then notice MemoryCost.ContextLoop else []
+    | None -> []
+  List.append (List.reverse steps) (located (-1) (List.append context end))
 
 let targets item =
   match item.exit with

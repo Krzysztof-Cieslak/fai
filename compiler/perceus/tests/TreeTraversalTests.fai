@@ -1,0 +1,97 @@
+module TreeTraversalTests
+
+let cost nodes leaves copies stats =
+  let cells = copies * (nodes + leaves)
+  let bytes = copies * (24 * nodes + 16 * leaves)
+  Expect.all [
+    RuntimeStats.count "fresh objects" cells stats.allocations,
+    RuntimeStats.count "only original node and leaf sizes" bytes stats.allocatedBytes,
+    RuntimeStats.count "peak live objects" cells stats.peakLiveObjects,
+    RuntimeStats.count "peak live bytes" bytes stats.peakLiveBytes
+  ]
+
+let deep mode copies ctx =
+  let n = 100001
+  RuntimeStats.measure ctx mode n (copies * n) (cost n (n + 1) copies)
+
+let balanced mode copies ctx =
+  RuntimeStats.measure ctx mode 15 (17 * 32768) (cost 32767 32768 copies)
+
+type Tree 'a =
+  | End
+  | Node (Tree 'a) 'a (Tree 'a)
+
+let map f tree =
+  match tree with
+  | End -> End
+  | Node l x r -> Node (map f l) (f x) (map f r)
+
+let insert x tree =
+  match tree with
+  | End -> Node End x End
+  | Node l y r -> if x < y then Node (insert x l) y r else Node l y (insert x r)
+
+let collect tail tree =
+  match tree with
+  | End -> tail
+  | Node l x r -> collect (x :: collect tail r) l
+
+let differentTypes xs =
+  let t = List.foldl (fun tree x -> insert x tree) End xs
+  let expected = List.sort xs
+  let changed = map Float.toBits t
+  Expect.all [
+    Expect.isTrue "changed elements stay at their original positions" (collect [] changed = List.map Float.toBits expected),
+    Expect.isTrue "an earlier version keeps each exact Float" (collect [] t = expected)
+  ]
+
+let branchAliases _ =
+  let shared = Node End "middle" End
+  let input = Node shared "root" shared
+  let observe x = x ++ String.join "" (collect [] shared)
+  let result = map observe input
+  Expect.all [
+    Expect.isTrue "the two references are processed independently" (collect [] result = [
+      "middlemiddle",
+      "rootmiddle",
+      "middlemiddle"
+    ]),
+    Expect.isTrue "the capture keeps its subtree" (collect [] shared = ["middle"])
+  ]
+
+concurrent : Test.Context -> Test.Check / { Concurrency }
+let concurrent ctx =
+  let c = ctx.runtime.concurrency
+  let first = c.channel 1
+  let next = c.channel 1
+  let input = Node (Node End 1 End) 2 (Node End 3 End)
+  let change x =
+    let _ = c.send first x
+    let _ = c.recv next
+    x + 10
+  let second x =
+    let seen = c.recv first
+    let _ = c.send next ()
+    if seen = Some x then x + 20 else -1
+  let a _ = map change input
+  let b _ = map second input
+  let (left, right) = Async.parallel2 c a b
+  Expect.all [
+    Expect.isTrue "the first task resumes with its context" (collect [] left = [11, 12, 13]),
+    Expect.isTrue "both callbacks visit the same keys in order" (collect [] right = [21, 22, 23]),
+    Expect.isTrue "the published tree remains intact" (collect [] input = [1, 2, 3])
+  ]
+
+tests : Test.Suite Test.Context { Concurrency, Env, ProcessHost.Process }
+let tests = Test.describe "branching traversal" [
+  Test.test "two traversals can suspend at every shared node" concurrent,
+  Test.test "left-skewed maps reuse both node layouts" (deep "treeLeft" 1),
+  Test.test "right-skewed maps release each completed context" (deep "treeRight" 1),
+  Test.test "a retained deep source needs one independent result" (deep "treeRetained" 2),
+  Test.test "a balanced unique input supplies all pending nodes" (balanced "treeBalanced" 1),
+  Test.test "a shared balanced input remains live" (balanced "treeSharedBalanced" 2),
+  Test.test "repeated traversal keeps the initial storage" (RuntimeStats.bounded "treeRepeated" 1 4096 (fun _ ->
+    64) (fun _ -> cost 64 65 1)),
+  Test.property "type-changing maps preserve every IEEE bit pattern" (Test.list Test.floatAll) differentTypes,
+  Test.test "a callback can capture a subtree shared by both children" branchAliases
+]

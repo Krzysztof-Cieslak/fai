@@ -624,7 +624,21 @@ let emitBlock ctx state block =
       registers = table,
       tokens = tokens
     }
-  let code = steps ctx initial block.steps
+  let rebuilding =
+    if ctx.definition.native && Option.isSome ctx.fn.original.traversal then
+      NativeFields.traversal ctx.fn block.steps
+    else
+      None
+  let code =
+    match rebuilding with
+    | None -> steps ctx initial block.steps
+    | Some plan ->
+      let owner = slot table plan.group.owner
+      let (loaded, token, started) = NativeFields.detach plan.group owner table initial.builder
+      let ready = steps ctx { initial with builder = started, registers = loaded } plan.work
+      let fields = List.map (slot ready.registers) plan.fields
+      let rebuilt = NativeFields.reconstruct token plan.tag fields ready.builder
+      steps ctx (computed ready plan.id rebuilt) plan.rest
   let cleaned =
     match block.exit with
     | Anf.Branch _ _ _ -> code

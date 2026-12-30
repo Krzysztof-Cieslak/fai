@@ -73,7 +73,8 @@ let synthetic steps =
     projections = Dict.empty,
     replacedCall = false,
     repr = Dict.fromList [(0, Anf.Raw), (1, Anf.Word), (10, Anf.Word), (11, Anf.Word)],
-    shape = shape
+    shape = shape,
+    traversal = None
   }
   {
     blocks = [first, join],
