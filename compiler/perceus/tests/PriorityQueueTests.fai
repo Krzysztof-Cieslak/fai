@@ -106,6 +106,12 @@ let retained xs =
 
 tests : Test.Suite Test.Context { Env, ProcessHost.Process }
 let tests = Test.describe "persistent priority queue" [
+  Test.test "two exclusive heaps need no fresh merge nodes" (fun ctx ->
+    RuntimeStats.measure ctx "priorityMerge" 1024 2048 (fun stats ->
+      RuntimeStats.count "only the input roots and descendants" 2048 stats.allocations)),
+  Test.test "two arguments sharing a heap cannot both reuse its nodes" (fun ctx ->
+    RuntimeStats.measure ctx "priorityMergeAlias" 1024 3072 (fun stats ->
+      Expect.isTrue "only changed paths are copied" (stats.allocations > 1024 && stats.allocations < 1050))),
   Test.property "reinsert preserves the exact ordinary result and the retained heap" (Test.list Test.int) retained,
   Test.test "reinserting a minimum can reuse the removed root" (RuntimeStats.bounded "priorityReinsert" 128 8192 (fun _ ->
     128) (fun _ stats -> RuntimeStats.count "initial objects only" 128 stats.allocations)),

@@ -7,6 +7,16 @@ let heap n = buildHeap 0 n PriorityQueue.empty
 
 let heapSize n = PriorityQueue.size (heap n)
 
+let mergeHeaps n =
+  let left = heap n
+  let right = buildHeap n (2 * n) PriorityQueue.empty
+  PriorityQueue.size (PriorityQueue.merge left right)
+
+let mergeAlias n =
+  let q = heap n
+  let both = PriorityQueue.merge q q
+  PriorityQueue.size both + PriorityQueue.size q
+
 let sharedHeap n =
   let original = heap n
   let extended = PriorityQueue.insert n n original
@@ -215,6 +225,8 @@ internal select : String -> Option (Int -> Int)
 let select name =
   match name with
   | "priorityBuild" -> Some heapSize
+  | "priorityMerge" -> Some mergeHeaps
+  | "priorityMergeAlias" -> Some mergeAlias
   | "priorityShared" -> Some sharedHeap
   | "priorityDrain" -> Some ordered
   | "priorityCycle" -> Some repeated

@@ -1228,6 +1228,13 @@ reports a constant traversal stack. The `uniqueGraph` condition lets the
 compiler reuse the nodes throughout both descents. A callback can have
 its own allocation and stack costs.
 
+The analyzer counts the base case once when at most one call into the same
+recursive group is possible along each path. Work before descent or after
+return can still repeat. A branch that makes two recursive calls can reach
+many base cases. A fixed allocation bound can therefore coexist with `mayGrow`
+for the stack. Check `dataCells` separately from `allocation`: a bound on
+new nodes can leave integer boxing costs open.
+
 For example, `fai query memory List.map` leaves the total allocation
 `unknown` because its argument `f` can allocate. With a `uniqueSpine`
 condition, `assuming.traversal.allocation.maxObjects` is `0`. Querying a

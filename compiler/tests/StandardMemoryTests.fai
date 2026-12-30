@@ -261,6 +261,50 @@ let noRangeTuples rows name section =
     "dataCells"
   ] row))
 
+// A cached size may still require an Int box. Only the constructor
+// budget is independent of heap size under the graph condition.
+let heapNodes rows name inputs bound =
+  let row = Dict.getOr Json.Null ("PriorityQueue." ++ name) rows
+  let given = ToolData.at ["assuming", "total"] row
+  let conditions = List.map requirement (ToolData.list (ToolData.get "conditions" row))
+  Expect.context name (Expect.all [
+    Expect.equal (String.join ",") inputs conditions,
+    Expect.equal identity "mayGrow" (ToolData.text "stack" given),
+    Expect.equal identity "possible" (ToolData.text "deallocation" given),
+    Expect.isTrue "there is no callback work" (given = ToolData.at ["assuming", "traversal"] row),
+    Expect.equal identity (if bound = 0 then
+      "zero"
+    else
+      "bounded") (ToolData.text "kind" (ToolData.get "dataCells" given)),
+    Expect.isTrue "the node budget matches the reusable paths" (ToolData.at [
+      "dataCells",
+      "maxObjects"
+    ] given = ToolWire.number bound),
+    Expect.isTrue "a shared heap can require path copies" (ToolData.at [
+      "total",
+      "dataCells",
+      "kind"
+    ] row = Json.String "mayRepeat"),
+    Expect.isTrue "full-width size boxes are accounted for separately" (ToolData.at [
+      "allocation",
+      "kind"
+    ] given = Json.String "mayRepeat")
+  ])
+
+let stack rows name =
+  let row = Dict.getOr Json.Null name rows
+  let depth section = ToolData.string (ToolData.at [section, "stack"] row)
+  Expect.context name (Expect.all [
+    Expect.equal identity "constant" (depth "traversal"),
+    Expect.equal identity "unknown" (depth "total"),
+    Expect.isTrue "an unknown callback can allocate" (ToolData.at [
+      "assuming",
+      "total",
+      "allocation",
+      "kind"
+    ] row = Json.String "unknown")
+  ])
+
 let catalogue ctx =
   let options = NativeDriver.optimizations NativeDriver.Program "default"
   let empty = FunctionalBackend.configure options (FunctionalBackend.empty 0)
@@ -278,6 +322,11 @@ let catalogue ctx =
         List.foldl (inspect expected rows) (checked, cache, coverage :: missing expected names) names
       Expect.all [
         Expect.all (List.reverse checks),
+        stack rows "List.partition",
+        stack rows "Dict.map",
+        heapNodes rows "insert" ["uniqueGraph:3"] 1,
+        heapNodes rows "merge" ["uniqueGraph:1", "uniqueGraph:2"] 0,
+        heapNodes rows "pop" ["uniqueGraph:1"] 0,
         noRangeTuples rows "Array.sort" "total",
         noRangeTuples rows "Array.sortBy" "traversal"
       ]

@@ -27,6 +27,16 @@ let spine name shared n cells answer ctx =
 
 let scale n = spine "mapList" "sharedList" n n (sum n + n)
 
+let extension n ctx =
+  let score = n + n / 2
+  let more = if n > 0 then 2 else 1
+  let verify cells stats = cost cells (24 * cells) stats
+  RuntimeStats.measure ctx "extendPath" n (score + more) (fun a ->
+    RuntimeStats.measure ctx "sharedPath" n (2 * score + more) (fun b -> Expect.all [
+      verify (n + 1) a,
+      verify (2 * n + 1) b
+    ]))
+
 let partition shared ctx =
   let n = 100001
   let evens = n / 2
@@ -168,6 +178,8 @@ let rebuilt (seed, items, delta, shared) =
 
 tests : Test.Suite Test.Context { Env, ProcessHost.Process }
 let tests = Test.describe "rebuilding persistent structures" [
+  Test.test "extending an empty path pays for one terminal cell" (extension 0),
+  Test.test "a unique path spends the terminal budget once and a shared one copies" (extension 2048),
   Test.property "partition keeps both subsequences stable and leaves its input intact" (Test.tuple2 Test.int (Test.list Test.int)) stablePartition,
   Test.test "partition reuses every link on a long exclusive spine" (partition false),
   Test.test "partition copies only the retained suffix and preserves its sum" (partition true),

@@ -49,9 +49,15 @@ let resolve instance arg =
     | (MemoryCost.Callable _ _ _ _ | MemoryCost.Constructor _ _ _ _ | MemoryCost.Intrinsic _ _ _) as target ->
       target
     | _ -> MemoryCost.Other
-  | MemoryCost.Descendant i ->
+  | MemoryCost.Descendant i | MemoryCost.Child i _ _ ->
     match actual i with
     | MemoryCost.Formal position | MemoryCost.Descendant position -> MemoryCost.Descendant position
+    | MemoryCost.PrivateGraph -> MemoryCost.PrivateGraph
+    | MemoryCost.FreshNode width leaves ->
+      match arg with
+      | MemoryCost.Child _ n slot ->
+        if n = width && Set.member slot leaves then MemoryCost.PrivateGraph else MemoryCost.Other
+      | _ -> MemoryCost.Other
     | _ -> MemoryCost.Other
   | MemoryCost.Callable key arity saved env ->
     let bind value = MemoryCost.held (resolve instance value)
@@ -85,7 +91,8 @@ let construct size token =
       | MemoryCost.Descendant i ->
         (MemoryCost.UniqueCell i size MemoryCost.Graph, MemoryCost.conditional MemoryCost.cell)
       | MemoryCost.Retained i -> (MemoryCost.RetainedCell i size, fresh)
-      | MemoryCost.Fresh ->
+      | MemoryCost.PrivateGraph -> (MemoryCost.RecycledCell size, MemoryCost.zero)
+      | MemoryCost.Fresh | MemoryCost.FreshNode _ _ ->
         if spine then
           (MemoryCost.UncertainCell size, fresh)
         else
@@ -261,6 +268,37 @@ let site item instance repeated (origin, reason) =
   let via = if List.head item.via = Some (owner id) then List.tail item.via else item.via
   { name = id, origin = origin, reason = reason, repeated = repeated, via = via }
 
+// With at most one recursive call on any path, the dynamic invocations
+// form a chain. Only its final invocation can take a path without that
+// call. Work before a possible descent and after its return can repeat.
+// The regions are in successor-first order and already collapse local loops.
+let recurrence inside (key, item) =
+  let backwards (later, multiple, rows) row =
+    let calls = List.length (List.filter inside row.calls)
+    let leads = List.any (fun id -> Set.member id later) row.next
+    let repeated = multiple || calls > 1 || (calls = 1 && (row.repeats || leads))
+    let before = if calls > 0 || leads then Set.insert row.id later else later
+    (before, repeated, (row, calls > 0) :: rows)
+  let (before, multiple, rows) = List.foldl backwards (Set.empty, false, []) item.regions
+  let forwards (earlier, result) (row, call) =
+    let after = Set.member row.id earlier
+    let repeats = row.repeats || after || Set.member row.id before
+    let next =
+      if call || after then List.foldl (fun s id -> Set.insert id s) earlier row.next else earlier
+    (next, { row with repeats = repeats } :: result)
+  let (_, regions) = List.foldl forwards (Set.empty, []) rows
+  (multiple, (key, { item with regions = regions }))
+
+let recurrent inside entries =
+  let analyzed = List.map (recurrence inside) entries
+  if List.any (fun (many, _) -> many) analyzed then
+    // A branching member can reach each other member's leaves repeatedly.
+    let repeat row = { row with repeats = true }
+    List.map (fun (key, item) ->
+      (key, { item with regions = List.map repeat item.regions })) entries
+  else
+    List.map (fun (_, pair) -> pair) analyzed
+
 let component frames group =
   let members = Set.fromList group
   let entries =
@@ -281,7 +319,7 @@ let component frames group =
   {
     callbacks = List.any (fun edge -> edge.callback) links,
     cycle = cycle,
-    entries = entries,
+    entries = if List.isEmpty links then entries else recurrent internalEdge entries,
     members = members
   }
 
@@ -297,18 +335,19 @@ let aggregate known group =
     | Some reason ->
       let stack =
         if reason = MemoryCost.RecursiveCall then MemoryCost.MayGrow else MemoryCost.Constant
-      MemoryCost.add (MemoryCost.repeat amount) (fixed { MemoryCost.empty with stack = stack })
+      MemoryCost.add amount (fixed { MemoryCost.empty with stack = stack })
     | None -> amount
   Set.foldl (fun key table -> Dict.insert key total table) known group.members
 
 // Walk in caller-first order. An allocation in a helper or lambda can
 // repeat even when its own control flow contains no cycle.
 let evidence group (seen, found) =
+  let repeated = List.any (fun (key, _) -> Set.member key seen) group.entries
   let collect (loops, sites) (key, item) =
-    let repeated = Option.isSome group.cycle || Set.member key loops
     let rows (prior, acc) row =
       let many = repeated || row.repeats
-      let mark targets edge = Set.insert edge.target targets
+      let mark targets edge =
+        if Set.member edge.target group.members then targets else Set.insert edge.target targets
       let next = if many then List.foldl mark prior row.calls else prior
       let add rest pair = site item key many pair :: rest
       (next, List.foldl add acc row.sites)
