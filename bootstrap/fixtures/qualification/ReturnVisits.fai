@@ -33,6 +33,12 @@ let count key t =
   | Diff l r -> count key l + count key r
   | Sum l r -> count key l + count key r
 
+let any predicate t =
+  match t with
+  | Number n -> predicate n
+  | Diff l r -> any predicate l || any predicate r
+  | Sum l r -> any predicate r || any predicate l
+
 type Effect =
   | Read (Unit -> Int / { Console })
   | Subtract Effect Effect
@@ -56,4 +62,6 @@ let main rt =
   let _ = show (value tree)
   let _ = show (combine (fun a b -> a - b) (build 4096 (Number 0)))
   let _ = show (count "all" (build 4096 (Number 0)))
+  let first n = if n = 0 then true else 1 / 0 = n
+  let _ = show (if any first (build 4096 (Number 0)) then 1 else 0)
   show (run (Subtract (Subtract (read 9) (read 2)) (read 3)))

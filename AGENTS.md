@@ -359,6 +359,10 @@ If every recursive pair contributes through wrapping Int additions, the
 first child can take a running total and the second child can continue in
 tail position. Only the first child needs a return point. A different use
 of either result or a Float sum keeps the original grouping.
+A Bool or Int result can select an early return or a direct tail visit
+to the single saved sibling. The discarded subtree must have a proven
+resource-free type. Both paths remove one pending callback demand.
+Only the selected path runs.
 `contextRejected` explains a failed attempt in the memory query.
 For both maps and folds, the first parameter of each private loop header
 and final-call join can carry the incoming callback. Escape analysis tracks

@@ -1053,6 +1053,28 @@ let lastLeaf rt path temp =
   let total = leafTotal (readLast rt.fs path temp) samples
   Expect.equal Int.toString 15 total
 
+type Search =
+  | Candidate Int
+  | Either Search Search
+
+let any predicate tree =
+  match tree with
+  | Candidate x -> predicate x
+  | Either l r -> any predicate l || any predicate r
+
+decide : FileSystem -> Path -> Io.Temporary -> Int -> Int -> Bool / { FileSystem }
+let decide fs path temp target x =
+  let valid = fs.temporaryPath temp = Ok path
+  let kept = exists fs path (x <> 3)
+  if not valid || kept <> Test.pass || x > target then 1 / 0 = x else x = target
+
+searchOwner : Int -> Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let searchOwner target rt path temp =
+  let input = Either (Either (Candidate 1) (Candidate 2)) (Candidate 3)
+  let found = any (decide rt.fs path temp target) input
+  let released = exists rt.fs path false
+  Expect.all [Expect.isTrue "the requested candidate was reached" found, released]
+
 type Reading =
   | ReadNow Bool
   | ReadLater (Unit -> Bool / { FileSystem })
@@ -1207,6 +1229,8 @@ let tests = Test.describe "last use of native resources" [
   Test.test "a pending sibling owns its file through the left descent" (withOwner pendingOwner),
   Test.test "a postorder callback consumes its file in the last combine" (withOwner postorderOwner),
   Test.test "a postorder leaf reader can release its file before the unwind" (withOwner lastLeaf),
+  Test.test "an early match releases a predicate still needed on the other branch" (withOwner (searchOwner 1)),
+  Test.test "a final search call can consume its captured resource" (withOwner (searchOwner 3)),
   Test.test "a promoted dictionary value lives through the join and dies at replacement" (withOwner orderedOwner),
   Test.test "an owned hash dictionary transfers the final value to its callback" (withOwner (hashOwner false)),
   Test.test "a retained hash dictionary keeps its value alive" (withOwner (hashOwner true)),

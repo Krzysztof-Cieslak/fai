@@ -1252,6 +1252,9 @@ Deeper shared paths can still need heap copies.
 For an integer tree sum, `contextLoop` can report a running total. For
 example, `BinaryTrees.count` in `samples/algorithms` needs one return
 point per branch: the second child continues in tail position.
+`Postorder.anyNumber` also uses one return point per binary alternative.
+Its predicate can skip the second child. The report still covers a full
+search, including the possibility of temporary storage on shared paths.
 For `Postorder.evalWith`, `traversal` excludes the function-value call
 while `total` also includes the supplied number reader. Passing an Int
 through that call can still require a box.

@@ -80,6 +80,29 @@ let descendant ctx block root id depth =
     | None -> false
     | Some (base, _) -> descendant ctx block root base (depth - 1)
 
+// The return can choose to visit its single saved sibling. Both arms
+// must belong exclusively to that return, and only one can be a tail.
+let choice ctx label =
+  let sole dest =
+    match Dict.get dest ctx.flow.incoming with
+    | Some [_] -> true
+    | _ -> false
+  match Dict.get label ctx.flow.incoming with
+  | Some [({ exit = Anf.Branch flag yes no | _ } as parent)] ->
+    let result = slot ctx.up
+    let tested =
+      match TraversalFlow.definition flag parent.steps with
+      | Some (Anf.Compare _ a b) -> a = result || b = result
+      | _ -> flag = result
+    match Dict.get parent.label.id ctx.schedule.resumes with
+    | Some site ->
+      match (site.point.saved, Dict.get yes ctx.tails, Dict.get no ctx.tails) with
+      | ([(_, child)], Some (_, next), None) | ([(_, child)], None, Some (_, next)) ->
+        if child = next && tested && sole yes && sole no then Some (parent, site) else None
+      | _ -> None
+    | None -> None
+  | _ -> None
+
 // Follow a saved owner back through earlier visits of this node. Only
 // an actual compact projection can end the chain. No number of private
 // stores can turn an arbitrary helper result into an input descendant.
@@ -97,7 +120,10 @@ let cursor ctx block id fuel =
       let from label =
         let root = slot label
         id <> root && descendant ctx block root id 4
-      List.any from (Dict.values ctx.entries)
+      let prior = if Dict.member block.label.id ctx.tails then choice ctx block.label.id else None
+      match prior with
+      | Some (parent, _) -> cursor ctx parent id (fuel - 1)
+      | None -> List.any from (Dict.values ctx.entries)
 
 let supplies ctx root block (id, width) =
   let projected step =
@@ -149,14 +175,19 @@ let callbackEdge ctx block current target args =
   match guard with
   | None -> false
   | Some check ->
-    let prior = Dict.get check.label.id ctx.schedule.resumes
+    // The sibling was a possible callback use even on the path that
+    // skips it. Both edges remove that one pending demand.
+    let (prior, conditional) =
+      match choice ctx check.label.id with
+      | Some (_, site) -> (Some site, true)
+      | None -> (Dict.get check.label.id ctx.schedule.resumes, false)
     let application last step =
       match step with
       | Owned.Eval { op = Anf.Apply _ _ | _ } None -> Some true
       | Owned.Eval { op = Anf.ApplyBorrowed _ _ | _ } None -> Some false
       | _ -> last
     let final = List.foldl application None block.steps
-    let use = not terminal || Option.isSome final
+    let use = conditional || not terminal || Option.isSome final
     let consuming =
       not terminal || Option.isNone final || (final = Some true && not (List.member (Owned.Drop callee) block.steps))
     let valid =

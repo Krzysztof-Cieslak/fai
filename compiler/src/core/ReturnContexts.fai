@@ -321,6 +321,7 @@ let optimize typed fn =
   let name = typed.body.id
   let input = {
     callback = ReturnPlan.callback typed,
+    conditional = ReturnChoice.eligible typed,
     fn = fn,
     members = Set.singleton name,
     name = name

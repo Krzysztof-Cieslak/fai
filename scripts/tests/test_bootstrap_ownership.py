@@ -621,6 +621,86 @@ class ReturnCallbackTests(unittest.TestCase):
     def test_verified_postorder_application(self):
         self.verify()
 
+    def conditional(self):
+        self.point.update(cells=[[4, 2]], saved=[[32, 33]])
+        self.fn["compactFields"].extend([[32, "uniform"], [33, "uniform"]])
+        self.fn["traversal"][3]["tails"] = [[18, 1, 33]]
+        self.types.update({34: "int", 35: "int", 36: "word"})
+        push = self.blocks[7]["steps"]
+        push[0][3][2] = 2
+        push[1][4].append(32)
+        push.insert(1, ["eval", 32, 0, ["field", 1, 2], [4], None])
+        skip = self.blocks[4]
+        skip["steps"] = skip["steps"][1:]
+        take = {"params": [], "inherited": [], "steps": [
+            ["eval", 34, 0, ["literal", -1], [], None],
+            ["eval", 35, 0, ["arithmetic", "+"], [7, 34], None],
+        ], "exit": ["jump", 1, [6, 35, 33, 20]]}
+        self.blocks[4] = {"params": [], "inherited": [], "steps": [
+            ["eval", 20, 0, ["field", 0, 2], [9], None],
+            ["eval", 33, 0, ["field", 1, 2], [9], None],
+        ], "exit": ["branch", 8, 17, 18]}
+        self.blocks[13]["steps"] = [["eval", 27, 0, ["immediate", 3], [], None]]
+        self.blocks[16]["steps"] = [["eval", 36, 0, ["apply"], [2, 4], None]]
+        self.blocks[16]["exit"][2][2] = 36
+        self.blocks = {i: b for i, b in self.blocks.items() if i in (0, 2, 3, 1, 7, 4)} | {
+            17: skip, 18: take,
+        } | {i: b for i, b in self.blocks.items() if i not in (0, 2, 3, 1, 7, 4)}
+
+    def test_a_sibling_can_be_skipped_after_the_first_result(self):
+        self.conditional()
+        self.verify()
+
+    def test_a_skipped_sibling_needs_a_resource_free_physical_type(self):
+        self.conditional()
+        tree = app("M.Tree")
+        predicate = app("->", app("Int"), app("!"), app("Bool"))
+        signature = app("->", predicate, app("!"), app("->", tree, app("!"), app("Bool")))
+        view = {"signature": [2, signature, None, None], "plain": [], "boxed": ["M.Tree"]}
+        self.fn.update(registers=list(self.types.items()), counts=[[0, "header"], [1, "boxed"]],
+                       blocks=[dict(b, label=i) for i, b in self.blocks.items()])
+        with self.assertRaisesRegex(ValueError, "resource-free physical input"):
+            ownership.check_parameters(view, self.fn)
+        view["plain"].append(tree)
+        ownership.check_parameters(view, self.fn)
+
+    def test_skipping_a_sibling_must_discharge_its_demand(self):
+        self.conditional()
+        self.blocks[17]["steps"][0][3][1] = 0
+        with self.assertRaisesRegex(ValueError, "wrong return callback count"):
+            self.verify()
+
+    def test_visiting_a_sibling_must_discharge_its_demand(self):
+        self.conditional()
+        self.blocks[18]["steps"][0][3][1] = -2
+        with self.assertRaisesRegex(ValueError, "wrong return callback count"):
+            self.verify()
+
+    def test_a_tail_cannot_take_the_first_result_as_its_sibling(self):
+        self.conditional()
+        self.blocks[18]["exit"][2][2] = 8
+        self.fn["traversal"][3]["tails"][0][2] = 8
+        with self.assertRaisesRegex(ValueError, "invalid conditional return"):
+            self.verify()
+
+    def test_a_choice_cannot_switch_on_the_pending_sibling(self):
+        self.conditional()
+        self.blocks[4]["exit"][1] = 33
+        with self.assertRaisesRegex(ValueError, "invalid conditional return"):
+            self.verify()
+
+    def test_a_second_parent_cannot_enter_the_sibling(self):
+        self.conditional()
+        self.blocks[19] = {"params": [], "steps": [], "exit": ["jump", 18, []]}
+        with self.assertRaisesRegex(ValueError, "invalid conditional return"):
+            self.verify()
+
+    def test_a_resumed_sibling_cannot_acquire_an_extra_owner(self):
+        self.conditional()
+        self.blocks[4]["steps"].append(["dup", 33])
+        with self.assertRaisesRegex(ValueError, "duplicated pending child"):
+            self.verify()
+
     def test_initial_demand(self):
         self.blocks[0]["steps"][1][3][1] = 1
         with self.assertRaisesRegex(ValueError, "invalid initial callback count"):

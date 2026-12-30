@@ -38,6 +38,17 @@ let counted left ctx =
     RuntimeStats.count "the second pass needs no extra space" forks stats.peakLiveObjects
   ])
 
+let search job saved ctx =
+  let n = 100001
+  let overflow = if saved then n - 32 else 0
+  // The seed Item 0 is permanent. Each level builds a leaf and a fork.
+  RuntimeStats.measure ctx job n n (fun stats -> Expect.all [
+    RuntimeStats.count "only overlapping shared visits need more space" (2 * n + overflow) stats.allocations,
+    RuntimeStats.count "each overflow row has exactly two fields" (40 * n + 24 * overflow) stats.allocatedBytes,
+    RuntimeStats.count "a second search can consume the original input" (2 * n + overflow) stats.peakLiveObjects,
+    RuntimeStats.count "the predicate remains in its caller" 0 stats.closureAllocations
+  ])
+
 let balanced ctx =
   RuntimeStats.measure ctx "returnBalanced" 14 0 (fun stats ->
     RuntimeStats.count "each branch reuses the same bounded storage" 32767 stats.allocations)
@@ -190,6 +201,39 @@ let orderedSum ctx =
 type Choice =
   | Number Float
   | Prefer Choice Choice
+  | Fallback Choice Choice
+
+let decide predicate tree =
+  match tree with
+  | Number x -> predicate x
+  | Prefer left right -> decide predicate right && decide predicate left
+  | Fallback left right -> decide predicate left || decide predicate right
+
+shortCircuit : Test.Context -> Test.Check / { Concurrency }
+let shortCircuit ctx =
+  let c = ctx.runtime.concurrency
+  let seen = c.channel 6
+  let check x =
+    let _ = c.send seen x
+    x > 0.0
+  let input = Prefer (Number 99.0) (Prefer (Number 0.0) (Prefer (Number 2.0) (Number 1.0)))
+  let result = decide check input
+  let _ = c.close seen
+  Expect.all [
+    Expect.isTrue "the first false result stops the traversal" (not result),
+    Expect.isTrue "only the selected leaves run in source order" (Async.collect c seen = [
+      1.0,
+      2.0,
+      0.0
+    ])
+  ]
+
+let nestedChoice _ =
+  let left = Prefer (Number (-1.0)) (Number 0.0)
+  let right = Fallback (Number 1.0) (Number (-2.0))
+  let positive x = if x < 0.0 then 1 / 0 = 0 else x > 0.0
+  let input = Fallback left right
+  Expect.isTrue "a skipped inner branch leaves its outer predicate available" (decide positive input)
 
 let choose tree =
   match tree with
@@ -198,6 +242,7 @@ let choose tree =
     let x = choose l
     let y = choose r
     if y = 0.0 then x else y
+  | Fallback l _ -> choose l
 
 let floating x =
   let input = Prefer (Number x) (Number 0.0)
@@ -292,6 +337,11 @@ let tests = Test.describe "return context storage" [
   Test.test "shared right descent keeps every pending scalar" rightShared,
   Test.test "a running sum over a retained right spine needs no copies" (counted false),
   Test.test "a running sum over a retained left spine preserves unvisited siblings" (counted true),
+  Test.test "a deep search can skip every trapping sibling" (search "returnFirst" false),
+  Test.test "a retained left path survives an early match" (search "returnSharedFirst" true),
+  Test.test "a retained right path needs only one pending sibling" (search "returnSharedLast" false),
+  Test.test "a right-first conjunction skips unvisited effects" shortCircuit,
+  Test.test "a skipped sibling can still be followed by another visit" nestedChoice,
   Test.test "a retained balanced tree needs no temporary cells" balanced,
   Test.test "a shared subtree can follow a unique parent" mixed,
   Test.test "every pending left result can exceed the tagged range" wide,

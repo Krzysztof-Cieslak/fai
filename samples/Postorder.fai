@@ -43,3 +43,14 @@ let evalWith read expression =
   | Mul a b -> evalWith read a * evalWith read b
 example: evalWith (fun n -> n + 1) (Mul (Number 2) (Number 3)) = 12
 forall e: evalWith identity e = eval e
+
+/// Search left to right. A match in the first operand skips the second.
+public anyNumber : (Int -> Bool / 'e) -> Expr -> Bool / 'e
+let anyNumber matches expression =
+  match expression with
+  | Number n -> matches n
+  | Add a b -> anyNumber matches a || anyNumber matches b
+  | Sub a b -> anyNumber matches a || anyNumber matches b
+  | Mul a b -> anyNumber matches a || anyNumber matches b
+example: anyNumber (fun n -> n < 0) (Add (Number 2) (Number (-1)))
+forall e: anyNumber (fun n -> n = 7) (Sub e (Number 7))

@@ -88,6 +88,22 @@ def check_parameters(view, entry):
         actual = dict(zip(params[split:], args, strict=True)).get(root)
         check(actual and actual[0] == "apply" and not actual[2] and actual in view["plain"],
               "tree cursor needs a resource-free physical input")
+    # The shortcut can release the unvisited sibling before the predicate.
+    # Recover the original input from the physical signature independently
+    # of the uniform words used by the private loop.
+    layout = entry.get("traversal")
+    if isinstance(layout, list) and len(layout) == 4 and layout[0] == "return" and isinstance(layout[3], dict):
+        plan = layout[3]
+        check(isinstance(plan.get("points"), list) and isinstance(plan.get("tails", []), list),
+              "invalid return schedule")
+        handlers = {p["resume"] for p in plan["points"] if isinstance(p, dict)
+                    and type(p.get("resume")) is int}
+        tails = {row[0] for row in plan.get("tails", []) if isinstance(row, list)
+                 and row and type(row[0]) is int}
+        if any(b["label"] in handlers and b["exit"][0] == "branch" and tails.intersection(b["exit"][2:])
+               for b in entry["blocks"]):
+            check(args and args[-1] in view["plain"] and ty in (["apply", "Bool", []], ["apply", "Int", []]),
+                  "conditional return needs a resource-free physical input and a Bool or Int result")
 
 
 def payload(rep, tag):
@@ -929,6 +945,23 @@ def return_traversal(fn, types, blocks, down, up, plan):
                for i in entries}
     regions.update({i: (blocks[up]["params"][:-2], link, None) for i, (link, _) in opened.items()})
 
+    # A resumed search can test the result and tail-visit its saved sibling
+    # on just one edge. Identify both edges before consuming the tail table.
+    choices = {}
+    for handler in handlers:
+        end = blocks[handler]["exit"]
+        if end[0] != "branch" or transfers.keys().isdisjoint(end[2:]):
+            continue
+        arms = end[2:]
+        selected = [transfers[i] for i in arms if i in transfers]
+        op, operands = definitions[handler].get(end[1], ([], []))
+        tested = end[1] == result or (op[:1] == ["compare"] and result in operands)
+        check(tested and len(arms) == 2 and len(selected) == 1
+              and all(incoming.get(i) == [handler] for i in arms)
+              and list(restores[handler][1]) == [selected[0][1]],
+              "invalid conditional return")
+        choices.update((i, handler) for i in arms)
+
     def sum_edge(label, end, fixed, root):
         prefix, value = end[2][:-2], end[2][-2]
         if root is not None:
@@ -967,9 +1000,10 @@ def return_traversal(fn, types, blocks, down, up, plan):
             guard = label
         check(value not in (f, carry), "return callback escaped")
         consumed = 0
-        if guard in handlers:
-            used = bool(called) or not terminal
-            check(points[handlers[guard] - 1]["needsCallback"] == used, "wrong pending callback demand")
+        prior = choices.get(guard, guard)
+        if prior in handlers:
+            used = guard in choices or bool(called) or not terminal
+            check(points[handlers[prior] - 1]["needsCallback"] == used, "wrong pending callback demand")
             consumed = int(used)
         else:
             check(root is not None, "missing return callback guard")
@@ -1025,6 +1059,9 @@ def return_traversal(fn, types, blocks, down, up, plan):
             if label not in pushes:
                 check(end[2][-1] == parent, "tail transfer changed the parent")
                 check(transfers.pop(label, None) == (end[1], cursor), "wrong return tail destination")
+                if label in choices:
+                    start = choices[label]
+                    check(["dup", cursor] not in block["steps"], "duplicated conditional child")
             else:
                 point, link = pushes[label]
                 check(link == parent, "wrong saved return link")
@@ -1040,6 +1077,7 @@ def return_traversal(fn, types, blocks, down, up, plan):
             for _ in range(16):
                 if start not in restores:
                     break
+                check(["dup", cursor] not in blocks[start]["steps"], "duplicated pending child")
                 start, aliases = restores[start]
                 cursor = aliases.get(cursor)
             check(start in regions and regions[start] is not None

@@ -55,6 +55,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   in the same frame. `fai query memory` reports this as `stackContexts`.
   Integer tree sums such as `1 + count left + count right` can pass the
   running total into the second child without saving another result.
+  Short-circuit searches on eligible trees can likewise skip a sibling
+  without growing the native stack or running the skipped predicate.
 - The compiler writes tokens directly into arrays and releases temporary
   layout data after parsing. Ordinary checks keep the standard library's
   syntax and referenced names without retaining its token buffers. Type
