@@ -194,11 +194,21 @@ let finish member scope original out =
     let name = Dict.getOr member.plan.name original.label.id member.plan.tails
     let target = Dict.getOr missing name member.loop.down
     let child = use (last args)
+    let next =
+      match Dict.get original.label.id member.plan.totals with
+      | None -> scope
+      | Some total -> { scope with fixed = List.append scope.fixed [use total] }
     { out with
-      build = descend member target scope false child scope.link builder,
+      build = descend member target next false child scope.link builder,
       tails = Dict.insert builder.current.id (target.id, child) out.tails
     }
-  | Anf.Return value -> end (transfer member.loop.up scope.fixed (use value) scope.link builder)
+  | Anf.Return value ->
+    if Dict.isEmpty member.plan.totals then
+      end (transfer member.loop.up scope.fixed (use value) scope.link builder)
+    else
+      let (sum, next) =
+        Anf.add (-1) Anf.Raw (Anf.Arithmetic "+" (last scope.fixed) (use value)) builder
+      end (transfer member.loop.up (prefix scope.fixed) sum scope.link next)
   | Anf.Link _ _ -> end (Anf.fail "unavailable constructor destination" builder)
 
 let block member (scopes, out) original =
@@ -271,16 +281,18 @@ let emit entry plans =
     let shape = entry.fn.shape
     let initial = Anf.begin shape.inputs
     let args = initial.current.params
+    let summing = not (Dict.isEmpty entry.totals)
     let leading = List.append (prefix shape.inputs) (if entry.callback then [Anf.Raw] else [])
+    let descent = if summing then List.append leading [Anf.Raw] else leading
     let header (table, state) plan =
-      let (label, next) = Anf.reserve (List.append leading [Anf.Word, Anf.Word]) state
+      let (label, next) = Anf.reserve (List.append descent [Anf.Word, Anf.Word]) state
       (Dict.insert plan.name label table, next)
     let (headers, a) = List.foldl header (Dict.empty, initial) plans
     let down = Dict.getOr missing entry.name headers
     let (up, b) = Anf.reserve (List.append leading [shape.output, Anf.Word]) a
     let (empty, c) = Anf.add (-1) Anf.Word (Anf.Immediate 1) b
     let start =
-      if entry.callback then
+      if entry.callback || summing then
         let (zero, ready) = Anf.add (-1) Anf.Raw (Anf.Literal 0) c
         Anf.jump down (List.append (prefix args) [zero, last args, empty]) ready
       else
@@ -292,6 +304,7 @@ let emit entry plans =
       callback = entry.callback,
       entries = Dict.values headers,
       points = List.reverse out.points,
+      summing = summing,
       tails = out.tails
     }
     let traversal = { down = down, kind = Anf.Returning plan, paths = [], up = up }
@@ -313,7 +326,8 @@ let optimize typed fn =
     name = name
   }
   match ReturnPlan.analyze input with
-  | Ok plan ->
+  | Ok ordinary ->
+    let plan = ReturnSum.select ordinary
     match emit plan [plan] with
     | Some loop -> Ok loop
     | None -> Err Anf.ContextControl

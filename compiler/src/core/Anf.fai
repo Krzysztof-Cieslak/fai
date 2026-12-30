@@ -90,10 +90,13 @@ internal type ReturnPoint = {
   target : Int
 }
 
+// A callback demand count rides both headers. A wrapping sum instead
+// uses a raw total only on descent: the ascending result includes it.
 internal type ReturnLoop = {
   callback : Bool,
   entries : List Label,
   points : List ReturnPoint,
+  summing : Bool,
   tails : Dict Int (Int * Int)
 }
 

@@ -1,0 +1,71 @@
+module ReturnSum
+
+// For a wrapping Int sum, visiting a tree with an incoming total k
+// returns k + f tree. The first child inherits k. Its result can then
+// become the incoming total for the second child, which needs no return
+// point. Every recursive branch must satisfy this law.
+let advance fixed current binding =
+  match binding.op with
+  | Anf.Literal _ -> current
+  | Anf.Arithmetic "+" x y ->
+    if (x = current && Set.member y fixed) || (y = current && Set.member x fixed) then
+      binding.id
+    else
+      -1
+  | _ -> -1
+
+// Match the final addition and the unique chain from the first result.
+// Requiring the other operand to be a literal or a formal rules out both
+// a repeated subtotal and an intervening computation that observes it.
+let pair plan block first second =
+  let before = List.takeWhile (fun b -> b.id <> first.call.id) block.bindings
+  let rest = List.drop (List.length before + 1) block.bindings
+  match (block.exit, List.reverse rest, second.call.op) with
+  | (Anf.Return result, { id, op = Anf.Arithmetic "+" x y | _ } :: right :: middle, Anf.Direct _ args) ->
+    let literal fixed binding =
+      match binding.op with
+      | Anf.Literal _ -> Set.insert binding.id fixed
+      | _ -> fixed
+    let known = List.foldl literal (Set.fromList plan.fn.arguments) block.bindings
+    let work = List.reverse middle
+    let total = List.foldl (advance known) first.call.id work
+    if id = result && right.id = second.call.id && total >= 0 && ((x = total && y = right.id) || (y = total && x = right.id)) then
+      let keep = List.append before (first.call :: work)
+      Some ({ block with bindings = keep, exit = Anf.Recur args }, total)
+    else
+      None
+  | _ -> None
+
+let rewrite plan blocks pending =
+  match pending with
+  | [] ->
+    if Dict.isEmpty plan.totals then
+      None
+    else
+      Some { plan with fn = { plan.fn with blocks = List.reverse blocks } }
+  | block :: rest ->
+    let key = block.label.id
+    match Dict.get key plan.routes with
+    | None | Some { visits = [] | _ } -> rewrite plan (block :: blocks) rest
+    | Some ({ cells = [(_, 2)], visits = [first, second] } as route) ->
+      if first.live <> [second.child] then
+        None
+      else
+        match pair plan block first second with
+        | None -> None
+        | Some (next, total) ->
+          let updated = { plan with
+            count = plan.count - 1,
+            routes = Dict.insert key { route with visits = [first] } plan.routes,
+            slots = plan.slots - 2,
+            totals = Dict.insert key total plan.totals
+          }
+          rewrite updated (next :: blocks) rest
+    | _ -> None
+
+internal select : ReturnPlan.Plan -> ReturnPlan.Plan
+let select plan =
+  if plan.callback || plan.fn.shape.output <> Anf.Raw || plan.count < 2 then
+    plan
+  else
+    Option.withDefault plan (rewrite plan [] plan.fn.blocks)

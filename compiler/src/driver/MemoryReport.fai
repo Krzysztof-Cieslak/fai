@@ -138,7 +138,7 @@ let describe parameters why =
   | MemoryCost.MutualLoop -> plain "mutualLoop" "The recursive group uses jumps within one frame."
   | MemoryCost.ContextLoop ->
     plain "contextLoop" "The traversal uses one native frame and can reuse consumed nodes for pending siblings."
-  | MemoryCost.ReturnLoop entries count width ->
+  | MemoryCost.ReturnLoop entries count width summing ->
     let points = if count = 1 then "one return point" else decimal count ++ " return points"
     let cells = if width = 1 then "one cell" else "up to " ++ decimal width ++ " cells"
     let subject =
@@ -146,7 +146,9 @@ let describe parameters why =
         "The traversal uses"
       else
         "The " ++ decimal entries ++ " mutually recursive functions share"
-    plain "contextLoop" (subject ++ " one native frame and " ++ points ++ ". Each pending call uses " ++ cells ++ " and can reuse unshared input storage.")
+    let sum =
+      if summing then " The second child receives the running Int total in tail position." else ""
+    plain "contextLoop" (subject ++ " one native frame and " ++ points ++ ". Each pending call uses " ++ cells ++ " and can reuse unshared input storage." ++ sum)
   | MemoryCost.ReturnBuffer count bytes ->
     size "stackContexts" bytes ("The frame can hold up to " ++ decimal count ++ " shared nodes at the start of a path. Shared nodes below a heap cell can need copies.")
   | MemoryCost.ContextRejected why ->

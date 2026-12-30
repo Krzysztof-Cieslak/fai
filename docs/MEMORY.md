@@ -202,6 +202,17 @@ retired; IDs are not reused).
   storage until the prefix is reached again. The unconditional heap bound
   still allows repeated allocations.
 
+  `ReturnSum` checks the ordered visits of a binary Int reduction. Each
+  recursive branch must add the two results, with only invariant or literal
+  Int contributions to the first result. With an incoming total `k`, a
+  subtree returns `k + f tree`. The first child inherits `k`; its return
+  adds any contributions and passes the new total to the second child in
+  tail position. A leaf adds its result to the incoming total. Wrapping
+  addition is associative; no operand evaluation moves. The verifier
+  checks the zero seed, the extra raw slot on descent, each leaf addition
+  and each step into a second child. A repeated result, other arithmetic
+  or Float addition keeps the original return contexts.
+
 - A fold over a user tree can use the same context technique when it
   threads a uniform accumulator through two children in either order.
   The first child supplies the state for an optional callback, the second

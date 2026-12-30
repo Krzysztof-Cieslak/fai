@@ -110,6 +110,25 @@ let step n a b = a + b - n
 
 let partial n = reduce (step n) (branch n (Value n))
 
+type Tree =
+  | Empty
+  | Node Tree Tree
+
+let count k t =
+  match t with
+  | Empty -> 0
+  | Node a b -> k + count k a + count k b
+
+let spine left n t =
+  if n <= 0 then
+    t
+  else if left then spine left (n - 1) (Node t Empty) else spine left (n - 1) (Node Empty t)
+
+let twice left n =
+  let tree = spine left n Empty
+  let k = 9223372036854775807
+  count k tree + count k tree
+
 internal select : String -> Option (Int -> Int)
 let select key =
   match key with
@@ -127,4 +146,6 @@ let select key =
   | "returnRebuilt" -> Some rebuilt
   | "returnCaptured" -> Some captured
   | "returnPartial" -> Some partial
+  | "returnCountLeft" -> Some (twice true)
+  | "returnCountRight" -> Some (twice false)
   | _ -> None

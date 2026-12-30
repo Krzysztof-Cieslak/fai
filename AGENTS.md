@@ -355,6 +355,10 @@ When every handler transfers a complete two-field cell and its storage
 stays private, the first 32 shared levels can occupy this call's frame.
 A tagged byte count identifies each row. A heap link ends this prefix;
 an enclosing row can be recovered after the heap path unwinds.
+If every recursive pair contributes through wrapping Int additions, the
+first child can take a running total and the second child can continue in
+tail position. Only the first child needs a return point. A different use
+of either result or a Float sum keeps the original grouping.
 `contextRejected` explains a failed attempt in the memory query.
 For both maps and folds, the first parameter of each private loop header
 and final-call join can carry the incoming callback. Escape analysis tracks

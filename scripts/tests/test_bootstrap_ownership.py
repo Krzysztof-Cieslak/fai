@@ -381,6 +381,68 @@ class ReturnTraversalTests(unittest.TestCase):
     def test_pending_input_and_full_width_result(self):
         self.verify()
 
+    def additive(self):
+        plan = self.fn["traversal"][3]
+        plan.update(summing=True, tails=[[4, 1, 21]])
+        self.points.pop()
+        self.points[0]["resume"] = 4
+        self.types.update({28: "int", 29: "int", 30: "int", 31: "int", 32: "int"})
+        self.blocks[0]["steps"].append(["eval", 28, 0, ["literal", 0], [], None])
+        self.blocks[0]["exit"][2].insert(0, 28)
+        self.blocks[1]["params"].insert(0, 29)
+        self.blocks[7]["steps"].append(["eval", 30, 0, ["arithmetic", "+"], [29, 14], None])
+        self.blocks[7]["exit"][2][0] = 30
+        self.blocks[9]["exit"][2].insert(0, 29)
+        self.blocks[4]["steps"] = self.blocks[5]["steps"][:2] + [
+            ["eval", 31, 0, ["literal", 1], [], None],
+            ["eval", 32, 0, ["arithmetic", "+"], [31, 3], None],
+        ]
+        self.blocks[4]["exit"] = ["jump", 1, [32, 21, 20]]
+        del self.blocks[5], self.blocks[6]
+        # With one return point the dispatch falls through to the handler,
+        # emitted directly after the block that supplies its saved child.
+        self.blocks[4] = self.blocks.pop(4)
+
+    def test_additive_right_child_inherits_the_total(self):
+        self.additive()
+        self.verify()
+
+    def test_running_total_starts_at_zero(self):
+        self.additive()
+        self.blocks[0]["steps"][-1][3][1] = 1
+        with self.assertRaisesRegex(ValueError, "initial sum"):
+            self.verify()
+
+    def test_first_child_cannot_reset_the_total(self):
+        self.additive()
+        self.blocks[9]["exit"][2][0] = 28
+        with self.assertRaisesRegex(ValueError, "changed incoming total"):
+            self.verify()
+
+    def test_leaf_cannot_lose_the_total(self):
+        self.additive()
+        self.blocks[7]["exit"][2][0] = 14
+        with self.assertRaisesRegex(ValueError, "leaf contribution"):
+            self.verify()
+
+    def test_a_partial_sum_must_reach_the_next_child(self):
+        self.additive()
+        self.blocks[4]["exit"][2][0] = 3
+        with self.assertRaisesRegex(ValueError, "lost partial sum"):
+            self.verify()
+
+    def test_a_doubled_total_is_not_an_independent_contribution(self):
+        self.additive()
+        self.blocks[4]["steps"][-1][4][0] = 3
+        with self.assertRaisesRegex(ValueError, "nonlinear return sum"):
+            self.verify()
+
+    def test_floating_total_cannot_reassociate(self):
+        self.additive()
+        self.fn["signature"]["result"] = "float"
+        with self.assertRaisesRegex(ValueError, "invalid additive return"):
+            self.verify()
+
     def test_missing_second_handler(self):
         self.points.pop()
         with self.assertRaisesRegex(ValueError, "misdirected return point"):

@@ -270,6 +270,7 @@ let traversal loop =
         ("callback", bool plan.callback),
         ("entries", ids (List.map (fun label -> label.id) plan.entries)),
         ("points", array (List.map point plan.points)),
+        ("summing", bool plan.summing),
         ("tails", array (List.map tail (Dict.toList plan.tails)))
       ])
     | Anf.Mapping | Anf.Folding ->
