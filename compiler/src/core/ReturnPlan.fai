@@ -1,0 +1,316 @@
+module ReturnPlan
+
+// Tail recursion modulo reusable contexts (FP², §3.1 and Appendix D).
+// A return point suspends exactly the free registers of its continuation.
+// One slot in each consumed cell links to the next enclosing cell.
+internal type Visit = {
+  call : Anf.Binding,
+  child : Int,
+  constants : List Anf.Binding,
+  live : List Int,
+  target : Global.Name
+}
+
+internal type Route = { cells : List (Int * Int), visits : List Visit }
+
+internal type Plan = {
+  count : Int,
+  fn : Anf.Function,
+  name : Global.Name,
+  routes : Dict Int Route,
+  slots : Int
+}
+
+internal type Input = { fn : Anf.Function, members : Set Global.Name, name : Global.Name }
+
+let last ids = Option.withDefault (-1) (List.head (List.reverse ids))
+
+let prefix ids = List.take (List.length ids - 1) ids
+
+let simple rep = rep = Anf.Word || rep = Anf.Raw || rep = Anf.Real
+
+internal candidate : FunctionInfo.Typed -> Bool
+let candidate typed =
+  let body = typed.body
+  let arity = typed.signature.arity
+  if arity < 1 || arity > 6 || Library.reserved (Global.file body.id.scope) || not (List.isEmpty (OffsetEvidence.keys typed.signature.scheme)) then
+    false
+  else
+    match Poly.split arity typed.signature.scheme with
+    | Some (args, _, _) ->
+      match List.reverse args with
+      | Poly.Apply name _ :: rest ->
+        (name = "List" || String.contains name ".") && List.all (fun ty ->
+          Anf.resourceFree ty || ty = Poly.atom "Float") rest
+      | _ -> false
+    | _ -> false
+
+let recursive members binding =
+  match binding.op with
+  | Anf.Direct name _ -> Set.member name members
+  | _ -> false
+
+internal remaining : Global.Name -> Anf.Function -> Bool
+let remaining name fn =
+  let call = recursive (Set.singleton name)
+  Option.isNone fn.traversal && List.any (fun b -> List.any call b.bindings) fn.blocks
+
+let include acc id = Set.insert id acc
+
+let tail exit =
+  match exit with
+  | Anf.Recur args -> Some args
+  | _ -> None
+
+// The input is an acyclic, forward-ordered graph with explicit tail
+// transfers. Join parameters are defined locally; dominating values used
+// by either successor are live even when absent from the branch operands.
+type Liveness = {
+  calls : Dict Int (Set Int),
+  entries : Dict Int (Set Int),
+  recursive : Set Int,
+  valid : Bool
+}
+
+let liveness members block state =
+  let next = Anf.targets block.exit
+  let later live label = Set.union live (Dict.getOr Set.empty label state.entries)
+  let out = List.foldl later (Set.fromList (Anf.operands block.exit)) next
+  let read binding (live, calls) =
+    let free = Set.remove binding.id live
+    let uses = List.foldl include free (Anf.inputs binding.op)
+    (uses, if recursive members binding then Dict.insert binding.id free calls else calls)
+  let (live, calls) = List.foldr read (out, state.calls) block.bindings
+  let free = Set.difference live (Set.fromList block.label.params)
+  let active =
+    Option.isSome (tail block.exit) || List.any (recursive members) block.bindings || List.any (fun target ->
+      Set.member target state.recursive) next
+  {
+    calls = calls,
+    entries = Dict.insert block.label.id free state.entries,
+    recursive = if active then Set.insert block.label.id state.recursive else state.recursive,
+    valid = state.valid && List.all (fun id -> Dict.member id state.entries) next
+  }
+
+let literal binding =
+  match binding.op with
+  | Anf.Immediate _ | Anf.Literal _ -> true
+  | _ -> false
+
+// Only literals can be rematerialized. A forced global, a division, or an
+// effectful call always stays at its original point in the instruction stream.
+let visit input calls constants binding =
+  match binding.op with
+  | Anf.Direct target args ->
+    let fn = input.fn
+    let fixed = prefix fn.arguments
+    let keep = Set.difference (Dict.getOr Set.empty binding.id calls) (Set.fromList fixed)
+    let live = List.filter (fun id -> not (Dict.member id constants)) (Set.toList keep)
+    let restore = List.filter (fun b -> Set.member b.id keep) (Dict.values constants)
+    let fits id =
+      match Dict.get id fn.repr with
+      | Some rep -> simple rep
+      | None -> false
+    if args <> List.append fixed [
+      last args
+    ] || Dict.get binding.id fn.repr <> Some fn.shape.output then
+      Err Anf.ContextArguments
+    else if not (List.all fits live) then
+      Err Anf.ContextLayout
+    else if List.length restore > 4 then
+      Err Anf.ContextBudget
+    else
+      Ok { call = binding, child = last args, constants = restore, live = live, target = target }
+  | _ -> Err Anf.ContextControl
+
+let visits input calls constants pending reversed =
+  match pending with
+  | [] -> Ok (List.reverse reversed)
+  | binding :: rest ->
+    match visit input calls constants binding with
+    | Err why -> Err why
+    | Ok item -> visits input calls constants rest (item :: reversed)
+
+// Every cursor is a distinct path of uniform projections. Width evidence
+// comes from an actual compact load in this block. An enclosing product
+// can supply storage independently of the product it contains.
+let path fn root fields child budget cells =
+  if child = root then
+    Some cells
+  else if budget <= 0 || Dict.get child fn.compactFields <> Some ValueShape.Uniform then
+    None
+  else
+    match Dict.get child fields with
+    | Some (Anf.Field base _ width) ->
+      if width > 0 && width <= 8 && Dict.getOr width base cells = width then
+        path fn root fields base (budget - 1) (Dict.insert base width cells)
+      else
+        None
+    | _ -> None
+
+let owners fn root fields acc child =
+  match acc with
+  | Some cells -> if child = root then None else path fn root fields child 4 cells
+  | None -> None
+
+let stored cells required =
+  let wider (a, n) (b, m) = if n = m then a - b else m - n
+  let select (remaining, taken) cell =
+    let (_, width) = cell
+    if remaining <= 0 && not (List.isEmpty taken) then
+      (remaining, taken)
+    else
+      (remaining - (width - 1), cell :: taken)
+  let (left, chosen) = List.foldl select (required, []) (List.sortBy wider (Dict.toList cells))
+  if left > 0 then
+    Err Anf.ContextSpace
+  else if List.length chosen > 4 then Err Anf.ContextBudget else Ok (List.reverse chosen)
+
+// A later use of an ancestor or of the child being visited would keep
+// part of the input graph shared, even under an exclusive-input assumption.
+let exclusive cells children before after =
+  let reserved id = Dict.member id cells || Set.member id children
+  let safe binding =
+    match binding.op with
+    | Anf.Field base _ _ | Anf.Tag base _ -> not (Set.member base children)
+    | op -> not (List.any reserved (Anf.inputs op))
+  let column binding =
+    match binding.op with
+    | Anf.Field base index _ -> if Dict.member base cells then [(base, index)] else []
+    | _ -> []
+  let indices = List.concatMap column before
+  Set.size (Set.fromList indices) = List.length indices && List.all safe before && not (List.any reserved after)
+
+let route input live block work =
+  let fn = input.fn
+  let root = last fn.arguments
+  let call = recursive input.members
+  let before = List.takeWhile (fun b -> not (call b)) block.bindings
+  let fields = Dict.fromList (List.map (fun b -> (b.id, b.op)) before)
+  let constants = Dict.fromList (List.map (fun b -> (b.id, b)) (List.filter literal block.bindings))
+  let rest = List.drop (List.length before) block.bindings
+  let used binding = if call binding then [] else Anf.inputs binding.op
+  let ending = tail block.exit
+  let after =
+    List.append (List.concatMap used rest) (if Option.isSome ending then
+      []
+    else
+      Anf.operands block.exit)
+  let inherited dest = Set.toList (Dict.getOr Set.empty dest live.entries)
+  let later = List.concatMap inherited (Anf.targets block.exit)
+  let changed =
+    match ending with
+    | Some args -> prefix args <> prefix fn.arguments
+    | None -> false
+  match visits input live.calls constants work [] with
+  | Err why -> Err why
+  | Ok steps ->
+    let pending = List.map (fun item -> item.child) steps
+    let ids =
+      match ending with
+      | None -> pending
+      | Some args -> last args :: pending
+    let children = Set.fromList ids
+    match List.foldl (owners fn root fields) (Some Dict.empty) ids with
+    | None -> Err Anf.ContextLayout
+    | Some cells ->
+      let needed n item =
+        let count = List.length item.live
+        if n > count then n else count
+      let overlaps id = Dict.member id cells
+      if changed then
+        Err Anf.ContextArguments
+      else if Set.size children <> List.length ids || List.any overlaps ids || not (exclusive cells children before (List.append after later)) then
+        Err Anf.ContextOwner
+      else if List.isEmpty steps then
+        Ok { cells = [], visits = [] }
+      else
+        match stored cells (List.foldl needed 0 steps) with
+        | Err why -> Err why
+        | Ok storage -> Ok { cells = storage, visits = steps }
+
+let cost n b =
+  let charge amount binding = amount + 1 + List.length (Anf.inputs binding.op)
+  List.foldl charge (n + 1 + List.length (Anf.operands b.exit)) b.bindings
+
+let compatible input b =
+  match b.op with
+  | Anf.GlobalValue name -> not (Set.member name input.members)
+  | Anf.Closure _ _ -> false
+  | _ -> true
+
+// A pure reconstruction is reserved for constructor destinations and
+// shape-preserving maps. The general traversal handles work on results.
+let reconstruction block =
+  match (block.exit, List.head (List.reverse block.bindings)) with
+  | (Anf.Return output, Some { id, op = Anf.Make _ _ | _ }) -> output = id
+  | _ -> false
+
+let tested root block =
+  let observes binding =
+    match binding.op with
+    | Anf.Tag _ _ -> true
+    | _ -> not (List.member root (Anf.inputs binding.op))
+  List.all observes block.bindings && not (List.member root (Anf.operands block.exit))
+
+// A region starts at entry or just after a recursive call. Its branches
+// may rejoin, but cannot bypass a suspension. Only a trap is independent
+// of the region which reached it.
+let collect input live regions plan blocks =
+  match blocks with
+  | [] -> if plan.count = 0 then Err Anf.ContextControl else Ok plan
+  | block :: rest ->
+    let id = block.label.id
+    let region = Dict.getOr (-1) id regions
+    let work = List.filter (recursive input.members) block.bindings
+    let advance updated next =
+      let assign table dest =
+        Dict.insert dest (if Dict.getOr next dest table = next then next else -2) table
+      let following = List.foldl assign regions (Anf.targets block.exit)
+      collect input live following updated rest
+    let other =
+      match block.exit with
+      | Anf.Link _ _ -> true
+      | _ -> false
+    if other || (region = -2 && block.exit <> Anf.Trap) || not (List.all (compatible input) block.bindings) then
+      Err Anf.ContextControl
+    else if List.isEmpty work && Option.isNone (tail block.exit) then
+      if Set.member id live.recursive && not (tested (last plan.fn.arguments) block) then
+        Err Anf.ContextOwner
+      else
+        advance plan region
+    else if region <> -1 || reconstruction block then
+      Err Anf.ContextControl
+    else
+      match route input live block work with
+      | Err why -> Err why
+      | Ok found ->
+        let length = List.length work
+        let slots = List.foldl (fun n (_, width) -> n + width) 0 found.cells
+        let next = { plan with
+          count = plan.count + length,
+          routes = Dict.insert id found plan.routes,
+          slots = plan.slots + length * slots
+        }
+        if next.count > 16 || next.slots > 128 then Err Anf.ContextBudget else advance next id
+
+internal analyze : Input -> Result Plan Anf.ContextFailure
+let analyze input =
+  let fn = input.fn
+  let initial = { count = 0, fn = fn, name = input.name, routes = Dict.empty, slots = 0 }
+  if fn.id >= 0 || not (List.isEmpty fn.captures) || Option.isSome fn.traversal || not (simple fn.shape.output && List.all simple fn.shape.inputs) || Dict.get (last fn.arguments) fn.repr <> Some Anf.Word then
+    Err Anf.ContextLayout
+  else if List.length fn.blocks > 64 || List.foldl cost 0 fn.blocks > 512 then
+    Err Anf.ContextBudget
+  else
+    let live =
+      List.foldr (liveness input.members) {
+        calls = Dict.empty,
+        entries = Dict.empty,
+        recursive = Set.empty,
+        valid = true
+      } fn.blocks
+    if not live.valid || Dict.isEmpty live.calls then
+      Err Anf.ContextControl
+    else
+      collect input live Dict.empty initial fn.blocks

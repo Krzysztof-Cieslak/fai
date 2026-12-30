@@ -246,6 +246,7 @@ internal valid : Owned.Function -> Bool
 let valid fn =
   match fn.original.traversal with
   | Some ({ kind = Anf.Folding | _ } as loop) -> Option.isSome (FoldTransfer.inspect fn loop)
+  | Some ({ kind = Anf.Returning plan | _ } as loop) -> ReturnTransfer.valid fn loop plan
   | Some loop -> validLoop fn loop
   | None -> true
 

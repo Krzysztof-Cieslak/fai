@@ -1,0 +1,90 @@
+module ReturnContexts
+
+type Expr =
+  | Num Int
+  | Add Expr Expr
+  | Sub Expr Expr
+  | Mul Expr Expr
+
+let eval expr =
+  match expr with
+  | Num n -> n
+  | Add a b -> eval a + eval b
+  | Sub a b -> eval a - eval b
+  | Mul a b -> eval a * eval b
+
+let build left n tree =
+  if n <= 0 then
+    tree
+  else
+    let next = if left then Sub tree (Num n) else Sub (Num n) tree
+    build left (n - 1) next
+
+let unique left n = eval (build left n (Num n))
+
+let shared n =
+  let tree = build true n (Num n)
+  let result = eval tree
+  result + eval tree
+
+// The left result must retain all 64 bits while the right child runs.
+let wide n =
+  let k = 9223372036854775807 - n
+  let value = eval (build true n (Num k))
+  value - k
+
+let repeat n result tree =
+  if n <= 0 then result + eval tree else repeat (n - 1) (result + eval tree) tree
+
+type Nested =
+  | End Int
+  | Outer Int Row
+
+type Row =
+  | Pair Nested Int Nested
+
+// The first descent must save a sibling and both integers. Neither
+// consumed cell alone has room for those three values and its link.
+let total t =
+  match t with
+  | End x -> x
+  | Outer k (Pair left n right) -> total left - total right + k + n
+
+let deep i t = if i <= 0 then t else deep (i - 1) (Outer i (Pair t 2 (End i)))
+
+let nested retain n =
+  let tree = deep n (End n)
+  if retain then total tree + total tree else total tree
+
+let simplify left right =
+  match (left, right) with
+  | (Num 0, _) -> right
+  | (_, Num 0) -> left
+  | _ -> Add left right
+
+let rewrite tree =
+  match tree with
+  | Add left right -> simplify (rewrite left) (rewrite right)
+  | _ -> tree
+
+let grow n tree = if n <= 0 then tree else grow (n - 1) (Add tree (Num 0))
+
+let simplifyDeep n = eval (rewrite (grow n (Num n)))
+
+let additions i tree = if i <= 0 then tree else additions (i - 1) (Add tree (Num i))
+
+let rebuilt n = eval (rewrite (additions n (Num n)))
+
+internal select : String -> Option (Int -> Int)
+let select key =
+  match key with
+  | "returnLeft" -> Some (unique true)
+  | "returnRight" -> Some (unique false)
+  | "returnShared" -> Some shared
+  | "returnWide" -> Some wide
+  | "returnAgain" -> Some (fun n -> repeat n 0 (build true 65 (Num n)))
+  | "returnNested" -> Some (nested false)
+  | "returnNestedShared" -> Some (nested true)
+  | "returnSimplify" -> Some simplifyDeep
+  | "returnRebuilt" -> Some rebuilt
+  | _ -> None

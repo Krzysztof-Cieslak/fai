@@ -927,6 +927,28 @@ type Tree 'a =
   | Tip 'a
   | Fork (Tree 'a) (Tree 'a)
 
+let observeTree t =
+  match t with
+  | Tip read -> read ()
+  | Fork a b -> observeTree a - observeTree b
+
+// One owner travels in a pending sibling. The last sibling checks that
+// the owner's closure has been consumed before the next call starts.
+pendingOwner : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let pendingOwner rt path temp =
+  let present _ = if Result.isOk (rt.fs.metadata path) then 1 else 0
+  let use _ = if rt.fs.temporaryPath temp = Ok path then 5 else 0
+  let tree = Fork (Fork (Tip present) (Tip use)) (Tip present)
+  let shared = observeTree tree
+  let held = exists rt.fs path true
+  let final = observeTree tree
+  Expect.all [
+    Expect.equal Int.toString (-5) shared,
+    held,
+    Expect.equal Int.toString (-4) final,
+    exists rt.fs path false
+  ]
+
 let transform f tree =
   match tree with
   | Tip x -> Tip (f x)
@@ -1147,6 +1169,7 @@ let hashCallback rt path temp =
 
 tests : Test.Suite Test.Context { Clock, Concurrency, FileSystem, Net, Tls }
 let tests = Test.describe "last use of native resources" [
+  Test.test "a pending sibling owns its file through the left descent" (withOwner pendingOwner),
   Test.test "a promoted dictionary value lives through the join and dies at replacement" (withOwner orderedOwner),
   Test.test "an owned hash dictionary transfers the final value to its callback" (withOwner (hashOwner false)),
   Test.test "a retained hash dictionary keeps its value alive" (withOwner (hashOwner true)),

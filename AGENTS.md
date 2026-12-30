@@ -332,6 +332,13 @@ Only complete compact uniform transfers can use a direct rewrite, after
 an atomic check for one local owner. Shared paths retain the original tree.
 The ownership verifier checks the context links. `contextLoop` reports this
 traversal separately from the callback's own stack and heap costs.
+For postorder computations, `ReturnPlan` finds the registers that survive
+each recursive call. `ReturnContexts` saves them in compatible consumed
+cells with a private parent link per cell. Invariant arguments remain in
+loop parameters. Scalar slots preserve all Int and Float bits. `ReturnFrames`
+and `ReturnTransfer` verify the layouts, dispatch, parent and child paths.
+An inlined helper can reuse a resumed cell across its result branches.
+`contextRejected` explains a failed attempt in the memory query.
 For both maps and folds, the first parameter of each private loop header
 and final-call join can carry the incoming callback. Escape analysis tracks
 uses across all of those positions. A saturated callback can stay in its

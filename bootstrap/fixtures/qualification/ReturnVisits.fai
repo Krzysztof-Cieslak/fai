@@ -1,0 +1,45 @@
+module ReturnVisits
+
+type Expr =
+  | Number Int
+  | Diff Expr Expr
+  | Sum Expr Expr
+
+let value t =
+  match t with
+  | Number n -> n
+  | Diff l r -> value l - value r
+  | Sum l r -> value l + value r
+
+let taller a b = if a > b then a + 1 else b + 1
+
+let height t =
+  match t with
+  | Number _ -> 1
+  | Diff l r -> taller (height l) (height r)
+  | Sum l r -> taller (height l) (height r)
+
+let build n t = if n <= 0 then t else build (n - 1) (Diff t (Number n))
+
+type Effect =
+  | Read (Unit -> Int / { Console })
+  | Subtract Effect Effect
+
+let run t =
+  match t with
+  | Read f -> f ()
+  | Subtract l r -> run l - run r
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let show n = rt.console.writeLine (Int.toString n)
+  let read n =
+    let observe _ =
+      let _ = show n
+      n
+    Read observe
+  let tree = build 4096 (Number 9223372036854775807)
+  let _ = show (height tree)
+  let _ = show (value (Sum tree (Number 1)))
+  let _ = show (value tree)
+  show (run (Subtract (Subtract (read 9) (read 2)) (read 3)))

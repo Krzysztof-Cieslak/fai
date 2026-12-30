@@ -1,0 +1,281 @@
+module ReturnContextTests
+
+let name = Global.name "M" "f"
+
+let settings = FunctionalOptimize.enabled
+
+let expression =
+  "type E = Num Int | Add E E | Sub E E | Mul E E\nlet f t = match t with | Num x -> x | Add a b -> f a + f b | Sub a b -> f a - f b | Mul a b -> f a * f b"
+
+let tree = "type T = Tip Int | Fork T T\n"
+
+let count = tree ++ "let f t = match t with | Tip _ -> 0 | Fork a b -> 1 + f a + f b"
+
+let difference = tree ++ "let f t = match t with | Tip x -> x | Fork a b -> f a - f b"
+
+let height =
+  tree ++ "let f t =\n  match t with\n  | Tip _ -> 1\n  | Fork a b ->\n    let x = f a\n    let y = f b\n    if x > y then x + 1 else y + 1"
+
+let weighted = tree ++ "let f k t = match t with | Tip x -> x * k | Fork a b -> f k b - f k a"
+
+let nested =
+  "type T = End Int | Outer Int Row\ntype Row = | Pair T Int T\nlet f t = match t with | End x -> x | Outer k (Pair l n r) -> f l - f r + k + n"
+
+let simplify =
+  tree ++ "let join a b = match (a, b) with | (Tip 0, _) -> b | (_, Tip 0) -> a | _ -> Fork a b\nlet f t = match t with | Tip x -> Tip x | Fork a b -> join (f a) (f b)"
+
+let repeated = tree ++ "let f t = match t with | Tip x -> x | Fork a _ -> f a - f a"
+
+let changes = tree ++ "let f k t = match t with | Tip x -> x * k | Fork a b -> f (k + 1) a - f k b"
+
+let excess =
+  tree ++ "let f t =\n  match t with\n  | Tip x -> x\n  | Fork a b ->\n    let x = f a\n    let y = x * 3\n    f b - y + x"
+
+let broad extra =
+  let fields = " T T T T T T T T"
+  let operation name =
+    " | " ++ name ++ " a b c d e g h i -> f a - f b - f c - f d - f e - f g - f h - f i"
+  let more = if extra then " | Negate T" else ""
+  let arm = if extra then " | Negate child -> 0 - f child" else ""
+  "type T = End | First" ++ fields ++ " | Second" ++ fields ++ more ++ "\nlet f t = match t with | End -> 1" ++ operation "First" ++ operation "Second" ++ arm
+
+let manyProducts =
+  "type T = End | Branch Box Box Box Box\ntype Box = | Pair T Int\nlet f t = match t with | End -> 0 | Branch (Pair a x) (Pair b y) (Pair c z) (Pair d w) -> f a - f b - f c - f d + x + y + z + w"
+
+let inspect options code check =
+  let db = FunctionalBackend.configure options (DataTests.source code)
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf name) db
+  match reply.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let fn = def.entry
+    let steps = List.concatMap (fun b -> b.steps) fn.blocks
+    let recursive step =
+      match step with
+      | Owned.Eval { op = Anf.Direct target _ | _ } _ -> target = name
+      | _ -> false
+    Expect.all [
+      Expect.isTrue "the ownership schedule verifies" (OwnershipVerify.check def = Ok ()),
+      Expect.isTrue "the native batch verifies" (Result.isOk (NativeBatch.emit def)),
+      check fn.original.traversal (List.length (List.filter recursive steps)) steps
+    ]
+  | _ ->
+    let result = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db
+    Expect.fail (code ++ " " ++ String.join "; " (List.map (fun d ->
+      d.issue.message) result.output.diagnostics))
+
+let contexts source count =
+  let paid step =
+    match step with
+    | Owned.Eval { op = Anf.Make _ _ | _ } (Some (Owned.Recycled _)) -> true
+    | _ -> false
+  let box step =
+    match step with
+    | Owned.Eval { op = Anf.Box _ | _ } _ -> true
+    | _ -> false
+  inspect settings source (fun loop calls steps -> Expect.all [
+    Expect.isTrue "the traversal has private loop headers" (Option.isSome loop),
+    Expect.equal Int.toString 0 calls,
+    Expect.equal Int.toString count (List.length (List.filter paid steps)),
+    Expect.isTrue "a pending scalar needs no uniform box" (not (List.any box steps))
+  ])
+
+let ordinary options source =
+  inspect options source (fun loop calls _ ->
+    Expect.isTrue "unsupported visits preserve the original calls" (Option.isNone loop && calls > 0))
+
+let memory source count width =
+  let (_, reply) = Query.get (FunctionalBackend.MemoryOf name) (DataTests.source source)
+  match reply.result with
+  | Ok (FunctionalBackend.Memory report) ->
+    let cost = report.cost.total
+    Expect.all [
+      Expect.isTrue "a retained input can need a cell at each level" (cost.always.cells = MemoryCost.MayRepeat),
+      Expect.isTrue "the traversal has bounded stack even if shared" (cost.always.stack = MemoryCost.Constant),
+      Expect.isTrue "an exclusive graph covers the entire traversal" (cost.unique.allocation = MemoryCost.AtMost 0),
+      Expect.isTrue "the report counts the return points and cells" (List.any (fun s ->
+        s.reason = MemoryCost.ReturnLoop count width) report.sites)
+    ]
+  | _ -> Expect.fail source
+
+let refusal source why =
+  let (_, reply) = Query.get (FunctionalBackend.MemoryOf name) (DataTests.source source)
+  match reply.result with
+  | Ok (FunctionalBackend.Memory report) ->
+    Expect.isTrue "the surviving recursive call has an explanation" (report.cost.total.always.stack = MemoryCost.MayGrow && List.any (fun s ->
+      s.reason = MemoryCost.ContextRejected why) report.sites)
+  | _ -> Expect.fail source
+
+let helper inline =
+  let call step =
+    match step with
+    | Owned.Eval { op = Anf.Direct target _ | _ } _ -> target = Global.name "M" "join"
+    | _ -> false
+  let reused step =
+    match step with
+    | Owned.Eval { op = Anf.Make 1 _ | _ } (Some (Owned.Recycled _)) -> true
+    | _ -> false
+  inspect { settings with
+    inline = inline
+  } simplify (fun loop calls steps -> Expect.all [
+    Expect.isTrue "both visits become jumps" (Option.isSome loop && calls = 0),
+    Expect.isTrue "only the helper may remain as a call" (List.any call steps = not inline),
+    Expect.isTrue "the inlined helper can reuse its final frame across branches" (not inline || List.length (List.filter reused steps) = 2)
+  ])
+
+let corrupt source change =
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf name) (DataTests.source source)
+  match reply.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let fn = def.entry
+    match fn.original.traversal with
+    | Some ({ kind = Anf.Returning plan | _ } as loop) ->
+      let (altered, blocks) = change plan fn.blocks
+      let next = { loop with kind = Anf.Returning altered }
+      let original = { fn.original with traversal = Some next }
+      let broken = { def with entry = { fn with blocks = blocks, original = original } }
+      Expect.all [
+        Expect.isTrue "the traversal proof rejects the change" (OwnershipVerify.check broken = Err "invalid reusable traversal context"),
+        Expect.isTrue "the invalid entry cannot reach native code" (Result.isErr (NativeBatch.emit broken))
+      ]
+    | _ -> Expect.fail "missing return loop"
+  | _ -> Expect.fail source
+
+let wrongPoint change plan blocks =
+  match plan.points with
+  | point :: rest -> ({ plan with points = change point :: rest }, blocks)
+  | [] -> (plan, blocks)
+
+let damage change plan blocks =
+  let rewrite block = { block with steps = List.map change block.steps }
+  (plan, List.map rewrite blocks)
+
+let wrongLink step =
+  match step with
+  | Owned.Eval ({ op = Anf.Make 1 [link, right] | _ } as b) token ->
+    Owned.Eval { b with op = Anf.Make 1 [right, link] } token
+  | _ -> step
+
+let wrongScalar step =
+  match step with
+  | Owned.Eval ({ op = Anf.Native DataOp.ToBits args | _ } as b) token ->
+    Owned.Eval { b with op = Anf.Native DataOp.ToInt args } token
+  | _ -> step
+
+let wrongTag step =
+  match step with
+  | Owned.Eval ({ op = Anf.Make 2 fields | _ } as b) token ->
+    Owned.Eval { b with op = Anf.Make 1 fields } token
+  | _ -> step
+
+let wrongWidth point =
+  let widen (owner, width) = (owner, width + 1)
+  { point with cells = List.map widen point.cells }
+
+let extra plan blocks =
+  match (plan.points, blocks) with
+  | (first :: _, entry :: _) ->
+    let edge = { entry with exit = Anf.Jump first.resume [], label = { id = 5000, params = [] } }
+    (plan, List.append blocks [edge])
+  | _ -> (plan, blocks)
+
+let nativeSlots _ =
+  let emitted options =
+    let db = FunctionalBackend.configure options (DataTests.source difference)
+    let built = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db
+    match Dict.get "M.f" built.output.objects with
+    | Some { functions = entry :: _ | _ } ->
+      let calls = ScalarCodeTests.calls entry
+      let direct op =
+        match op with
+        | Machine.Load Machine.F64 _ 16 -> true
+        | _ -> false
+      let raw = List.any (fun block -> List.any direct block.ops) entry.blocks
+      Some (raw, List.member "fai_marshal_float" calls, List.member "fai_make_data_scalar" calls)
+    | _ -> None
+  Expect.all [
+    Expect.isTrue "the checked private layout supports a direct scalar load" (emitted settings = Some (true, false, true)),
+    Expect.isTrue "the native control still handles mixed slot layouts" (emitted { settings with
+      native = false
+    } = Some (false, true, false))
+  ]
+
+let edited _ =
+  let db = FunctionalBackend.empty 4096
+  let run text saved =
+    let code = Bytes.fromString ("module M\n" ++ text ++ "\nlet steady n = n + 1")
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] (FunctionalBackend.put "M" code saved)
+  let first = run difference db
+  let next = run excess first.db
+  let broken = run (tree ++ "let f t = unknown t") next.db
+  let back = run difference broken.db
+  let other = FunctionalBackend.Object (Global.name "M" "steady")
+  Expect.all [
+    Expect.isTrue "both valid revisions compile" (List.isEmpty first.output.diagnostics && List.isEmpty next.output.diagnostics),
+    Expect.isTrue "losing a cell changes the object but leaves siblings warm" (first.output.objects <> next.output.objects && not (List.member other next.trace.runs)),
+    Expect.isTrue "the ordinary calls match a fresh build" (next.output = (run excess db).output),
+    Expect.isTrue "repair restores the original object" (not (List.isEmpty broken.output.diagnostics) && first.output = back.output)
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "reusable return contexts" [
+  Test.test "different operations have distinct return points" (fun _ -> contexts expression 6),
+  Test.test "a partial sum loop still needs the left return" (fun _ -> contexts count 2),
+  Test.test "a subtraction saves its first result in operand order" (fun _ ->
+    contexts difference 2),
+  Test.test "a conditional suffix uses both returned results" (fun _ -> contexts height 2),
+  Test.test "a fixed scalar stays outside the context" (fun _ -> contexts weighted 2),
+  Test.test "a tail branch inherits the current continuation" (fun _ ->
+    contexts "type T = End | Skip T | Pair T T\nlet f t = match t with | End -> 2 | Skip next -> f next | Pair l r -> f l - f r" 2),
+  Test.test "a final tail call can follow a pending visit" (fun _ ->
+    contexts "type T = Tip Int | Pair T T\nlet f t =\n  match t with\n  | Tip x -> x\n  | Pair l r ->\n    let _ = f l\n    f r" 1),
+  Test.test "a second cell supplies the two saved outer fields" (fun _ -> contexts nested 4),
+  Test.test "a unary resume can store only the link" (fun _ ->
+    contexts "type T = Num Int | Negate T\nlet f t = match t with | Num n -> n | Negate x -> 0 - f x" 1),
+  Test.test "an uninhabited input has no reachable return dispatcher" (fun _ ->
+    ordinary settings "type T = | Enter T\nlet f t = match t with | Enter nested -> 0 - f nested"),
+  Test.test "unused fields provide padding" (fun _ ->
+    contexts "type T = Num Int | Sub T Int Bool T\nlet f t = match t with | Num n -> n | Sub a _ _ b -> f a - f b" 2),
+  Test.test "a pending Float uses a scalar slot" (fun _ ->
+    contexts "type T = Num Float | Diff T T\nlet f t = match t with | Num x -> x | Diff a b -> f a - f b" 2),
+  Test.test "a private scalar bypasses generic field conversion" nativeSlots,
+  Test.test "a list reduction can save its head after the tail" (fun _ ->
+    contexts "let f xs = match xs with | [] -> 0 | x :: more -> x - f more" 1),
+  Test.test "sixteen visits can use all 128 field positions" (fun _ -> contexts (broad false) 16),
+  Test.test "the seventeenth visit keeps the whole definition ordinary" (fun _ ->
+    refusal (broad true) Anf.ContextBudget),
+  Test.test "a single suspension needing five separate cells exceeds the limit" (fun _ ->
+    refusal manyProducts Anf.ContextBudget),
+  Test.test "a ninth field loses compact layout evidence" (fun _ ->
+    refusal "type T = Tip Int | Wide T T T T T T T T T\nlet f t = match t with | Tip n -> n | Wide a _ _ _ _ _ _ _ b -> f a * f b" Anf.ContextLayout),
+  Test.test "a direct postorder helper receives both results" (fun _ -> helper false),
+  Test.test "an inlined postorder helper keeps its joins" (fun _ -> helper true),
+  Test.test "expression storage depends on the input graph" (fun _ -> memory expression 6 1),
+  Test.test "nested storage keeps the two credits distinct" (fun _ -> memory nested 2 2),
+  Test.test "a duplicated visit keeps ordinary recursion" (fun _ -> ordinary settings repeated),
+  Test.test "a changing invariant cannot silently reuse the caller's value" (fun _ ->
+    ordinary settings changes),
+  Test.test "the memory query identifies a duplicated visit" (fun _ ->
+    refusal repeated Anf.ContextOwner),
+  Test.test "the memory query identifies a changing argument" (fun _ ->
+    refusal changes Anf.ContextArguments),
+  Test.test "two independent results and a link do not fit a binary node" (fun _ ->
+    refusal excess Anf.ContextSpace),
+  Test.test "a surviving parent cannot pay for a continuation" (fun _ ->
+    ordinary settings (tree ++ "let f t = match t with | Tip x -> x | Fork a b -> if f a = f b && a = t then 1 else 0")),
+  Test.test "turning off loops keeps the original calls" (fun _ ->
+    ordinary { settings with loops = false } expression),
+  Test.test "turning off constructors leaves the original calls" (fun _ ->
+    ordinary { settings with constructors = false } difference),
+  Test.test "the private control leaves the sum loop available" (fun _ ->
+    ordinary { settings with returnContexts = false } count),
+  Test.test "the saved sibling cannot replace the parent link" (fun _ ->
+    corrupt difference (damage wrongLink)),
+  Test.test "the resumed integer must preserve every bit" (fun _ ->
+    corrupt difference (damage wrongScalar)),
+  Test.test "a repeated private tag cannot select the wrong body" (fun _ ->
+    corrupt difference (damage wrongTag)),
+  Test.test "the continuation cannot silently change width" (fun _ ->
+    corrupt nested (wrongPoint wrongWidth)),
+  Test.test "a resume block cannot bypass the dispatch chain" (fun _ -> corrupt difference extra),
+  Test.test "editing continuation liveness and repairing an error match cold compilation" edited
+]

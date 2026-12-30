@@ -1,0 +1,256 @@
+module ReturnTransfer
+
+// Verify both sides of every private call boundary after ownership
+// insertion. The dispatch chain determines the order of handlers. A
+// resumed subtree must be an unvisited input, never a computed result.
+type Site = { frame : ReturnFrames.Frame, point : Anf.ReturnPoint }
+
+type Schedule = {
+  links : Set Int,
+  loads : Set Int,
+  pushes : Dict Int Site,
+  resumes : Dict Int Site,
+  writes : Set Int
+}
+
+type Context = {
+  done : Int,
+  entries : Dict Int Anf.Label,
+  flow : TraversalFlow.Graph,
+  fn : Owned.Function,
+  schedule : Schedule,
+  up : Anf.Label
+}
+
+let last ids = Option.withDefault (-1) (List.head (List.reverse ids))
+
+let prefix ids = List.take (List.length ids - 1) ids
+
+let fixed label = prefix (prefix label.params)
+
+let slot label = last (prefix label.params)
+
+let collect fn flow frame tag pairs known =
+  match pairs with
+  | [] -> Some known
+  | (point, pop) :: rest ->
+    match Dict.get point.push flow.blocks with
+    | Some ({ exit = Anf.Jump target args | _ } as push) ->
+      if point.target <> target || point.child <> last (prefix args) || Dict.member point.push known.pushes || Dict.member point.resume known.resumes then
+        None
+      else
+        match ReturnFrames.inspect fn push pop tag frame (last args) point with
+        | None -> None
+        | Some opened ->
+          let site = { frame = opened, point = point }
+          collect fn flow frame (tag + 1) rest {
+            links = Set.union known.links opened.links,
+            loads = Set.union known.loads opened.loads,
+            pushes = Dict.insert point.push site known.pushes,
+            resumes = Dict.insert point.resume site known.resumes,
+            writes = Set.union known.writes opened.writes
+          }
+    | _ -> None
+
+let field fn block id =
+  if Set.member id fn.loans || List.member (Owned.Dup id) block.steps || Dict.get id fn.original.compactFields <> Some ValueShape.Uniform then
+    None
+  else
+    match TraversalFlow.definition id block.steps with
+    | Some (Anf.Field base index width) ->
+      let same step =
+        match step with
+        | Owned.Eval { op = Anf.Field source i _ | _ } _ -> base = source && i = index
+        | _ -> false
+      if List.length (List.filter same block.steps) = 1 then Some (base, width) else None
+    | _ -> None
+
+let descendant ctx block root id depth =
+  if id = root then
+    true
+  else if depth = 0 then
+    false
+  else
+    match field ctx.fn block id with
+    | None -> false
+    | Some (base, _) -> descendant ctx block root base (depth - 1)
+
+// Follow a saved owner back through earlier visits of this node. Only
+// an actual compact projection can end the chain. No number of private
+// stores can turn an arbitrary helper result into an input descendant.
+let cursor ctx block id fuel =
+  if fuel <= 0 || Set.member id ctx.fn.loans || List.member (Owned.Dup id) block.steps then
+    false
+  else
+    match Dict.get block.label.id ctx.schedule.resumes with
+    | Some prior ->
+      let saved = List.find (fun (_, result) -> result = id) prior.point.saved
+      match (saved, Dict.get prior.point.push ctx.flow.blocks) with
+      | (Some (input, _), Some previous) -> cursor ctx previous input (fuel - 1)
+      | _ -> false
+    | None ->
+      let from label =
+        let root = slot label
+        id <> root && descendant ctx block root id 4
+      List.any from (Dict.values ctx.entries)
+
+let supplies ctx root block (id, width) =
+  let projected step =
+    match step with
+    | Owned.Eval { id = value, op = Anf.Field base _ n | _ } None ->
+      base = id && n = width && Dict.get value ctx.fn.original.compactFields = Some ValueShape.Uniform
+    | _ -> false
+  descendant ctx block root id 4 && not (Set.member id ctx.fn.loans) && not (List.member (Owned.Dup id) block.steps) && List.any projected block.steps
+
+type Region = { fixed : List Int, parent : Int, root : Int }
+
+let descent ctx block region site =
+  let stage = site.point
+  let storage =
+    match Dict.get block.label.id ctx.schedule.resumes with
+    | Some prior -> stage.cells = prior.frame.cells
+    | None -> region.root >= 0 && List.all (supplies ctx region.root block) stage.cells
+  storage && site.frame.previous = region.parent && cursor ctx block stage.child 16
+
+// No ordinary operation can observe a private owner. The only permitted
+// reads are the dispatch tag, checked loads and the link field of a push.
+let safe ctx block step =
+  let private id = Set.member id ctx.schedule.links
+  match step with
+  | Owned.Dup id -> not (private id)
+  | Owned.Eval { id, op | _ } _ ->
+    match op with
+    | Anf.Tag source TagLayout.Mixed ->
+      not (private source) || (block.label.id = ctx.up.id && source = last ctx.up.params)
+    | Anf.Field base _ _ -> not (private base) || Set.member id ctx.schedule.loads
+    | Anf.Make _ (link :: values) ->
+      (not (private link) || Set.member id ctx.schedule.writes) && not (List.any private values)
+    | _ -> not (List.any private (Anf.inputs op))
+  | _ -> true
+
+let transfer ctx block region target args =
+  let link = last args
+  let private id = Set.member id ctx.schedule.links
+  let ordinary = not (List.any private (prefix args))
+  if block.label.id = 0 then
+    ordinary && prefix args = ctx.fn.original.arguments && TraversalFlow.definition link block.steps = Some (Anf.Immediate 1)
+  else
+    match region with
+    | Some current ->
+      let same = prefix (prefix args) = current.fixed
+      if target = ctx.up.id then
+        ordinary && same && link = current.parent && not (Dict.member block.label.id ctx.schedule.pushes)
+      else
+        match Dict.get block.label.id ctx.schedule.pushes with
+        | None ->
+          let child = last (prefix args)
+          ordinary && same && link = current.parent && cursor ctx block child 16
+        | Some site -> ordinary && same && descent ctx block current site
+    | None -> false
+
+let pass ctx block regions =
+  let id = block.label.id
+  let incoming = Dict.getOr None id regions
+  let private slot = Set.member slot ctx.schedule.links
+  let propagate targets =
+    let assign (valid, known) dest =
+      let previous = Dict.getOr incoming dest known
+      let trap = Option.map (fun b -> b.exit) (Dict.get dest ctx.flow.blocks) = Some Anf.Trap
+      let header = dest = 0 || dest = ctx.up.id || Dict.member dest ctx.entries
+      let same =
+        previous = incoming || trap || (Option.isNone incoming && Dict.member dest ctx.schedule.resumes)
+      (valid && not header && same, if Dict.member dest known then
+        known
+      else
+        Dict.insert dest incoming known)
+    List.foldl assign (true, regions) targets
+  let valid ok = (ok, regions)
+  if not (List.all (safe ctx block) block.steps) then
+    valid false
+  else
+    match block.exit with
+    | Anf.Jump target args ->
+      if target = ctx.up.id || Dict.member target ctx.entries then
+        valid (transfer ctx block incoming target args)
+      else if List.any private args then valid false else propagate [target]
+    | Anf.Branch flag yes no -> if private flag then valid false else propagate [yes, no]
+    | Anf.Return result -> valid (id = ctx.done && result = slot ctx.up)
+    | Anf.Trap -> valid true
+    | _ -> valid false
+
+let walk ctx =
+  let start id header table =
+    Dict.insert id (Some {
+      fixed = fixed header,
+      parent = last header.params,
+      root = slot header
+    }) table
+  let resume id site table =
+    Dict.insert id (Some { fixed = fixed ctx.up, parent = site.frame.parent, root = -1 }) table
+  let entries = Dict.foldl start Dict.empty ctx.entries
+  let regions = Dict.foldl resume entries ctx.schedule.resumes
+  let visit (valid, state) block = if valid then pass ctx block state else (false, state)
+  let (ok, _) = List.foldl visit (true, regions) ctx.fn.blocks
+  ok
+
+let header fn flow reps label =
+  let tracked id = Set.member id fn.loans
+  match Dict.get label.id flow.blocks with
+  | Some block ->
+    label.id > 0 && block.label = label && Set.isEmpty block.inherited && not (List.any tracked label.params) && List.map (fun id ->
+      Dict.get id fn.original.repr) label.params = List.map Some reps
+  | None -> false
+
+// Private access is authorized by register identity. Each such identity
+// must designate just one definition across all paths and loop headers.
+let distinct blocks =
+  let ids block =
+    let add found step =
+      match step with
+      | Owned.Eval binding _ -> binding.id :: found
+      | _ -> found
+    List.foldl add block.label.params block.steps
+  let all = List.concatMap ids blocks
+  Set.size (Set.fromList all) = List.length all
+
+internal valid : Owned.Function -> Anf.Traversal -> Anf.ReturnLoop -> Bool
+let valid fn loop plan =
+  let shape = fn.original.shape
+  let entries = Dict.fromList (List.map (fun label -> (label.id, label)) plan.entries)
+  let count = List.length plan.points
+  let flow = TraversalFlow.graph fn.blocks
+  let frame = last loop.up.params
+  let up = List.append (prefix shape.inputs) [shape.output, Anf.Word]
+  let down = List.append shape.inputs [Anf.Word]
+  let initial =
+    match Dict.get 0 flow.blocks with
+    | Some { exit = Anf.Jump id _ | _ } -> id = loop.down.id
+    | _ -> false
+  let slots point = List.sum (List.map (fun (_, width) -> width) point.cells)
+  let bounded =
+    count >= 1 && count <= 16 && List.sum (List.map slots plan.points) <= 128 && Dict.size entries <= 4
+  let headers =
+    Dict.size entries = List.length plan.entries && Dict.get loop.down.id entries = Some loop.down && not (Dict.member loop.up.id entries) && header fn flow up loop.up && List.all (header fn flow down) plan.entries
+  if not (initial && List.isEmpty loop.paths && bounded && headers && distinct fn.blocks) || List.head (List.reverse shape.inputs) <> Some Anf.Word then
+    false
+  else
+    match TraversalFlow.handlers flow loop.up.id frame (slot loop.up) count with
+    | None -> false
+    | Some (done, handlers) ->
+      let start = {
+        links = Set.fromList (frame :: List.map (fun label -> last label.params) plan.entries),
+        loads = Set.empty,
+        pushes = Dict.empty,
+        resumes = Dict.empty,
+        writes = Set.empty
+      }
+      match collect fn flow frame 1 (List.zip plan.points handlers) start with
+      | None -> false
+      | Some schedule -> walk {
+        done = done,
+        entries = entries,
+        flow = flow,
+        fn = fn,
+        schedule = schedule,
+        up = loop.up
+      }

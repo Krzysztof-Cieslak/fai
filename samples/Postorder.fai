@@ -1,0 +1,34 @@
+module Postorder
+
+public type Expr =
+  | Number Int
+  | Add Expr Expr
+  | Sub Expr Expr
+  | Mul Expr Expr
+
+/// Evaluate the left operand first. The consumed node can hold the right
+/// operand while the left runs, then the left result while the right runs.
+public eval : Expr -> Int
+let eval expression =
+  match expression with
+  | Number n -> n
+  | Add a b -> eval a + eval b
+  | Sub a b -> eval a - eval b
+  | Mul a b -> eval a * eval b
+example: eval (Sub (Number 20) (Mul (Number 3) (Number 4))) = 8
+forall e: eval (Sub e e) = 0
+
+let sum left right =
+  match (left, right) with
+  | (Number 0, _) -> right
+  | (_, Number 0) -> left
+  | _ -> Add left right
+
+/// An addition can disappear after both recursive calls have returned.
+public simplify : Expr -> Expr
+let simplify expression =
+  match expression with
+  | Add a b -> sum (simplify a) (simplify b)
+  | _ -> expression
+example: simplify (Add (Add (Number 0) (Number 9)) (Number 0)) = Number 9
+forall e: eval (simplify e) = eval e

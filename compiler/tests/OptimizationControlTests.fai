@@ -280,6 +280,14 @@ let tokens _ =
   } "let f x = (x, x + $)" (fun on off ->
     on.owned.signature.reuse = Some 2 && off.owned.signature.reuse = None)
 
+let returns _ =
+  let source =
+    "type E = Num Int | Sub E E\nlet f t = match t with | Num x -> x + $ | Sub a b -> f a - f b"
+  history "no-return-contexts" { enabled with
+    returnContexts = false
+  } source (fun on off ->
+    reduced "f" on off && Option.isSome on.owned.original.traversal && Option.isNone off.owned.original.traversal)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "incremental optimization controls" [
   Test.test "a large Float helper inlines without changing its result registers" aggregate,
@@ -298,6 +306,7 @@ let tests = Test.describe "incremental optimization controls" [
   Test.test "the native pool path keeps the loop's allocation local" native,
   Test.test "an immediate Option payload needs no wrapper" niche,
   Test.test "a pair payload can return with a separate Result tag" results,
+  Test.test "non-tail results use private contexts without changing the signature" returns,
   Test.test "each consumed list cell can supply the next output cell" reuse,
   Test.test "a shadow proof adds a check only at the proven access" shadow,
   Test.test "a Float pair returns in registers" spread,

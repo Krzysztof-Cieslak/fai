@@ -1,0 +1,249 @@
+module ReturnContexts
+
+// A descent transfers the original arguments and a private link. Each
+// return transfers a result in the original calling convention plus that
+// link. No recursive call, callback or helper ever receives a private cell.
+type Loop = { down : Dict Global.Name Anf.Label, handlers : Dict Int Anf.Label, up : Anf.Label }
+
+type Scope = { fixed : List Int, link : Int, names : Dict Int Int }
+
+type Output = { build : Anf.Builder, points : List Anf.ReturnPoint, tag : Int }
+
+type Member = { labels : Dict Int Anf.Label, loop : Loop, plan : ReturnPlan.Plan }
+
+let missing = { id = -1, params = [] }
+
+let last ids = Option.withDefault (-1) (List.head (List.reverse ids))
+
+let prefix ids = List.take (List.length ids - 1) ids
+
+let rep fn id = Dict.getOr Anf.Word id fn.repr
+
+let slot scope id = Dict.getOr (-1) id scope.names
+
+let enter fn down =
+  let args = prefix down.params
+  {
+    fixed = prefix args,
+    link = last down.params,
+    names = Dict.fromList (List.zip fn.arguments args)
+  }
+
+let remember source before after table =
+  match Dict.get before source with
+  | Some fact -> Dict.insert after fact table
+  | None -> table
+
+// Rebind every definition, including original join parameters. Two copies
+// of the same source register in different continuations never share an
+// SSA definition or gain each other's projection evidence.
+let copy fn (scope, state) binding =
+  let kind = rep fn binding.id
+  let op = Anf.substitute scope.names binding.op
+  let inputs =
+    if List.all (fun id -> Dict.member id scope.names) (Anf.inputs binding.op) then
+      state
+    else
+      Anf.fail "missing continuation operand" state
+  let (id, next) = Anf.add binding.origin kind op inputs
+  let moved = { next with
+    compactFields = remember fn.compactFields binding.id id next.compactFields,
+    projections = remember fn.projections binding.id id next.projections
+  }
+  ({ scope with names = Dict.insert binding.id id scope.names }, moved)
+
+// A scalar slot is never scanned as a reference. Bitcasts let that slot
+// carry every Int, including values outside the tagged range. There is no
+// floating arithmetic or canonicalization on the stored bits.
+let store site (reversed, state) value =
+  if rep state value = Anf.Raw then
+    let (raw, a) = Anf.add site Anf.Real (Anf.Native DataOp.FromBits [value]) state
+    (raw :: reversed, a)
+  else
+    (value :: reversed, state)
+
+let pack site tag values cells parent state =
+  match cells with
+  | [] -> (parent, state)
+  | (_, width) :: rest ->
+    let n = width - 1
+    let (link, a) = pack site tag (List.drop n values) rest parent state
+    let fields = List.take n values
+    let count = List.length fields
+    if count < n then
+      let (unit, b) = Anf.add site Anf.Word (Anf.Immediate 1) a
+      let padding = List.map (fun _ -> unit) (List.range count n)
+      Anf.add site Anf.Word (Anf.Make tag (link :: List.append fields padding)) b
+    else
+      Anf.add site Anf.Word (Anf.Make tag (link :: fields)) a
+
+let field site frame width index kind state =
+  let layout = if kind = Anf.Word then Anf.Word else Anf.Real
+  let (id, a) = Anf.add site layout (Anf.Field frame index width) state
+  if kind = Anf.Word then
+    (id, { a with compactFields = Dict.insert id ValueShape.Uniform a.compactFields })
+  else if kind = Anf.Raw then Anf.add site Anf.Raw (Anf.Native DataOp.ToBits [id]) a else (id, a)
+
+let unpack fn site frame cells live names state =
+  match cells with
+  | [] -> (frame, names, [], state)
+  | (_, width) :: rest ->
+    let (link, a) = field site frame width 0 Anf.Word state
+    let load (table, build) (i, old) =
+      let (id, b) = field site frame width i (rep fn old) build
+      (Dict.insert old id table, b)
+    let items = List.zip (List.range 1 width) (List.take (width - 1) live)
+    let (next, b) = List.foldl load (names, a) items
+    let (parent, restored, more, c) = unpack fn site link rest (List.drop (width - 1) live) next b
+    (parent, restored, (frame, width) :: more, c)
+
+let transfer target fixed child link = Anf.jump target (List.append fixed [child, link])
+
+let suspend member scope cells visit out =
+  let fn = member.plan.fn
+  let site = visit.call.origin
+  let next = Dict.getOr missing visit.target member.loop.down
+  let here = Dict.getOr missing out.tag member.loop.handlers
+  let args = member.loop.up.params
+  let fixed = prefix (prefix args)
+  let current = last (prefix args)
+  let saved = List.map (slot scope) visit.live
+  let child = slot scope visit.child
+  let (words, a) = List.foldl (store site) ([], out.build) saved
+  let (frame, b) = pack site out.tag (List.reverse words) cells scope.link a
+  let c = transfer next scope.fixed child frame b
+  let initial = Dict.fromList (List.zip (prefix fn.arguments) fixed)
+  let names = Dict.insert visit.call.id current initial
+  let (link, loaded, storage, d) =
+    unpack fn site (last args) cells visit.live names (Anf.enter here c)
+  let restored = { fixed = fixed, link = link, names = loaded }
+  let point = {
+    cells = cells,
+    child = child,
+    push = out.build.current.id,
+    resume = here.id,
+    saved = List.zip saved (List.map (slot restored) visit.live),
+    target = next.id
+  }
+  let (ready, e) = List.foldl (copy fn) (restored, d) visit.constants
+  (ready, storage, { build = e, points = point :: out.points, tag = out.tag + 1 })
+
+let process member scope storage out bindings route =
+  let copyAll = List.foldl (copy member.plan.fn) (scope, out.build)
+  match route.visits with
+  | [] ->
+    let (next, final) = copyAll bindings
+    (next, { out with build = final })
+  | visit :: rest ->
+    let before = List.takeWhile (fun b -> b.id <> visit.call.id) bindings
+    let (ready, start) = copyAll before
+    let available =
+      if List.isEmpty storage then
+        List.map (fun (id, width) -> (slot ready id, width)) route.cells
+      else
+        storage
+    let (next, cells, more) = suspend member ready available visit { out with build = start }
+    let tail = List.drop (List.length before + 1) bindings
+    process member next cells more tail { route with visits = rest }
+
+let finish member scope exit builder =
+  let use = slot scope
+  let label id = Dict.getOr missing id member.labels
+  match exit with
+  | Anf.Trap -> Anf.finish Anf.Trap builder
+  | Anf.Branch test yes no -> Anf.branch (use test) (label yes) (label no) builder
+  | Anf.Jump dest args -> Anf.jump (label dest) (List.map use args) builder
+  | Anf.Recur args -> transfer (label 0) scope.fixed (use (last args)) scope.link builder
+  | Anf.Return value -> transfer member.loop.up scope.fixed (use value) scope.link builder
+  | Anf.Link _ _ -> Anf.fail "unavailable constructor destination" builder
+
+let block member (scopes, out) original =
+  let id = original.label.id
+  let label = Dict.getOr missing id member.labels
+  let incoming = Dict.getOr { fixed = [], link = -1, names = Dict.empty } id scopes
+  let parameter names (old, fresh) = Dict.insert old fresh names
+  let pairs = List.zip original.label.params label.params
+  let scope = { incoming with names = List.foldl parameter incoming.names pairs }
+  let start = { out with build = Anf.enter label out.build }
+  let route = Dict.getOr { cells = [], visits = [] } id member.plan.routes
+  let (final, body) = process member scope [] start original.bindings route
+  let ended =
+    if List.all (fun id -> Dict.member id final.names) (Anf.operands original.exit) then
+      finish member final original.exit body.build
+    else
+      Anf.fail "missing continuation argument" body.build
+  let flow table target = Dict.insert target final table
+  (List.foldl flow scopes (Anf.targets original.exit), { body with build = ended })
+
+let lower loop out plan =
+  let down = Dict.getOr missing plan.name loop.down
+  let reserve (labels, state) original =
+    if original.label.id = 0 then
+      (labels, state)
+    else
+      let (label, next) = Anf.reserve (List.map (rep plan.fn) original.label.params) state
+      (Dict.insert original.label.id label labels, next)
+  let (labels, first) = List.foldl reserve (Dict.singleton 0 down, out.build) plan.fn.blocks
+  let member = { labels = labels, loop = loop, plan = plan }
+  let initial = Dict.singleton 0 (enter plan.fn down)
+  let (_, result) = List.foldl (block member) (initial, { out with build = first }) plan.fn.blocks
+  result
+
+let handlers tag count number table state =
+  if number = count then
+    (Dict.insert number state.current table, state)
+  else
+    let (here, a) = Anf.reserve [] state
+    let (more, b) = Anf.reserve [] a
+    let c = ReusableContexts.test (-1) tag number here more b
+    handlers tag count (number + 1) (Dict.insert number here table) (Anf.enter more c)
+
+let dispatch up count builder =
+  let frame = last up.params
+  let result = last (prefix up.params)
+  let (done, a) = Anf.reserve [] builder
+  let (pending, b) = Anf.reserve [] a
+  let (tag, c) = Anf.add (-1) Anf.Raw (Anf.Tag frame TagLayout.Mixed) (Anf.enter up b)
+  let d = ReusableContexts.test (-1) tag 0 done pending c
+  let e = Anf.finish (Anf.Return result) (Anf.enter done d)
+  handlers tag count 1 Dict.empty (Anf.enter pending e)
+
+internal emit : ReturnPlan.Plan -> List ReturnPlan.Plan -> Option Anf.Function
+let emit entry plans =
+  let count = List.sum (List.map (fun p -> p.count) plans)
+  let slots = List.sum (List.map (fun p -> p.slots) plans)
+  if count < 1 || count > 16 || slots > 128 then
+    None
+  else
+    let shape = entry.fn.shape
+    let initial = Anf.begin shape.inputs
+    let args = initial.current.params
+    let header (table, state) plan =
+      let (label, next) = Anf.reserve (List.append shape.inputs [Anf.Word]) state
+      (Dict.insert plan.name label table, next)
+    let (headers, a) = List.foldl header (Dict.empty, initial) plans
+    let down = Dict.getOr missing entry.name headers
+    let (up, b) = Anf.reserve (List.append (prefix shape.inputs) [shape.output, Anf.Word]) a
+    let (empty, c) = Anf.add (-1) Anf.Word (Anf.Immediate 1) b
+    let start = Anf.jump down (List.append args [empty]) c
+    let (cases, d) = dispatch up count start
+    let loop = { down = headers, handlers = cases, up = up }
+    let out = List.foldl (lower loop) { build = d, points = [], tag = 1 } plans
+    let plan = { entries = Dict.values headers, points = List.reverse out.points }
+    let traversal = { down = down, kind = Anf.Returning plan, paths = [], up = up }
+    match Anf.function (-1) shape [] args out.build with
+    | Ok fn ->
+      if List.length fn.blocks = out.build.labels then
+        Some { fn with replacedCall = true, traversal = Some traversal }
+      else
+        None
+    | Err _ -> None
+
+internal optimize : Global.Name -> Anf.Function -> Result Anf.Function Anf.ContextFailure
+let optimize name fn =
+  match ReturnPlan.analyze { fn = fn, members = Set.singleton name, name = name } with
+  | Ok plan ->
+    match emit plan [plan] with
+    | Some loop -> Ok loop
+    | None -> Err Anf.ContextControl
+  | Err reason -> Err reason

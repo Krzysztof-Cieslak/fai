@@ -35,40 +35,6 @@ let boxed binding =
 
 let rename aliases id = Dict.getOr id id aliases
 
-let operands aliases op =
-  let one = rename aliases
-  let many = List.map one
-  match op with
-  | Anf.Box id -> Anf.Box (one id)
-  | Anf.Unbox id -> Anf.Unbox (one id)
-  | Anf.Encode id -> Anf.Encode (one id)
-  | Anf.Decode id -> Anf.Decode (one id)
-  | Anf.First id -> Anf.First (one id)
-  | Anf.Payload id -> Anf.Payload (one id)
-  | Anf.OptionCast id -> Anf.OptionCast (one id)
-  | Anf.Part id index -> Anf.Part (one id) index
-  | Anf.Unpack id tag -> Anf.Unpack (one id) tag
-  | Anf.Component id index -> Anf.Component (one id) index
-  | Anf.Tag id layout -> Anf.Tag (one id) layout
-  | Anf.Field id index width -> Anf.Field (one id) index width
-  | Anf.Negate id -> Anf.Negate (one id)
-  | Anf.Arithmetic symbol x y -> Anf.Arithmetic symbol (one x) (one y)
-  | Anf.Compare symbol x y -> Anf.Compare symbol (one x) (one y)
-  | Anf.Tagged tag id -> Anf.Tagged tag (one id)
-  | Anf.Pair cursor owner -> Anf.Pair (one cursor) (one owner)
-  | Anf.Pack args -> Anf.Pack (many args)
-  | Anf.Bundle args -> Anf.Bundle (many args)
-  | Anf.Make tag args -> Anf.Make tag (many args)
-  | Anf.Update base index field -> Anf.Update (one base) index (one field)
-  | Anf.Direct name args -> Anf.Direct name (many args)
-  | Anf.Apply head args -> Anf.Apply (one head) (many args)
-  | Anf.ApplyBorrowed head args -> Anf.ApplyBorrowed (one head) (many args)
-  | Anf.Intrinsic code args -> Anf.Intrinsic code (many args)
-  | Anf.Native code args -> Anf.Native code (many args)
-  | Anf.External call args -> Anf.External call (many args)
-  | Anf.Literal _ | Anf.Immediate _ | Anf.StringValue _ | Anf.EmptyOption | Anf.GlobalValue _ -> op
-  | Anf.Closure _ _ | Anf.FieldAt _ _ | Anf.UpdateAt _ _ _ -> op
-
 let keep state binding = { state with bindings = binding :: state.bindings }
 
 let alias state id previous shared = { state with
@@ -95,7 +61,7 @@ let visit repr state original =
     if Dict.isEmpty state.aliases then
       original
     else
-      { original with op = operands state.aliases original.op }
+      { original with op = Anf.substitute state.aliases original.op }
   let id = binding.id
   match binding.op with
   | Anf.Field _ _ _ -> keep { state with fields = Set.insert id state.fields } binding

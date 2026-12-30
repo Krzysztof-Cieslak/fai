@@ -787,18 +787,181 @@ def map_flow(blocks, definitions, down, up, n, stages, returns):
     check(assigned == handlers.keys(), "missing map handler")
 
 
+def return_traversal(fn, types, blocks, down, up, plan):
+    """Reconstruct private links and match the stores at each call with its actual handler."""
+    check(isinstance(plan, dict) and isinstance(plan.get("entries"), list)
+          and isinstance(plan.get("points"), list), "invalid return schedule")
+    entries, points = plan["entries"], plan["points"]
+    check(1 <= len(entries) <= 4 and all(type(i) is int and i > 0 and i in blocks for i in entries)
+          and len(set(entries)) == len(entries) and down in entries and up not in entries
+          and 1 <= len(points) <= 16, "invalid return headers")
+    loans, compact = set(fn["loans"]), dict(fn.get("compactFields", []))
+    args = fn["signature"]["arguments"]
+    check(args and args[-1] == "word", "missing return cursor")
+    for label in [up, *entries]:
+        block = blocks[label]
+        actual = [types.get(i) for i in block["params"]]
+        expected = [*args[:-1], fn["signature"]["result"]] if label == up else args
+        check(not block["inherited"] and not loans.intersection(block["params"])
+              and actual == [*expected, "word"], "invalid return header")
+    result, frame = blocks[up]["params"][-2:]
+    definitions = {label: {s[1]: s[3:5] for s in b["steps"] if s[0] == "eval"}
+                   for label, b in blocks.items()}
+    registers = [i for block in blocks.values() for i in block.get("params", [])]
+    registers.extend(s[1] for block in blocks.values() for s in block["steps"] if s[0] == "eval")
+    check(len(set(registers)) == len(registers), "repeated return register")
+    done, handlers = traversal_handlers("return", blocks, definitions, predecessors(blocks),
+                                        up, frame, result, len(points))
+    private = {blocks[label]["params"][-1] for label in [up, *entries]}
+    writes, loads, pushes, opened, restores = set(), set(), {}, {}, {}
+    size = 0
+    for tag, point in enumerate(points, 1):
+        check(isinstance(point, dict) and all(type(point.get(key)) is int
+              for key in ("push", "resume", "child", "target")), "invalid return point")
+        push, pop = point["push"], point["resume"]
+        check(push in blocks and push not in pushes and handlers.get(pop) == tag
+              and point["target"] in entries, "misdirected return point")
+        cells, saved = point.get("cells"), point.get("saved")
+        for pairs in (cells, saved):
+            check(isinstance(pairs, list) and all(isinstance(p, list) and len(p) == 2
+                  and all(type(i) is int for i in p) for p in pairs)
+                  and len(dict(pairs)) == len(pairs), "invalid return bindings")
+        check(1 <= len(cells) <= 4 and len({i for _, i in saved}) == len(saved)
+              and all(types.get(source) == "word" and source not in loans and 1 <= width <= 8
+                      for source, width in cells), "invalid return cells")
+        size += sum(width for _, width in cells)
+        end = blocks[push]["exit"]
+        check(end[:2] == ["jump", point["target"]] and len(end[2]) == len(args) + 1
+              and end[2][-2] == point["child"], "invalid return descent")
+        cell, owner, offset, rows = end[2][-1], frame, 0, []
+        stores, reads = definitions[push], definitions[pop]
+        for _, width in cells:
+            rows.append([owner, width])
+            op, fields = stores.get(cell, (None, []))
+            check(op == ["make", tag] and len(fields) == width and types.get(cell) == "word"
+                  and cell not in loans, "invalid private constructor")
+            writes.add((push, cell))
+            private.add(cell)
+            links = [i for i, value in reads.items() if value == [["field", 0, width], [owner]]]
+            check(len(links) == 1 and compact.get(links[0]) == "uniform" and links[0] not in loans,
+                  "invalid private parent load")
+            link = links[0]
+            loads.add((pop, link))
+            private.add(link)
+            for index, stored in enumerate(fields[1:], 1):
+                if offset >= len(saved):
+                    check(stores.get(stored) == [["immediate", 1], []], "invalid return padding")
+                    continue
+                source, dest = saved[offset]
+                offset += 1
+                kind = types.get(source)
+                check(kind in ("word", "int", "float") and types.get(dest) == kind,
+                      "inconsistent saved layout")
+                if kind == "int":
+                    cast, bits = reads.get(dest, (None, []))
+                    check(stores.get(stored) == [["native", ["fromBits"]], [source]]
+                          and cast == ["native", ["toBits"]] and len(bits) == 1,
+                          "invalid saved integer")
+                    dest, kind = bits[0], "float"
+                else:
+                    check(stored == source, "changed saved operand")
+                check(types.get(stored) == types.get(dest) == kind and dest not in loans
+                      and compact.get(dest) == ("uniform" if kind == "word" else None)
+                      and reads.get(dest) == [["field", index, width], [owner]], "invalid return load")
+                loads.add((pop, dest))
+            cell, owner = fields[0], link
+        check(offset == len(saved) and size <= 128, "insufficient or oversized return storage")
+        pushes[push] = (point, cell)
+        opened[pop] = (owner, rows)
+        restores[pop] = (push, {dest: source for source, dest in saved})
+
+    def projected(label, reg, root):
+        for _ in range(4):
+            op, operands = definitions[label].get(reg, ([], []))
+            if (op[:1] != ["field"] or len(operands) != 1 or compact.get(reg) != "uniform"
+                    or reg in loans or ["dup", reg] in blocks[label]["steps"]):
+                return False
+            if sum(code[:2] == op[:2] and xs == operands
+                   for code, xs in definitions[label].values()) != 1:
+                return False
+            reg = operands[0]
+            if reg == root:
+                return True
+        return False
+
+    regions = {i: (blocks[i]["params"][:-2], blocks[i]["params"][-1], blocks[i]["params"][-2])
+               for i in entries}
+    regions.update({i: (blocks[up]["params"][:-2], link, None) for i, (link, _) in opened.items()})
+    for label, block in blocks.items():
+        end = block["exit"]
+        defs = definitions[label]
+        for step in block["steps"]:
+            check(step[0] != "dup" or step[1] not in private, "duplicated return link")
+        for reg, (op, operands) in defs.items():
+            if private.intersection(operands):
+                check((label == up and op == ["tag", ["mixed"]] and operands == [frame])
+                      or (label, reg) in loads
+                      or ((label, reg) in writes and not private.intersection(operands[1:])),
+                      "private return link escaped")
+        if label == 0:
+            check(end[:2] == ["jump", down] and end[2][:-1] == fn["parameters"]
+                  and defs.get(end[2][-1]) == [["immediate", 1], []], "invalid initial return link")
+        elif end[0] == "jump" and end[1] in [up, *entries]:
+            check(label in regions and regions[label] is not None, "missing return region")
+            fixed, parent, root = regions[label]
+            check(len(end[2]) == len(args) + 1 and end[2][:-2] == fixed
+                  and not private.intersection(end[2][:-1]), "invalid return arguments")
+            if end[1] == up:
+                check(end[2][-1] == parent, "wrong enclosing return link")
+                continue
+            cursor, start = end[2][-2], label
+            if label not in pushes:
+                check(end[2][-1] == parent, "tail transfer changed the parent")
+            else:
+                point, link = pushes[label]
+                check(link == parent, "wrong saved return link")
+                if label in opened:
+                    check(point["cells"] == opened[label][1], "changed return storage")
+                else:
+                    for source, width in point["cells"]:
+                        check((root == source or projected(label, source, root))
+                              and ["dup", source] not in block["steps"]
+                              and any(op[0] == "field" and op[2] == width and xs == [source]
+                                      and compact.get(i) == "uniform" for i, (op, xs) in defs.items()),
+                              "unverified return storage")
+            for _ in range(16):
+                if start not in restores:
+                    break
+                start, aliases = restores[start]
+                cursor = aliases.get(cursor)
+            check(start in regions and regions[start] is not None
+                  and projected(start, cursor, regions[start][2]), "invalid pending child")
+        elif end[0] == "return":
+            check(label == done and end[1] == result, "unexpected traversal result")
+        elif end[0] != "trap":
+            check(end[0] in ("branch", "jump") and not private.intersection(
+                end[1:2] if end[0] == "branch" else end[2]), "invalid return transfer")
+            for target in end[2:] if end[0] == "branch" else end[1:2]:
+                region = regions.get(label)
+                check(target not in [0, up, *entries] and target in blocks
+                      and (regions.setdefault(target, region) == region or blocks[target]["exit"] == ["trap"]
+                           or (region is None and target in handlers)), "crossed return regions")
+
+
 def traversal(fn, types, blocks):
     """Verify the private headers and the source of every parent and pending child."""
     layout = fn.get("traversal")
     if layout is None:
         return
-    check(isinstance(layout, list) and len(layout) == 4 and layout[0] in ("map", "fold"),
+    check(isinstance(layout, list) and len(layout) == 4 and layout[0] in ("map", "fold", "return"),
           "invalid traversal layout")
     kind, down, up, paths = layout
     check(type(down) is int and type(up) is int and down != up and 0 not in (down, up)
           and down in blocks and up in blocks, "invalid traversal headers")
     if kind == "fold":
         return fold_traversal(fn, types, blocks, down, up, paths)
+    if kind == "return":
+        return return_traversal(fn, types, blocks, down, up, paths)
     stages = traversal_paths(paths)
     n = len(fn["parameters"])
     slots = ["word"] * (n + 1)

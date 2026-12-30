@@ -120,6 +120,26 @@ class NativeControls(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing native control"):
             verify.controls("Unclassified", result, result)
 
+    def branches(self, cost):
+        entry = {"imports": ["fai_reset_fields"], "selfCalls": 0, "dupCalls": 2}
+        return {"native": {"BranchFields.eval": entry}, "signatures": "t", "locals": "l",
+                "counters": {"allocations": cost}}
+
+    def test_recursive_branch_transfers_survive_the_static_control(self):
+        verify.controls("BranchFields", self.branches(100024), self.branches(200038))
+
+    def test_dropping_the_cell_does_not_transfer_storage(self):
+        changed = self.branches(100024)
+        changed["native"]["BranchFields.eval"]["imports"] = ["fai_take_fields"]
+        with self.assertRaisesRegex(ValueError, "reusable child transfers"):
+            verify.controls("BranchFields", changed, self.branches(200038))
+
+    def test_static_savings_cannot_hide_a_recursive_branch_call(self):
+        changed = self.branches(200038)
+        changed["native"]["BranchFields.eval"]["selfCalls"] = 1
+        with self.assertRaisesRegex(ValueError, "reusable child transfers"):
+            verify.controls("BranchFields", self.branches(100024), changed)
+
     def rotations(self, supplied, cost):
         def entry(arity):
             return {"entry": {"params": ["i64"] * (arity + int(supplied))}}

@@ -190,6 +190,22 @@ let cleanup ctx flag yes dropped freed =
     [MemoryCost.Observe MemoryCost.DiscardedStorage MemoryEffects.released]
   else if List.any live dropped then MemoryEffects.release else []
 
+let traversal fn id =
+  match (fn.traversal, fn.contextFailure) with
+  | (Some loop, _) ->
+    if id <> loop.down.id then
+      []
+    else
+      match loop.kind with
+      | Anf.Returning plan ->
+        let widest n point =
+          let cells = List.length point.cells
+          if cells > n then cells else n
+        notice (MemoryCost.ReturnLoop (List.length plan.points) (List.foldl widest 0 plan.points))
+      | _ -> notice MemoryCost.ContextLoop
+  | (None, Some why) -> if id = 0 then notice (MemoryCost.ContextRejected why) else []
+  | _ -> []
+
 let block ctx item =
   let (_, steps) = List.foldl (action ctx) ([], []) item.steps
   let end =
@@ -206,10 +222,7 @@ let block ctx item =
         | Anf.Link _ _ -> notice MemoryCost.LinkedLoop
         | _ -> []
       List.append (cleanup ctx (-1) true [] item.freeYes) loop
-  let context =
-    match ctx.fn.original.traversal with
-    | Some loop -> if loop.down.id = item.label.id then notice MemoryCost.ContextLoop else []
-    | None -> []
+  let context = traversal ctx.fn.original item.label.id
   List.append (List.reverse steps) (located (-1) (List.append context end))
 
 let targets item =

@@ -255,6 +255,7 @@ let select key =
     OrderedUpdates.select,
     Persistent.select,
     TreeTraversal.select,
+    ReturnContexts.select,
     Rebuild.select,
     TextSpace.select
   ]

@@ -1,0 +1,114 @@
+module ReturnFrames
+
+// Read back the actual stores and loads on opposite sides of a suspended
+// call. A private field has exactly one interpretation. In particular, an
+// integer in a scalar slot must make a pair of inverse bitcasts.
+internal type Frame = {
+  cells : List (Int * Int),
+  links : Set Int,
+  loads : Set Int,
+  parent : Int,
+  previous : Int,
+  writes : Set Int
+}
+
+type Context = { fn : Owned.Function, pop : Owned.Block, push : Owned.Block, tag : Int }
+
+let rep ctx id = Dict.get id ctx.fn.original.repr
+
+let owner ctx id = rep ctx id = Some Anf.Word && not (Set.member id ctx.fn.loans)
+
+let direct ctx id =
+  owner ctx id && Dict.get id ctx.fn.original.compactFields = Some ValueShape.Uniform
+
+let read ctx id field kind =
+  let expected =
+    if kind = Anf.Word then
+      direct ctx id
+    else
+      rep ctx id = Some Anf.Real && not (Dict.member id ctx.fn.original.compactFields)
+  expected && TraversalFlow.definition id ctx.pop.steps = Some field
+
+let value ctx field stored source result =
+  let same kind = source = stored && read ctx result field kind
+  match (rep ctx source, rep ctx result) with
+  | (Some Anf.Raw, Some Anf.Raw) ->
+    match TraversalFlow.definition result ctx.pop.steps with
+    | Some (Anf.Native DataOp.ToBits [id]) ->
+      if rep ctx stored = Some Anf.Real && TraversalFlow.definition stored ctx.push.steps = Some (Anf.Native DataOp.FromBits [
+        source
+      ]) && read ctx id field Anf.Real then
+        Some id
+      else
+        None
+    | _ -> None
+  | (Some Anf.Word, Some Anf.Word) -> if same Anf.Word then Some result else None
+  | (Some Anf.Real, Some Anf.Real) -> if same Anf.Real then Some result else None
+  | _ -> None
+
+let contents ctx frame width i slots saved loads =
+  match (slots, saved) with
+  | ([], _) -> Some (saved, loads)
+  | (padding :: rest, []) ->
+    if TraversalFlow.definition padding ctx.push.steps = Some (Anf.Immediate 1) then
+      contents ctx frame width (i + 1) rest [] loads
+    else
+      None
+  | (stored :: rest, (source, result) :: more) ->
+    match value ctx (Anf.Field frame i width) stored source result with
+    | Some id -> contents ctx frame width (i + 1) rest more (Set.insert id loads)
+    | None -> None
+
+let openCell ctx frame width =
+  let first step =
+    match step with
+    | Owned.Eval { id, op = Anf.Field base 0 n | _ } None ->
+      if base = frame && width = n && direct ctx id then [id] else []
+    | _ -> []
+  match List.concatMap first ctx.pop.steps with
+  | [link] -> Some link
+  | _ -> None
+
+let layers ctx cells saved carried =
+  let frame = carried.parent
+  let cell = carried.previous
+  match cells with
+  | [] ->
+    if List.isEmpty saved then Some { carried with cells = List.reverse carried.cells } else None
+  | (source, width) :: rest ->
+    match (TraversalFlow.definition cell ctx.push.steps, openCell ctx frame width) with
+    | (Some (Anf.Make tag (base :: fields)), Some next) ->
+      if tag <> ctx.tag || width < 1 || width > 8 || List.length fields + 1 <> width || not (owner ctx source && owner ctx cell && owner ctx base && owner ctx frame) then
+        None
+      else
+        match contents ctx frame width 1 fields saved carried.loads with
+        | None -> None
+        | Some (later, reads) ->
+          let links = Set.insert next (Set.insert cell carried.links)
+          layers ctx rest later {
+            cells = (frame, width) :: carried.cells,
+            links = links,
+            loads = Set.insert next reads,
+            parent = next,
+            previous = base,
+            writes = Set.insert cell carried.writes
+          }
+    | _ -> None
+
+internal inspect : Owned.Function -> Owned.Block -> Owned.Block -> Int -> Int -> Int -> Anf.ReturnPoint -> Option Frame
+let inspect fn push pop tag frame cell point =
+  let distinct items = Set.size (Set.fromList items) = List.length items
+  let ctx = { fn = fn, pop = pop, push = push, tag = tag }
+  if point.resume <> pop.label.id || point.push <> push.label.id || List.isEmpty point.cells || List.length point.cells > 4 || not (distinct (List.map (fun (id, _) ->
+    id) point.cells) && distinct (List.map (fun (id, _) ->
+    id) point.saved) && distinct (List.map (fun (_, id) -> id) point.saved)) then
+    None
+  else
+    layers ctx point.cells point.saved {
+      cells = [],
+      links = Set.empty,
+      loads = Set.empty,
+      parent = frame,
+      previous = cell,
+      writes = Set.empty
+    }
