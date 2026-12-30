@@ -174,6 +174,31 @@ class ReleaseEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "option conversion"):
             ownership.group(["optionCast"], [0], "pointerOption", {0: "word"})
 
+    def test_pop_registers_own_the_fields_and_exclude_the_presence_tag(self):
+        pop = ["optionalFields", 3]
+        self.assertEqual(ownership.owner_width(pop), 3)
+        ownership.group(["empty"], [], pop, {})
+        ownership.group(["tagged", 1], [0], pop, {0: ["fields", 3]})
+        ownership.group(["unpack", 1], [0], ["fields", 3], {0: pop})
+        ownership.group(["optionCast"], [0], "pointerOption", {0: pop})
+        ownership.group(["optionCast"], [0], pop, {0: "pointerOption"})
+
+    def test_an_absent_pop_has_no_fields_to_take(self):
+        with self.assertRaisesRegex(ValueError, "absent option"):
+            ownership.group(["unpack", 0], [0], ["fields", 2], {0: ["optionalFields", 2]})
+
+    def test_a_pop_cannot_silently_drop_one_of_its_owners(self):
+        with self.assertRaisesRegex(ValueError, "wrong extracted payload"):
+            ownership.group(["unpack", 1], [0], ["fields", 2], {0: ["optionalFields", 3]})
+
+    def test_a_pop_cannot_use_a_sentinel_conversion(self):
+        with self.assertRaisesRegex(ValueError, "option conversion"):
+            ownership.group(["optionCast"], [0], "option", {0: ["optionalFields", 2]})
+
+    def test_only_supported_pop_widths_are_valid(self):
+        with self.assertRaisesRegex(ValueError, "unknown representation"):
+            ownership.owner_width(["optionalFields", 4])
+
 
 def var(n):
     return ["parameter", n]

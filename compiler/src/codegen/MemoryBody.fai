@@ -92,6 +92,11 @@ let evaluate ctx binding token =
     | Anf.Box value | Anf.Encode value ->
       if rep value = Anf.Raw then integer ctx value else MemoryEffects.wrap (rep value)
     | Anf.Unbox _ | Anf.Decode _ -> MemoryEffects.unwrap (rep id)
+    | Anf.OptionCast value ->
+      match (rep value, rep id) with
+      | (Anf.OptionalFields n, _) -> MemoryEffects.wrap (Anf.Fields n)
+      | (_, Anf.OptionalFields n) -> MemoryEffects.unwrap (Anf.Fields n)
+      | _ -> []
     | Anf.Field base _ _ -> field ctx base id
     | Anf.FieldAt _ _ -> MemoryEffects.field
     | Anf.Update base _ _ -> [
@@ -139,7 +144,7 @@ let evaluate ctx binding token =
     | Anf.External spec _ -> [
       MemoryCost.Observe (MemoryCost.Foreign spec.symbol) MemoryCost.unknown
     ]
-    | Anf.Literal _ | Anf.Immediate _ | Anf.StringValue _ | Anf.EmptyOption | Anf.OptionCast _ | Anf.Tagged _ _ | Anf.Pair _ _ | Anf.Pack _ | Anf.Part _ _ | Anf.Unpack _ _ | Anf.First _ | Anf.Payload _ | Anf.Arithmetic _ _ _ | Anf.Compare _ _ _ | Anf.Negate _ | Anf.Bundle _ | Anf.Component _ _ | Anf.Tag _ _ | Anf.GlobalValue _ -> []
+    | Anf.Literal _ | Anf.Immediate _ | Anf.StringValue _ | Anf.EmptyOption | Anf.Tagged _ _ | Anf.Pair _ _ | Anf.Pack _ | Anf.Part _ _ | Anf.Unpack _ _ | Anf.First _ | Anf.Payload _ | Anf.Arithmetic _ _ _ | Anf.Compare _ _ _ | Anf.Negate _ | Anf.Bundle _ | Anf.Component _ _ | Anf.Tag _ _ | Anf.GlobalValue _ -> []
 
 let located origin items = List.map (fun action -> (origin, action)) items
 

@@ -41,6 +41,12 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Direct calls can return a popped item and the remaining collection in
+  registers. A match on an eligible `Deque`, `PriorityQueue` or `Vector` pop
+  avoids its temporary tuple. `List.partition` and `Vector.splitAt` can
+  transfer both results this way too. Saving the pair for multiple uses
+  materializes one shared tuple. A pair of empty lists can use permanent
+  storage when it crosses a value boundary.
 - `List.partition` now uses constant stack space for long lists and recycles
   uniquely owned links. Its predicate still runs from right to left and both
   output lists keep their original order. The last call can consume the

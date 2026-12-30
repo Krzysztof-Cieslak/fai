@@ -33,6 +33,17 @@ let inspected field =
     binding = "Some" || binding = "None"
   | _ -> false
 
+// A binding of the whole Option or its tuple needs one owner which can
+// be stored repeatedly. Only deconstruct the register group for field reads.
+internal readsFields : Functional.Arm -> Bool
+let readsFields arm =
+  match arm.pattern with
+  | Functional.Pattern _ Functional.Any -> true
+  | Functional.Pattern _ (Functional.Case { binding = "None", scope = "Prelude" } []) -> true
+  | Functional.Pattern _ (Functional.Case { binding = "Some", scope = "Prelude" } [Functional.Pattern _ (Functional.Any | Functional.TuplePattern _)]) ->
+    true
+  | _ -> false
+
 let columns width arm =
   match arm.pattern with
   | Functional.Pattern _ Functional.Any -> true

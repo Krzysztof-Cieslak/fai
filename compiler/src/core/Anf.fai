@@ -14,6 +14,7 @@ internal type Rep =
   | IntState
   | Fields Int
   | Split Int Int
+  | OptionalFields Int
 
 internal type Shape = { inputs : List Rep, output : Rep }
 
@@ -150,7 +151,7 @@ internal owners : Rep -> Int
 let owners rep =
   match rep with
   | Word | Niche | PointerOption | Outcome | IntState -> 1
-  | Fields n -> n
+  | Fields n | OptionalFields n -> n
   | Split ok error -> if ok > error then ok else error
   | _ -> 0
 
@@ -260,15 +261,75 @@ let concreteWith effects ty =
 
 let concrete ty = concreteWith [] ty || concreteWith (Poly.effects [ty]) ty
 
+// An element and the remaining collection have uniform owners even in a
+// polymorphic definition. The element types in this signature determine
+// the width; a caller's instantiation never changes the native convention.
+let elements ty =
+  match ty with
+  | Poly.Apply "List" [item] | Poly.Apply "Deque.Deque" [item] | Poly.Apply "Vector.Vector" [item] -> [
+    item
+  ]
+  | Poly.Apply "PriorityQueue.PriorityQueue" [key, item] -> [key, item]
+  | _ -> []
+
+let uniformItem ty =
+  match ty with
+  | Poly.Parameter _ -> true
+  | _ -> resourceFree ty
+
+let collectionReturn options args result =
+  if not (options.results && options.spread) then
+    None
+  else
+    let accepts state parts =
+      not (List.isEmpty parts) && elements state = parts && List.member state args && not (List.member result args) && List.all uniformItem parts
+    match result with
+    | Poly.Apply "Prelude.Option" [(Poly.Apply "*" fields as tuple)] ->
+      match List.reverse fields with
+      | state :: reversed ->
+        if options.niche && not (List.member tuple args) && accepts state (List.reverse reversed) then
+          Some (OptionalFields (List.length fields))
+        else
+          None
+      | [] -> None
+    | Poly.Apply "*" [left, right] ->
+      if left = right && accepts left (elements left) then Some (Fields 2) else None
+    | _ -> None
+
+// Only an immediately observed, resource-free instantiation can discard
+// fields separately. Unknown and resource-bearing values regain their
+// ordinary owner before the caller observes any part of the result.
+internal plainCollection : Poly.Ty -> Bool
+let plainCollection ty =
+  let plain state =
+    let fields = elements state
+    not (List.isEmpty fields) && List.all resourceFree fields
+  match ty with
+  | Poly.Apply "Prelude.Option" [Poly.Apply "*" fields] ->
+    match List.reverse fields with
+    | state :: rest -> plain state && List.all resourceFree rest
+    | _ -> false
+  | Poly.Apply "*" [a, b] -> a = b && plain a
+  | _ -> false
+
+internal collectionPair : Poly.Ty -> Bool
+let collectionPair ty =
+  match ty with
+  | Poly.Apply "*" [a, b] -> a = b && not (List.isEmpty (elements a))
+  | _ -> false
+
 returned : FunctionInfo.Layouts -> FunctionalOptimize.Options -> FunctionInfo.Signature -> List Poly.Ty -> List Rep -> Poly.Ty -> Rep
 let returned known options signature args offsets result =
   let direct = signature.arity > 0 && List.isEmpty offsets
-  match layoutFor known options result with
-  | IntState -> if direct then IntState else Word
-  | Fields _ as pair ->
-    if direct && not (List.member result args) && concrete signature.scheme then pair else Word
-  | (Outcome | Split _ _) as group -> if direct && concrete signature.scheme then group else Word
-  | other -> other
+  match (if direct then collectionReturn options args result else None) with
+  | Some rep -> rep
+  | None ->
+    match layoutFor known options result with
+    | IntState -> if direct then IntState else Word
+    | Fields _ as pair ->
+      if direct && not (List.member result args) && concrete signature.scheme then pair else Word
+    | (Outcome | Split _ _) as group -> if direct && concrete signature.scheme then group else Word
+    | other -> other
 
 internal shapeFor : FunctionInfo.Layouts -> FunctionalOptimize.Options -> FunctionInfo.Signature -> Shape
 let shapeFor known options signature =
@@ -413,7 +474,7 @@ let coerce site wanted value builder =
       add site wanted (Unbox value) builder
     else if wanted = Word then
       add site Word (Box value) builder
-    else if niche actual && niche wanted then
+    else if optionCast actual wanted then
       add site wanted (OptionCast value) builder
     else if special actual && special wanted then
       // A payload extracted from a Result can have its own independent
@@ -422,6 +483,12 @@ let coerce site wanted value builder =
       add site wanted (Decode word) next
     else
       error "mismatched scalar representations" builder
+
+internal optionCast : Rep -> Rep -> Bool
+let optionCast actual wanted =
+  match (actual, wanted) with
+  | (OptionalFields n, PointerOption) | (PointerOption, OptionalFields n) -> n = 2 || n = 3
+  | _ -> niche actual && niche wanted && actual <> wanted
 
 internal literal : Int -> Functional.Literal -> Builder -> Int * Builder
 let literal site constant builder =
@@ -458,7 +525,8 @@ let project site base index width builder =
       add site Word (Part base index) builder
     else
       error "component outside the owned product" builder
-  | Some (Split _ _) -> error "a split payload needs a constructor tag" builder
+  | Some (Split _ _) | Some (OptionalFields _) ->
+    error "a split payload needs a constructor tag" builder
   | _ -> add site Word (Field base index width) builder
 
 // At this point the projection still knows its exact constructor, even

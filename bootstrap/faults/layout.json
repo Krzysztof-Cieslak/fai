@@ -36,8 +36,8 @@
   {
     "module": "Anf",
     "fault": "Box the result of a nullary floating initializer",
-    "before": "  | IntState -> if direct then IntState else Word",
-    "after": "  | Real -> if signature.arity = 0 then Word else Real\n  | IntState -> if direct then IntState else Word",
+    "before": "match layoutFor known options result with",
+    "after": "match (if signature.arity = 0 && result = Poly.atom \"Float\" then Word else layoutFor known options result) with",
     "tests": {
       "ScalarCodeTests": [
         "a cross-module Float initializer returns directly in a Float register"

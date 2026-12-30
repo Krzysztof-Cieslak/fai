@@ -356,6 +356,14 @@ Reconstruction passes the `Result` header and its owned payload directly to
 the compact constructor. A split tuple or record uses the same convention
 when its fields fit; larger payloads keep the ordinary field array.
 The signature-derived layout preserves the cross-module body-edit firewall.
+Direct collection results can carry two owners, or a presence tag and two
+or three owners. The element types and remaining collection must match the
+input collection in the signature. An immediately matched pop with proven
+resource-free elements can unpack the owners directly. Uncertain lifetimes,
+first-class calls and uniform storage retain ordinary tuple ownership.
+A final register pack can direct a reset to a returned field. Repeated
+whole-pair uses share their tuple. Two immediate ones, including two empty
+lists, can share a permanent tuple at a boundary.
 Opted-in native primitives can likewise return a raw Result tag and write one
 owned uniform payload to a caller-provided slot. Their payload contract must be
 resource-free. Checked UTF-8 slicing and construction of indexed text pairs

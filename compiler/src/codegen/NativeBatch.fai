@@ -22,25 +22,25 @@ let releaseLoan builder pair =
   | _ -> builder
 
 internal bridge : Global.Name -> CallFacts.Signature -> List Int -> Flow.Builder -> NativeOps.Emission
-let bridge id facts inputs builder = bridgeWith id facts facts.borrowed inputs builder
+let bridge id facts inputs builder = bridgeWith false id facts facts.borrowed inputs builder
 
-let bridgeWith id facts releases inputs builder =
+let bridgeWith permanent id facts releases inputs builder =
   let (args, cleanup, first) = convert inputs facts.shape.inputs releases [] [] builder
   let (result, next) = NativeOps.direct id facts args None first
   let last = List.foldl release next cleanup
-  NativeOps.wrap facts.shape.output result last
+  NativeOps.materialize permanent facts.shape.output result last
 
 type Product = { data : List Machine.Data, functions : List Machine.Function }
 
 type Wrapper =
-  | User CallFacts.Signature (List Bool)
+  | User CallFacts.Signature (List Bool) Bool
   | Predicate String Bool
   | Constructor Algebra.Alternative Int
   | Intrinsic FunctionInfo.Intrinsic
 
 let arity wrapper =
   match wrapper with
-  | User facts _ -> List.length facts.shape.inputs
+  | User facts _ _ -> List.length facts.shape.inputs
   | Predicate _ _ -> 2
   | Constructor head _ -> head.count
   | Intrinsic op -> FunctionInfo.arity op
@@ -53,7 +53,7 @@ let wrap id wrapper product =
   let (inputs, b) = NativeOps.loads 1 count a
   let (value, c) =
     match wrapper with
-    | User facts releases -> bridgeWith id facts releases inputs b
+    | User facts releases permanent -> bridgeWith permanent id facts releases inputs b
     | Predicate op reverse ->
       match inputs with
       | [x, y] ->
@@ -82,11 +82,11 @@ let wrap id wrapper product =
       match wrapper with
       | Constructor head mask ->
         if mask = 0 && NativeLayout.compact head.tag count then [] else [8 * count]
-      | User facts _ -> NativeLayout.scratch facts.shape.output
+      | User facts _ _ -> NativeLayout.scratch facts.shape.output
       | _ -> []
     let export =
       match wrapper with
-      | User _ _ | Predicate _ _ -> true
+      | User _ _ _ | Predicate _ _ -> true
       | _ -> false
     let cell = NativeLayout.closure export (NativeLayout.closureName id) sig.name count
     let fn = { blocks = blocks, export = false, signature = sig, slots = slots }
@@ -164,13 +164,19 @@ let dataRefs names item = List.foldl relocation names item.relocations
 internal batch : List Machine.Function -> List Machine.Data -> Machine.Batch
 let batch functions data =
   let provided = Set.fromList (List.map (fun fn -> fn.signature.name) functions)
-  let local = Set.fromList (List.map (fun item -> item.name) data)
   let initial = { addresses = List.foldl dataRefs Set.empty data, functions = Dict.empty }
   let used = List.foldl functionRefs initial functions
+  let literal =
+    if Set.member NativeLayout.emptyPairName used.addresses && not (List.any (fun item ->
+      item.name = NativeLayout.emptyPairName) data) then
+      NativeLayout.emptyPair :: data
+    else
+      data
+  let local = Set.fromList (List.map (fun item -> item.name) literal)
   let imports = Dict.filter (fun name _ -> not (Set.member name provided)) used.functions
   let symbols = Set.union local (Set.union provided (Set.fromList (Dict.keys imports)))
   {
-    data = data,
+    data = literal,
     dataImports = Set.toList (Set.difference used.addresses symbols),
     functions = functions,
     imports = Dict.values imports
@@ -244,7 +250,8 @@ let build definition entry literals =
         borrowed && Dict.get slot original.counts <> Some ValueShape.Skip
       let releases = List.map cleanup (List.zip original.arguments signature.borrowed)
       match base with
-      | Ok code -> wrap definition.id (wrapperFor original (User signature releases)) code
+      | Ok code ->
+        wrap definition.id (wrapperFor original (User signature releases definition.staticData)) code
       | Err why -> Err why
   match List.foldl (wrapValue definition.targets) user (Set.toList symbols) with
   | Err why -> Err why

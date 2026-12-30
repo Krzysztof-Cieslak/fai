@@ -223,8 +223,10 @@ let independent repr known binding =
     | Anf.Immediate _ | Anf.StringValue _ | Anf.Compare _ _ _ | Anf.Native (DataOp.ImmediateCompare _) _ | Anf.Box _ ->
       true
     | Anf.Encode value ->
+      // A pair of collections may own arbitrary elements. Encoding it
+      // does not establish that its final release can move across a call.
       match Dict.get value repr with
-      | Some (Anf.Fields _) | Some (Anf.Split _ _) | Some Anf.Outcome -> true
+      | Some (Anf.Split _ _) | Some Anf.Outcome -> true
       | _ -> false
     | Anf.Make _ fields -> List.all (fun id -> Set.member id known) fields
     | _ -> false

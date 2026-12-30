@@ -117,6 +117,51 @@ let removeLast n remaining v =
   | None -> if remaining = 0 then n else -1
   | Some (x, shorter) -> if x = remaining - 1 then removeLast n (remaining - 1) shorter else -1
 
+splitLoop : Int -> Vector Int -> Int
+let splitLoop n v =
+  if n <= 0 then
+    Vector.length v
+  else
+    let (a, b) = Vector.splitAt 0 v
+    if Vector.isEmpty a then splitLoop (n - 1) b else -1
+
+// All three list links must refer to the same materialized tuple.
+let lengths total pairs =
+  match pairs with
+  | [] -> total
+  | (a, b) :: rest -> lengths (total + Vector.length a + Vector.length b) rest
+
+let savedSplit n =
+  let pair = Vector.splitAt 0 (Vector.init n (fun _ -> "a"))
+  lengths 0 [pair, pair, pair]
+
+let values total pairs =
+  match pairs with
+  | [] -> total
+  | (x, v) :: rest -> values (total + String.length x + Vector.length v) rest
+
+let savedPop n =
+  match Vector.pop (Vector.init n (fun _ -> "a")) with
+  | None -> 0
+  | Some pair -> values 0 [pair, pair, pair]
+
+let listSizes total pairs =
+  match pairs with
+  | [] -> total
+  | (a, b) :: rest -> listSizes (total + List.length a + List.length b) rest
+
+let savedPartition n =
+  let parts = List.partition (fun i -> i % 2 = 0) (List.range 0 n)
+  listSizes 0 [parts, parts, parts]
+
+let emptyLoop n q =
+  if n <= 0 then
+    Deque.length q
+  else
+    match Deque.popBack q with
+    | None -> emptyLoop (n - 1) q
+    | Some (x, _) -> x + 1
+
 let refill n v =
   if n = 0 then
     indexed 32 v
@@ -152,6 +197,11 @@ let select name =
   | "vectorSlice" -> Some cropped
   | "vectorAppend" -> Some twice
   | "vectorDrain" -> Some (fun n -> removeLast n n (vector n))
+  | "vectorSplit" -> Some (fun n -> splitLoop n (vector 33))
+  | "savedSplit" -> Some savedSplit
+  | "savedPop" -> Some savedPop
+  | "savedPartition" -> Some savedPartition
+  | "emptyPops" -> Some (fun n -> emptyLoop n Deque.empty)
   | "vectorCycle" -> Some (fun n -> refill n (vector 1040))
   | "vectorHeight" -> Some (fun n -> refill n (vector 1024))
   | "vectorMap" -> Some mappedVector

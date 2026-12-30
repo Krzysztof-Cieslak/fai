@@ -30,7 +30,7 @@ let wrap rep =
   | Anf.Word -> []
   | Anf.Raw -> effect MemoryCost.IntegerBox (objects 1)
   | Anf.Real -> effect MemoryCost.FloatBox (objects 1)
-  | Anf.Split _ _ -> effect (MemoryCost.Materialize 2) (product 2 2)
+  | Anf.Split _ _ | Anf.OptionalFields _ -> effect (MemoryCost.Materialize 2) (product 2 2)
   | Anf.IntState -> effect (MemoryCost.Materialize 2) (product 2 1)
   | _ -> effect (MemoryCost.Materialize 1) MemoryCost.cell
 
@@ -38,7 +38,7 @@ let wrap rep =
 // a split result can additionally consume the stored payload aggregate.
 let readBoxes rep =
   match rep with
-  | Anf.Spread n | Anf.Fields n -> n
+  | Anf.Spread n | Anf.Fields n | Anf.OptionalFields n -> n
   | Anf.Split a b -> if a > b then a else b
   | _ -> 0
 

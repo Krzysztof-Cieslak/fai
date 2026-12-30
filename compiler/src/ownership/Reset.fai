@@ -130,39 +130,49 @@ type Storage = Option (Owned.Token * Int)
 
 type Needs = Dict Int (Set Int)
 
-let final exit id =
-  match exit with
-  | Anf.Return result -> id = result
+// A terminal pack is a register transfer. A fresh construction supplying
+// one of the registers can accept the preceding reset.
+let returned id steps =
+  match steps with
+  | [Owned.Eval { id = result, op = Anf.Pack fields | _ } None] ->
+    if id = result then fields else [id]
+  | _ :: rest -> returned id rest
+  | [] -> [id]
+
+let destinations block =
+  match block.exit with
+  | Anf.Return result -> returned result block.steps
   | Anf.Recur args ->
     // A reconstructed argument consumes storage before the loop back-edge.
     // Only the new owner crosses it; a terminating path frees the token.
-    List.member id args
-  | Anf.Link holes _ -> List.any (fun field -> field.cell = id) holes
-  | _ -> false
+    args
+  | Anf.Link holes _ -> List.map (fun field -> field.cell) holes
+  | _ -> []
 
-let sink calls nested exit step =
+let sink calls nested results step =
   match step with
   | Owned.Eval binding None ->
     match nested with
-    | None -> if final exit binding.id then Owned.tokenSize calls binding.op else None
+    | None -> if List.member binding.id results then Owned.tokenSize calls binding.op else None
     | Some _ -> if Owned.tokenSize calls binding.op = nested then nested else None
   | _ -> None
 
 let needed calls nested block known =
   let successor widths label = Set.union widths (Dict.getOr Set.empty label known)
   let later = List.foldl successor Set.empty (Anf.targets block.exit)
+  let results = destinations block
   let add widths step =
-    match sink calls nested block.exit step with
+    match sink calls nested results step with
     | Some width -> Set.insert width widths
     | None -> widths
   Dict.insert block.label.id (List.foldl add later block.steps) known
 
 type Path = { reversed : List Owned.Step, storage : Storage }
 
-let place calls nested exit state step =
+let place calls nested results state step =
   match (state.storage, step) with
   | (Some (token, width), Owned.Eval binding None) ->
-    if sink calls nested exit step = Some width then
+    if sink calls nested results step = Some width then
       { reversed = Owned.Eval binding (Some token) :: state.reversed, storage = None }
     else
       { state with reversed = step :: state.reversed }
@@ -226,7 +236,10 @@ let forward calls candidates nested needs state block =
   let path =
     match start with
     | Some _ ->
-      List.foldl (place calls nested block.exit) { reversed = [], storage = start } block.steps
+      List.foldl (place calls nested (destinations block)) {
+        reversed = [],
+        storage = start
+      } block.steps
     | None ->
       if List.isEmpty targets || Set.isEmpty (Dict.getOr Set.empty id needs) then
         { reversed = List.reverse block.steps, storage = None }

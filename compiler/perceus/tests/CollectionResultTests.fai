@@ -1,0 +1,107 @@
+module CollectionResultTests
+
+// Generic calls and values stored in other data cross uniform boundaries.
+let through f input = f input
+
+let boxed f input = [f input]
+
+let pop xs =
+  match xs with
+  | [] -> None
+  | x :: rest -> Some (x, rest)
+
+let wrap present input = if present then pop input else None
+
+let select flag xs =
+  let pair = pop xs
+  if flag then pair else None
+
+let firstClass _ =
+  let q = Deque.fromList ["a", "b", "c"]
+  let saved = Deque.popFront q
+  let shared = [saved, saved]
+  let heap = PriorityQueue.singleton 42 "value"
+  let v = Vector.singleton "last"
+  Expect.all [
+    Expect.isTrue "a saved result agrees with the generic bridge" (through Deque.popFront q = saved),
+    Expect.isTrue "both saved tuple owners survive" (shared = [Deque.popFront q, Deque.popFront q]),
+    Expect.isTrue "all three fields cross the bridge" (boxed PriorityQueue.pop heap = [
+      Some (42, "value", PriorityQueue.empty)
+    ]),
+    Expect.isTrue "an empty first-class call returns ordinary None" (through Vector.pop Vector.empty = None),
+    Expect.isTrue "a vector payload survives storage" (boxed Vector.pop v = [
+      Some ("last", Vector.empty)
+    ])
+  ]
+
+let aliases _ =
+  let same = String.join "-" ["one", "two"]
+  let q = PriorityQueue.singleton same same
+  let answer =
+    match PriorityQueue.pop q with
+    | Some (_, value, _) -> value
+    | None -> "absent"
+  let repeated =
+    match PriorityQueue.pop q with
+    | Some ("other", _, _) -> "wrong"
+    | Some (p, x, rest) -> if PriorityQueue.isEmpty rest then p ++ x else "not empty"
+    | None -> "absent"
+  Expect.isTrue "each aliased field has its own reference through failed arms" (answer = same && repeated = same ++ same)
+
+let numbers _ =
+  let bits = 0xfff8000000000123
+  let v = Vector.singleton (Float.fromBits bits)
+  let x =
+    match Vector.pop v with
+    | None -> 0
+    | Some (value, _) -> Float.toBits value
+  let wide = Deque.fromList [-9223372036854775808, 9223372036854775807]
+  let ok =
+    match Deque.popFront wide with
+    | Some (a, rest) ->
+      match Deque.popBack rest with
+      | Some (b, _) -> a = -9223372036854775808 && b = 9223372036854775807
+      | None -> false
+    | None -> false
+  Expect.isTrue "complete integer and Float words survive" (ok && x = bits)
+
+let optional xs =
+  let expected =
+    match xs with
+    | [] -> None
+    | x :: rest -> Some (x, rest)
+  let direct =
+    match Deque.popFront (Deque.fromList xs) with
+    | Some (x, rest) -> Some (x, Deque.toList rest)
+    | None -> None
+  Expect.all [
+    Expect.isTrue "nested None is a present field" (direct = expected),
+    Expect.isTrue "the direct result can escape" (wrap true xs = expected && wrap false xs = None),
+    Expect.isTrue "a selected local reconstructs its owner" (select true xs = expected && select false xs = None)
+  ]
+
+tests : Test.Suite Test.Context { Env, ProcessHost.Process }
+let tests = Test.describe "collection result owners" [
+  Test.test "an empty partition keeps its permanent pair when stored" (fun ctx ->
+    RuntimeStats.measure ctx "savedPartition" 0 0 (fun stats ->
+      RuntimeStats.count "only three links" 3 stats.allocations)),
+  Test.test "one empty half still needs the actual returned pair" (fun ctx ->
+    RuntimeStats.measure ctx "savedPartition" 1 3 (fun stats ->
+      RuntimeStats.count "one input cell, one tuple and three links" 5 stats.allocations)),
+  Test.test "a stored mixed partition pays once for its tuple" (fun ctx ->
+    RuntimeStats.measure ctx "savedPartition" 5 15 (fun stats ->
+      RuntimeStats.count "five input cells, one tuple and three links" 9 stats.allocations)),
+  Test.test "three references to a split share one tuple" (fun ctx ->
+    RuntimeStats.measure ctx "savedSplit" 5 15 (fun stats ->
+      RuntimeStats.count "a leaf, its buffer, one tuple and three links" 6 stats.allocations)),
+  Test.test "three references to a popped pair share one tuple" (fun ctx ->
+    RuntimeStats.measure ctx "savedPop" 5 15 (fun stats ->
+      RuntimeStats.count "a leaf, its buffer, one tuple and three links" 6 stats.allocations)),
+  Test.test "a failed pop needs no tuple even if the success result is shared" (fun ctx ->
+    RuntimeStats.measure ctx "savedPop" 0 0 (fun stats ->
+      RuntimeStats.count "empty input and result" 0 stats.allocations)),
+  Test.test "generic and stored results retain the ordinary representation" firstClass,
+  Test.test "discarding one field leaves an aliased field intact" aliases,
+  Test.test "wide and scalar array elements survive a pop" numbers,
+  Test.property "optional elements preserve both levels of presence" (Test.list (Test.option Test.int)) optional
+]

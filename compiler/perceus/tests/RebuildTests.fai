@@ -31,7 +31,7 @@ let partition shared ctx =
   let n = 100001
   let evens = n / 2
   let answer = evens * (evens + 1) + n - evens
-  let cells = n + 1 + (if shared then n - 1 else 0)
+  let cells = n + (if shared then n - 1 else 0)
   if shared then
     RuntimeStats.measure ctx "partitionRetained" n (answer + sum n - 1) (cost cells (24 * cells))
   else

@@ -142,8 +142,8 @@
   {
     "module": "NativeBatch",
     "fault": "Make direct definitions inaccessible as first-class worker values",
-    "before": "| User _ _ | Predicate _ _ -> true",
-    "after": "| User _ _ | Predicate _ _ -> false",
+    "before": "| User _ _ _ | Predicate _ _ -> true",
+    "after": "| User _ _ _ | Predicate _ _ -> false",
     "tests": {
       "WorkerOwnershipTests": [
         "a single module exports its uniform entry with its native body"

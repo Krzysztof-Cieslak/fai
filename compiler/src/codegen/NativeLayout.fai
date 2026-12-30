@@ -42,14 +42,14 @@ let widthOf rep =
   | Anf.Spread n -> n
   | Anf.Outcome | Anf.IntState -> 2
   | Anf.Fields n -> n
-  | Anf.Split _ _ -> 1 + Anf.owners rep
+  | Anf.Split _ _ | Anf.OptionalFields _ -> 1 + Anf.owners rep
   | _ -> 1
 
 internal lanes : Anf.Rep -> List Machine.Ty
 let lanes rep =
   match rep with
   | Anf.Spread n -> List.map (fun _ -> Machine.F64) (List.range 0 n)
-  | Anf.Outcome | Anf.IntState | Anf.Fields _ | Anf.Split _ _ ->
+  | Anf.Outcome | Anf.IntState | Anf.Fields _ | Anf.Split _ _ | Anf.OptionalFields _ ->
     List.map (fun _ -> Machine.I64) (List.range 0 (widthOf rep))
   | _ -> [machine rep]
 
@@ -60,6 +60,21 @@ let compact tag count = tag >= 0 && tag <= 2047 && count >= 1 && count <= 4
 internal header : Int -> Int -> Int
 let header tag count =
   Int.or 0x8000000000000001 (Int.or (Int.shiftLeft count 59) (Int.shiftLeft tag 40))
+
+// Use the private literal namespace so combined recursive entries can
+// carry this constant into each member's object.
+internal emptyPairName : String
+let emptyPairName = "lit_ff_empty_pair"
+
+internal emptyPair : Machine.Data
+let emptyPair = {
+  align = 8,
+  bytes = bytes [Int.or immortal (header 0 2 - 1), 1, 1],
+  export = false,
+  name = emptyPairName,
+  relocations = [],
+  writable = false
+}
 
 internal scratch : Anf.Rep -> List Int
 let scratch rep =
@@ -109,6 +124,7 @@ let slot ty =
   | Anf.IntState -> "p"
   | Anf.Fields n -> "w" ++ Int.toString n
   | Anf.Split ok error -> "t" ++ Int.toString ok ++ Int.toString error
+  | Anf.OptionalFields n -> "o" ++ Int.toString n
   | Anf.Word -> "v"
 
 let argument pair =
