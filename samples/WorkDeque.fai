@@ -26,6 +26,12 @@ let postpone jobs =
 example: Deque.toList (postpone revised) = ["read", "write", "recover"]
 example: postpone Deque.empty = Deque.empty
 
+let rerun = Deque.append (Deque.reverse pending) revised
+example: Deque.toList rerun = ["write", "read", "recover", "read", "write"]
+example: Deque.toList (Deque.filter (fun job ->
+  job <> "read") rerun) = ["write", "recover", "write"]
+example: Deque.toList pending = ["read", "write"]
+
 /// Tasks can also hold a queue of follow-up tasks.
 type TaskPlan =
   | Plan String (Deque TaskPlan)

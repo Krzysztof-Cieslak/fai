@@ -3,6 +3,7 @@ module MemoryBody
 // A compact, position-independent description of one verified entry. Drop
 // irrelevant arithmetic and keep the actual scheduling of costs and calls.
 type Context = {
+  alternatives : Set Int,
   calls : CallFacts.Table,
   decimals : Set Int,
   fn : Owned.Function,
@@ -106,7 +107,10 @@ let evaluate ctx binding token =
     | Anf.Make tag fields ->
       let size =
         MemoryEffects.cellBytes tag (List.length fields) (NativeLayout.bitmap source.repr fields)
-      [MemoryCost.Construct size payment]
+      if Set.member id ctx.alternatives then
+        notice (MemoryCost.FallbackCell size)
+      else
+        [MemoryCost.Construct size payment]
     | Anf.Closure _ captures ->
       match Dict.get id ctx.fn.closures with
       | Some ClosureUse.Static -> notice MemoryCost.Permanent
@@ -264,17 +268,19 @@ let body def partners jumps inputs fn =
     let bindings = List.concatMap (fun b -> b.bindings) fn.original.blocks
     let literals =
       if def.staticData then
-        NativeLiterals.collect "memory" def.calls fn bindings
+        NativeLiterals.collect def.native "memory" def.calls fn bindings
       else
         NativeLiterals.disabled
     let decimals = NativeDecimal.analyze def.stack (NativeLayout.frame fn) fn
     let permanent = Set.fromList (Dict.keys literals.slots)
+    let alternatives = Set.fromList (Dict.keys literals.alternatives)
     let fixed = Set.union permanent decimals.locals
     regions {
+      alternatives = alternatives,
       calls = def.calls,
       decimals = decimals.locals,
       fn = fn,
-      inputs = MemoryInputs.analyze def fn inputs fixed bindings,
+      inputs = MemoryInputs.analyze def fn inputs fixed alternatives bindings,
       jumps = jumps,
       partners = partners,
       permanent = permanent,

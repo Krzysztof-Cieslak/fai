@@ -174,6 +174,12 @@ three-slot cell travels to the level where the next carry stops. A priority
 queue can likewise reuse the removed root when reinserting its minimum.
 Only single-use, resource-free results and movable scalar prefixes qualify.
 Other code keeps the ordinary calls and observable evaluation order.
+`Deque.append` takes a cell per item from the shorter tree. Each visited
+pair supplies one cell and passes on another. Direct `Deque.filter` calls
+on resource-free items use the same traversal, preserving front-to-back
+predicate order. A compact reset followed by immediate constant fields
+can use permanent storage when the token is null. Its result can be either
+local or permanent and keeps ordinary counting and copying rules.
 
 `Vector` uses five index bits per level and arrays of up to 32 entries.
 Detaching a child before updating it lets unique paths reuse their storage.

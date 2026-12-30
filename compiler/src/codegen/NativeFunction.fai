@@ -214,9 +214,11 @@ let operation ctx state binding reuse =
     | Some fields -> one (NativeUpdate.emit fields (reg base) index (reg replacement) builder)
     | None -> one (NativeUpdate.ordinary (reg base) index (reg replacement) builder)
   | Anf.Make tag fields ->
-    match (reuse, Set.member binding.id ctx.paths.builds, Set.member binding.id ctx.cells.pairs, fields) with
+    let fallback = Dict.get binding.id ctx.literals.alternatives
+    let direct = Option.isSome fallback || Set.member binding.id ctx.paths.builds
+    match (reuse, direct, Set.member binding.id ctx.cells.pairs, fields) with
     | (Some cell, true, _, _) ->
-      one (NativeFields.reconstruct cell tag (List.map reg fields) builder)
+      one (NativeFields.reconstruct fallback cell tag (List.map reg fields) builder)
     | (_, _, true, [x, y]) ->
       let base = if ctx.cells.carry then List.head ctx.prefix else None
       one (NativeCells.construct base tag (reg x) (reg y) reuse builder)
@@ -648,7 +650,7 @@ let emitBlock ctx state block =
         NativeFields.detach false plan.group owner table initial.builder
       let ready = steps ctx { initial with builder = started, registers = loaded } plan.work
       let fields = List.map (slot ready.registers) plan.fields
-      let rebuilt = NativeFields.reconstruct token plan.tag fields ready.builder
+      let rebuilt = NativeFields.reconstruct None token plan.tag fields ready.builder
       steps ctx (computed ready plan.id rebuilt) plan.rest
   let cleaned =
     match block.exit with
@@ -763,7 +765,7 @@ let emit definition fn =
   let all = List.concatMap (fun block -> block.bindings) fn.original.blocks
   let literals =
     if definition.staticData then
-      NativeLiterals.collect signature.name definition.calls fn all
+      NativeLiterals.collect definition.native signature.name definition.calls fn all
     else
       NativeLiterals.disabled
   let scalars = NativeScalar.inspect fn.original all

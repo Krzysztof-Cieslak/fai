@@ -70,6 +70,8 @@ let describe parameters why =
   | MemoryCost.FreshCell n ->
     size "freshCell" n "Constructs a new data cell without reusable storage."
   | MemoryCost.RecycledCell n -> size "recycledCell" n "Reuses a private cell of the same size."
+  | MemoryCost.FallbackCell n ->
+    size "staticFallback" n "Reuses a local cell or selects a permanent literal when the input is shared."
   | MemoryCost.UniqueCell i n _ ->
     ("conditionalReuse", "Reuses storage when the input is uniquely owned.", Some n, Dict.get i parameters)
   | MemoryCost.RetainedCell i n -> retained parameters i (Some n) "a fresh cell"

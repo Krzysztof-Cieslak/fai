@@ -776,6 +776,8 @@ store values. `Deque.map`, `filter`, and `foldl` run callbacks front to back;
 To rotate a deque, match `Deque.popFront` and pass the returned element and
 remainder to `Deque.pushBack`, or swap the ends. The compiler can reuse the
 removed cell when the item and remainder go directly to the other end.
+`Deque.append` can reuse cells from the shorter input. A direct `Deque.filter`
+can reuse the same storage when the element type has no native resources.
 `Vector.update i f v` calls `f` exactly once when `i` is in bounds. A missing
 index returns `None` without invoking `f`. `Vector.init`, `map`, `filter`
 and `foldl` visit increasing indices; `foldr` visits decreasing indices.
@@ -2031,6 +2033,8 @@ remain valid. Structural equality can see the direction and tree shape;
 compare `toList` results to compare only contents.
 Moving a popped item straight to the opposite end can recycle its storage
 through a carry. The empty case still runs the caller's `None` branch.
+On equal lengths `append` takes the left input from back to front. `filter`
+tests each item once and builds the same shape as pushing matches at the back.
 
 ```
 empty     : Deque 'a

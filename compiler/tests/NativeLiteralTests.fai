@@ -68,6 +68,40 @@ let retained _ =
   program text (fun entry objects ->
     List.isEmpty objects && List.member "fai_reuse_compact2" (ScalarCodeTests.calls entry))
 
+let holder =
+  "type Source = | S String String Unit\ntype ResultCell = | Empty | Cell Unit Bool Char\nlet f (S x y _) =\n  let _ = x = y\n  Cell () true 'q'"
+
+let fallback _ =
+  let check entry objects =
+    let header = Int.or (NativeLayout.header 1 3 - 1) NativeLayout.immortal
+    let expected = NativeLayout.bytes [header, 1, 3, 227]
+    let address name op = op = Machine.Address name
+    let store op =
+      match op with
+      | Machine.Store _ _ _ -> true
+      | _ -> false
+    match objects with
+    | [item] ->
+      let ops = ScalarCodeTests.operations entry
+      let calls = ScalarCodeTests.calls entry
+      item.bytes = expected && List.isEmpty item.relocations && List.any (address item.name) ops && List.length (List.filter store ops) = 4 && not (List.member "fai_reuse_compact3" calls)
+    | _ -> false
+  program holder check
+
+let ordinary options =
+  let db = FunctionalBackend.configure options (DataTests.source holder)
+  let result = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db
+  match Dict.get "M.f" result.output.objects with
+  | Some { data, functions = entry :: _ | _ } ->
+    Expect.isTrue "the construction retains its runtime size check" (not (List.any literal data) && List.member "fai_reuse_compact3" (ScalarCodeTests.calls entry))
+  | _ -> Expect.fail holder
+
+let partialCell _ =
+  let source =
+    "type T = | Node String String Int\nlet f z (Node x y _) =\n  let _ = x = y\n  Node \"a\" \"b\" z"
+  program source (fun entry objects ->
+    List.isEmpty objects && List.member "fai_reuse_compact3" (ScalarCodeTests.calls entry))
+
 let branch _ =
   program "let f flag =\n  let x = if flag then 1 else 2\n  (x, false)" (fun entry objects ->
     List.isEmpty objects && not (List.isEmpty (ScalarCodeTests.calls entry)))
@@ -188,5 +222,13 @@ let tests = Test.describe "permanent data" [
   Test.test "a merged field keeps its runtime value" branch,
   Test.test "a recursive destination stays writable" linked,
   Test.test "a token-taking reconstruction keeps the local cell" retained,
+  Test.test "a missing compact token can select immutable immediate fields" fallback,
+  Test.test "a dynamic replacement cannot use the literal fallback" partialCell,
+  Test.test "the permanent-data switch disables the null-token alternative" (fun _ -> ordinary { FunctionalOptimize.enabled with
+    staticData = false
+  }),
+  Test.test "the native switch preserves the ordinary reset" (fun _ -> ordinary { FunctionalOptimize.enabled with
+    native = false
+  }),
   Test.test "disabling permanent data changes storage and restores cleanly" changed
 ]

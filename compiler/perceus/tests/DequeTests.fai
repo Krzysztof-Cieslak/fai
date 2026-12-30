@@ -46,6 +46,50 @@ let joining (xs, ys) =
     Expect.isTrue "both inputs still match" (agrees front (List.reverse xs) && agrees back ys)
   ]
 
+// Compare the structural representation, including unused cells and the
+// direction bit, to a traversal using ordinary individual pushes.
+let shape (xs, ys, flipX, flipY) =
+  let build flip items =
+    let q =
+      List.foldl (fun acc x ->
+        if x % 2 = 0 then Deque.pushFront x acc else Deque.pushBack x acc) Deque.empty items
+    if flip then Deque.reverse q else q
+  let a = build flipX xs
+  let b = build flipY ys
+  let left = Deque.toList a
+  let right = Deque.toList b
+  let merged =
+    if List.length left <= List.length right then
+      List.foldr Deque.pushFront b left
+    else
+      List.foldl (fun q x -> Deque.pushBack x q) a right
+  let joined = Deque.append a b
+  let keep x = x % 3 <> 0
+  let items = List.append left right
+  let kept = Deque.filter keep joined
+  Expect.all [
+    Expect.isTrue "the shorter side and tie rule determine the exact shape" (merged = joined),
+    Expect.isTrue "a filter starts at the logical front" (kept = Deque.fromList (List.filter keep items)),
+    Expect.isTrue "the two inputs keep their order" (agrees a left && agrees b right),
+    Expect.isTrue "the filtered source remains usable" (agrees joined items)
+  ]
+
+let extremes _ =
+  let low = -9223372036854775808
+  let high = 9223372036854775807
+  let q = Deque.reverse (Deque.fromList [low, 0, high])
+  let both = Deque.append q q
+  Expect.all [
+    Expect.isTrue "empty left" (Deque.append Deque.empty q = q),
+    Expect.isTrue "empty right" (Deque.append q Deque.empty = q),
+    Expect.isTrue "an empty result has no saved cell" (Deque.filter (fun _ ->
+      false) both = Deque.empty),
+    Expect.isTrue "a single match has canonical direction" (Deque.filter (fun x ->
+      x = low) q = Deque.singleton low),
+    Expect.isTrue "both owners keep full-width words" (agrees (Deque.filter (fun x ->
+      x <> 0) both) [high, low, high, low])
+  ]
+
 let generated q =
   let xs = Deque.toList q
   let kit = Test.deque Test.int
@@ -82,7 +126,13 @@ let retained _ =
 let floats xs =
   let data = Array.fromList xs
   let q = Deque.fromArray data
-  Expect.isTrue "raw slots preserve exact IEEE values" (Deque.toArray (Deque.reverse q) = Array.reverse data && Deque.toArray q = data)
+  let rev = Deque.reverse q
+  let twice = Deque.append rev q
+  Expect.all [
+    Expect.isTrue "raw slots preserve exact IEEE values" (Deque.toArray rev = Array.reverse data && Deque.toArray q = data),
+    Expect.isTrue "every retained bit survives donation" (Deque.filter (fun _ ->
+      true) twice = Deque.fromList (List.append (List.reverse xs) xs))
+  ]
 
 let functions _ =
   let q = Deque.fromList (List.map (fun n -> fun x -> x + n) (List.range 0 100))
@@ -119,6 +169,36 @@ let shared ctx =
 
 let rotate name length answer =
   RuntimeStats.bounded name 257 8192 answer (fun _ stats -> storage length stats)
+
+let appended name n ctx =
+  RuntimeStats.measure ctx name n (2 * n + 1) (fun stats -> Expect.all [
+    RuntimeStats.count "both input trees and their wrappers" (2 * n + 3) stats.allocations,
+    RuntimeStats.count "no extra carry or traversal cells" (32 * (2 * n + 3)) stats.allocatedBytes,
+    RuntimeStats.count "live storage never exceeds the two inputs" (2 * n + 3) stats.peakLiveObjects
+  ])
+
+let filtered ctx = RuntimeStats.measure ctx "dequeFilter" 8193 4097 (storage 8193)
+
+let keptShared ctx =
+  RuntimeStats.measure ctx "dequeFilterShared" 8193 (8193 + 4097) (fun stats ->
+    RuntimeStats.count "only accepted items need new cells" (8194 + 4097 + 1) stats.allocations)
+
+let rejected ctx =
+  RuntimeStats.measure ctx "dequeRejectShared" 4092 4092 (fun stats ->
+    RuntimeStats.count "a shared traversal needs just its state" 4094 stats.allocations)
+
+let sharedBulk ctx =
+  let input = Deque.reverse (Deque.fromList (List.range 0 4093))
+  let xs = List.reverse (List.range 0 4093)
+  let keep x = x % 5 = 2
+  let (joined, kept) =
+    Async.parallel2 ctx.runtime.concurrency (fun _ ->
+      Deque.append input input) (fun _ -> Deque.filter keep input)
+  Expect.all [
+    Expect.isTrue "both copies preserve the input" (agrees joined (List.append xs xs)),
+    Expect.isTrue "predicate order is independent of the other worker" (agrees kept (List.filter keep xs)),
+    Expect.isTrue "neither worker can change a shared digit" (agrees input xs)
+  ]
 
 let moveFront q =
   match Deque.popFront q with
@@ -165,6 +245,19 @@ let tests = Test.describe "persistent deque" [
       RuntimeStats.count "no fresh objects for None" 0 stats.allocations)),
   Test.property "interleaved operations and all retained snapshots follow a list" (Test.list Test.int) trace,
   Test.property "concatenate both ways and transform without changing the inputs" (Test.tuple2 (Test.list Test.int) (Test.list Test.int)) joining,
+  Test.property "bulk updates preserve physical direction and all saved cells" (Test.tuple4 (Test.list Test.int) (Test.list Test.int) Test.bool Test.bool) shape,
+  Test.test "empty, singleton and aliased full-width elements" extremes,
+  Test.test "append and filter can read one published tree" sharedBulk,
+  Test.test "append transfers a shorter reversed prefix" (appended "dequeAppendLeft" 4092),
+  Test.test "append transfers a shorter forward suffix" (appended "dequeAppendRight" 4093),
+  Test.test "aliased append copies at most the contents and a carry path" (fun ctx ->
+    RuntimeStats.measure ctx "dequeAppendTwice" 4092 (3 * 4092) (fun stats ->
+      Expect.isTrue "bounded path copies" (stats.allocations > 8184 && stats.allocations < 8184 + 64))),
+  Test.test "filter pays for the output using the consumed input" filtered,
+  Test.test "repeated reversed filters reuse all three-slot cells" (rotate "dequeFilterLoop" 127 (fun _ ->
+    127)),
+  Test.test "shared filtering copies only accepted entries" keptShared,
+  Test.test "rejecting a retained tree has no per-item cost" rejected,
   Test.property "the arbitrary and its shrinker preserve logical contents" (Test.deque Test.int) generated,
   Test.property "round-trip Float bits through reversed arrays" (Test.list Test.floatAll) floats,
   Test.test "empty, singleton and two-item transitions" boundaries,

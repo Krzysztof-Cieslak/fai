@@ -202,6 +202,13 @@ let frameText _ =
       not (has MemoryCost.FrameText report) && report.cost.total.always.allocation = once)
   ]
 
+let laterReset _ =
+  let code =
+    "type A = | A String String Unit\ntype B = | B Unit Unit Unit\nlet change text (B x _ _) = A text text x\nlet f text (A x y _) =\n  let _ = x = y\n  change text (B () () ())"
+  let controls = { FunctionalOptimize.enabled with inline = false }
+  inspect (FunctionalBackend.configure controls (DataTests.source code)) (fun report ->
+    has (MemoryCost.FallbackCell 32) report && report.cost.total.unique.cells = once)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "memory bounds and evidence" [
   Test.test "scalar operations need no storage" (fun _ ->
@@ -328,6 +335,10 @@ let tests = Test.describe "memory bounds and evidence" [
   Test.test "a closed constant can use permanent storage" (fun _ ->
     source "let f _ = [true]" (fun report ->
       has MemoryCost.Permanent report && report.cost.total.always.allocation = zero)),
+  Test.test "constant fields need neither fresh storage nor an ownership condition" (fun _ ->
+    source "type T = | A String String Unit | B Unit Unit Unit\nlet f t = match t with | A x y _ ->\n  let _ = x = y\n  B () () ()\n| B _ _ _ -> t" (fun report ->
+      has (MemoryCost.FallbackCell 32) report && report.cost.total.always.allocation = zero)),
+  Test.test "a recycled or static cell cannot unconditionally pay for later fields" laterReset,
   Test.test "decimal format uses the native decision about frame storage" frameText,
   Test.test "forward an input precondition through a separate module" (fun _ ->
     inspect (helper "R.rev xs") (fun report ->

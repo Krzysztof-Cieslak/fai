@@ -407,12 +407,144 @@ public toArray : Deque 'a -> Array 'a
 let toArray q = foldl (fun xs x -> Array.push x xs) (Array.withCapacity (length q)) q
 forall xs: toArray (fromArray xs) = xs
 
+// An extra argument to the fold step carries the storage for one item.
+// A pair gets one cell from the level above and contributes its own
+// cell. Both children therefore have a cell to pass on.
+let giveBlock forward f state block room =
+  match block with
+  | Leaves x y _ ->
+    let other = Room () () ()
+    if forward then f (f state x room) y other else f (f state y room) x other
+  | Fork a b _ ->
+    let other = Room () () ()
+    let first = if forward then a else b
+    let last = if forward then b else a
+    giveBlock forward f (giveBlock forward f state first room) last other
+
+let giveTwo f step forward state x y a b = step forward f (step forward f state x a) y b
+
+let giveThree f step forward state x y z a b c =
+  step forward f (giveTwo f step forward state x y a b) z c
+
+// Both digits supply their first cell. The first digit with two or more
+// items takes the Deep cell, and the remaining d - 3 items take exactly
+// the Spare cells on the middle. Strip those before visiting that level.
+// For finger lengths p and q the first takes max(0, p - 2) spares.
+// That leaves q - 2 with the root if p = 1, or q - 1 without it.
+// The missing-spare cases are unreachable for a valid tree.
+let giveLast f step nested forward state middle digit extra =
+  match digit with
+  | One x _ _ ->
+    let a = Room () () ()
+    step forward f (nested forward f state middle) x a
+  | Two x y _ ->
+    let a = Room () () ()
+    match extra with
+    | Some b -> giveTwo f step forward (nested forward f state middle) y x a b
+    | None ->
+      match middle with
+      | Spare inner _ _ ->
+        let b = Room () () ()
+        giveTwo f step forward (nested forward f state inner) y x a b
+      | _ -> state
+  | Three x y z ->
+    let a = Room () () ()
+    match middle with
+    | Spare rest _ _ ->
+      let b = Room () () ()
+      match extra with
+      | Some c -> giveThree f step forward (nested forward f state rest) z y x a b c
+      | None ->
+        match rest with
+        | Spare inner _ _ ->
+          let c = Room () () ()
+          giveThree f step forward (nested forward f state inner) z y x a b c
+        | _ -> state
+    | _ -> state
+
+let give f step nested forward state tree =
+  match tree with
+  | End -> state
+  | Single x _ _ -> step forward f state x (Room () () ())
+  | Thin x saved y ->
+    // The level and its Saved cell cover the two items. No spare
+    // belongs to the middle, regardless of the number of pairs in it.
+    let a = Room () () ()
+    let start = if forward then x else y
+    let stop = if forward then y else x
+    let first = step forward f state start a
+    let (Saved middle _ _) = saved
+    let b = Room () () ()
+    let mid = nested forward f first middle
+    step forward f mid stop b
+  | Deep front middle back ->
+    let root = Room () () ()
+    let start = if forward then front else back
+    let stop = if forward then back else front
+    match start with
+    | One x _ _ ->
+      let first = step forward f state x (Room () () ())
+      giveLast f step nested forward first middle stop (Some root)
+    | Two x y _ ->
+      let first = giveTwo f step forward state x y (Room () () ()) root
+      giveLast f step nested forward first middle stop None
+    | Three x y z ->
+      let a = Room () () ()
+      match middle with
+      | Spare inner _ _ ->
+        let first = giveThree f step forward state x y z a root (Room () () ())
+        giveLast f step nested forward first inner stop None
+      | _ -> state
+  | Spare rest _ _ -> give f step nested forward state rest
+
+giveMiddle : Bool -> ('s -> 'a -> Room -> 's / 'e) -> 's -> Tree 'a (Block 'a) -> 's / 'e
+let giveMiddle forward f state tree = give f giveBlock giveMiddle forward state tree
+
+let giveElement _ f state x room = f state x room
+
+let add front q x room =
+  match q with
+  | Empty -> Queue 1 false (grow carryElements false x End room)
+  | Queue n flipped tree ->
+    Queue (n + 1) flipped (grow carryElements (front <> flipped) x tree room)
+
+let addFront q x room = add true q x room
+
+let addBack q x room = add false q x room
+
 /// Concatenate by pushing the shorter side onto the longer one. This
 /// takes amortized linear time in the length of the shorter input.
 public append : Deque 'a -> Deque 'a -> Deque 'a
 let append a b =
-  if length a <= length b then foldr pushFront b a else foldl (fun q x -> pushBack x q) a b
+  if length a <= length b then
+    match a with
+    | Empty -> b
+    | Queue _ flipped tree -> give addFront giveElement giveMiddle flipped b tree
+  else
+    match b with
+    | Empty -> a
+    | Queue _ flipped tree -> give addBack giveElement giveMiddle (not flipped) a tree
 forall xs ys: toList (append (fromList xs) (fromList ys)) = List.append xs ys
+
+type Selection 'a 'e =
+  | Selection Int ('a -> Bool / 'e) (Tree 'a 'a)
+
+let select (Selection n keep tree) x room =
+  if keep x then
+    Selection (n + 1) keep (grow carryElements false x tree room)
+  else
+    Selection n keep tree
+
+// The releasing traversal is available when dropping an item earlier
+// cannot affect later predicate calls.
+internal filterDirect : ('a -> Bool / 'e) -> Deque 'a -> Deque 'a / 'e
+let filterDirect keep q =
+  match q with
+  | Empty -> Empty
+  | Queue _ flipped tree ->
+    let initial = Selection 0 keep End
+    let (Selection n _ result) = give select giveElement giveMiddle (not flipped) initial tree
+    if n = 0 then Empty else Queue n false result
 
 /// Keep matching elements, testing each exactly once from front to back.
 public filter : ('a -> Bool / 'e) -> Deque 'a -> Deque 'a / 'e
@@ -535,3 +667,5 @@ let checkEnds q =
 forall q: checkEnds q
 forall xs ys: checkEnds (append (reverse (fromList xs)) (fromList ys))
 forall q x y: valid (map identity (pushFront x (pushBack y q)))
+forall q: valid (filterDirect (fun x -> x % 3 = 0) (reverse q))
+forall q: filterDirect (fun x -> x % 2 = 0) q = filter (fun x -> x % 2 = 0) q

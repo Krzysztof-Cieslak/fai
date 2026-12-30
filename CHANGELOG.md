@@ -41,6 +41,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `Deque.append` and direct `Deque.filter` calls on resource-free items can
+  transfer storage from consumed digits and pairs. When a shared cell cannot
+  supply storage for constant padding, the compiler can use a permanent value.
 - `Dict` and `Set` insertion and removal now rebalance in constant traversal
   stack space. Removing an interior key can reuse the promoted node and its
   path without building a temporary tuple. Shared versions stay intact.

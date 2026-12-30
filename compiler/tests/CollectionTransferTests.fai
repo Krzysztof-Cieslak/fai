@@ -5,13 +5,16 @@ let deque = Library.key "Deque"
 let declarations =
   "module Deque\npublic opaque type Deque 'a = Empty | One 'a\npublic popFront : Deque 'a -> Option ('a * Deque 'a)\nlet popFront q = match q with | Empty -> None | One a -> Some (a,Empty)\npublic pushBack : 'a -> Deque 'a -> Deque 'a\nlet pushBack x _ = One x\ninternal frontToBack : Deque 'a -> Option (Deque 'a)\nlet frontToBack q = match q with | Empty -> None | One _ -> Some q"
 
+let filters =
+  "\npublic filter : ('a -> Bool / 'e) -> Deque 'a -> Deque 'a / 'e\nlet filter keep q = match q with | Empty -> Empty | One x -> if keep x then q else Empty\ninternal filterDirect : ('a -> Bool / 'e) -> Deque 'a -> Deque 'a / 'e\nlet filterDirect keep q = filter keep q"
+
 let signature =
   "module M\nf : Int -> Deque.Deque Int -> Deque.Deque Int\nlet f n q = match Deque.popFront q with | None -> q | Some (x, rest) -> "
 
 let body = "f (n - 1) (Deque.pushBack x rest)"
 
 let compile text db =
-  let lib = FunctionalBackend.put deque (Bytes.fromString declarations) db
+  let lib = FunctionalBackend.put deque (Bytes.fromString (declarations ++ filters)) db
   FunctionalWorkspace.run ScalarWorkspace.Objects [
     deque,
     "M"
@@ -33,6 +36,36 @@ let settings = FunctionalOptimize.enabled
 let database options = FunctionalBackend.configure options (FunctionalBackend.empty 4096)
 
 let check options text expected = inspect (compile text (database options)) expected
+
+let filtering ty =
+  "module M\nf : Deque.Deque " ++ ty ++ " -> Deque.Deque " ++ ty ++ "\nlet f input = Deque.filter (fun _ -> true) input"
+
+let selected result expected =
+  let (_, response) = Query.get (FunctionalBackend.OwnershipOf (Global.name "M" "f")) result.db
+  match response.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let calls name = Dict.member (Global.name "Deque" name) def.calls
+    Expect.isTrue "only one verified implementation consumes the input" (List.isEmpty result.output.diagnostics && OwnershipVerify.check def = Ok () && calls "filterDirect" = expected && calls "filter" <> expected)
+  | _ ->
+    Expect.fail (String.join "; " (List.map (fun d -> d.issue.message) result.output.diagnostics))
+
+let filterEdit _ =
+  let db = database settings
+  let input = filtering "(Int * String)"
+  let unknown = filtering "(Int * (Unit -> String))"
+  let start = compile input db
+  let layout = compile (input ++ "\n") start.db
+  let change = compile unknown layout.db
+  let failed = compile (filtering "Missing") change.db
+  let repaired = compile input failed.db
+  Expect.all [
+    selected start true,
+    selected change false,
+    selected repaired true,
+    Expect.isTrue "layout edits keep lowering warm" (not (List.member (FunctionalBackend.Lower (Global.name "M" "f")) layout.trace.runs)),
+    Expect.isTrue "an unknown lifetime restores the ordinary filter" (change.output = (compile unknown db).output && start.output.objects <> change.output.objects),
+    Expect.isTrue "a repaired input reaches the same decision" (not (List.isEmpty failed.output.diagnostics) && repaired.output = start.output)
+  ]
 
 let helper item =
   "module M\nshift : Deque.Deque Int -> Deque.Deque Int\nlet shift q = match Deque.popFront q with | None -> q | Some (x, rest) -> Deque.pushBack " ++ item ++ " rest\nlet f q = shift q"
@@ -75,6 +108,15 @@ let edit _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "storage passed between collection operations" [
+  Test.test "deque filtering follows the current element lifetime after edits" filterEdit,
+  Test.test "a Float element can travel through a uniform deque slot" (fun _ ->
+    selected (compile (filtering "Float") (database settings)) true),
+  Test.test "a generic filter keeps the lifetime of the original traversal" (fun _ ->
+    selected (compile (filtering "'a") (database settings)) false),
+  Test.test "a held predicate application keeps the ordinary filter" (fun _ ->
+    selected (compile "module M\nlet f () = Deque.filter (fun x -> x = 1)" (database settings)) false),
+  Test.test "the fusion control disables direct filtering" (fun _ ->
+    selected (compile (filtering "Int") (database { settings with fusion = false })) false),
   Test.test "inlining a small helper keeps its rotation and tracks later edits" inlined,
   Test.test "an unknown element lifetime prevents transfer inside a helper" (fun _ ->
     check settings "module M\nlet shift q = match Deque.popFront q with | None -> q | Some (x, rest) -> Deque.pushBack x rest\nlet f q = shift q" false),

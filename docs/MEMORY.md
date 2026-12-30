@@ -203,6 +203,19 @@ retired; IDs are not reused).
   A retained version shares untouched blocks. Reversal exchanges the logical
   ends, and callbacks observe logical order. Compare `toList` results when
   only contents matter. Property tests draw and shrink logical lists.
+  `append` consumes the shorter input, visiting the left input backwards
+  on a tie. For a level with digits of lengths `p` and `q` in visit order,
+  the first takes its own cell, the parent if `p > 1`, and a spare if
+  `p = 3`. The last takes its own cell and the remaining `q - 1` cells.
+  Each inner pair splits its incoming storage and its own cell between its
+  children. A direct `filter` can perform the same traversal on resource-free
+  elements, keeping the predicate with the output tree until the last step.
+  Unknown lifetimes keep the original fold and release order.
+  A compact reconstruction of up to four immediate constants can select a
+  permanent literal when a shared input returns no token. A same-block
+  projection proves the input width and header form. The result still needs
+  ordinary counting and gives no evidence of uniqueness at later updates.
+  Recursive destinations remain writable.
 
 - `PriorityQueue 'p 'a` uses a leftist min-heap. Merge compares root priorities
   and unpacks the chosen root before recursing. A unique root can supply the
