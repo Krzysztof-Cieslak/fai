@@ -20,6 +20,7 @@ type Context = {
   flow : TraversalFlow.Graph,
   fn : Owned.Function,
   schedule : Schedule,
+  tails : Dict Int (Int * Int),
   up : Anf.Label
 }
 
@@ -218,7 +219,7 @@ let transfer ctx block region target args =
         match Dict.get block.label.id ctx.schedule.pushes with
         | None ->
           let child = last (prefix args)
-          ordinary && same && link = current.parent && cursor ctx block child 16
+          ordinary && same && link = current.parent && Dict.get block.label.id ctx.tails = Some (target, child) && cursor ctx block child 16
         | Some site -> ordinary && same && descent ctx block current site
     | None -> false
 
@@ -265,7 +266,12 @@ let walk ctx =
   let regions = Dict.foldl resume entries ctx.schedule.resumes
   let visit (valid, state) block = if valid then pass ctx block state else (false, state)
   let (ok, _) = List.foldl visit (true, regions) ctx.fn.blocks
-  ok
+  let tail source (target, child) valid =
+    match Dict.get source ctx.flow.blocks with
+    | Some { exit = Anf.Jump dest args | _ } ->
+      valid && source <> 0 && Dict.member target ctx.entries && not (Dict.member source ctx.schedule.pushes) && dest = target && last (prefix args) = child
+    | _ -> false
+  ok && Dict.foldl tail true ctx.tails
 
 let header fn flow reps label =
   let tracked id = Set.member id fn.loans && not (Set.member id fn.cursors)
@@ -308,7 +314,7 @@ let valid fn loop plan =
     Dict.size entries = List.length plan.entries && Dict.get loop.down.id entries = Some loop.down && not (Dict.member loop.up.id entries) && header fn flow up loop.up && List.all (header fn flow down) plan.entries
   let callback =
     if plan.callback then
-      shape.inputs = [Anf.Word, Anf.Word] && Dict.size entries = 1
+      shape.inputs = [Anf.Word, Anf.Word]
     else
       not (List.any (fun p -> p.needsCallback) plan.points)
   if not (initial && List.isEmpty loop.paths && bounded && headers && callback && distinct fn.blocks) || List.head (List.reverse shape.inputs) <> Some Anf.Word then
@@ -333,5 +339,6 @@ let valid fn loop plan =
         flow = flow,
         fn = fn,
         schedule = schedule,
+        tails = plan.tails,
         up = loop.up
       }

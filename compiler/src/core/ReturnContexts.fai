@@ -3,11 +3,21 @@ module ReturnContexts
 // A descent transfers the original arguments and a private link. Each
 // return transfers a result in the original calling convention plus that
 // link. No recursive call, callback or helper ever receives a private cell.
-type Loop = { down : Dict Global.Name Anf.Label, handlers : Dict Int Anf.Label, up : Anf.Label }
+type Loop = {
+  down : Dict Global.Name Anf.Label,
+  entry : Global.Name,
+  handlers : Dict Int Anf.Label,
+  up : Anf.Label
+}
 
 type Scope = { fixed : List Int, link : Int, names : Dict Int Int, resumed : Bool }
 
-type Output = { build : Anf.Builder, points : List Anf.ReturnPoint, tag : Int }
+type Output = {
+  build : Anf.Builder,
+  points : List Anf.ReturnPoint,
+  tag : Int,
+  tails : Dict Int (Int * Int)
+}
 
 type Member = { labels : Dict Int Anf.Label, loop : Loop, plan : ReturnPlan.Plan }
 
@@ -146,7 +156,7 @@ let suspend member scope cells visit out =
     target = next.id
   }
   let (ready, e) = List.foldl (copy fn) (restored, d) visit.constants
-  (ready, storage, { build = e, points = point :: out.points, tag = out.tag + 1 })
+  (ready, storage, { out with build = e, points = point :: out.points, tag = out.tag + 1 })
 
 let process member finalUse scope storage out bindings route =
   let copyAll = List.foldl (copy member.plan.fn) (scope, out.build)
@@ -171,16 +181,25 @@ let process member finalUse scope storage out bindings route =
     let tail = List.drop (List.length before + 1) bindings
     process member finalUse next cells more tail { route with visits = rest }
 
-let finish member scope exit builder =
+let finish member scope original out =
   let use = slot scope
   let label id = Dict.getOr missing id member.labels
-  match exit with
-  | Anf.Trap -> Anf.finish Anf.Trap builder
-  | Anf.Branch test yes no -> Anf.branch (use test) (label yes) (label no) builder
-  | Anf.Jump dest args -> Anf.jump (label dest) (List.map use args) builder
-  | Anf.Recur args -> descend member (label 0) scope false (use (last args)) scope.link builder
-  | Anf.Return value -> transfer member.loop.up scope.fixed (use value) scope.link builder
-  | Anf.Link _ _ -> Anf.fail "unavailable constructor destination" builder
+  let builder = out.build
+  let end build = { out with build = build }
+  match original.exit with
+  | Anf.Trap -> end (Anf.finish Anf.Trap builder)
+  | Anf.Branch test yes no -> end (Anf.branch (use test) (label yes) (label no) builder)
+  | Anf.Jump dest args -> end (Anf.jump (label dest) (List.map use args) builder)
+  | Anf.Recur args ->
+    let name = Dict.getOr member.plan.name original.label.id member.plan.tails
+    let target = Dict.getOr missing name member.loop.down
+    let child = use (last args)
+    { out with
+      build = descend member target scope false child scope.link builder,
+      tails = Dict.insert builder.current.id (target.id, child) out.tails
+    }
+  | Anf.Return value -> end (transfer member.loop.up scope.fixed (use value) scope.link builder)
+  | Anf.Link _ _ -> end (Anf.fail "unavailable constructor destination" builder)
 
 let block member (scopes, out) original =
   let id = original.label.id
@@ -198,11 +217,11 @@ let block member (scopes, out) original =
   let (final, body) = process member handoff scope [] start original.bindings route
   let ended =
     if List.all (fun id -> Dict.member id final.names) (Anf.operands original.exit) then
-      finish member final original.exit body.build
+      finish member final original body
     else
-      Anf.fail "missing continuation argument" body.build
+      { body with build = Anf.fail "missing continuation argument" body.build }
   let flow table target = Dict.insert target final table
-  (List.foldl flow scopes (Anf.targets original.exit), { body with build = ended })
+  (List.foldl flow scopes (Anf.targets original.exit), ended)
 
 let lower loop out plan =
   let down = Dict.getOr missing plan.name loop.down
@@ -215,7 +234,12 @@ let lower loop out plan =
   let (labels, first) = List.foldl reserve (Dict.singleton 0 down, out.build) plan.fn.blocks
   let member = { labels = labels, loop = loop, plan = plan }
   let initial = Dict.singleton 0 (enter plan.fn down)
-  let (_, result) = List.foldl (block member) (initial, { out with build = first }) plan.fn.blocks
+  let origin =
+    // Expression numbers belong to the declaring definition. A copied
+    // sibling must not acquire an unrelated location in the hosting entry.
+    if plan.name = loop.entry then None else Some (-1)
+  let start = { out with build = { first with inlinedAt = origin } }
+  let (_, result) = List.foldl (block member) (initial, start) plan.fn.blocks
   result
 
 let handlers tag count number table state =
@@ -262,12 +286,13 @@ let emit entry plans =
       else
         Anf.jump down (List.append args [empty]) c
     let (cases, d) = dispatch up count start
-    let loop = { down = headers, handlers = cases, up = up }
-    let out = List.foldl (lower loop) { build = d, points = [], tag = 1 } plans
+    let loop = { down = headers, entry = entry.name, handlers = cases, up = up }
+    let out = List.foldl (lower loop) { build = d, points = [], tag = 1, tails = Dict.empty } plans
     let plan = {
       callback = entry.callback,
       entries = Dict.values headers,
-      points = List.reverse out.points
+      points = List.reverse out.points,
+      tails = out.tails
     }
     let traversal = { down = down, kind = Anf.Returning plan, paths = [], up = up }
     match Anf.function (-1) shape [] args out.build with

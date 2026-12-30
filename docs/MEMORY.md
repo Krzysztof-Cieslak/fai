@@ -171,6 +171,17 @@ retired; IDs are not reused).
   corresponding header slot. A consuming use, even in one return block,
   requires an owner. Both verification paths check the complete alias set.
 
+  A same-file recursive group can use one dispatcher with a separate
+  descending header per definition. Selection uses the source reference
+  component, including signed calls, then checks that the remaining
+  direct visits still connect every member. An immediately returned
+  sibling call transfers its existing parent to the target header. Each
+  entry retains its signature and has a separate copy of the group, with
+  fresh register identities and no lifted environments. The size limit
+  charges all copies and permits at most four members. One query decides
+  the group before borrowing or native call-graph analysis. A changed body
+  invalidates all affected copies. An unchanged rejection cuts off there.
+
 - A fold over a user tree can use the same context technique when it
   threads a uniform accumulator through two children in either order.
   The first child supplies the state for an optional callback, the second

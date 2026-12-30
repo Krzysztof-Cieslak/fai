@@ -27,8 +27,10 @@ let matches fn target id =
     true
   else
     match fn.traversal with
-    | Some { down, kind = (Anf.Folding | Anf.Returning { callback = true | _ }), up | _ } ->
+    | Some { down, kind = Anf.Folding, up | _ } ->
       List.head down.params = Some id || List.head up.params = Some id
+    | Some { kind = Anf.Returning { callback = true, entries | _ }, up | _ } ->
+      List.any (fun label -> List.head label.params = Some id) (up :: entries)
     | _ -> false
 
 block : List Int -> Summary -> Anf.Block -> Summary

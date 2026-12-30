@@ -1248,6 +1248,9 @@ would exceed the available storage. The stack bound includes those calls.
 For `Postorder.evalWith`, `traversal` excludes the function-value call
 while `total` also includes the supplied number reader. Passing an Int
 through that call can still require a box.
+For a mutually recursive traversal such as `Trees.size` in `samples/`,
+`contextLoop` also gives the number of functions sharing the frame.
+A tail call to another member needs no additional return point.
 
 The analyzer counts the base case once when at most one call into the same
 recursive group is possible along each path. Work before descent or after

@@ -816,8 +816,13 @@ def return_traversal(fn, types, blocks, down, up, plan):
     args = fn["signature"]["arguments"]
     check(args and args[-1] == "word", "missing return cursor")
     callback = plan.get("callback")
-    check(type(callback) is bool and (not callback or (args == ["word", "word"] and len(entries) == 1)),
+    check(type(callback) is bool and (not callback or args == ["word", "word"]),
           "invalid return callback")
+    tails = plan.get("tails", [])
+    check(isinstance(tails, list) and all(isinstance(row, list) and len(row) == 3
+          and all(type(i) is int for i in row) for row in tails), "invalid return tail table")
+    transfers = {source: (target, child) for source, target, child in tails}
+    check(len(transfers) == len(tails), "duplicated return tail")
     leading = [*args[:-1], "int"] if callback else args[:-1]
     for label in [up, *entries]:
         block = blocks[label]
@@ -955,7 +960,7 @@ def return_traversal(fn, types, blocks, down, up, plan):
                 carry = params[0] if len(params) == 1 else None
                 if op[0] in ("apply", "applyBorrowed"):
                     check(f is not None and operands[:1] == [f] and not {f, carry}.intersection(operands[1:])
-                          and end[0] == "jump" and end[1] in (down, up), "wrong return callee")
+                          and end[0] == "jump" and end[1] in (up, *entries), "wrong return callee")
                     called = op[0]
                 else:
                     check(not {f, carry}.intersection(operands), "return callback escaped")
@@ -985,6 +990,7 @@ def return_traversal(fn, types, blocks, down, up, plan):
             cursor, start = end[2][-2], label
             if label not in pushes:
                 check(end[2][-1] == parent, "tail transfer changed the parent")
+                check(transfers.pop(label, None) == (end[1], cursor), "wrong return tail destination")
             else:
                 point, link = pushes[label]
                 check(link == parent, "wrong saved return link")
@@ -1013,6 +1019,7 @@ def return_traversal(fn, types, blocks, down, up, plan):
                 check(target not in [0, up, *entries] and target in blocks
                       and (regions.setdefault(target, region) == region or blocks[target]["exit"] == ["trap"]
                            or (region is None and target in handlers)), "crossed return regions")
+    check(not transfers, "unused return tail")
 
 
 def traversal(fn, types, blocks):

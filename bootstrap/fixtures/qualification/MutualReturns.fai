@@ -1,0 +1,48 @@
+module MutualReturns
+
+type Rose =
+  | Node Int (List Rose)
+
+weight : Int -> Rose -> Int
+let weight k t =
+  match t with
+  | Node x kids -> x * k + forest k kids
+
+let forest k xs =
+  match xs with
+  | [] -> 0
+  | item :: others -> weight k item + forest k others
+
+let build n tree = if n <= 0 then tree else build (n - 1) (Node n [tree])
+
+type Expr =
+  | Lit Int
+  | Block Items
+
+type Items =
+  | Empty
+  | Cons Expr Items
+
+let eval t =
+  match t with
+  | Lit n -> n
+  | Block items -> difference items
+
+let difference items =
+  match items with
+  | Empty -> 0
+  | Cons expr rest -> eval expr - difference rest
+
+let nested n expr = if n <= 0 then expr else nested (n - 1) (Block (Cons expr Empty))
+
+let apply f x = f x
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let print n = rt.console.writeLine (Int.toString n)
+  let tree = build 2048 (Node 0 [])
+  let _ = print (weight 2 tree)
+  let _ = print (apply (forest 3) [tree, Node 1 []])
+  let expr = nested 2048 (Lit 9223372036854775807)
+  let _ = print (apply eval expr)
+  print (difference (Cons (Lit 0) (Cons expr Empty)))

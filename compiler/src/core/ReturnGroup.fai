@@ -1,0 +1,99 @@
+module ReturnGroup
+
+// Only members of one source component in one file can share their
+// private return points. A signed reference can participate in the cycle
+// even when its type was inferred in a different component.
+internal type Decision = Result (Dict Global.Name Anf.Definition) Anf.ContextFailure
+
+internal candidate : FunctionInfo.Typed -> Bool
+let candidate typed =
+  let body = typed.body
+  let name = body.id
+  let file = Global.file name.scope
+  let sibling target =
+    if target = name || Global.file target.scope <> file then
+      false
+    else
+      match Dict.get target typed.targets with
+      | Some (FunctionInfo.Function sig) -> sig.arity = typed.signature.arity
+      | _ -> false
+  if Dict.size body.nodes > 128 || Global.contract name || Option.isSome (Global.harness name) then
+    false
+  else
+    match Dict.get (FunctionalOptimize.bare body body.root) body.nodes with
+    | Some (Functional.Match _ _) -> List.any sibling body.globals && ReturnPlan.candidate typed
+    | _ -> false
+
+internal local : Global.Name -> List Global.Name -> Bool
+let local name members =
+  let count = List.length members
+  let file = Global.file name.scope
+  count >= 2 && count <= 4 && List.all (fun other -> Global.file other.scope = file) members
+
+let gather options names remaining reversed =
+  match remaining with
+  | [] -> Ok (List.reverse reversed)
+  | typed :: rest ->
+    match FunctionalLower.memberBody options typed with
+    | None -> Err Anf.ContextControl
+    | Some fn ->
+      let input = {
+        callback = ReturnPlan.callback typed,
+        fn = fn,
+        members = names,
+        name = typed.body.id
+      }
+      match ReturnPlan.analyze input with
+      | Err why -> Err why
+      | Ok plan -> gather options names rest (plan :: reversed)
+
+let edges plan =
+  let targets route = List.map (fun visit -> visit.target) route.visits
+  let visits = List.concatMap targets (Dict.values plan.routes)
+  (plan.name, List.append visits (Dict.values plan.tails))
+
+// Each externally callable entry receives the whole group. Charge the
+// copy budget for every such entry and for the dispatch and field moves.
+let cost plan =
+  let work n block = n + 1 + List.length block.bindings
+  List.foldl work (6 * plan.count + 2 * plan.slots) plan.fn.blocks
+
+let applications plan =
+  List.any (fun block -> List.any ContextPlan.applies block.bindings) plan.fn.blocks
+
+let emit options targets plans members output =
+  match members with
+  | [] -> Ok output
+  | (typed, plan) :: rest ->
+    match ReturnContexts.emit plan plans with
+    | None -> Err Anf.ContextControl
+    | Some fn ->
+      let entry = FunctionalLower.memberEntry options typed targets fn
+      emit options targets plans rest (Dict.insert entry.id entry output)
+
+internal select : FunctionalOptimize.Options -> List FunctionInfo.Typed -> Decision
+let select options definitions =
+  let names = Set.fromList (List.map (fun typed -> typed.body.id) definitions)
+  match gather options names definitions [] with
+  | Err why -> Err why
+  | Ok [] -> Ok Dict.empty
+  | Ok (first :: _ as plans) ->
+    let compatible other = other.fn.shape = first.fn.shape && other.callback = first.callback
+    let count = List.sum (List.map (fun p -> p.count) plans)
+    let slots = List.sum (List.map (fun p -> p.slots) plans)
+    let size = List.length plans
+    if count = 0 then
+      // Ordinary mutually tail-recursive entries use the native loop.
+      Ok Dict.empty
+    else if not (List.all compatible plans) then
+      Err Anf.ContextLayout
+    else if first.callback && not (List.any applications plans) then
+      Err Anf.ContextCallback
+    else if count > 16 || slots > 128 || size * List.sum (List.map cost plans) > 1024 then
+      Err Anf.ContextBudget
+    else if List.length (Components.ordered (Dict.fromList (List.map edges plans))) <> 1 then
+      Ok Dict.empty
+    else
+      let targets =
+        List.foldl (fun env typed -> Dict.union typed.targets env) Dict.empty definitions
+      emit options targets plans (List.zip definitions plans) Dict.empty

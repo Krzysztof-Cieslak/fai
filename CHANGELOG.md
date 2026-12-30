@@ -47,6 +47,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   A callback can run between visits or combine completed results. The last
   application can consume its captured owners at their original last use.
   Read-only arguments passed unchanged can stay borrowed across all visits.
+  Small mutually recursive traversals in one file, such as a rose tree and
+  its list of children, can share the same native frame.
 - The compiler writes tokens directly into arrays and releases temporary
   layout data after parsing. Ordinary checks keep the standard library's
   syntax and referenced names without retaining its token buffers. Type

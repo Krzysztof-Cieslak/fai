@@ -90,7 +90,12 @@ internal type ReturnPoint = {
   target : Int
 }
 
-internal type ReturnLoop = { callback : Bool, entries : List Label, points : List ReturnPoint }
+internal type ReturnLoop = {
+  callback : Bool,
+  entries : List Label,
+  points : List ReturnPoint,
+  tails : Dict Int (Int * Int)
+}
 
 internal type ContextFailure =
   | ContextLayout

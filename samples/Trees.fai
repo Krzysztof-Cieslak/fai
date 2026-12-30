@@ -11,7 +11,8 @@ module Trees
 public type Rose =
   | Node Int (List Rose)
 
-/// The number of nodes in a rose tree.
+/// Count a rose tree and its forest of children. The two recursive
+/// functions can share one traversal frame (`fai query memory Trees.size`).
 public size : Rose -> Int
 let size r =
   match r with

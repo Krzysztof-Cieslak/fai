@@ -1449,6 +1449,16 @@ let traversal ctx fn final sum original =
   else
     (selected, final)
 
+let finishBody options optimized =
+  let privateCells =
+    if options.spread && options.constructors then LocalCells.optimize optimized else optimized
+  let shared =
+    if options.inline && options.constructors then
+      IntegerBoxes.optimize privateCells
+    else
+      privateCells
+  IndexProof.optimize options shared
+
 lower : Context -> Int -> List Int -> List Functional.Pattern -> Int -> TextCheck -> Result (Anf.Function * Dict Global.Name Anf.Function) String
 let lower ctx index captures params root scan =
   let build = assemble ctx index captures params root scan
@@ -1461,17 +1471,7 @@ let lower ctx index captures params root scan =
     let known = if index < 0 then parameterCounts ctx.typed traversal else traversal
     let optimized =
       if ctx.self && ctx.options.loops then ScalarLoops.optimize final known else known
-    let privateCells =
-      if ctx.options.spread && ctx.options.constructors then
-        LocalCells.optimize optimized
-      else
-        optimized
-    let shared =
-      if ctx.options.inline && ctx.options.constructors then
-        IntegerBoxes.optimize privateCells
-      else
-        privateCells
-    (IndexProof.optimize ctx.options shared, final.generated)
+    (finishBody ctx.options optimized, final.generated)
   Result.map complete (build true)
 
 lift : Context -> Int -> FreeVariables.Lambda -> Result (Dict Int Anf.Function) String -> Result (Dict Int Anf.Function) String
@@ -1607,6 +1607,28 @@ let context options helpers factories producers wrappers totals typed =
     typed = typed,
     wrappers = wrappers
   }
+
+// Members share a single native frame. Definition-local lambda and
+// generated-worker identities cannot be copied into a sibling's object.
+internal memberBody : FunctionalOptimize.Options -> FunctionInfo.Typed -> Option Anf.Function
+let memberBody options typed =
+  let ctx = context options Dict.empty Dict.empty Dict.empty Dict.empty Set.empty typed
+  if not (Dict.isEmpty ctx.routes && Dict.isEmpty ctx.lambdas && Dict.isEmpty typed.selections) then
+    None
+  else
+    match assemble ctx (-1) [] typed.body.parameters typed.body.root None false with
+    | Ok (fn, builder, _) -> if Dict.isEmpty builder.generated then Some fn else None
+    | Err _ -> None
+
+internal memberEntry : FunctionalOptimize.Options -> FunctionInfo.Typed -> FunctionInfo.Environment -> Anf.Function -> Anf.Definition
+let memberEntry options typed targets fn = {
+  entry = finishBody options (parameterCounts typed fn),
+  generated = Dict.empty,
+  id = typed.body.id,
+  lambdas = Dict.empty,
+  scan = None,
+  targets = Dict.insert write (FunctionInfo.Primitive FunctionInfo.Write) targets
+}
 
 internal repeated : FunctionalOptimize.Options -> FunctionInfo.Typed -> MapIterations.Loop -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Result Anf.Definition String
 let repeated options typed loop helpers step =

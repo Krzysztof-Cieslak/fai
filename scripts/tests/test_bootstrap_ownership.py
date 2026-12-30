@@ -457,6 +457,40 @@ class ReturnTraversalTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "repeated return register"):
             self.verify()
 
+    def sibling(self):
+        plan = self.fn["traversal"][3]
+        plan["entries"].append(10)
+        plan["tails"] = [[10, 1, 30]]
+        self.points[0]["target"] = 10
+        self.blocks[9]["exit"][1] = 10
+        self.types.update({28: "word", 29: "word", 30: "word"})
+        self.fn["compactFields"].append([30, "uniform"])
+        self.blocks[10] = {"params": [28, 29], "inherited": [],
+                           "steps": [["eval", 30, 0, ["field", 0, 1], [28], None]],
+                           "exit": ["jump", 1, [30, 29]]}
+
+    def test_sibling_tail_inherits_the_link(self):
+        self.sibling()
+        self.verify()
+
+    def test_same_word_layout_cannot_redirect_a_sibling(self):
+        self.sibling()
+        self.blocks[10]["exit"][1] = 10
+        with self.assertRaisesRegex(ValueError, "wrong return tail destination"):
+            self.verify()
+
+    def test_tail_edge_cannot_become_a_second_push(self):
+        self.sibling()
+        self.blocks[10]["exit"][2][1] = 28
+        with self.assertRaisesRegex(ValueError, "tail transfer changed the parent"):
+            self.verify()
+
+    def test_removed_tail_case_cannot_leave_a_transfer_certificate(self):
+        self.sibling()
+        self.blocks[10]["exit"] = ["trap"]
+        with self.assertRaisesRegex(ValueError, "unused return tail"):
+            self.verify()
+
     def invariant(self, cursors):
         self.fn.update(parameters=[40, 0], loans=list(cursors), cursors=list(cursors))
         self.fn["signature"]["arguments"].insert(0, "word")

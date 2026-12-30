@@ -256,6 +256,7 @@ let select key =
     Persistent.select,
     TreeTraversal.select,
     ReturnContexts.select,
+    ReturnForest.select,
     Rebuild.select,
     TextSpace.select
   ]

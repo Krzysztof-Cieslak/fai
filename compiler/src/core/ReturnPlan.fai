@@ -20,7 +20,8 @@ internal type Plan = {
   fn : Anf.Function,
   name : Global.Name,
   routes : Dict Int Route,
-  slots : Int
+  slots : Int,
+  tails : Dict Int Global.Name
 }
 
 internal type Input = {
@@ -301,7 +302,7 @@ let tested root block =
 // of the region which reached it.
 let collect input live regions plan blocks =
   match blocks with
-  | [] -> if plan.count = 0 then Err Anf.ContextControl else Ok plan
+  | [] -> Ok plan
   | block :: rest ->
     let id = block.label.id
     let region = Dict.getOr (-1) id regions
@@ -339,8 +340,29 @@ let collect input live regions plan blocks =
         }
         if next.count > 16 || next.slots > 128 then Err Anf.ContextBudget else advance next id
 
+// An immediately returned sibling call transfers the existing link. The
+// original target is still significant: each member has its own cursor
+// domain even when all members have the same physical calling convention.
+let separate members (blocks, tails) block =
+  match (block.exit, List.reverse block.bindings) with
+  | (Anf.Return result, { id, op = Anf.Direct target args | _ } :: rest) ->
+    if result = id && Set.member target members then
+      let revised = { block with bindings = List.reverse rest, exit = Anf.Recur args }
+      (revised :: blocks, Dict.insert block.label.id target tails)
+    else
+      (block :: blocks, tails)
+  | _ -> (block :: blocks, tails)
+
+let prepare input =
+  if Set.size input.members = 1 then
+    (input, Dict.empty)
+  else
+    let (blocks, tails) = List.foldl (separate input.members) ([], Dict.empty) input.fn.blocks
+    ({ input with fn = { input.fn with blocks = List.reverse blocks } }, tails)
+
 internal analyze : Input -> Result Plan Anf.ContextFailure
-let analyze input =
+let analyze original =
+  let (input, tails) = prepare original
   let fn = input.fn
   let initial = {
     callback = input.callback,
@@ -348,13 +370,14 @@ let analyze input =
     fn = fn,
     name = input.name,
     routes = Dict.empty,
-    slots = 0
+    slots = 0,
+    tails = tails
   }
   if fn.id >= 0 || not (List.isEmpty fn.captures) || Option.isSome fn.traversal || not (simple fn.shape.output && List.all simple fn.shape.inputs) || Dict.get (last fn.arguments) fn.repr <> Some Anf.Word then
     Err Anf.ContextLayout
   else if List.length fn.blocks > 64 || List.foldl cost 0 fn.blocks > 512 then
     Err Anf.ContextBudget
-  else if input.callback && not (List.any (fun block ->
+  else if input.callback && Set.size input.members = 1 && not (List.any (fun block ->
     List.any ContextPlan.applies block.bindings) fn.blocks) then
     // A parameter that is only forwarded may be borrowed by the ordinary
     // entry. It must not acquire an earlier, consuming release point.
@@ -367,7 +390,7 @@ let analyze input =
         recursive = Set.empty,
         valid = true
       } fn.blocks
-    if not live.valid || Dict.isEmpty live.calls then
+    if not live.valid || (Dict.isEmpty live.calls && Dict.isEmpty tails) then
       Err Anf.ContextControl
     else
       collect input live Dict.empty initial fn.blocks

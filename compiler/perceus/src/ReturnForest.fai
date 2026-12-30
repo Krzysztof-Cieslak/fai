@@ -1,0 +1,67 @@
+module ReturnForest
+
+type Rose =
+  | Node Int (List Rose)
+
+size : Rose -> Int
+let size t =
+  match t with
+  | Node _ kids -> 1 + forest kids
+
+let forest xs =
+  match xs with
+  | [] -> 0
+  | tree :: rest -> size tree + forest rest
+
+let grow i t = if i <= 0 then t else grow (i - 1) (Node i [t])
+
+let wide n xs = if n <= 0 then xs else wide (n - 1) (Node n [] :: xs)
+
+let deep retain n =
+  let tree = grow n (Node n [])
+  if retain then size tree + size tree else size tree
+
+let total step t =
+  match t with
+  | Node x kids -> step x (sum step kids)
+
+let sum step xs =
+  match xs with
+  | [] -> 0
+  | tree :: rest -> total step tree + sum step rest
+
+let weighted n = total (fun x acc -> x - n + acc) (grow n (Node n []))
+
+type Expr =
+  | Amount Int
+  | Block Items
+
+type Items =
+  | End
+  | Next Expr Items
+
+let value e =
+  match e with
+  | Amount x -> x
+  | Block items -> difference items
+
+let difference items =
+  match items with
+  | End -> 0
+  | Next first more -> value first - difference more
+
+let chain n e = if n <= 0 then e else chain (n - 1) (Block (Next e End))
+
+let retained n =
+  let e = chain n (Amount n)
+  value e + value e
+
+internal select : String -> Option (Int -> Int)
+let select key =
+  match key with
+  | "forestTree" -> Some (deep false)
+  | "forestShared" -> Some (deep true)
+  | "forestWide" -> Some (fun n -> forest (wide n []))
+  | "forestTail" -> Some retained
+  | "forestWeighted" -> Some weighted
+  | _ -> None
