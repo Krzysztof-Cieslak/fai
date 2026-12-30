@@ -201,7 +201,7 @@ let traversal fn id =
         let widest n point =
           let cells = List.length point.cells
           if cells > n then cells else n
-        notice (MemoryCost.ReturnLoop (List.length plan.points) (List.foldl widest 0 plan.points))
+        notice (MemoryCost.ReturnLoop (List.length plan.entries) (List.length plan.points) (List.foldl widest 0 plan.points))
       | _ -> notice MemoryCost.ContextLoop
   | (None, Some why) -> if id = 0 then notice (MemoryCost.ContextRejected why) else []
   | _ -> []

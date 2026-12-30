@@ -1,0 +1,41 @@
+module ReturnForestTests
+
+let depth = 100001
+
+let rose retained ctx =
+  let job = if retained then "forestShared" else "forestTree"
+  let copies = if retained then 2 else 1
+  let count = copies * (2 * depth + 1)
+  RuntimeStats.measure ctx job depth (copies * (depth + 1)) (fun stats -> Expect.all [
+    RuntimeStats.count "one cell per node and child link" count stats.allocations,
+    RuntimeStats.count "the two input layouts both use two slots" (24 * count) stats.allocatedBytes,
+    RuntimeStats.count "the original is available to the second call" count stats.peakLiveObjects
+  ])
+
+let forest ctx =
+  RuntimeStats.measure ctx "forestWide" depth depth (fun stats -> Expect.all [
+    RuntimeStats.count "the list entry needs no temporary root" (2 * depth) stats.allocations,
+    RuntimeStats.count "both layouts can be reused" (48 * depth) stats.allocatedBytes
+  ])
+
+let tail ctx =
+  RuntimeStats.measure ctx "forestTail" depth (2 * depth) (fun stats -> Expect.all [
+    RuntimeStats.count "a tail-only sibling does not save a cell" (3 * depth + 1) stats.allocations,
+    RuntimeStats.count "only pending binary links can be copied" (64 * depth + 16) stats.allocatedBytes
+  ])
+
+let weighted ctx =
+  let result = depth * (depth + 1) / 2 - depth * depth
+  RuntimeStats.measure ctx "forestWeighted" depth result (fun stats -> Expect.all [
+    RuntimeStats.count "the callback stays in its caller's frame" 0 stats.closureAllocations,
+    RuntimeStats.count "the callback uses no continuation field" (2 * depth + 1) stats.allocations
+  ])
+
+tests : Test.Suite Test.Context { Concurrency, Env, ProcessHost.Process }
+let tests = Test.describe "mutually recursive traversal storage" [
+  Test.test "a deep rose tree supplies all pending contexts" (rose false),
+  Test.test "retaining a tree copies each pending cell once" (rose true),
+  Test.test "a wide forest can enter through the list member" forest,
+  Test.test "only the non-tail member needs to save work" tail,
+  Test.test "a callback crosses both recursive entries" weighted
+]

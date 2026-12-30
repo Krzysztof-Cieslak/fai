@@ -1,0 +1,235 @@
+module ReturnGroupTests
+
+let tree = "public type Rose = | Node Int (List Rose)\n"
+
+let rose =
+  tree ++ "public f : Rose -> Int\nlet f t = match t with | Node _ kids -> 1 + g kids\nlet g xs = match xs with | [] -> 0 | child :: rest -> f child + g rest"
+
+let nested =
+  "type Expr = Lit Int | Block Items\ntype Items = End | More Expr Items\nlet f e = match e with | Lit x -> x | Block items -> g items\nlet g items = match items with | End -> 0 | More e rest -> f e - g rest"
+
+let three =
+  "type A = Number Int | Enter B\ntype B = | Through C\ntype C = | Sub A A\nlet f x = match x with | Number i -> i | Enter b -> g b\nlet g b = match b with | Through c -> 1 + h c\nlet h c = match c with | Sub a b -> f a - f b"
+
+let folded =
+  tree ++ "let f op t = match t with | Node x kids -> op x (g op kids)\nlet g op xs = match xs with | [] -> 0 | child :: rest -> f op child + g op rest"
+
+let changed = String.join "f child - g rest" (String.split "f child + g rest" rose)
+
+let duplicate = String.join "f child + f child" (String.split "f child" rose)
+
+let members = ["f", "g"]
+
+let cycle last =
+  let step source target =
+    "let " ++ source ++ " t = match t with | End -> 1 | Next x -> 5 - " ++ target ++ " x\n"
+  "type T = End | Next T\n" ++ step "f" "g" ++ step "g" "h" ++ step "h" "i" ++ (if last then
+    step "i" "j" ++ step "j" "f"
+  else
+    step "i" "f")
+
+let name = Global.name "M"
+
+let settings = FunctionalOptimize.enabled
+
+let run options code db =
+  let text = Bytes.fromString ("module M\n" ++ code ++ "\nlet stable n = n + 2")
+  let input = FunctionalBackend.put "M" text (FunctionalBackend.configure options db)
+  FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] input
+
+let inspect source names count =
+  let result = run settings source (FunctionalBackend.empty 8192)
+  let entry local =
+    let key = name local
+    let (_, answer) = Query.get (FunctionalBackend.OwnershipOf key) result.db
+    match answer.result with
+    | Ok (FunctionalBackend.Function def) ->
+      let original = def.entry.original
+      let calls binding =
+        match binding.op with
+        | Anf.Direct target _ -> List.member target (List.map name names)
+        | _ -> false
+      match original.traversal with
+      | Some { down, kind = Anf.Returning plan | _ } ->
+        Expect.context local (Expect.all [
+          Expect.isTrue "the entry has its own descent label" (List.member down plan.entries),
+          Expect.equal Int.toString (List.length names) (List.length plan.entries),
+          Expect.equal Int.toString count (List.length plan.points),
+          Expect.isTrue "no sibling call survives" (not (List.any (fun b ->
+            List.any calls b.bindings) original.blocks)),
+          Expect.isTrue "the transfer and native code verify" (OwnershipVerify.check def = Ok () && Result.isOk (NativeBatch.emit def))
+        ])
+      | _ -> Expect.fail ("missing mutual return loop in " ++ local)
+    | _ -> Expect.fail ("missing ownership for " ++ local)
+  let messages = String.join "; " (List.map (fun d -> d.issue.message) result.output.diagnostics)
+  Expect.all (Expect.isTrue messages (List.isEmpty result.output.diagnostics) :: List.map entry names)
+
+let memory _ =
+  let result = run settings rose (FunctionalBackend.empty 8192)
+  let cost local =
+    let (_, reply) = Query.get (FunctionalBackend.MemoryOf (name local)) result.db
+    match reply.result with
+    | Ok (FunctionalBackend.Memory report) ->
+      let total = report.cost.total
+      Expect.all [
+        Expect.isTrue "the report includes all group members" (List.any (fun site ->
+          site.reason = MemoryCost.ReturnLoop 2 3 1) report.sites),
+        Expect.isTrue "bounded traversal stack for either entry" (total.always.stack = MemoryCost.Constant),
+        Expect.isTrue "the caller can retain the entire forest" (total.always.cells = MemoryCost.MayRepeat),
+        Expect.isTrue "all pending links can move through the original graph" (total.unique.allocation = MemoryCost.AtMost 0)
+      ]
+    | _ -> Expect.fail local
+  Expect.all (List.map cost members)
+
+let ordinary options source =
+  let result = run options source (FunctionalBackend.empty 8192)
+  let unchanged local =
+    let (_, answer) = Query.get (FunctionalBackend.Lower (name local)) result.db
+    match answer.result with
+    | Ok (FunctionalBackend.Body def) -> Option.isNone def.entry.traversal
+    | _ -> false
+  Expect.isTrue source (List.isEmpty result.output.diagnostics && List.all unchanged members)
+
+let corrupt change =
+  let result = run settings nested (FunctionalBackend.empty 8192)
+  let (_, answer) = Query.get (FunctionalBackend.OwnershipOf (name "f")) result.db
+  match answer.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let fn = def.entry
+    match fn.original.traversal with
+    | Some ({ kind = Anf.Returning plan | _ } as loop) ->
+      let (modified, blocks) = change loop plan fn.blocks
+      let original = { fn.original with
+        traversal = Some { loop with kind = Anf.Returning modified }
+      }
+      let broken = { def with entry = { fn with blocks = blocks, original = original } }
+      Expect.isTrue "a sibling target has its own cursor layout" (OwnershipVerify.check broken = Err "invalid reusable traversal context" && Result.isErr (NativeBatch.emit broken))
+    | _ -> Expect.fail "missing mutual return loop"
+  | _ -> Expect.fail "missing nested expression entry"
+
+let wrongTail loop plan blocks =
+  let change block =
+    match block.exit with
+    | Anf.Jump _ args ->
+      if Dict.member block.label.id plan.tails then
+        { block with exit = Anf.Jump loop.down.id args }
+      else
+        block
+    | _ -> block
+  (plan, List.map change blocks)
+
+let wrongChild _ plan blocks =
+  let wrong point = { point with target = point.resume }
+  ({ plan with points = List.map wrong plan.points }, blocks)
+
+let missingMember loop plan blocks = ({ plan with entries = [loop.down] }, blocks)
+
+let edited _ =
+  let db = FunctionalBackend.empty 8192
+  let first = run settings rose db
+  let warm = run settings rose first.db
+  let second = run settings changed warm.db
+  let lost = run settings duplicate second.db
+  let invalid = run settings (tree ++ "let f t = g t\nlet g t = missing t") lost.db
+  let repaired = run settings rose invalid.db
+  let old = run settings rose first.db
+  let group = FunctionalBackend.ReturnGroup (List.map name members)
+  let ran query result = List.member query result.trace.runs
+  let rebuilt local = ran (FunctionalBackend.Object (name local)) second
+  let changedObject local =
+    Dict.get ("M." ++ local) first.output.objects <> Dict.get ("M." ++ local) second.output.objects
+  Expect.all [
+    Expect.isTrue "one shared query for the source component" (ran group first && ran group second && ran group lost),
+    Expect.isTrue "the edit changes both copies and leaves unrelated entries alone" (List.all rebuilt members && List.all changedObject members && not (rebuilt "stable")),
+    Expect.isTrue "the new and rejected schedules match fresh lowering" (second.output = (run settings changed db).output && lost.output = (run settings duplicate db).output),
+    Expect.isTrue "errors cannot reuse the previous entries" (not (List.isEmpty invalid.output.diagnostics) && repaired.output = first.output),
+    Expect.isTrue "retained snapshots stay warm" (List.isEmpty warm.trace.runs && List.isEmpty old.trace.runs && old.output = first.output)
+  ]
+
+let switched _ =
+  let empty = FunctionalBackend.empty 8192
+  let control = { settings with returnContexts = false }
+  let first = run settings rose empty
+  let disabled = run control rose first.db
+  let back = run settings rose disabled.db
+  let warm = run settings rose back.db
+  Expect.all [
+    Expect.isTrue "the control removes the copied loop" (disabled.output.objects <> first.output.objects && disabled.output = (run control rose empty).output),
+    Expect.isTrue "restoration agrees with the previous revision" (back.output = first.output && List.isEmpty warm.trace.runs)
+  ]
+
+let crossFile _ =
+  let a =
+    "module A\npublic f : List Int -> Int\nlet f xs = match xs with | [] -> 0 | x :: rest -> x - B.g rest"
+  let b =
+    "module B\npublic g : List Int -> Int\nlet g xs = match xs with | [] -> 1 | x :: rest -> x - A.f rest"
+  let initial = FunctionalBackend.put "A" (Bytes.fromString a) (FunctionalBackend.empty 8192)
+  let db = FunctionalBackend.put "B" (Bytes.fromString b) initial
+  let run = FunctionalWorkspace.run ScalarWorkspace.Objects ["A", "B"] db
+  let group key =
+    match key with
+    | FunctionalBackend.ReturnGroup _ -> true
+    | _ -> false
+  Expect.isTrue "signed bodies stay behind the other file's signature" (List.isEmpty run.output.diagnostics && not (List.any group run.trace.runs))
+
+let unavailable _ =
+  let source =
+    "type A = | Enter B\ntype B = | Back A\nlet f a = match a with | Enter b -> 1 - g b\nlet g b = match b with | Back a -> 1 - f a"
+  ordinary settings source
+
+let unsupported _ =
+  let selected = run settings duplicate (FunctionalBackend.empty 8192)
+  let (_, response) = Query.get (FunctionalBackend.MemoryOf (name "f")) selected.db
+  match response.result with
+  | Ok (FunctionalBackend.Memory report) ->
+    Expect.isTrue "the rejected visits explain the original stack growth" (report.cost.total.always.stack = MemoryCost.MayGrow && List.any (fun site ->
+      site.reason = MemoryCost.ContextRejected Anf.ContextOwner) report.sites)
+  | _ -> Expect.fail "missing rejected group cost"
+
+let cutoff _ =
+  let empty = FunctionalBackend.empty 8192
+  let first = run settings duplicate empty
+  let change = String.join "f child - f child" (String.split "f child + f child" duplicate)
+  let after = run settings change first.db
+  let seen query = List.member query after.trace.runs
+  let f = name "f"
+  Expect.all [
+    Expect.isTrue "a fresh analysis still rejects the same repeated child" (List.isEmpty after.output.diagnostics && after.output = (run settings change empty).output),
+    Expect.isTrue "the group considered the changed sibling" (seen (FunctionalBackend.ReturnGroup (List.map name members))),
+    Expect.isTrue "equal rejection leaves the signed caller's lowering and emission warm" (not (seen (FunctionalBackend.Lower f) || seen (FunctionalBackend.Emitted f)))
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "mutual return contexts" [
+  Test.test "an annotated rose tree and its forest share the same return dispatcher" (fun _ ->
+    inspect rose members 3),
+  Test.test "a tail-only sibling forwards the enclosing continuation" (fun _ ->
+    inspect nested members 2),
+  Test.test "three input types have independent cursor slots" (fun _ ->
+    inspect three ["f", "g", "h"] 3),
+  Test.test "four entries fit the group limit" (fun _ ->
+    inspect (cycle false) ["f", "g", "h", "i"] 4),
+  Test.test "a fifth entry keeps ordinary recursion" (fun _ -> ordinary settings (cycle true)),
+  Test.test "the list member forwards a callback used only by its sibling" (fun _ ->
+    inspect folded members 3),
+  Test.test "the storage condition refers to the graph of each entry" memory,
+  Test.test "a raw invariant crosses both entries" (fun _ ->
+    inspect (tree ++ "let f k t = match t with | Node x kids -> x * k + g k kids\nlet g k xs = match xs with | [] -> 0 | child :: rest -> f k child + g k rest") members 3),
+  Test.test "different result conventions retain ordinary calls" (fun _ ->
+    ordinary settings "type T = End | Next T\nlet f t = match t with | End -> 0 | Next x -> if g x = \"\" then 1 else 2\nlet g t = match t with | End -> \"\" | Next x -> if f x = 1 then \"a\" else \"b\""),
+  Test.test "a repeated sibling keeps the whole group ordinary" (fun _ ->
+    ordinary settings duplicate),
+  Test.test "a pure tail cycle retains the existing machine loop" (fun _ ->
+    ordinary settings "type T = End | Next T\nlet f t = match t with | End -> 0 | Next x -> g x\nlet g t = match t with | End -> 1 | Next x -> f x"),
+  Test.test "an unreachable return dispatcher keeps ordinary calls" unavailable,
+  Test.test "a failed group plan explains the remaining calls" unsupported,
+  Test.test "the return control keeps the original group" (fun _ ->
+    ordinary { settings with returnContexts = false } rose),
+  Test.test "an identical word signature cannot redirect a tail visit" (fun _ -> corrupt wrongTail),
+  Test.test "a child cannot descend into a resume handler" (fun _ -> corrupt wrongChild),
+  Test.test "every member must be covered by the plan" (fun _ -> corrupt missingMember),
+  Test.test "a sibling body edit invalidates the group and repairs match a fresh build" edited,
+  Test.test "an unchanged rejection stops at the group decision" cutoff,
+  Test.test "toggling the traversal preserves warm source analysis" switched,
+  Test.test "cross-file cycles do not copy private bodies" crossFile
+]

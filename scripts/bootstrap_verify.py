@@ -34,6 +34,7 @@ def scalar_answers():
 
 
 CASES = {
+    "MutualReturns": ("4196352\n6294531\n9223372036854775807\n-9223372036854775807\n", "no-return-contexts"),
     "ReturnVisits": ("4097\n9223372036846385152\n9223372036846385151\n-8390656\n4097\n9\n2\n3\n4\n",
                      "no-return-contexts"),
     "TextValidation": ("1\n0\n-1\n-6\n-1\n-200\n20000\n100\n", "no-fusion"),
@@ -177,7 +178,17 @@ def controls(name, enabled, disabled):
     check(enabled["signatures"] == disabled["signatures"] and enabled["locals"] == disabled["locals"],
           f"{name}: control changed inference")
     savings = disabled["counters"]["allocations"] - enabled["counters"]["allocations"]
-    if name == "ReturnVisits":
+    if name == "MutualReturns":
+        for left, right in (("weight", "forest"), ("eval", "difference")):
+            names = ["MutualReturns." + key for key in (left, right)]
+            for on, run in ((True, enabled), (False, disabled)):
+                a, b = (run["native"][name] for name in names)
+                check((a["entry"]["name"] in b["imports"]) != on
+                      and (b["entry"]["name"] in a["imports"]) != on,
+                      f"{left}, {right}: unexpected sibling calls")
+                if on:
+                    check(a["selfCalls"] == b["selfCalls"] == 0, "a recursive call survived the group")
+    elif name == "ReturnVisits":
         for member in ("value", "height", "run", "combine", "count"):
             key = "ReturnVisits." + member
             on, off = (run["native"][key] for run in (enabled, disabled))

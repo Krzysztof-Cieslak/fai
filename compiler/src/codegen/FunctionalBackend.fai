@@ -28,6 +28,7 @@ internal type Key =
   | LiteralProducer Global.Name
   | OptionalProducer Global.Name
   | ScalarTemplate Global.Name
+  | ReturnGroup (List Global.Name)
   | Lower Global.Name
   | Calls Global.Name
   | Graph
@@ -66,6 +67,7 @@ internal type Value =
   | Total Bool
   | ByteMask (Option ByteScan.Mask)
   | Body Anf.Definition
+  | ReturnEntries ReturnGroup.Decision
   | Components (Dict Global.Name (List Global.Name))
   | Loans ScalarBorrow.Signatures
   | Borrowed (List Bool)
@@ -434,16 +436,83 @@ let adapterHelpers name incoming options =
     Query.Demand (Frontend (FunctionalQueries.Represented name)) (eligible select finish)
   | _ -> Query.Done (HelpersOf Dict.empty)
 
+let ordinary id controls typed =
+  if controls.inline && not (Dict.isEmpty typed.targets) then
+    Query.Demand (Helpers id) (fun answer ->
+      match answer with
+      | HelpersOf known -> ready controls typed known
+      | _ -> rejected id "missing inline dependencies")
+  else
+    ready controls typed Dict.empty
+
+// A rejected group retains every dependency and optimization of the
+// individual lowering. Its explanation belongs only to a surviving call.
+declined : Anf.ContextFailure -> Step -> Step
+let declined reason step =
+  match step with
+  | Query.Done (Body def) ->
+    let entry = def.entry
+    if Option.isSome entry.contextFailure || Option.isSome entry.traversal then
+      step
+    else
+      Query.Done (Body { def with entry = { entry with contextFailure = Some reason } })
+  | Query.Done _ -> step
+  | Query.Demand key resume -> Query.Demand key (fun answer -> declined reason (resume answer))
+  | Query.Input key resume -> Query.Input key (fun answer -> declined reason (resume answer))
+
+let combinedEntry id controls typed answer =
+  match answer with
+  | ReturnEntries (Ok group) ->
+    match Dict.get id group with
+    | Some def -> Query.Done (Body def)
+    | None -> ordinary id controls typed
+  | ReturnEntries (Err why) -> declined why (ordinary id controls typed)
+  | _ -> ordinary id controls typed
+
+let grouped id controls typed answer =
+  match answer with
+  | Definitions members ->
+    if ReturnGroup.local id members then
+      Query.Demand (ReturnGroup members) (combinedEntry id controls typed)
+    else
+      ordinary id controls typed
+  | _ -> ordinary id controls typed
+
+let enabled options = options.loops && options.constructors && options.returnContexts
+
+// Read represented members, never a sibling's Lower query. A single
+// decision feeds all entry points, so an ineligible edit cannot leave
+// half the group using the previous traversal.
+returnGroup : FunctionalOptimize.Options -> List Global.Name -> List FunctionInfo.Typed -> Step
+let returnGroup options members known =
+  match members with
+  | [] -> Query.Done (ReturnEntries (ReturnGroup.select options (List.reverse known)))
+  | id :: rest ->
+    Query.Demand (Frontend (FunctionalQueries.Represented id)) (fun answer ->
+      match semantic answer with
+      | FunctionalQueries.Checked typed ->
+        if ReturnGroup.candidate typed then
+          returnGroup options rest (typed :: known)
+        else
+          Query.Done (ReturnEntries (Ok Dict.empty))
+      | _ -> Query.Done (ReturnEntries (Ok Dict.empty)))
+
+let groupOptions members options =
+  match (members, options) with
+  | (id :: _, Options controls) ->
+    if enabled controls && ReturnGroup.local id members then
+      returnGroup controls members []
+    else
+      Query.Done (ReturnEntries (Ok Dict.empty))
+  | _ -> Query.Done (ReturnEntries (Ok Dict.empty))
+
 let lower id result options =
   match (semantic result, options) with
   | (FunctionalQueries.Checked typed, Options controls) ->
-    if controls.inline && not (Dict.isEmpty typed.targets) then
-      Query.Demand (Helpers id) (fun answer ->
-        match answer with
-        | HelpersOf known -> ready controls typed known
-        | _ -> rejected id "missing inline dependencies")
+    if enabled controls && ReturnGroup.candidate typed then
+      Query.Demand (SourceComponent id) (grouped id controls typed)
     else
-      ready controls typed Dict.empty
+      ordinary id controls typed
   | (FunctionalQueries.Problem problem, _) -> Query.Done (Rejected problem)
   | _ -> rejected id "missing typed definition"
 
@@ -983,6 +1052,7 @@ let evaluate key =
   | OptionalProducer id ->
     Query.Demand (Frontend (FunctionalQueries.Represented id)) optionalProducer
   | ScalarTemplate id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) scalarTemplate
+  | ReturnGroup members -> Query.Demand Lowering (groupOptions members)
   | Lower id ->
     match Global.owner id with
     | Some owner -> Query.Demand (Lower owner) (generated id)

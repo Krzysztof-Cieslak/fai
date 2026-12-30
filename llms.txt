@@ -3399,6 +3399,8 @@ Build/run it with `fai run Tasks.fai`; check the laws with `fai test Tasks.fai`.
   results or read each leaf. Its own costs are separate from the traversal
   bound. See `samples/Postorder.fai`. A `contextRejected`
   finding explains why a candidate kept the recursive calls.
+  Small same-file mutually recursive functions can also share a traversal
+  frame, as in `size` and `sizeForest` in `samples/Trees.fai`.
   A single recursive result added to an evaluated `Int` can also use a hidden
   accumulator, relying on exact wrapping integer addition. Float sums retain
   their original grouping.

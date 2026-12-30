@@ -343,6 +343,10 @@ count includes only continuations that will need the callback. The final
 application can consume its saved arguments before the traversal returns.
 Read-only invariant arguments can keep their loans in the corresponding
 slots of every header. A consuming use in any continuation needs an owner.
+`ReturnGroup` decides small, same-file mutually recursive traversals from
+their represented source component. Each member keeps its public calling
+convention and a separate descending header. Tail transfers inherit the
+current link. The size budget includes the copies in all callable entries.
 `contextRejected` explains a failed attempt in the memory query.
 For both maps and folds, the first parameter of each private loop header
 and final-call join can carry the incoming callback. Escape analysis tracks

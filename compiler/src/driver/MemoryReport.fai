@@ -138,10 +138,15 @@ let describe parameters why =
   | MemoryCost.MutualLoop -> plain "mutualLoop" "The recursive group uses jumps within one frame."
   | MemoryCost.ContextLoop ->
     plain "contextLoop" "The traversal uses one native frame and can reuse consumed nodes for pending siblings."
-  | MemoryCost.ReturnLoop count width ->
+  | MemoryCost.ReturnLoop entries count width ->
     let points = if count = 1 then "one return point" else decimal count ++ " return points"
     let cells = if width = 1 then "one cell" else "up to " ++ decimal width ++ " cells"
-    plain "contextLoop" ("The traversal uses one native frame and " ++ points ++ ". Each pending call uses " ++ cells ++ " and can reuse unshared input storage.")
+    let subject =
+      if entries = 1 then
+        "The traversal uses"
+      else
+        "The " ++ decimal entries ++ " mutually recursive functions share"
+    plain "contextLoop" (subject ++ " one native frame and " ++ points ++ ". Each pending call uses " ++ cells ++ " and can reuse unshared input storage.")
   | MemoryCost.ContextRejected why ->
     let message =
       match why with
@@ -152,7 +157,7 @@ let describe parameters why =
       | Anf.ContextCallback -> "The callback's last use could not be established."
       | Anf.ContextControl -> "The call is outside a supported sequence of visits and returns."
       | Anf.ContextBudget -> "The traversal exceeds the compiler's code size limit."
-    plain "contextRejected" ("Kept recursive calls. " ++ message)
+    plain "contextRejected" ("Could not reuse a return context. " ++ message)
   | MemoryCost.RecursiveCall -> plain "recursiveCall" "A recursive call can add a stack frame."
   | MemoryCost.SourceError code ->
     plain "sourceError" ("The compiler could not verify this definition (" ++ code ++ ").")

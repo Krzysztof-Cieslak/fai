@@ -605,6 +605,11 @@ let exit ctx state block =
     // headers. Include those back-edges in the capture fixed point.
     let emit =
       match (ctx.callback, ctx.fn.original.traversal) with
+      | (Some _, Some { kind = Anf.Returning plan, up | _ }) ->
+        if List.any (fun label -> label.id = dest) (up :: plan.entries) then
+          Flow.innerJump
+        else
+          Flow.jump
       | (Some _, Some loop) ->
         if dest = loop.down.id || dest = loop.up.id then Flow.innerJump else Flow.jump
       | _ -> Flow.jump

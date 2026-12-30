@@ -172,6 +172,9 @@ let allocating cc x = Wire.cleanup cc (fun _ -> [x])
 type Expr = Number Int | Minus Expr Expr
 let value tree = match tree with | Number x -> x | Minus a b -> value a - value b
 let reduce op t = match t with | Number x -> x | Minus a b -> op (reduce op a) (reduce op b)
+type Rose = | Node (List Rose)
+let size r = match r with | Node kids -> 1 + forest kids
+let forest xs = match xs with | [] -> 0 | t :: rest -> size t + forest rest
 """
         write(self.source, source)
         info = json.loads(self.invoke("build-info").stdout)
@@ -223,6 +226,10 @@ let reduce op t = match t with | Number x -> x | Minus a b -> op (reduce op a) (
         assert combine["conditions"][0]["parameter"] == {"name": "t", "index": 2}
         assert any(row["kind"] == "unknownCallback" and row["parameter"]["name"] == "op"
                    for row in combine["findings"]), combine
+        rose = self.compare("query", "memory", "Main.size", "--explain")
+        assert rose["total"]["stack"] == "constant" and rose["assuming"]["total"]["allocation"]["maxObjects"] == 0
+        assert any(row["kind"] == "contextLoop" and "2 mutually recursive" in row["message"]
+                   for row in rose["findings"]), rose
         length = self.compare("query", "memory", "Array.length")
         assert length["total"]["allocation"]["maxObjects"] == 0
         cleanup = self.compare("query", "memory", "Main.clean")
@@ -248,12 +255,16 @@ let reduce op t = match t with | Number x -> x | Minus a b -> op (reduce op a) (
         assert rejected["total"]["stack"] == "mayGrow"
         assert any(row["kind"] == "contextRejected" and "still needed" in row["message"]
                    for row in rejected["findings"]), rejected
+        write(self.source, source.replace("size t + forest rest", "size t + size t + forest rest"))
+        duplicate = self.compare("query", "memory", "Main.size", "--explain")
+        assert duplicate["total"]["stack"] == "mayGrow" and duplicate != rose
         write(self.source, source.replace("let reverse xs = List.reverse xs", "let reverse xs = [xs]"))
         edited = self.compare("query", "memory", "Main.reverse")
         assert edited["total"]["allocation"]["maxObjects"] == 1 and not edited["conditions"]
         write(self.source, source)
         assert self.compare("query", "memory", "Main.reverse", "--explain") == reverse
         assert self.compare("query", "memory", "Main.value", "--explain") == value
+        assert self.compare("query", "memory", "Main.size", "--explain") == rose
         assert self.pid() == pid
 
     def standard_memory(self):

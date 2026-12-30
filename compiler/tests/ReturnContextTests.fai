@@ -93,7 +93,7 @@ let memory source count width =
       Expect.isTrue "the traversal has bounded stack even if shared" (cost.always.stack = MemoryCost.Constant),
       Expect.isTrue "an exclusive graph covers the entire traversal" (cost.unique.allocation = MemoryCost.AtMost 0),
       Expect.isTrue "the report counts the return points and cells" (List.any (fun s ->
-        s.reason = MemoryCost.ReturnLoop count width) report.sites)
+        s.reason = MemoryCost.ReturnLoop 1 count width) report.sites)
     ]
   | _ -> Expect.fail source
 
