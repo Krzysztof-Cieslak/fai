@@ -153,9 +153,9 @@ def shapes(row, *, ownership=False):
         if ownership:
             # Only the entry executes the typed body. A first-class adapter
             # can also need a reference when converting a uniform argument.
-            result[obj["name"]]["dupCalls"] = sum(
-                op["call"][0] == "fai_dup"
-                for block in entry["blocks"] for op in block["ops"] if "call" in op)
+            calls = [op["call"][0] for block in entry["blocks"] for op in block["ops"] if "call" in op]
+            result[obj["name"]]["dupCalls"] = calls.count("fai_dup")
+            result[obj["name"]]["dropCalls"] = calls.count("fai_drop")
     return result
 
 

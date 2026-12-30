@@ -945,6 +945,15 @@ class SlotTransferTests(unittest.TestCase):
         self.verify()
         self.assertEqual(ownership.exclusive_calls(self.caller), {"M.f$loop$5"})
 
+    def test_an_immediate_slot_moves_as_a_word(self):
+        self.take[3][1][1] = self.put[3][1][1] = "immediate"
+        self.verify()
+
+    def test_an_immediate_slot_cannot_restore_a_potential_owner(self):
+        self.take[3][1][1] = "immediate"
+        with self.assertRaisesRegex(ValueError, "invalid slot restore"):
+            self.verify()
+
     def test_a_retained_reference_invalidates_exclusivity(self):
         self.caller["blocks"][0]["steps"].insert(1, ["dup", 7])
         self.assertFalse(ownership.exclusive_calls(self.caller))

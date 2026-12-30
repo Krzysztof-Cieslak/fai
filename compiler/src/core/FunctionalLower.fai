@@ -547,7 +547,8 @@ let actuals ctx names site target args builder =
 // element layout. The original expressions have already run in source order.
 saturated : Context -> EnvMap -> Int -> Int -> Global.Name -> FunctionInfo.Target -> List Int -> Build -> Int * Build
 let saturated ctx names site head name target inputs builder =
-  let ty = Dict.getOr Poly.unit site ctx.typed.types
+  // A missing result type supplies no evidence about an array slot.
+  let ty = Dict.getOr (Poly.Parameter 0) site ctx.typed.types
   match (NativeRule.select name ty inputs, ctx.options.inline, name, inputs) with
   | (Some (code, ordered), _, _, _) -> NativeRule.emit site code ordered builder
   | (None, true, { binding = "isEmpty", scope = "Bytes" }, [_]) ->

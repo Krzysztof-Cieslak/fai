@@ -39,6 +39,53 @@ let read ty kind =
   inspect ("f : Int -> Array " ++ ty ++ " -> " ++ ty ++ "\nlet f i xs = Array.unsafeGet i xs") (fun entry ->
     count unsigned entry = 1 && count frozen entry = 1 && count (slot kind) entry = 1 && onlyFault entry)
 
+let multiple _ =
+  let source =
+    "f : Array Bool -> Bool * Bool\nlet f xs =\n  let flag = Array.unsafeGet 0 xs\n  (flag, flag)"
+  let check entry =
+    let calls = ScalarCodeTests.calls entry
+    count (slot Machine.I64) entry = 1 && not (List.member "fai_dup" calls || List.member "fai_drop" calls)
+  inspect source check
+
+let child ty =
+  let source = "f : Array (" ++ ty ++ ") -> " ++ ty ++ "\nlet f xs = Array.unsafeGet 0 xs"
+  inspect source (fun entry ->
+    count (slot Machine.I64) entry = 1 && List.member "fai_dup" (ScalarCodeTests.calls entry))
+
+let genericRead _ =
+  let check entry =
+    let calls = ScalarCodeTests.calls entry
+    List.member "fai_box_float" calls && List.member "fai_dup" calls
+  inspect "let f xs = Array.unsafeGet 0 xs" check
+
+let missingType _ =
+  let source = "f : Array String -> String\nlet f xs = Array.unsafeGet 0 xs"
+  let run = ArrayBoundsTests.build source
+  let key = FunctionalBackend.Frontend (FunctionalQueries.Represented (Global.name "M" "f"))
+  let (_, result) = Query.get key run.db
+  let dynamic binding =
+    match binding.op with
+    | Anf.Native (DataOp.Get DataOp.Dynamic _) _ -> true
+    | _ -> false
+  match result.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Checked typed)) ->
+    let missing = { typed with types = Dict.remove typed.body.root typed.types }
+    match FunctionalLower.definition FunctionalOptimize.enabled Dict.empty missing with
+    | Ok body ->
+      Expect.isTrue "an unknown result cannot imply Unit" (List.any (fun b ->
+        List.any dynamic b.bindings) body.entry.blocks)
+    | Err reason -> Expect.fail reason
+  | _ -> Expect.fail source
+
+let generated _ =
+  let source = "let f xs = Array.map (fun b -> if b then 1 else 0) xs"
+  let result = ArrayBoundsTests.build source
+  let loops = Dict.filter (fun name _ -> String.contains name "$loop$") result.output.objects
+  match Dict.values loops with
+  | [{ functions = entry :: _ | _ }] ->
+    Expect.isTrue source (count (slot Machine.I64) entry = 1 && not (List.member "fai_dup" (ScalarCodeTests.calls entry)))
+  | _ -> Expect.fail "missing array map loop"
+
 let dot _ =
   let source =
     "f : Int -> Float -> Array Float -> Array Float -> Float\nlet f i acc xs ys = if i >= Array.length xs then acc else f (i + 1) (acc + Array.unsafeGet i xs * Array.unsafeGet i ys) xs ys\npublic total : Array Float -> Array Float -> Float\nlet total xs ys = f 0 0.0 xs ys"
@@ -59,6 +106,15 @@ let append _ =
 let update _ =
   inspect "f : Int -> Float -> Array Float -> Array Float\nlet f i v xs = Array.unsafeSet i v xs" (fun entry ->
     count atomic entry = 1 && count unsigned entry = 1 && count (store 32) entry = 1 && count (store 24) entry = 0 && count frozen entry = 0)
+
+let overwrite ty release =
+  let source =
+    "f : Int -> " ++ ty ++ " -> Array " ++ ty ++ " -> Array " ++ ty ++ "\nlet f i x xs = Array.unsafeSet i x xs"
+  let check entry =
+    let calls = ScalarCodeTests.calls entry
+    let replaced = count (slot Machine.I64) entry = (if release then 1 else 0)
+    count atomic entry = 1 && count unsigned entry = 1 && count (store 32) entry = 1 && replaced && List.member "fai_array_set" calls && List.member "fai_array_index_panic" calls && List.member "fai_drop" calls = release
+  inspect source check
 
 let bytes _ =
   let name = Library.key "Bytes"
@@ -181,6 +237,15 @@ let tests = Test.describe "native array and byte operations" [
   Test.test "Float appends retain their scalar descriptor writes" floats,
   Test.test "unknown element layouts keep the ordinary runtime operations" dynamic,
   Test.test "a separate first append cannot absorb its neighbor" distinct,
+  Test.test "a Bool read needs only the checked word load" (fun _ -> read "Bool" Machine.I64),
+  Test.test "a Char read needs only the checked word load" (fun _ -> read "Char" Machine.I64),
+  Test.test "a Unit read still checks its index" (fun _ -> read "Unit" Machine.I64),
+  Test.test "a reused Boolean result never acquires an owner" multiple,
+  Test.test "a returned String acquires its own reference" (fun _ -> child "String"),
+  Test.test "a returned Bool array still owns its buffer" (fun _ -> child "Array Bool"),
+  Test.test "a generic read keeps both slot layouts" genericRead,
+  Test.test "missing call-site type evidence keeps a dynamic load" missingType,
+  Test.test "a generated map reads flags without acquiring them" generated,
   Test.test "a Float load reads the raw slot directly" (fun _ -> read "Float" Machine.F64),
   Test.test "an Int load reads full-width boxes without transient owners" (fun _ ->
     read "Int" Machine.I64),
@@ -190,6 +255,12 @@ let tests = Test.describe "native array and byte operations" [
       count frozen entry = 0)),
   Test.test "append checks ownership and spare capacity" append,
   Test.test "overwrite checks ownership and the index before storing" update,
+  Test.test "a Bool overwrite skips loading and releasing the previous flag" (fun _ ->
+    overwrite "Bool" false),
+  Test.test "a Char overwrite skips the old character" (fun _ -> overwrite "Char" false),
+  Test.test "a Unit overwrite preserves the shared fallback" (fun _ -> overwrite "Unit" false),
+  Test.test "a replaced String keeps its final release" (fun _ -> overwrite "String" true),
+  Test.test "an Int overwrite can release a full-width box" (fun _ -> overwrite "Int" true),
   Test.test "a dynamic capacity is checked before accessing the pool" (fun _ -> capacity "n"),
   Test.test "zero capacity still initializes the complete header" (fun _ -> capacity "0"),
   Test.test "a unique full Int array moves into the next buffer" grow,

@@ -55,6 +55,17 @@ let shared n stats = Expect.all [
   count "two buffers of 32 slots" (2 * (32 + 32 * 8)) stats.peakLiveBytes
 ]
 
+let flags name copies =
+  let answer n =
+    let remainder = n % 128
+    if remainder <= 64 then remainder else 128 - remainder
+  let inspect _ stats = Expect.all [
+    count "only a retained input needs a copy" copies stats.arrayCopies,
+    count "no intermediate buffers" (1 + copies) stats.allocations,
+    count "only the input and any snapshot are live" (1 + copies) stats.peakLiveObjects
+  ]
+  repeated name answer inspect
+
 let filled n stats = Expect.all [
   count "one reservation and 64 decimal Strings per step" (n * 65) stats.allocations,
   count "one initialized array and its elements" 65 stats.peakLiveObjects,
@@ -127,6 +138,8 @@ let tests = Test.describe "allocator backing after repeated operations" [
     triangle n + n) shared),
   Test.test "a reference-free array releases its entire mapping" (repeated "booleans" (fun n ->
     3 * n / 2) oneBuffer),
+  Test.test "repeated flag updates keep a unique buffer" (flags "privateFlags" 0),
+  Test.test "repeated flag updates preserve the original with one copy" (flags "sharedFlags" 1),
   Test.test "a reserved builder releases its initialized boxed prefix" (repeated "filled" identity filled),
   Test.test "a nonempty unique text prefix grows without a fork" (repeated "strings" (fun n ->
     17 * n) (append false)),

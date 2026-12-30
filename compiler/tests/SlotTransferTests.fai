@@ -225,6 +225,8 @@ let tests = Test.describe "private array mapping" [
     moved "f : ('a -> 'a) -> Array 'a -> Array 'a\nlet f g xs = Array.map g xs" DataOp.Dynamic DataOp.Proven options),
   Test.test "a saved callback can update raw Float slots" (fun _ ->
     moved "f : (Float -> Float) -> Array Float -> Array Float\nlet f g xs = Array.map g xs" DataOp.FloatSlot DataOp.Proven options),
+  Test.test "a Boolean map restores the same immediate slot" (fun _ ->
+    moved "f : (Bool -> Bool) -> Array Bool -> Array Bool\nlet f g xs = Array.map g xs" DataOp.ImmediateSlot DataOp.Proven options),
   Test.test "the indirect map control still uses a separate result buffer" (fun _ -> ordinary dynamic { options with
     mapReuse = false
   }),

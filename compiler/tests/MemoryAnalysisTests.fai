@@ -324,7 +324,7 @@ let tests = Test.describe "memory bounds and evidence" [
       privateStore report && report.cost.total.always.allocation = MemoryCost.AtMost 2 && has MemoryCost.FallbackBox report)),
   Test.test "successive stores use the private buffer from the first write" (fun _ ->
     store "let f xs = Array.unsafeSet 1 true (Array.unsafeSet 0 false xs)" (fun report ->
-      privateStore report && report.cost.total.always.allocation = once)),
+      privateStore report && report.cost.total.always.allocation = once && report.cost.total.unique.deallocation = MemoryCost.NoneFreed)),
   Test.test "a retained array snapshot can force another copy" (fun _ ->
     store "let f xs =\n  let ys = Array.unsafeSet 0 true xs\n  (ys, Array.unsafeSet 1 false ys)" (fun report ->
       report.cost.total.unique.allocation <> zero)),

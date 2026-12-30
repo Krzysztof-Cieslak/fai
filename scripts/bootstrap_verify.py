@@ -64,7 +64,7 @@ CASES = {
     "ArrayGrowth": ("-4\n-10000\n-8\n-30\n-30\n-31\n-8192\n41\n6\n-2\n83\n"
                     "9223372036854775807\n-9223372036854775808\n-1024\n-256\n", "no-native"),
     "ArrayLayouts": ("1\n1\n1\n1\n1\n-9223372036854775808\n1\n-9223372036854775808\n1\n"
-                     "9223372036854775807\n42\n0\n1\n20000\n", "no-native"),
+                     "9223372036854775807\n42\n0\n1\n1\n12\n11\n0\n1\n1\n1\n20000\n", "no-native"),
     "BorrowedSlots": ("5\n0\n9223372036854775807\nold7\n4\nold-8\nmissing\n10\n5\n5\n0\n"
                       "-9223372036854775808\nraw\n", "no-borrow"),
     "MapMoves": ("1\n8192\n8191\n1\n0\n0\n24\n-9223372036854775808\n9223372036854775807\n"
@@ -300,6 +300,11 @@ def controls(name, enabled, disabled):
               "missing checked integer growth or shared fallback")
         check(enabled["counters"]["arrayCopies"] == 1, "a shared prefix must be copied just once")
     elif name == "ArrayLayouts":
+        scan = enabled["native"]["ArrayLayouts.countFlags"]
+        mark = enabled["native"]["ArrayLayouts.markFlags"]
+        check(scan["dupCalls"] == mark["dropCalls"] == 0
+              and "fai_array_set" in mark["imports"],
+              "immediate array slots must keep only the shared store fallback")
         for key in ("copy", "through"):
             name = f"ArrayLayouts.{key}"
             optimized = enabled["native"][name]

@@ -951,6 +951,9 @@ release their final buffer without scanning element slots. Their element class
 guides emission for both native objects and worker images. Int arrays,
 unknown elements and nested arrays retain child release; shared buffers
 still wait for their final owner.
+Typed Bool, Char and Unit array reads return tagged words without acquiring
+references. An in-place overwrite can skip reading and releasing the old
+word. The array itself retains its ownership and bounds checks.
 Counted Array producers and fresh Array map/filter outputs can append directly
 within their proven reservation. The output buffer stays private to the builder;
 each completed element extends its initialized prefix. Debug/shadow execution
