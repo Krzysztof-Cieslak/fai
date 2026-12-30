@@ -51,6 +51,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   its list of children, can share the same native frame.
   Complete transfers from private pending cells can now move scalar and
   reference fields together without separately acquiring the parent link.
+  Binary reductions can keep up to 32 pending cells for a retained input
+  in the same frame. `fai query memory` reports this as `stackContexts`.
 - The compiler writes tokens directly into arrays and releases temporary
   layout data after parsing. Ordinary checks keep the standard library's
   syntax and referenced names without retaining its token buffers. Type

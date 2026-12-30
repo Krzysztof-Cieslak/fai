@@ -25,6 +25,7 @@ type Context = {
   permanent : Set Int,
   prefix : List Int,
   pushUses : Dict Int Int,
+  returns : Option NativeReturnBuffer.Buffer,
   scalarCalls : Set Int,
   scalars : NativeScalar.Facts,
   searches : Dict Int NativeSearch.Plan,
@@ -189,7 +190,14 @@ let operation ctx state binding reuse =
     | Anf.Outcome | Anf.Split _ _ | Anf.OptionalFields _ ->
       ([first (List.drop (Anf.owners (rep base)) (group base))], builder)
     | Anf.Niche | Anf.PointerOption -> one (NativeOps.optionTag (rep base) (reg base) builder)
-    | _ -> one (NativeOps.discriminant layout (reg base) builder)
+    | _ ->
+      match ctx.returns with
+      | Some buffer ->
+        if buffer.frame = base then
+          one (NativeReturnBuffer.dispatch buffer (reg base) builder)
+        else
+          one (NativeOps.discriminant layout (reg base) builder)
+      | None -> one (NativeOps.discriminant layout (reg base) builder)
   | Anf.Field base index _ ->
     let borrowed = Set.member binding.id ctx.fn.loans
     if rep binding.id = Anf.Real && ctx.definition.native && NativeFields.pending ctx.fn.original base then
@@ -678,8 +686,9 @@ let emitBlock ctx state block =
     match (pending, Option.andThen resume ctx.fold, rebuilding) with
     | (Some saved, _, _) ->
       let owner = slot table saved.group.owner
-      let (loaded, start) =
-        NativeFields.takePending ctx.fn.original.repr saved owner table initial.builder
+      let location = Option.map NativeReturnBuffer.location ctx.returns
+      let (loaded, ptr, start) =
+        NativeFields.takePending ctx.fn.original.repr saved owner location table initial.builder
       let opened = { initial with builder = start, registers = loaded }
       match saved.next with
       | None -> steps ctx opened saved.group.rest
@@ -687,7 +696,7 @@ let emitBlock ctx state block =
         let ready = steps ctx opened plan.work
         let fields = List.map (slot ready.registers) plan.fields
         let mask = NativeLayout.bitmap ctx.fn.original.repr plan.fields
-        let filled = NativeFields.fill mask owner plan.tag fields ready.builder
+        let filled = NativeFields.fill mask ptr plan.tag fields ready.builder
         steps ctx (computed ready plan.id (owner, filled)) plan.rest
     | (None, Some (buffer, group), _) ->
       let (loaded, ready) =
@@ -707,7 +716,15 @@ let emitBlock ctx state block =
         NativeFields.detach false plan.group owner table initial.builder
       let ready = steps ctx { initial with builder = started, registers = loaded } plan.work
       let fields = List.map (slot ready.registers) plan.fields
-      let rebuilt = reconstruct ctx ready.registers None token plan.tag fields ready.builder
+      let rebuild _ = reconstruct ctx ready.registers None token plan.tag fields ready.builder
+      let rebuilt =
+        match ctx.returns with
+        | Some buffer ->
+          if Set.member plan.id buffer.builds then
+            NativeReturnBuffer.push buffer token plan.tag fields ready.builder
+          else
+            rebuild ()
+        | None -> rebuild ()
       steps ctx (computed ready plan.id rebuilt) plan.rest
   let cleaned =
     match block.exit with
@@ -854,7 +871,9 @@ let emit definition fn =
   let (entry, first) = Flow.begin signature.params
   let (labels, a) = reserve fn.original.repr prefix selection.blocks Dict.empty first
   let header = label labels 0
-  let (params, tokens, b) = parameters fn entry a
+  let (returns, allocated) =
+    NativeReturnBuffer.prepare (definition.stack && definition.native) fn (List.length slots) a
+  let (params, tokens, b) = parameters fn entry allocated
   let (input, c) =
     if frame.linked then
       let (ptr, next) = NativeOps.stack 1 b
@@ -905,6 +924,7 @@ let emit definition fn =
     permanent = permanent,
     prefix = carried,
     pushUses = if definition.native then NativePush.uses fn else Dict.empty,
+    returns = returns,
     scalarCalls = if definition.callbacks then
       NativeCallback.scalarCalls fn.original
     else
@@ -936,5 +956,5 @@ let emit definition fn =
       blocks = blocks,
       export = global,
       signature = signature,
-      slots = NativeFold.slots fold slots
+      slots = NativeReturnBuffer.slots returns (NativeFold.slots fold slots)
     }, literals.data)

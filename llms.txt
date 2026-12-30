@@ -3397,7 +3397,8 @@ Build/run it with `fai run Tasks.fai`; check the laws with `fai test Tasks.fai`.
   loop. The compiler saves the pending operand, then the first result,
   in consumed input cells. A function passed unchanged can combine the
   results or read each leaf. Its own costs are separate from the traversal
-  bound. See `samples/Postorder.fai`. A `contextRejected`
+  bound. See `samples/Postorder.fai`. A `stackContexts` finding shows
+  the bounded frame space available for shared nodes. A `contextRejected`
   finding explains why a candidate kept the recursive calls.
   Small same-file mutually recursive functions can also share a traversal
   frame, as in `size` and `sizeForest` in `samples/Trees.fai`.

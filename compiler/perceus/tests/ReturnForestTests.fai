@@ -19,9 +19,10 @@ let forest ctx =
   ])
 
 let tail ctx =
+  let overflow = depth - 32
   RuntimeStats.measure ctx "forestTail" depth (2 * depth) (fun stats -> Expect.all [
-    RuntimeStats.count "a tail-only sibling does not save a cell" (3 * depth + 1) stats.allocations,
-    RuntimeStats.count "only pending binary links can be copied" (64 * depth + 16) stats.allocatedBytes
+    RuntimeStats.count "a tail-only sibling does not save a cell" (2 * depth + 1 + overflow) stats.allocations,
+    RuntimeStats.count "only overflowing binary links are copied" (40 * depth + 16 + 24 * overflow) stats.allocatedBytes
   ])
 
 let weighted ctx =

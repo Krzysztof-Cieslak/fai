@@ -351,6 +351,10 @@ The native backend checks a private return cell's full compact header
 before a complete transfer. A matching reconstruction overwrites the same
 storage. A final transfer moves the parent and scalar bits before freeing
 the empty cell. User input retains its independent shared-copy check.
+When every handler transfers a complete two-field cell and its storage
+stays private, the first 32 shared levels can occupy this call's frame.
+A tagged byte count identifies each row. A heap link ends this prefix;
+an enclosing row can be recovered after the heap path unwinds.
 `contextRejected` explains a failed attempt in the memory query.
 For both maps and folds, the first parameter of each private loop header
 and final-call join can carry the incoming callback. Escape analysis tracks

@@ -221,6 +221,8 @@ let forest xs = match xs with | [] -> 0 | t :: rest -> size t + forest rest
         assert value["assuming"]["total"]["allocation"]["maxObjects"] == 0
         assert any(row["kind"] == "contextLoop" and "2 return points" in row["message"]
                    for row in value["findings"]), value
+        assert any(row["kind"] == "stackContexts" and row["bytes"] == 768 and "32" in row["message"]
+                   for row in value["findings"]), value
         combine = self.compare("query", "memory", "Main.reduce", "--explain")
         assert combine["total"]["stack"] == "unknown" and combine["traversal"]["stack"] == "constant"
         assert combine["conditions"][0]["parameter"] == {"name": "t", "index": 2}
@@ -230,6 +232,7 @@ let forest xs = match xs with | [] -> 0 | t :: rest -> size t + forest rest
         assert rose["total"]["stack"] == "constant" and rose["assuming"]["total"]["allocation"]["maxObjects"] == 0
         assert any(row["kind"] == "contextLoop" and "2 mutually recursive" in row["message"]
                    for row in rose["findings"]), rose
+        assert all(row["kind"] != "stackContexts" for row in rose["findings"]), rose
         length = self.compare("query", "memory", "Array.length")
         assert length["total"]["allocation"]["maxObjects"] == 0
         cleanup = self.compare("query", "memory", "Main.clean")

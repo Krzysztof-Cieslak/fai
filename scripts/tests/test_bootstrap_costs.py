@@ -152,6 +152,23 @@ class NativeControls(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reusable child transfers"):
             verify.controls("BranchFields", self.branches(100024), changed)
 
+    def visits(self, extra, recursive):
+        entries = {"ReturnVisits." + name: {"selfCalls": int(recursive)}
+                   for name in ("value", "height", "run", "combine", "count")}
+        return {"native": entries, "signatures": "t", "locals": "l",
+                "counters": {"allocations": 24599 + extra}}
+
+    def test_return_storage_includes_only_the_shared_prefix(self):
+        verify.controls("ReturnVisits", self.visits(8160, False), self.visits(0, True))
+
+    def test_a_missing_shared_prefix_is_observable(self):
+        with self.assertRaisesRegex(ValueError, "shared return storage"):
+            verify.controls("ReturnVisits", self.visits(8192, False), self.visits(0, True))
+
+    def test_a_recursive_call_cannot_claim_the_buffer_savings(self):
+        with self.assertRaisesRegex(ValueError, "private jumps"):
+            verify.controls("ReturnVisits", self.visits(8160, True), self.visits(0, True))
+
     def rotations(self, supplied, cost):
         def entry(arity):
             return {"entry": {"params": ["i64"] * (arity + int(supplied))}}

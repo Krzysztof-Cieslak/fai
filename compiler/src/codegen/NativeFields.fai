@@ -353,7 +353,7 @@ let resume fn block =
       | (Some tag, Some group) ->
         let next = if group.reset then rebuild fn.original.repr true group [] group.rest else None
         let mask = NativeLayout.bitmap fn.original.repr group.fields
-        if (group.reset && Option.isNone next) || (not group.reset && mask = 0) then
+        if group.reset && Option.isNone next then
           None
         else
           Some { group = group, header = header mask tag width, next = next }
@@ -364,9 +364,14 @@ let resume fn block =
 // invariant (tag, width, bitmap and exactly one local owner) before the
 // transfer, independently of the input's original ownership. The private
 // layout is never used for an application-provided tree node.
-internal takePending : Dict Int Anf.Rep -> Pending -> Int -> Dict Int (List Int) -> Flow.Builder -> Dict Int (List Int) * Flow.Builder
-let takePending repr plan owner registers builder =
-  let (header, a) = Flow.emit Machine.I64 (Machine.AtomicLoad owner) builder
+internal takePending : Dict Int Anf.Rep -> Pending -> Int -> Option (Int * Int) -> Dict Int (List Int) -> Flow.Builder -> Dict Int (List Int) * Int * Flow.Builder
+let takePending repr plan link opened registers builder =
+  let (owner, header, a) =
+    match opened with
+    | None ->
+      let (word, next) = Flow.emit Machine.I64 (Machine.AtomicLoad link) builder
+      (link, word, next)
+    | Some (ptr, word) -> (ptr, word, builder)
   let (valid, b) = Flow.emit Machine.I8 (Machine.Imm Machine.Equal header plan.header) a
   let (local, c) = Flow.reserve [] b
   let (invalid, d) = Flow.reserve [] c
@@ -374,12 +379,21 @@ let takePending repr plan owner registers builder =
   let layout id = NativeLayout.machine (Dict.getOr Anf.Word id repr)
   let (loaded, f) = read layout owner 8 registers plan.group.fields (Flow.enter local e)
   if plan.group.reset then
-    (loaded, f)
+    (loaded, owner, f)
   else
-    let (dead, g) = NativeOps.constant (plan.header - 1) f
-    let release = Machine.signature "fai_free" [Machine.I64] []
-    let (_, h) = Flow.apply [] (Machine.Call release [owner]) (NativeOps.store dead owner 0 g)
-    (loaded, h)
+    let free current =
+      let (dead, g) = NativeOps.constant (plan.header - 1) current
+      let release = Machine.signature "fai_free" [Machine.I64] []
+      let (_, h) = Flow.apply [] (Machine.Call release [link]) (NativeOps.store dead link 0 g)
+      h
+    match opened with
+    | None -> (loaded, owner, free f)
+    | Some _ ->
+      let (heap, g) = Flow.reserve [] f
+      let (done, h) = Flow.reserve [] g
+      let (owned, i) = Flow.emit Machine.I8 (Machine.Bin Machine.Equal owner link) h
+      let j = free (Flow.enter heap (Flow.branch owned heap done i))
+      (loaded, owner, Flow.enter done (Flow.jump done [] j))
 
 // A loop can consume a node, choose a direction, and rebuild it as a
 // path on either edge. A token named by the same owner can originate in

@@ -245,6 +245,37 @@ let boxedLeaf _ =
   let source = tree ++ "let f t = match t with | Tip _ -> 0 | Fork a b -> f a - f b"
   ScalarCodeTests.inspect source (fun fn -> List.member "fai_drop" (ScalarCodeTests.calls fn))
 
+let buffered options source enabled =
+  let check fn =
+    let area = List.filter (fun size -> size >= 512) fn.slots
+    let stack op =
+      match op with
+      | Machine.Stack slot -> slot >= 2
+      | _ -> false
+    let code = ScalarCodeTests.operations fn
+    let addressed = List.any stack code
+    addressed = enabled && area = (if enabled then [768] else [])
+  ScalarCodeTests.configured options source check
+
+let bufferReport _ =
+  let read db =
+    let (next, reply) = Query.get (FunctionalBackend.MemoryOf name) db
+    match reply.result with
+    | Ok (FunctionalBackend.Memory report) ->
+      (next, Some (report.cost, List.any (fun row ->
+        row.reason = MemoryCost.ReturnBuffer 32 768) report.sites))
+    | _ -> (next, None)
+  let source = DataTests.source difference
+  let disabled = { settings with stack = false }
+  let (warm, on) = read source
+  let (updated, off) = read (FunctionalBackend.configure disabled warm)
+  let (_, restored) = read (FunctionalBackend.configure settings updated)
+  let (_, cold) = read (FunctionalBackend.configure disabled source)
+  match (on, off) with
+  | (Some (cost, true), Some (same, false)) ->
+    Expect.isTrue "the storage decision changes the evidence but leaves the worst case intact" (cost = same && on = restored && off = cold)
+  | _ -> Expect.fail "missing or stale local return storage"
+
 let edited _ =
   let db = FunctionalBackend.empty 4096
   let run text saved =
@@ -291,6 +322,26 @@ let tests = Test.describe "reusable return contexts" [
   Test.test "the negative edge of a boxed test can select the immediate input" (fun _ ->
     immediate "type T = Fork T T | End\nlet f t = match t with | Fork a b -> f a - f b | _ -> 1"),
   Test.test "a boxed leaf still releases its unused payload" boxedLeaf,
+  Test.test "a complete binary evaluation can buffer shared branches" (fun _ ->
+    buffered settings expression true),
+  Test.test "a uniform result moves out before its frame expires" (fun _ ->
+    buffered settings "type T 'a = Tip 'a | Fork (T 'a) (T 'a)\nlet f op t = match t with | Tip n -> n | Fork a b -> op (f op a) (f op b)" true),
+  Test.test "a conditional return still completes the same row" (fun _ ->
+    buffered settings height true),
+  Test.test "a borrowed key and the private frame have independent lifetimes" (fun _ ->
+    buffered settings (tree ++ "let f key t = match t with | Tip n -> if key = \"a\" then n else 0 | Fork a b -> f key a - f key b") true),
+  Test.test "a result reconstruction cannot take a local row" (fun _ ->
+    buffered settings simplify false),
+  Test.test "a multi-cell return keeps ordinary storage" (fun _ -> buffered settings nested false),
+  Test.test "a transfer with padding disables the whole buffer" (fun _ ->
+    buffered settings "type T = Tip Int | Fork T T | Wide T T Bool\nlet f t = match t with | Tip n -> n | Fork a b -> f a - f b | Wide a b _ -> f b - f a" false),
+  Test.test "the stack control keeps private heap returns" (fun _ ->
+    buffered { settings with stack = false } difference false),
+  Test.test "the native control uses ordinary ownership for all frames" (fun _ ->
+    buffered { settings with native = false } difference false),
+  Test.test "the reuse control has no input reset for a shared fallback" (fun _ ->
+    buffered { settings with reuse = false } difference false),
+  Test.test "a stack setting edit updates the memory evidence" bufferReport,
   Test.test "a list reduction can save its head after the tail" (fun _ ->
     contexts "let f xs = match xs with | [] -> 0 | x :: more -> x - f more" 1),
   Test.test "sixteen visits can use all 128 field positions" (fun _ -> contexts (broad false) 16),
