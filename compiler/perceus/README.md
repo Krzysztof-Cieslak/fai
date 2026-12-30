@@ -73,6 +73,8 @@ prefix requires a copy; its last application must update in place.
 [BufferSpaceTests](tests/BufferSpaceTests.fai) exercises defensive copies,
 boxed builder elements, byte growth, slice lifetimes and mixed size classes.
 Its rolling window of four `Headers` values uses the public constructor.
+Two traversals of each dense range share one source buffer. Both below and
+above 2 MiB, peak backing growth must equal one array plus its alignment prefix.
 The private HTTP request parser and allocator thread-exit behavior have
 separate native integration checks.
 

@@ -256,7 +256,7 @@ let origin definition ops fixed copied args binding =
         let count = saved + List.length items
         if count < FunctionInfo.arity op then keep (MemoryCost.Intrinsic name op count) else args
       | _ -> args
-    | Anf.Make _ _ | Anf.Update _ _ _ | Anf.Native (DataOp.Unique | DataOp.Reserve | DataOp.SetAt _ _) _ ->
+    | Anf.Make _ _ | Anf.Update _ _ _ | Anf.Native (DataOp.Unique | DataOp.Reserve | DataOp.ReserveForFill | DataOp.SetAt _ _) _ ->
       if Set.member binding.id fixed || Set.member binding.id copied then
         args
       else

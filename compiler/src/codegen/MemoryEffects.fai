@@ -104,7 +104,7 @@ let native code =
   | DataOp.StoreProduct _ _ -> effect MemoryCost.BufferCopy { (consuming 2) with
     cells = MemoryCost.AtMost 1
   }
-  | DataOp.Reserve | DataOp.ShowInt -> effect MemoryCost.Buffer (objects 1)
+  | DataOp.Reserve | DataOp.ReserveForFill | DataOp.ShowInt -> effect MemoryCost.Buffer (objects 1)
   | DataOp.Repeat | DataOp.RepeatLeaf -> buffer 2
   | DataOp.AppendInt | DataOp.Substring | DataOp.Take | DataOp.Drop | DataOp.Slice | DataOp.SliceOwned | DataOp.TextSlice | DataOp.TextSliceOwned ->
     buffer 1

@@ -24,6 +24,7 @@ pub(crate) fn functions() -> Addresses {
         fai_free,
         fai_pool_heads,
         fai_alloc_array,
+        fai_alloc_array_for_fill,
         fai_note_alloc,
         fai_take_fields,
         fai_reset_fields,

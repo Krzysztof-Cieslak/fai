@@ -2585,6 +2585,7 @@ pub extern "C" fn fai_array_repeat(count: Value, value: Value) -> Value {
     // SAFETY: checked allocation reserves every slot. The private buffer is not
     // exposed until all slots and its final length are initialized.
     unsafe {
+        large_pages::prepare_fill(array, ARRAY_ELEMS_OFFSET + length * 8);
         if length == 0 {
             fai_drop(value);
         } else if !is_boxed(value) {
@@ -2625,6 +2626,16 @@ pub extern "C" fn fai_alloc_array(size: Value) -> Value {
         fai_allocation_size_panic();
     }
     from_obj(alloc_obj(size, &FAI_ARRAY_DESC))
+}
+
+/// Same checked raw byte count and uninitialized length as [`fai_alloc_array`].
+/// The caller will fill the entire array without intervening callbacks.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_alloc_array_for_fill(size: Value) -> Value {
+    let array = fai_alloc_array(size);
+    // SAFETY: the fresh array has its header and no exposed slots.
+    unsafe { large_pages::prepare_fill(as_obj(array), size as usize) };
+    array
 }
 
 /// An array's length as an immediate `Int` (operand consumed).

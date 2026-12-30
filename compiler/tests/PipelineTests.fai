@@ -32,6 +32,10 @@ let imports result =
 let callerImports result =
   Option.withDefault [] (Option.map calls (Dict.get "M.f" result.output.objects))
 
+let fillAllocation result = List.member "fai_alloc_array_for_fill" (callerImports result)
+
+let ordinaryAllocation result = List.member "fai_alloc_array" (callerImports result)
+
 let enabled = FunctionalOptimize.enabled
 
 let report result = String.join "; " (List.map (fun d -> d.issue.message) result.output.diagnostics)
@@ -49,7 +53,7 @@ let controls _ =
   let off = { enabled with fusion = false }
   let edit = compile pure (FunctionalBackend.configure off start.db)
   let clean = compile pure (initial off)
-  Expect.isTrue (report edit ++ String.join " " (loops edit)) (List.length (loops start) = 1 && List.length (loops edit) = 3 && clean.output = edit.output && List.member "fai_alloc_array" (callerImports edit) && not (List.member "fai_alloc_array" (callerImports start)))
+  Expect.isTrue (report edit ++ String.join " " (loops edit)) (List.length (loops start) = 1 && List.length (loops edit) = 3 && clean.output = edit.output && fillAllocation edit && not (fillAllocation start || ordinaryAllocation start))
 
 let uniform result = List.any ScalarCodeTests.runtimeApply (imports result)
 
@@ -134,6 +138,10 @@ let movement _ =
 let shared =
   "let f n =\n  let xs = Array.range 0 n\n  Array.sum (Array.map (fun x -> x + 1) xs) + Array.sum xs"
 
+let sharedRange _ =
+  let result = compile shared (initial enabled)
+  Expect.isTrue (report result ++ shared) (List.isEmpty result.output.diagnostics && List.length (loops result) = 3 && fillAllocation result && not (ordinaryAllocation result))
+
 let unchecked = "let f i xs = Array.unsafeGet i xs + Array.unsafeGet i xs"
 
 let shadow _ =
@@ -170,10 +178,33 @@ let rangeEdit _ =
   let next = compile collect before.db
   let clean = compile collect (initial enabled)
   let back = compile build next.db
-  Expect.isTrue "materializing or consuming a range changes the loop and restores its original identity" (List.length (loops next) = 1 && next.output = clean.output && back.output = before.output && List.member "fai_alloc_array" (callerImports before) && not (List.member "fai_alloc_array" (callerImports next)))
+  Expect.isTrue "materializing or consuming a range changes the loop and restores its original identity" (List.length (loops next) = 1 && next.output = clean.output && back.output = before.output && fillAllocation before && not (ordinaryAllocation before || fillAllocation next || ordinaryAllocation next))
+
+let capacities =
+  standard ++ "public withCapacity : Int -> Array 'a\nlet withCapacity n = Prim.arrayWithCapacity n\npublic filter : ('a -> Bool / 'e) -> Array 'a -> Array 'a / 'e\nlet filter f xs = if f (Prim.arrayGet xs 0) then xs else Prim.arrayWithCapacity 0\npublic init : Int -> (Int -> 'a / 'e) -> Array 'a / 'e\nlet init n f = [| f n |]"
+
+let capacityDb _ = FunctionalBackend.put path (Bytes.fromString capacities) (initial enabled)
+
+let capacityEdit _ =
+  let build = "let f n = Array.range 0 n"
+  let reserve = "f : Int -> Array Int\nlet f n = Array.withCapacity n"
+  let before = compile build (capacityDb ())
+  let after = compile reserve before.db
+  let clean = compile reserve (capacityDb ())
+  let back = compile build after.db
+  Expect.isTrue "only the range fills every reserved slot" (List.isEmpty after.output.diagnostics && fillAllocation before && ordinaryAllocation after && not (fillAllocation after) && after.output = clean.output && back.output = before.output)
+
+let sparse source =
+  let result = compile source (capacityDb ())
+  Expect.isTrue (source ++ report result) (List.isEmpty result.output.diagnostics && List.length (loops result) = 1 && ordinaryAllocation result && not (fillAllocation result))
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "generated collection loops" [
+  Test.test "editing a range to a capacity hint revokes the fill allocation" capacityEdit,
+  Test.test "a fused filter can leave every reserved slot empty" (fun _ ->
+    sparse "let f n = Array.filter (fun x -> x < 0) (Array.range 0 n)"),
+  Test.test "an initializer can suspend before the first store" (fun _ ->
+    sparse "f : (Int -> Int / 'e) -> Int -> Array Int / 'e\nlet f step n = Array.init n (fun i -> step i)"),
   Test.test "a partially applied map keeps its integer in a raw loop slot" (fun _ ->
     scalarPrefix shifted Anf.Raw),
   Test.test "a partially applied map can change the element type" (fun _ ->
@@ -199,7 +230,7 @@ let tests = Test.describe "generated collection loops" [
   Test.test "generic map output retains the layout check" sharedBuilder,
   Test.test "a range builder and a consuming loop match fresh revisions" rangeEdit,
   Test.test "pure nested map and range" (fun _ -> count pure 1),
-  Test.test "a let-bound source stays materialized" (fun _ -> count shared 3),
+  Test.test "a let-bound source stays materialized" sharedRange,
   Test.test "unknown divisor is a barrier" (fun _ -> count (program "n / x") 2),
   Test.test "literal zero divisor is a barrier" (fun _ -> count (program "x / 0") 2),
   Test.test "known nonzero remainder is total" (fun _ -> count (program "x % 3") 1),

@@ -142,7 +142,8 @@ let transfer e binding facts =
   let value = index e binding.id
   let size = Bounds.Length binding.id
   match binding.op with
-  | Anf.Native DataOp.Reserve _ -> Bounds.repeated size (Bounds.Literal 0) facts
+  | Anf.Native (DataOp.Reserve | DataOp.ReserveForFill) _ ->
+    Bounds.repeated size (Bounds.Literal 0) facts
   | Anf.Native (DataOp.Repeat | DataOp.RepeatLeaf) [count, _] ->
     Bounds.repeated size (index e count) facts
   | Anf.Native (DataOp.Push _) [xs, _] | Anf.Native (DataOp.PushImmediate _) [xs, _] | Anf.Native (DataOp.PushReserved _ _) [xs, _] ->

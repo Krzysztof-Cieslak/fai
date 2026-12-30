@@ -865,6 +865,12 @@ the original reservation stays charged to the runtime until released.
 Workers unmap spares before waiting, and the last task trims every worker
 before reporting quiescence. Larger or excess mappings and final drops
 outside a scheduled task still return their pages immediately.
+Standalone `Array.range` builders and native `Array.repeat` fill every
+slot without callbacks. On Linux x86-64 they can request writable pages
+up front for independent reservations above 32 KiB through 2 MiB, or
+transparent huge pages for complete aligned spans in larger mappings.
+Other reservations, including filters and growth, retain ordinary demand
+paging. Advice leaves capacity, initialized length and final unmap unchanged.
 Common array/string payloads are cache-line aligned. Smaller blocks retain the
 slab/system allocator paths, and fixed-state space guards cover repeated large
 buffer allocation as well as in-place reuse.

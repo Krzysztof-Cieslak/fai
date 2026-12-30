@@ -41,6 +41,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- On Linux x86-64, standalone `Array.range` and `Array.repeat` can prepare
+  writable pages in batches or use transparent huge pages for large fills.
+  Capacity hints remain lazy and large mappings still release at final drop.
 - Reads and in-place updates of `Array Bool`, `Array Char` and `Array Unit`
   skip reference counting for their elements. Eligible loops check for
   one local owner on entry. Shared buffers still copy on update. Arrays

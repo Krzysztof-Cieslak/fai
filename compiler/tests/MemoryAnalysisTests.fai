@@ -301,6 +301,11 @@ let tests = Test.describe "memory bounds and evidence" [
   Test.test "a generated pure array loop carries its own costs" (fun _ ->
     array "let f n = Array.sum (Array.map (fun i -> i + 1) (Array.range 0 n))" (fun report ->
       report.cost.total.always.allocation = zero && report.cost.total.always.stack = MemoryCost.Constant)),
+  Test.test "a materialized range reports one buffer outside its fill loop" (fun _ ->
+    array "let f n = Array.range 0 n" (fun report ->
+      match List.filter (fun site -> site.reason = MemoryCost.Buffer) report.sites with
+      | [site] -> not site.repeated && site.name = subject
+      | _ -> false)),
   Test.test "a private Boolean buffer can avoid its copy" (fun _ ->
     array "let f xs = Array.map (fun x -> if x then false else true) xs" (fun report ->
       has (MemoryCost.UniqueBuffer 0 MemoryCost.BufferOwner) report && report.cost.total.unique.allocation = zero && report.cost.total.always.allocation = once)),

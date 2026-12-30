@@ -47,6 +47,7 @@ internal type Code =
   | PushImmediate Bounds
   | PushReserved Element Bounds
   | Reserve
+  | ReserveForFill
   | Repeat
   | CheckCapacity
   | Unique

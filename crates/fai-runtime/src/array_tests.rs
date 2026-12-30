@@ -280,6 +280,9 @@ fn allocation_abort_worker() {
         "bytes" => {
             fai_alloc_array(argument);
         }
+        "fill" => {
+            fai_alloc_array_for_fill(argument);
+        }
         "growth" => {
             grow_cap(argument as usize, argument as usize + 1, MAX_ARRAY_CAPACITY);
         }
@@ -316,6 +319,11 @@ fn allocation_raw_size_without_length_slot_is_rejected() {
 #[test]
 fn allocation_raw_unaligned_size_is_rejected() {
     assert_allocation_rejected("bytes", ARRAY_ELEMS_OFFSET as i64 + 1);
+}
+
+#[test]
+fn fill_allocation_rejects_a_negative_raw_size_before_page_advice() {
+    assert_allocation_rejected("fill", -1);
 }
 
 #[test]
