@@ -142,6 +142,17 @@ let bounds _ =
     bounds = false
   } boundsSource (fun on off -> guards on = 1 && guards off = 2)
 
+let elements _ =
+  let source = "let f n i = Array.unsafeGet i (Array.range 0 n) + $"
+  let tag op =
+    match op with
+    | Machine.Imm Machine.BitAnd _ 1 -> true
+    | _ -> false
+  let tests evidence = List.any tag (ScalarCodeTests.operations evidence.code)
+  history "no-element-ranges" { enabled with
+    elementRanges = false
+  } source (fun on off -> guards on = 1 && guards off = 1 && not (tests on) && tests off)
+
 let shadow _ =
   let marked = imports "fai_bce_unsound_panic"
   history "shadow-bounds" { enabled with
@@ -293,6 +304,7 @@ let tests = Test.describe "incremental optimization controls" [
   Test.test "a large Float helper inlines without changing its result registers" aggregate,
   Test.test "an inspect-only list argument can remain with its caller" borrow,
   Test.test "only the second read may use an established array bound" bounds,
+  Test.test "a range element can skip its tag check independently of bounds" elements,
   Test.test "a callback loop retains its ordinary fallback beside the guarded entry" callbacks,
   Test.test "a callee loan changes the calls but preserves the entry signature" retained,
   Test.test "turning off collection lowering retains the three library calls" collections,

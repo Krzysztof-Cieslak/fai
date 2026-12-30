@@ -46,6 +46,7 @@ let signature sig = object [
 let element value =
   match value with
   | DataOp.Integer -> text "int"
+  | DataOp.TaggedInt policy -> tag "taggedInt" [bounds policy]
   | DataOp.FloatSlot -> text "float"
   | DataOp.ImmediateSlot -> text "immediate"
   | DataOp.Uniform -> text "uniform"

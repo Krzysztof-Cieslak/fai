@@ -131,6 +131,9 @@ let assume facts edge =
   let (x, y, k) = edge
   Bounds.constrain x y k facts
 
+internal initial : Proof -> Bounds.Facts
+let initial proof = List.foldl assume Bounds.empty proof.entry
+
 access : Evidence -> DataOp.Bounds -> Scan -> Anf.Binding -> Bounds.Term -> Int -> (DataOp.Bounds -> Anf.Operator) -> Scan
 let access e proof state binding length id replace =
   let key = index e id
@@ -306,7 +309,7 @@ let prepare fn =
 
 let run ctx fn =
   let pending = List.foldl incoming Dict.empty fn.blocks
-  let facts = List.foldl assume Bounds.empty ctx.known.entry
+  let facts = initial ctx.known
   let start = { blocks = [], entries = Dict.singleton 0 facts, pending = pending, points = [] }
   List.foldl (rewrite ctx) start fn.blocks
 

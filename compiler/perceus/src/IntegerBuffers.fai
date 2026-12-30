@@ -1,0 +1,17 @@
+module IntegerBuffers
+
+let traverse n total =
+  if n <= 0 then
+    total
+  else
+    let xs = Array.range 0 4096
+    let doubled = Array.sum (Array.map (fun x -> x * 2) xs)
+    traverse (n - 1) (total + doubled + Array.sum xs)
+
+let shared n = traverse n 0
+
+internal select : String -> Option (Int -> Int)
+let select key =
+  match key with
+  | "sharedRange" -> Some shared
+  | _ -> None

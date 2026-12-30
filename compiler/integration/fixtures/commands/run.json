@@ -1,4 +1,21 @@
 {
+  "a negative range index traps after construction in native code": {
+    "files": {"Main.fai": "module Main\npublic main : Runtime -> Unit / { Console }\nlet main r =\n  let xs = Array.range 0 3\n  let _ = r.console.writeLine (Int.toString (Array.sum xs))\n  let x = Array.unsafeGet (-1) xs\n  r.console.writeLine (Int.toString (x / 0))\n"},
+    "args": ["build", "Main.fai"],
+    "execute": true,
+    "exit": 134,
+    "stdout": "3\n",
+    "stderr": "fai runtime error: array index out of bounds\n",
+    "trap": true
+  },
+  "a negative range index traps after construction in the worker": {
+    "files": {"Main.fai": "module Main\npublic main : Runtime -> Unit / { Console }\nlet main r =\n  let xs = Array.range 0 3\n  let _ = r.console.writeLine (Int.toString (Array.sum xs))\n  let x = Array.unsafeGet (-1) xs\n  r.console.writeLine (Int.toString (x / 0))\n"},
+    "args": ["run", "Main.fai"],
+    "exit": 134,
+    "stdout": "3\n",
+    "stderr": "fai runtime error: array index out of bounds\n",
+    "trap": true
+  },
   "build json envelope reports the artifact": {
     "files": {"Calc.fai": "module Calc\n\npublic main : Runtime -> Unit / { Console }\nlet main runtime = runtime.console.writeLine \"ok\"\n"},
     "args": ["build", "Calc.fai"],

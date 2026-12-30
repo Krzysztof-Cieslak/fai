@@ -3,7 +3,7 @@ module NativeRule
 internal rep : DataOp.Element -> Anf.Rep
 let rep elem =
   match elem with
-  | DataOp.Integer -> Anf.Raw
+  | DataOp.Integer | DataOp.TaggedInt _ -> Anf.Raw
   | DataOp.FloatSlot -> Anf.Real
   | _ -> Anf.Word
 

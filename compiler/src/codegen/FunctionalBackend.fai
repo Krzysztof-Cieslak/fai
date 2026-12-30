@@ -73,8 +73,8 @@ internal type Value =
   | Borrowed (List Bool)
   | Profiles Escape.Profiles
   | Retention (List Escape.Use)
-  | BoundsTable (Dict Global.Name (RangeRelation.Signature * IndexProof.Proof))
-  | BoundsFor RangeRelation.Signature IndexProof.Proof
+  | BoundsTable (Dict Global.Name (RangeRelation.Signature * ArrayBounds.Proof))
+  | BoundsFor RangeRelation.Signature ArrayBounds.Proof
   | Abi CallFacts.Signature
   | Function Owned.Definition
   | Native Machine.Batch
@@ -120,6 +120,7 @@ let settings key input =
       collections = opts.collections,
       constructors = opts.constructors,
       dictionaries = opts.dictionaries,
+      elementRanges = opts.elementRanges,
       fusion = opts.fusion,
       inline = opts.inline,
       intState = opts.intState,
@@ -736,12 +737,11 @@ rangeBodies : List Global.Name -> Int -> Set Global.Name -> ArrayBounds.Bodies -
 let rangeBodies ids left contracts known =
   match ids with
   | [] ->
-    let table = ArrayBounds.solve known contracts
-    let lookup name shape =
-      match Dict.get name known with
-      | Some body -> (shape, ArrayBounds.proof table name body)
-      | None -> (RangeRelation.empty, IndexProof.none)
-    Query.Done (BoundsTable (Dict.map lookup table))
+    Query.Demand Lowering (fun control ->
+      match control with
+      | Options opts ->
+        Query.Done (BoundsTable (ArrayBounds.solve (opts.bounds && opts.elementRanges) known contracts))
+      | _ -> noBounds)
   | id :: rest ->
     Query.Demand (Lower id) (fun body ->
       Query.Demand (Frontend (FunctionalQueries.Represented id)) (rangeBody rest left contracts known body))
@@ -771,24 +771,28 @@ let fileBounds answer =
 let boundsOf id result =
   match result with
   | BoundsTable table ->
-    let (shape, proof) = Dict.getOr (RangeRelation.empty, IndexProof.none) id table
+    let (shape, proof) = Dict.getOr (RangeRelation.empty, ArrayBounds.none) id table
     Query.Done (BoundsFor shape proof)
   | _ -> Query.Done result
 
 let specializeAccess def options result =
   match result with
   | BoundsFor _ proof ->
-    if proof = IndexProof.none then
-      Query.Done (Body def)
-    else
-      let next = IndexProof.apply options proof def.entry
-      Query.Done (Body { def with entry = next })
+    let indexed =
+      if proof.indices = IndexProof.none || not (ArrayBounds.needed def.entry) then
+        def.entry
+      else
+        IndexProof.apply options proof.indices def.entry
+    let next = ArrayElements.apply options.shadow proof.elements indexed
+    Query.Done (Body { def with entry = next })
   | _ -> Query.Done result
 
 let access id result options =
   match (result, options) with
   | (Body def, Options settings) ->
-    if settings.bounds && ArrayBounds.needed def.entry && Option.isNone (Global.harness id) then
+    let needed =
+      ArrayBounds.needed def.entry || (settings.elementRanges && ArrayElements.needed def.entry)
+    if settings.bounds && needed && Option.isNone (Global.harness id) then
       Query.Demand (BoundsOf id) (specializeAccess def settings)
     else
       Query.Done result

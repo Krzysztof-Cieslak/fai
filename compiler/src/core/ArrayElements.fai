@@ -1,0 +1,260 @@
+module ArrayElements
+
+// A fact describes one SSA value. SetAt preserves a length but creates a
+// new value whose slots can have a different range. Pending is the bottom
+// of the lattice (no contributing value yet); Unknown is the top. Empty
+// describes an actual array with no initialized slots.
+type Fact =
+  | Pending
+  | Unknown
+  | Zero
+  | Immediate
+  | Empty
+  | Integers
+
+let join left right =
+  if left = right then
+    left
+  else
+    match (left, right) with
+    | (Pending, x) | (x, Pending) -> x
+    | (Zero, Immediate) | (Immediate, Zero) -> Immediate
+    | (Empty, Integers) | (Integers, Empty) -> Integers
+    | _ -> Unknown
+
+let small value = value = Zero || value = Immediate
+
+let element array =
+  match array with
+  | Integers -> Immediate
+  | Empty | Pending -> Pending
+  | _ -> Unknown
+
+let store array value =
+  if array = Pending || value = Pending then
+    Pending
+  else if small value then join array Integers else Unknown
+
+let literal n =
+  if n = 0 then
+    Zero
+  else if Bounds.tagged Bounds.empty (Bounds.Literal n) then Immediate else Unknown
+
+// A signed remainder can be negative even when both source indices
+// were nonnegative: the dividend may already have wrapped.
+let remainder e divisor =
+  match IndexProof.index e divisor with
+  | Bounds.Literal n ->
+    if n > 0 && Bounds.tagged Bounds.empty (Bounds.Literal (n - 1)) then Immediate else Unknown
+  | _ -> Unknown
+
+let plus a b =
+  if a = Pending || b = Pending then
+    Pending
+  else if a = Zero then b else if b = Zero then a else Unknown
+
+type Frame = {
+  evidence : IndexProof.Evidence,
+  fn : Anf.Function,
+  incoming : Dict Int (List (List Int))
+}
+
+internal opaque type Body = {
+  entry : Frame,
+  extra : List Frame,
+  local : Bool,
+  scalars : Dict Int Fact
+}
+
+let frame fn evidence =
+  let edge table block =
+    match block.exit with
+    | Anf.Jump label args -> Dict.insert label (args :: Dict.getOr [] label table) table
+    | _ -> table
+  { evidence = evidence, fn = fn, incoming = List.foldl edge Dict.empty fn.blocks }
+
+// The independent index analysis can prove, for example, that a raw
+// cursor equals the length of a partially initialized buffer. This says
+// something about the cursor alone, irrespective of the buffer contents.
+let scalar fn facts known id =
+  let x = Bounds.Register id
+  if Dict.get id fn.repr = Some Anf.Raw && Bounds.tagged facts x then
+    let zero = Bounds.minimum facts x = 0 && Bounds.maximum facts x = 0
+    Dict.insert id (if zero then Zero else Immediate) known
+  else
+    known
+
+internal body : Bool -> IndexProof.Proof -> Anf.Function -> IndexProof.Evidence -> List (Anf.Function * IndexProof.Evidence) -> Body
+let body local proof fn evidence extra =
+  let scalars = List.foldl (scalar fn (IndexProof.initial proof)) Dict.empty fn.arguments
+  {
+    entry = frame fn evidence,
+    extra = List.map (fun (f, e) -> frame f e) extra,
+    local = local && List.length fn.arguments <= 12,
+    scalars = scalars
+  }
+
+type Signature = { inputs : List Fact, output : Fact }
+
+type Table = Dict Global.Name Signature
+
+type State = { known : Dict Int Fact, sites : Set Int, table : Table }
+
+let read known id = Dict.getOr Unknown id known
+
+let combine left right =
+  if List.length left = List.length right then
+    List.map (fun (x, y) -> join x y) (List.zip left right)
+  else
+    List.map (fun _ -> Unknown) left
+
+let call state name args =
+  match Dict.get name state.table with
+  | None -> state
+  | Some sig ->
+    let inputs = combine sig.inputs (List.map (read state.known) args)
+    { state with table = Dict.insert name { sig with inputs = inputs } state.table }
+
+let result table name =
+  match Dict.get name table with
+  | Some sig -> sig.output
+  | None -> Unknown
+
+let save state id fact proven = {
+  known = if fact = Unknown then state.known else Dict.insert id fact state.known,
+  sites = if proven then Set.insert id state.sites else state.sites,
+  table = state.table
+}
+
+step : Table -> Frame -> State -> Anf.Binding -> State
+let step table frame state binding =
+  let id = binding.id
+  let value = read state.known
+  let record fact = save state id fact false
+  let raw slot = Dict.get slot frame.fn.repr = Some Anf.Raw
+  match binding.op with
+  | Anf.Literal n -> if raw id then record (literal n) else state
+  | Anf.Negate _ ->
+    match IndexProof.index frame.evidence id with
+    | Bounds.Literal n -> record (literal n)
+    | _ -> state
+  | Anf.Arithmetic "+" x y -> if raw id then record (plus (value x) (value y)) else state
+  | Anf.Arithmetic "%" _ divisor ->
+    if raw id then record (remainder frame.evidence divisor) else state
+  | Anf.Box x -> if raw x then record (value x) else state
+  | Anf.Unbox x -> if raw id then record (value x) else state
+  | Anf.Native (DataOp.TagInteger (DataOp.Proven | DataOp.Shadow) | DataOp.Length | DataOp.ByteAt _) _ ->
+    record Immediate
+  | Anf.Native (DataOp.UnsignedPower false shift _) _ ->
+    if shift >= 0 && shift <= 62 then record Immediate else state
+  | Anf.Native (DataOp.Reserve | DataOp.ReserveForFill) _ -> record Empty
+  | Anf.Native DataOp.Repeat [_, x] -> record (store Empty (value x))
+  | Anf.Native DataOp.Unique [xs] -> record (value xs)
+  | Anf.Native (DataOp.PushImmediate (DataOp.Proven | DataOp.Shadow)) [xs, _] ->
+    record (store (value xs) Immediate)
+  | Anf.Native (DataOp.Push DataOp.Integer) [xs, x] -> record (store (value xs) (value x))
+  | Anf.Native (DataOp.PushReserved DataOp.Integer _) [xs, x] ->
+    save state id (store (value xs) (value x)) (small (value x))
+  | Anf.Native (DataOp.SetAt DataOp.Integer _) [xs, _, x] -> record (store (value xs) (value x))
+  | Anf.Native (DataOp.Get DataOp.Integer _) [xs, _] ->
+    let item = element (value xs)
+    save state id item (small item)
+  | Anf.Direct name args -> save (call state name args) id (result table name) false
+  | _ -> state
+
+// Phi arguments are simultaneous. An input from a later block has no
+// evidence yet and therefore weakens the join to Unknown.
+let parameters frame state label =
+  match Dict.get label.id frame.incoming with
+  | Some (first :: rest) ->
+    let incoming = List.map (read state.known)
+    let facts = List.foldl (fun acc args -> combine acc (incoming args)) (incoming first) rest
+    let merged = Dict.fromList (List.zip label.params facts)
+    { state with known = Dict.union merged state.known }
+  | _ -> state
+
+block : Table -> Global.Name -> Frame -> State -> Anf.Block -> State
+let block table owner frame before b =
+  let initial = parameters frame before b.label
+  let state = List.foldl (step table frame) initial b.bindings
+  if frame.fn.id >= 0 then
+    state
+  else
+    let returned state value =
+      match Dict.get owner state.table with
+      | Some sig ->
+        let next = { sig with output = join sig.output value }
+        { state with table = Dict.insert owner next state.table }
+      | None -> state
+    match b.exit with
+    | Anf.Return id -> returned state (read state.known id)
+    | Anf.Recur args -> call state owner args
+    | Anf.Link _ args -> returned (call state owner args) Unknown
+    | _ -> state
+
+type Round = { sites : Dict Global.Name (Set Int), table : Table }
+
+observe : Table -> Global.Name -> Body -> Round -> Round
+let observe table owner body round =
+  let scan current known frame =
+    let start = { known = known, sites = Set.empty, table = current }
+    List.foldl (block table owner frame) start frame.fn.blocks
+  let inputs = (Dict.getOr { inputs = [], output = Unknown } owner table).inputs
+  let args = Dict.fromList (List.zip body.entry.fn.arguments inputs)
+  let state = scan round.table (Dict.union body.scalars args) body.entry
+  let nested current frame = (scan current Dict.empty frame).table
+  {
+    sites = Dict.insert owner state.sites round.sites,
+    table = List.foldl nested state.table body.extra
+  }
+
+let start _ body =
+  let seed = if body.local then Pending else Unknown
+  { inputs = List.map (fun _ -> seed) body.entry.fn.arguments, output = Pending }
+
+let complete _ sig =
+  let close value = if value = Pending then Unknown else value
+  { inputs = List.map close sig.inputs, output = close sig.output }
+
+// Start with no observations, add every caller, return and back edge,
+// then recheck with all remaining unknowns made explicit. Only publish
+// instruction choices from a complete, stable round.
+let solveWith bodies table fuel =
+  if fuel <= 0 then
+    Dict.empty
+  else
+    let observed = Dict.foldl (observe table) { sites = Dict.empty, table = table } bodies
+    if observed.table <> table then
+      solveWith bodies observed.table (fuel - 1)
+    else
+      let closed = Dict.map complete table
+      if closed = table then observed.sites else solveWith bodies closed (fuel - 1)
+
+internal solve : Dict Global.Name Body -> Dict Global.Name (Set Int)
+let solve bodies = solveWith bodies (Dict.map start bodies) 16
+
+internal needed : Anf.Function -> Bool
+let needed fn =
+  let candidate b =
+    match b.op with
+    | Anf.Native (DataOp.Get DataOp.Integer _ | DataOp.PushReserved DataOp.Integer _) _ -> true
+    | _ -> false
+  List.any (fun b -> List.any candidate b.bindings) fn.blocks
+
+internal apply : Bool -> Set Int -> Anf.Function -> Anf.Function
+let apply shadow sites fn =
+  let kind = DataOp.TaggedInt (DataOp.checked true shadow)
+  let update b =
+    if not (Set.member b.id sites) then
+      b
+    else
+      match b.op with
+      | Anf.Native (DataOp.Get DataOp.Integer bounds) args -> { b with
+        op = Anf.Native (DataOp.Get kind bounds) args
+      }
+      | Anf.Native (DataOp.PushReserved DataOp.Integer reservation) args -> { b with
+        op = Anf.Native (DataOp.PushReserved kind reservation) args
+      }
+      | _ -> b
+  let visit b = { b with bindings = List.map update b.bindings }
+  if Set.isEmpty sites then fn else { fn with blocks = List.map visit fn.blocks }

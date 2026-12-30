@@ -304,8 +304,10 @@ let tests = Test.describe "memory bounds and evidence" [
   Test.test "a materialized range reports one buffer outside its fill loop" (fun _ ->
     array "let f n = Array.range 0 n" (fun report ->
       match List.filter (fun site -> site.reason = MemoryCost.Buffer) report.sites with
-      | [site] -> not site.repeated && site.name = subject
+      | [site] -> not site.repeated && site.name = subject && not (has MemoryCost.IntegerBox report)
       | _ -> false)),
+  Test.test "an arbitrary range start can still allocate integer boxes" (fun _ ->
+    array "let f start n = Array.range start n" (fun report -> has MemoryCost.IntegerBox report)),
   Test.test "a private Boolean buffer can avoid its copy" (fun _ ->
     array "let f xs = Array.map (fun x -> if x then false else true) xs" (fun report ->
       has (MemoryCost.UniqueBuffer 0 MemoryCost.BufferOwner) report && report.cost.total.unique.allocation = zero && report.cost.total.always.allocation = once)),
