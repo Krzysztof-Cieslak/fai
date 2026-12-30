@@ -21,7 +21,8 @@ internal type Plan = {
   name : Global.Name,
   routes : Dict Int Route,
   slots : Int,
-  tails : Dict Int Global.Name
+  tails : Dict Int Global.Name,
+  totals : Dict Int Int
 }
 
 internal type Input = {
@@ -371,7 +372,8 @@ let analyze original =
     name = input.name,
     routes = Dict.empty,
     slots = 0,
-    tails = tails
+    tails = tails,
+    totals = Dict.empty
   }
   if fn.id >= 0 || not (List.isEmpty fn.captures) || Option.isSome fn.traversal || not (simple fn.shape.output && List.all simple fn.shape.inputs) || Dict.get (last fn.arguments) fn.repr <> Some Anf.Word then
     Err Anf.ContextLayout

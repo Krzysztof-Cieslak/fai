@@ -28,6 +28,16 @@ let rightShared ctx =
   RuntimeStats.measure ctx "returnRightShared" n (2 * ((n + 1) / 2 - n)) (fun stats ->
     RuntimeStats.count "outer scalar rows survive the heap suffix" (3 * n + 1 - 32) stats.peakLiveObjects)
 
+let counted left ctx =
+  let n = 100001
+  let job = if left then "returnCountLeft" else "returnCountRight"
+  let forks = n + (if left then n - 32 else 0)
+  RuntimeStats.measure ctx job n (0 - 2 * n) (fun stats -> Expect.all [
+    RuntimeStats.count "only first-child descent can retain a pending node" forks stats.allocations,
+    RuntimeStats.count "the wrapping total needs no box" (24 * forks) stats.allocatedBytes,
+    RuntimeStats.count "the second pass needs no extra space" forks stats.peakLiveObjects
+  ])
+
 let balanced ctx =
   RuntimeStats.measure ctx "returnBalanced" 14 0 (fun stats ->
     RuntimeStats.count "each branch reuses the same bounded storage" 32767 stats.allocations)
@@ -114,6 +124,67 @@ let arithmetic values =
   Expect.all [
     Expect.equal Int.toString (expected + 1 - 3 * expected) first,
     Expect.equal Int.toString expected second
+  ]
+
+type Terms =
+  | Literal Int
+  | Both Terms Terms
+  | Reversed Terms Terms
+  | Wrapped Terms
+
+let sum k terms =
+  match terms with
+  | Literal x -> x
+  | Both a b -> k + sum k a + sum k b
+  | Reversed a b -> sum k b + 7 + sum k a
+  | Wrapped x -> sum k x
+
+let sums values =
+  let build (tree, total) x =
+    if x % 3 = 0 then
+      (Wrapped (Both (Literal x) tree), total + x + 9223372036854775807)
+    else
+      (Reversed (Literal x) tree, total + x + 7)
+  let (tree, total) = List.foldl build (Literal 13, 13) values
+  let shared = sum 9223372036854775807 (Both tree tree)
+  let unique = sum 9223372036854775807 tree
+  Expect.all [
+    Expect.equal Int.toString (total + total + 9223372036854775807) shared,
+    Expect.equal Int.toString total unique
+  ]
+
+type Actions =
+  | Read (Unit -> Int / { Concurrency })
+  | Together Actions Actions
+  | Backwards Actions Actions
+
+let perform actions =
+  match actions with
+  | Read f -> f ()
+  | Together a b -> 1 + perform a + perform b
+  | Backwards a b -> perform b + perform a
+
+orderedSum : Test.Context -> Test.Check / { Concurrency }
+let orderedSum ctx =
+  let c = ctx.runtime.concurrency
+  let seen = c.channel 4
+  let record x =
+    let send _ =
+      let _ = c.send seen x
+      x
+    Read send
+  let left = Backwards (record 2) (record 1)
+  let right = Together (record 3) (record 4)
+  let result = perform (Together left right)
+  let _ = c.close seen
+  Expect.all [
+    Expect.equal Int.toString 12 result,
+    Expect.isTrue "the first syntactic operand always runs first" (Async.collect c seen = [
+      1,
+      2,
+      3,
+      4
+    ])
   ]
 
 type Choice =
@@ -219,6 +290,8 @@ let tests = Test.describe "return context storage" [
   Test.test "the last local row fits" (limit 32 0),
   Test.test "the first overflowing row uses the heap" (limit 33 1),
   Test.test "shared right descent keeps every pending scalar" rightShared,
+  Test.test "a running sum over a retained right spine needs no copies" (counted false),
+  Test.test "a running sum over a retained left spine preserves unvisited siblings" (counted true),
   Test.test "a retained balanced tree needs no temporary cells" balanced,
   Test.test "a shared subtree can follow a unique parent" mixed,
   Test.test "every pending left result can exceed the tagged range" wide,
@@ -233,6 +306,8 @@ let tests = Test.describe "return context storage" [
   Test.test "a callback can reduce a retained subtree again" reentrant,
   Test.test "two callbacks can suspend while sharing the same subtrees" sharedCallbacks,
   Test.test "prefix, middle and suffix effects keep their order" order,
+  Test.test "threading a total preserves leaf effects" orderedSum,
+  Test.property "a running total preserves wrapping and repeated subtrees" (Test.list Test.int) sums,
   Test.property "shared subtrees preserve operation order and wrapping" (Test.list Test.int) arithmetic,
   Test.property "a saved Float retains its exact bits" Test.floatAll floating
 ]

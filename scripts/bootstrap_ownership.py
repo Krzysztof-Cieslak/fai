@@ -818,18 +818,24 @@ def return_traversal(fn, types, blocks, down, up, plan):
     callback = plan.get("callback")
     check(type(callback) is bool and (not callback or args == ["word", "word"]),
           "invalid return callback")
+    summing = plan.get("summing", False)
+    check(type(summing) is bool and (not summing or (
+        not callback and len(entries) == 1 and fn["signature"]["result"] == "int")),
+        "invalid additive return")
     tails = plan.get("tails", [])
     check(isinstance(tails, list) and all(isinstance(row, list) and len(row) == 3
           and all(type(i) is int for i in row) for row in tails), "invalid return tail table")
     transfers = {source: (target, child) for source, target, child in tails}
     check(len(transfers) == len(tails), "duplicated return tail")
     leading = [*args[:-1], "int"] if callback else args[:-1]
+    descent = [*leading, "int"] if summing else leading
     for label in [up, *entries]:
         block = blocks[label]
         actual = [types.get(i) for i in block["params"]]
         expected = fn["signature"]["result"] if label == up else "word"
+        prefix = leading if label == up else descent
         check(not block["inherited"] and not (loans - set(fn.get("cursors", []))).intersection(block["params"])
-              and actual == [*leading, expected, "word"], "invalid return header")
+              and actual == [*prefix, expected, "word"], "invalid return header")
     result, frame = blocks[up]["params"][-2:]
     definitions = {label: {s[1]: s[3:5] for s in b["steps"] if s[0] == "eval"}
                    for label, b in blocks.items()}
@@ -860,8 +866,9 @@ def return_traversal(fn, types, blocks, down, up, plan):
                       for source, width in cells), "invalid return cells")
         size += sum(width for _, width in cells)
         end = blocks[push]["exit"]
-        check(end[:2] == ["jump", point["target"]] and len(end[2]) == len(leading) + 2
+        check(end[:2] == ["jump", point["target"]] and len(end[2]) == len(descent) + 2
               and end[2][-2] == point["child"], "invalid return descent")
+        check(not summing or pop in transfers, "additive return must resume in tail position")
         cell, owner, offset, rows = end[2][-1], frame, 0, []
         stores, reads = definitions[push], definitions[pop]
         for _, width in cells:
@@ -922,6 +929,29 @@ def return_traversal(fn, types, blocks, down, up, plan):
                for i in entries}
     regions.update({i: (blocks[up]["params"][:-2], link, None) for i, (link, _) in opened.items()})
 
+    def sum_edge(label, end, fixed, root):
+        prefix, value = end[2][:-2], end[2][-2]
+        if root is not None:
+            if end[1] == up:
+                op, terms = definitions[label].get(value, (None, []))
+                check(prefix == fixed[:-1] and op == ["arithmetic", "+"] and len(terms) == 2
+                      and terms[0] == fixed[-1] != terms[1], "wrong leaf contribution")
+            else:
+                check(prefix == fixed, "changed incoming total")
+            return
+        check(label in transfers and end[1] == down and prefix[:-1] == fixed, "wrong sum continuation")
+        known, total = set(fixed), result
+        for reg, (op, operands) in definitions[label].items():
+            if op[0] == "field" and operands == [frame]:
+                continue
+            if op[0] == "literal":
+                known.add(reg)
+                continue
+            check(op == ["arithmetic", "+"] and len(operands) == 2 and total in operands
+                  and operands[1 - operands.index(total)] in known, "nonlinear return sum")
+            total = reg
+        check(prefix[-1] == total, "lost partial sum")
+
     def callback_edge(label, end, fixed, called, root):
         f, before = fixed
         carry, actual, value, _ = end[2]
@@ -970,20 +1000,24 @@ def return_traversal(fn, types, blocks, down, up, plan):
                       or ((label, reg) in writes and not private.intersection(operands[1:])),
                       "private return link escaped")
         if label == 0:
-            check(end[:2] == ["jump", down] and len(end[2]) == len(leading) + 2
+            check(end[:2] == ["jump", down] and len(end[2]) == len(descent) + 2
                   and defs.get(end[2][-1]) == [["immediate", 1], []], "invalid initial return link")
-            if callback:
-                check([end[2][0], end[2][2]] == fn["parameters"]
-                      and defs.get(end[2][1]) == [["literal", 0], []], "invalid initial callback count")
+            if callback or summing:
+                check([*end[2][:-3], end[2][-2]] == fn["parameters"]
+                      and defs.get(end[2][-3]) == [["literal", 0], []],
+                      "invalid initial callback count" if callback else "invalid initial sum")
             else:
                 check(end[2][:-1] == fn["parameters"], "changed initial return arguments")
         elif end[0] == "jump" and end[1] in [up, *entries]:
             check(label in regions and regions[label] is not None, "missing return region")
             fixed, parent, root = regions[label]
-            check(len(end[2]) == len(leading) + 2 and (callback or end[2][:-2] == fixed)
+            prefix = leading if end[1] == up else descent
+            check(len(end[2]) == len(prefix) + 2 and (callback or summing or end[2][:-2] == fixed)
                   and not private.intersection(end[2][:-1]), "invalid return arguments")
             if callback:
                 callback_edge(label, end, fixed, called, root)
+            if summing:
+                sum_edge(label, end, fixed, root)
             if end[1] == up:
                 check(end[2][-1] == parent, "wrong enclosing return link")
                 continue

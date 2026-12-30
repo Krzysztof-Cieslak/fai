@@ -171,6 +171,7 @@ let clean cc f = Wire.cleanup cc f
 let allocating cc x = Wire.cleanup cc (fun _ -> [x])
 type Expr = Number Int | Minus Expr Expr
 let value tree = match tree with | Number x -> x | Minus a b -> value a - value b
+let leaves tree = match tree with | Number _ -> 1 | Minus a b -> leaves a + leaves b
 let reduce op t = match t with | Number x -> x | Minus a b -> op (reduce op a) (reduce op b)
 type Rose = | Node (List Rose)
 let size r = match r with | Node kids -> 1 + forest kids
@@ -223,6 +224,9 @@ let forest xs = match xs with | [] -> 0 | t :: rest -> size t + forest rest
                    for row in value["findings"]), value
         assert any(row["kind"] == "stackContexts" and row["bytes"] == 768 and "32" in row["message"]
                    for row in value["findings"]), value
+        leaves = self.compare("query", "memory", "Main.leaves", "--explain")
+        assert any(row["kind"] == "contextLoop" and "one return point" in row["message"]
+                   and "running Int total" in row["message"] for row in leaves["findings"]), leaves
         combine = self.compare("query", "memory", "Main.reduce", "--explain")
         assert combine["total"]["stack"] == "unknown" and combine["traversal"]["stack"] == "constant"
         assert combine["conditions"][0]["parameter"] == {"name": "t", "index": 2}

@@ -20,6 +20,7 @@ type Context = {
   flow : TraversalFlow.Graph,
   fn : Owned.Function,
   schedule : Schedule,
+  summing : Bool,
   tails : Dict Int (Int * Int),
   up : Anf.Label
 }
@@ -190,18 +191,43 @@ let callbackUses ctx block region =
       | _ -> true
     List.all valid block.steps
 
+// In an additive loop the descending header has one extra raw Int.
+// A leaf adds it to its own result. A handler can only add independent
+// terms to the returned number and pass it to the final child.
+let sumEdge ctx block current target args =
+  let carried = prefix (prefix args)
+  if current.root >= 0 then
+    if target = ctx.up.id then
+      match TraversalFlow.definition (last (prefix args)) block.steps with
+      | Some (Anf.Arithmetic "+" total value) ->
+        prefix current.fixed = carried && total = last current.fixed && total <> value
+      | _ -> false
+    else
+      current.fixed = carried
+  else
+    let advance (total, known) step =
+      match step with
+      | Owned.Eval { id, op = Anf.Literal _ | _ } None -> (total, Set.insert id known)
+      | Owned.Eval { op = Anf.Field base _ _ | _ } None ->
+        (if base = last ctx.up.params then total else -1, known)
+      | Owned.Eval { id, op = Anf.Arithmetic "+" x y | _ } None ->
+        let linear = (x = total && Set.member y known) || (y = total && Set.member x known)
+        (if linear then id else -1, known)
+      | Owned.Eval _ _ -> (-1, known)
+      | _ -> (total, known)
+    let (next, _) = List.foldl advance (slot ctx.up, Set.fromList current.fixed) block.steps
+    target <> ctx.up.id && Dict.member block.label.id ctx.tails && next >= 0 && prefix carried = current.fixed && last carried = next
+
 let transfer ctx block region target args =
   let link = last args
   let private id = Set.member id ctx.schedule.links
   let ordinary = not (List.any private (prefix args))
   if block.label.id = 0 then
     let original =
-      if ctx.callback then
+      if ctx.callback || ctx.summing then
         let count = last (prefix (prefix args))
-        [
-          first args,
-          last (prefix args)
-        ] = ctx.fn.original.arguments && TraversalFlow.definition count block.steps = Some (Anf.Literal 0)
+        let initial = List.append (prefix (prefix (prefix args))) [last (prefix args)]
+        initial = ctx.fn.original.arguments && TraversalFlow.definition count block.steps = Some (Anf.Literal 0)
       else
         prefix args = ctx.fn.original.arguments
     ordinary && original && TraversalFlow.definition link block.steps = Some (Anf.Immediate 1)
@@ -211,6 +237,8 @@ let transfer ctx block region target args =
       let same =
         if ctx.callback then
           callbackEdge ctx block current target args
+        else if ctx.summing then
+          sumEdge ctx block current target args
         else
           prefix (prefix args) = current.fixed
       if target = ctx.up.id then
@@ -302,7 +330,14 @@ let valid fn loop plan =
   let frame = last loop.up.params
   let leading = List.append (prefix shape.inputs) (if plan.callback then [Anf.Raw] else [])
   let up = List.append leading [shape.output, Anf.Word]
-  let down = List.append leading [Anf.Word, Anf.Word]
+  let down =
+    List.append leading (if plan.summing then
+      [Anf.Raw, Anf.Word, Anf.Word]
+    else
+      [Anf.Word, Anf.Word])
+  let sum =
+    not plan.summing || (not plan.callback && shape.output = Anf.Raw && Dict.size entries = 1 && List.all (fun point ->
+      Dict.member point.resume plan.tails) plan.points)
   let initial =
     match Dict.get 0 flow.blocks with
     | Some { exit = Anf.Jump id _ | _ } -> id = loop.down.id
@@ -317,7 +352,7 @@ let valid fn loop plan =
       shape.inputs = [Anf.Word, Anf.Word]
     else
       not (List.any (fun p -> p.needsCallback) plan.points)
-  if not (initial && List.isEmpty loop.paths && bounded && headers && callback && distinct fn.blocks) || List.head (List.reverse shape.inputs) <> Some Anf.Word then
+  if not (initial && List.isEmpty loop.paths && bounded && headers && callback && sum && distinct fn.blocks) || List.head (List.reverse shape.inputs) <> Some Anf.Word then
     false
   else
     match TraversalFlow.handlers flow loop.up.id frame (slot loop.up) count with
@@ -339,6 +374,7 @@ let valid fn loop plan =
         flow = flow,
         fn = fn,
         schedule = schedule,
+        summing = plan.summing,
         tails = plan.tails,
         up = loop.up
       }

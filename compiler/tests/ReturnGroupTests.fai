@@ -73,7 +73,7 @@ let memory _ =
       let total = report.cost.total
       Expect.all [
         Expect.isTrue "the report includes all group members" (List.any (fun site ->
-          site.reason = MemoryCost.ReturnLoop 2 3 1) report.sites),
+          site.reason = MemoryCost.ReturnLoop 2 3 1 false) report.sites),
         Expect.isTrue "bounded traversal stack for either entry" (total.always.stack = MemoryCost.Constant),
         Expect.isTrue "the caller can retain the entire forest" (total.always.cells = MemoryCost.MayRepeat),
         Expect.isTrue "all pending links can move through the original graph" (total.unique.allocation = MemoryCost.AtMost 0)

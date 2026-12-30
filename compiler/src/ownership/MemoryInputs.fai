@@ -413,7 +413,7 @@ let descendants fn spines copied params =
 // neither guarantee.
 let returns source loop plan params sizes =
   let arity = List.length source.arguments
-  let position = if plan.callback then arity else arity - 1
+  let position = if plan.callback || plan.summing then arity else arity - 1
   let slot i ids = Option.withDefault (-1) (List.head (List.drop i ids))
   let root = slot (arity - 1) source.arguments
   let input =
@@ -432,7 +432,7 @@ let returns source loop plan params sizes =
     let own = if label = loop.down then Dict.foldl inherit layouts sizes else layouts
     (Dict.insert cursor input (invariant table label), own)
   let (down, known) = List.foldl prepare (invariant params loop.up, sizes) plan.entries
-  let frame = slot (position + 1) loop.up.params
+  let frame = slot (List.length loop.up.params - 1) loop.up.params
   let resumes = Set.fromList (List.map (fun point -> point.resume) plan.points)
   let remember (table, layouts) point =
     let kind = if Set.member point.push resumes then MemoryCost.Fresh else input

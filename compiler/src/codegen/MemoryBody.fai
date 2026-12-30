@@ -203,7 +203,7 @@ let traversal fn buffered id =
           let cells = List.length point.cells
           if cells > n then cells else n
         let loop =
-          MemoryCost.ReturnLoop (List.length plan.entries) (List.length plan.points) (List.foldl widest 0 plan.points)
+          MemoryCost.ReturnLoop (List.length plan.entries) (List.length plan.points) (List.foldl widest 0 plan.points) plan.summing
         if buffered then
           List.append (notice loop) (notice (MemoryCost.ReturnBuffer NativeReturnBuffer.capacity NativeReturnBuffer.bytes))
         else

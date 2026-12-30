@@ -83,7 +83,7 @@ let ordinary options source =
   inspect options source (fun loop calls _ ->
     Expect.isTrue "unsupported visits preserve the original calls" (Option.isNone loop && calls > 0))
 
-let memory source count width =
+let memory source count width summing =
   let (_, reply) = Query.get (FunctionalBackend.MemoryOf name) (DataTests.source source)
   match reply.result with
   | Ok (FunctionalBackend.Memory report) ->
@@ -93,7 +93,7 @@ let memory source count width =
       Expect.isTrue "the traversal has bounded stack even if shared" (cost.always.stack = MemoryCost.Constant),
       Expect.isTrue "an exclusive graph covers the entire traversal" (cost.unique.allocation = MemoryCost.AtMost 0),
       Expect.isTrue "the report counts the return points and cells" (List.any (fun s ->
-        s.reason = MemoryCost.ReturnLoop 1 count width) report.sites)
+        s.reason = MemoryCost.ReturnLoop 1 count width summing) report.sites)
     ]
   | _ -> Expect.fail source
 
@@ -170,6 +170,22 @@ let wrongTag step =
 let wrongWidth point =
   let widen (owner, width) = (owner, width + 1)
   { point with cells = List.map widen point.cells }
+
+let alterSum entry resume plan blocks =
+  let change step =
+    match step with
+    | Owned.Eval ({ op = Anf.Literal 0 | _ } as b) None ->
+      if entry then Owned.Eval { b with op = Anf.Literal 1 } None else step
+    | Owned.Eval ({ op = Anf.Arithmetic "+" x y | _ } as b) None ->
+      Owned.Eval { b with op = Anf.Arithmetic "-" x y } None
+    | _ -> step
+  let rewrite block =
+    let handler = List.any (fun p -> p.resume = block.label.id) plan.points
+    if entry = (block.label.id = 0) && resume = handler then
+      { block with steps = List.map change block.steps }
+    else
+      block
+  (plan, List.map rewrite blocks)
 
 let extra plan blocks =
   match (plan.points, blocks) with
@@ -276,27 +292,50 @@ let bufferReport _ =
     Expect.isTrue "the storage decision changes the evidence but leaves the worst case intact" (cost = same && on = restored && off = cold)
   | _ -> Expect.fail "missing or stale local return storage"
 
-let edited _ =
+let edit firstSource secondSource =
   let db = FunctionalBackend.empty 4096
   let run text saved =
     let code = Bytes.fromString ("module M\n" ++ text ++ "\nlet steady n = n + 1")
     FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] (FunctionalBackend.put "M" code saved)
-  let first = run difference db
-  let next = run excess first.db
+  let first = run firstSource db
+  let next = run secondSource first.db
   let broken = run (tree ++ "let f t = unknown t") next.db
-  let back = run difference broken.db
+  let back = run firstSource broken.db
   let other = FunctionalBackend.Object (Global.name "M" "steady")
   Expect.all [
     Expect.isTrue "both valid revisions compile" (List.isEmpty first.output.diagnostics && List.isEmpty next.output.diagnostics),
-    Expect.isTrue "losing a cell changes the object but leaves siblings warm" (first.output.objects <> next.output.objects && not (List.member other next.trace.runs)),
-    Expect.isTrue "the ordinary calls match a fresh build" (next.output = (run excess db).output),
+    Expect.isTrue "changing a return changes the object but leaves siblings warm" (first.output.objects <> next.output.objects && not (List.member other next.trace.runs)),
+    Expect.isTrue "the revised object matches a fresh build" (next.output = (run secondSource db).output),
     Expect.isTrue "repair restores the original object" (not (List.isEmpty broken.output.diagnostics) && first.output = back.output)
   ]
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "reusable return contexts" [
   Test.test "different operations have distinct return points" (fun _ -> contexts expression 6),
-  Test.test "a partial sum loop still needs the left return" (fun _ -> contexts count 2),
+  Test.test "a count resumes only after the first child" (fun _ -> contexts count 1),
+  Test.test "the sum header must start at zero" (fun _ -> corrupt count (alterSum true false)),
+  Test.test "the leaf cannot subtract the incoming total" (fun _ ->
+    corrupt count (alterSum false false)),
+  Test.test "a return must add its contribution exactly once" (fun _ ->
+    corrupt count (alterSum false true)),
+  Test.test "the partial total has a distinct header slot" (fun _ ->
+    corrupt count (fun plan blocks -> ({ plan with summing = false }, blocks))),
+  Test.test "the count has a single graph-conditioned return point" (fun _ ->
+    memory count 1 1 true),
+  Test.test "an operator edit can lose and restore the running total" (fun _ ->
+    edit count (tree ++ "let f t = match t with | Tip _ -> 0 | Fork a b -> 1 + f a - f b")),
+  Test.test "a pair of integer results can pass a running total" (fun _ ->
+    contexts (tree ++ "let f t = match t with | Tip x -> x | Fork a b -> f a + f b") 1),
+  Test.test "an invariant contributes to the running total" (fun _ ->
+    contexts (tree ++ "let f k t = match t with | Tip x -> x | Fork a b -> k + f k b + f k a") 1),
+  Test.test "passing through an extra constructor preserves the total" (fun _ ->
+    contexts "type T = End | Skip T | Fork T T\nlet f t = match t with | End -> 1 | Skip x -> f x | Fork a b -> f a + f b" 1),
+  Test.test "a nonlinear use of the left result needs both return points" (fun _ ->
+    contexts (tree ++ "let f t = match t with | Tip x -> x | Fork a b -> f a * 2 + f b") 2),
+  Test.test "adding the left result twice cannot absorb an incoming total" (fun _ ->
+    contexts (tree ++ "let f t =\n  match t with\n  | Tip x -> x\n  | Fork a b ->\n    let n = f a\n    n + n + f b") 2),
+  Test.test "float addition preserves its original grouping" (fun _ ->
+    contexts "type T = Num Float | Add T T\nlet f t = match t with | Num x -> x | Add a b -> f a + f b" 2),
   Test.test "a subtraction saves its first result in operand order" (fun _ ->
     contexts difference 2),
   Test.test "a conditional suffix uses both returned results" (fun _ -> contexts height 2),
@@ -353,8 +392,8 @@ let tests = Test.describe "reusable return contexts" [
     refusal "type T = Tip Int | Wide T T T T T T T T T\nlet f t = match t with | Tip n -> n | Wide a _ _ _ _ _ _ _ b -> f a * f b" Anf.ContextLayout),
   Test.test "a direct postorder helper receives both results" (fun _ -> helper false),
   Test.test "an inlined postorder helper keeps its joins" (fun _ -> helper true),
-  Test.test "expression storage depends on the input graph" (fun _ -> memory expression 6 1),
-  Test.test "nested storage keeps the two credits distinct" (fun _ -> memory nested 2 2),
+  Test.test "expression storage depends on the input graph" (fun _ -> memory expression 6 1 false),
+  Test.test "nested storage keeps the two credits distinct" (fun _ -> memory nested 2 2 false),
   Test.test "a duplicated visit keeps ordinary recursion" (fun _ -> ordinary settings repeated),
   Test.test "a changing invariant cannot silently reuse the caller's value" (fun _ ->
     ordinary settings changes),
@@ -381,5 +420,6 @@ let tests = Test.describe "reusable return contexts" [
   Test.test "the continuation cannot silently change width" (fun _ ->
     corrupt nested (wrongPoint wrongWidth)),
   Test.test "a resume block cannot bypass the dispatch chain" (fun _ -> corrupt difference extra),
-  Test.test "editing continuation liveness and repairing an error match cold compilation" edited
+  Test.test "editing continuation liveness and repairing an error match cold compilation" (fun _ ->
+    edit difference excess)
 ]

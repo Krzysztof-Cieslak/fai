@@ -53,6 +53,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reference fields together without separately acquiring the parent link.
   Binary reductions can keep up to 32 pending cells for a retained input
   in the same frame. `fai query memory` reports this as `stackContexts`.
+  Integer tree sums such as `1 + count left + count right` can pass the
+  running total into the second child without saving another result.
 - The compiler writes tokens directly into arrays and releases temporary
   layout data after parsing. Ordinary checks keep the standard library's
   syntax and referenced names without retaining its token buffers. Type

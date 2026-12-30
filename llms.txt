@@ -3403,8 +3403,9 @@ Build/run it with `fai run Tasks.fai`; check the laws with `fai test Tasks.fai`.
   Small same-file mutually recursive functions can also share a traversal
   frame, as in `size` and `sizeForest` in `samples/Trees.fai`.
   A single recursive result added to an evaluated `Int` can also use a hidden
-  accumulator, relying on exact wrapping integer addition. Float sums retain
-  their original grouping.
+  accumulator, relying on exact wrapping integer addition. A binary count
+  such as `1 + count left + count right` can pass the accumulated result
+  directly into the second child. Float sums retain their original grouping.
   Returning `(Int, state)` is still an ordinary tuple operation. Supported native
   targets can pass that result in two registers, preserving state ownership and
   rebuilding a boxed tuple at first-class boundaries.

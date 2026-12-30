@@ -1249,6 +1249,9 @@ would exceed the available storage. The stack bound includes those calls.
 example, `Postorder.eval` can keep 32 pending binary nodes in 768 bytes.
 The prefix ends at the first reused heap cell or when all rows are full.
 Deeper shared paths can still need heap copies.
+For an integer tree sum, `contextLoop` can report a running total. For
+example, `BinaryTrees.count` in `samples/algorithms` needs one return
+point per branch: the second child continues in tail position.
 For `Postorder.evalWith`, `traversal` excludes the function-value call
 while `total` also includes the supplied number reader. Passing an Int
 through that call can still require a box.
