@@ -53,7 +53,7 @@ let functions = group "function total" [
   ("TextPairs", "contains isEmpty"),
   ("Url", "effectivePort fragment host isAlnumCode isAlphaCode isHttps isSome isUnreserved path popSegment port"),
   ("Url", "query queryKeyEnd scheme schemeTail someNonEmpty userinfo validAuthorityBytes"),
-  ("Vector", "clamp depth inside isEmpty length localIndex occupied slot span used")
+  ("Vector", "clamp depth inside isEmpty length localIndex needsPadding occupied slot span used")
 ]
 
 let initializers = group "initializer total" [

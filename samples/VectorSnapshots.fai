@@ -21,4 +21,12 @@ let extended = insertRow 32 (Vector.fromList ["red", "green"]) sketch
 example: Vector.length extended = 98
 example: Vector.toList (Vector.slice 32 35 extended) = ["red", "green", "blue"]
 example: Vector.last (Vector.push "black" extended) = Some "black"
+
+// An undo at a full boundary can keep the entire tree. On a shorter
+// block, compare the visible pixels because undo can leave a spare slot.
+let tile = Vector.init 1024 identity
+example: Vector.pop (Vector.push 1024 tile) = Some (1024, tile)
+example: match extended |> Vector.push "black" |> Vector.pop with
+| Some (color, original) -> color = "black" && Vector.toArray original = Vector.toArray extended
+| None -> false
 forall v: Vector.toList (Vector.reverse v) = List.reverse (Vector.toList v)

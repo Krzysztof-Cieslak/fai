@@ -175,10 +175,142 @@ let mapping ctx =
     Expect.isTrue "release input blocks during the traversal" (stats.peakLiveObjects <= 2 * blocks 32769 + 4)
   ])
 
-let stable mode base cost =
-  RuntimeStats.bounded mode 64 8192 (fun _ ->
-    32) (fun n stats ->
-    RuntimeStats.count "only end growth" (2 * blocks base + cost * n) stats.allocations)
+let stable mode base answer =
+  RuntimeStats.bounded mode 64 8192 (fun _ -> answer) (fun _ stats -> storage base stats)
+
+let sharedPadding mode base copies =
+  RuntimeStats.bounded mode 1 65537 (fun _ ->
+    base + 31) (fun _ stats -> Expect.all [
+    RuntimeStats.count "only the path to the new slot is copied" copies stats.arrayCopies,
+    RuntimeStats.count "a node and its array at each copied level" (2 * (blocks base + copies)) stats.allocations,
+    RuntimeStats.count "the snapshot and changed tree coexist" stats.allocations stats.peakLiveObjects
+  ])
+
+let shifted ctx =
+  let same before after = Expect.all [
+    RuntimeStats.count "the slice already supplies the complete result" before.allocations after.allocations,
+    RuntimeStats.count "no additional temporary paths" before.peakLiveBytes after.peakLiveBytes,
+    RuntimeStats.count "no new copies of shared boundary buffers" before.arrayCopies after.arrayCopies
+  ]
+  RuntimeStats.measure ctx "vectorHeightShifted" 0 79 (fun original ->
+    RuntimeStats.measure ctx "vectorHeightShifted" 65537 79 (same original))
+
+let observed ctx =
+  RuntimeStats.measure ctx "vectorHeightObserved" 513 1024 (fun stats ->
+    Expect.isTrue "reading the grown value requires a real sibling and root" (stats.allocations >= 66 + 6 * 513))
+
+// The second use of grown keeps the oracle on the public two-call path.
+let reference x v =
+  let grown = Vector.push x v
+  let result = Vector.pop grown
+  if Vector.length grown = Vector.length v + 1 then result else None
+
+let adjacent x v =
+  let grown = Vector.push x v
+  Vector.pop grown
+
+let equivalent v item =
+  let expected = reference item v
+  let actual = Vector.pop (Vector.push item v)
+  let piped = v |> Vector.push item |> Vector.pop
+  let bound = adjacent item v
+  match expected with
+  | Some (last, rest) ->
+    actual = expected && piped = expected && bound = expected && last = item && Vector.toArray v = Vector.toArray rest && Vector.pop (Vector.push item rest) = reference item rest
+  | None -> false
+
+let history (a, b, x) =
+  let source = Vector.init 2177 identity
+  let start = Int.floorMod a 2100
+  let finish = start + Int.floorMod b 2178
+  let slice = Vector.slice start finish source
+  let reversed = Vector.reverse slice
+  let shorter =
+    match Vector.pop reversed with
+    | Some (_, rest) -> rest
+    | _ -> Vector.empty
+  let appended = Vector.append shorter slice
+  Expect.all [
+    Expect.isTrue "unaligned slice" (equivalent slice x),
+    Expect.isTrue "exchanged end gaps" (equivalent reversed x),
+    Expect.isTrue "an already padded end" (equivalent shorter x),
+    Expect.isTrue "a transferred source leaf" (equivalent appended x),
+    Expect.isTrue "the original alignment survived all operations" (Vector.get start source = Some start)
+  ]
+
+let padding size _ =
+  let before = Vector.init size identity
+  match Vector.pop (Vector.push (-1) before) with
+  | Some (item, after) ->
+    let table = HashDict.singleton after 42
+    Expect.all [
+      Expect.equal Int.toString (-1) item,
+      Expect.isTrue "the new slot is visible to structural equality" (before <> after),
+      Expect.isTrue "only the padding changed" (Vector.toArray before = Vector.toArray after),
+      Expect.isTrue "the next push reuses the same unused slot" (Vector.pop (Vector.push 7 after) = Some (7, after)),
+      Expect.isTrue "hash lookup agrees with two separate calls" (Option.andThen (fun (_, v) ->
+        HashDict.get v table) (reference 999 before) = Some 42)
+    ]
+  | None -> Expect.fail "the pushed element disappeared"
+
+let whole _ =
+  let high = 9223372036854775807
+  let low = -9223372036854775808
+  let full = Vector.init 32768 identity
+  let cropped = Vector.drop 17 full
+  Expect.all [
+    Expect.isTrue "empty input" (Vector.pop (Vector.push high Vector.empty) = Some (high, Vector.empty)),
+    Expect.isTrue "a singleton gains a spare for a full-width word" (equivalent (Vector.singleton high) low),
+    Expect.isTrue "first full leaf" (equivalent (Vector.take 32 full) low),
+    Expect.isTrue "exactly one tall root" (Vector.pop (Vector.push high full) = Some (high, full)),
+    Expect.isTrue "a full physical end with an offset" (Vector.pop (Vector.push low cropped) = Some (low, cropped)),
+    Expect.isTrue "the earlier snapshot keeps both endpoints" (Vector.head full = Some 0 && Vector.last full = Some 32767)
+  ]
+
+let boundary n _ =
+  let source = Vector.init (n + 33) identity
+  let before = Vector.take (n - 1) source
+  let after = Vector.take (n + 1) source
+  let cropped = Vector.slice (n - 1) (n + 1) source
+  let suffix = Vector.drop 1 (Vector.take n source)
+  Expect.all [
+    Expect.isTrue "the last slot of the old level" (equivalent before n),
+    Expect.isTrue "the first item in the new level" (equivalent after n),
+    Expect.isTrue "two elements straddling the boundary" (equivalent cropped n),
+    Expect.isTrue "leading gap at a full boundary" (equivalent suffix n),
+    Expect.isTrue "trailing gap after reversal" (equivalent (Vector.reverse suffix) n)
+  ]
+
+let sharedEnds ctx =
+  let original = Vector.init 32768 identity
+  let edit n =
+    let part = Vector.drop n original
+    let result = part |> Vector.push (-n) |> Vector.pop
+    let held = reference (-n) part
+    if result = held then Option.map (fun (_, rest) -> rest = part) result else None
+  let (full, short) =
+    Async.parallel2 ctx.runtime.concurrency (fun _ -> edit 15) (fun _ -> edit 1025)
+  Expect.all [
+    Expect.isTrue "retaining all 32 root children allows a complete transfer" (full = Some true),
+    Expect.isTrue "losing a whole child leaves room for one extra slot" (short = Some false),
+    Expect.isTrue "the original has both endpoints" (Vector.head original = Some 0 && Vector.last original = Some 32767)
+  ]
+
+let floating (values, x) =
+  Expect.isTrue "including signed zero and NaN payloads" (equivalent (Vector.fromList values) x)
+
+let closureResult _ =
+  let fs = Vector.init 1024 (fun i -> fun x -> i + x)
+  let saved = 1042
+  match Vector.pop (Vector.push (fun x -> saved - x) fs) with
+  | Some (last, rest) ->
+    let call item = item 1
+    Expect.all [
+      Expect.equal Int.toString 42 (last 1000),
+      Expect.isTrue "the previous last function keeps its capture" (Option.map call (Vector.last rest) = Some 1024),
+      Expect.isTrue "the first function keeps its capture" (Option.map call (Vector.head fs) = Some 1)
+    ]
+  | None -> Expect.fail "lost the returned function"
 
 let concurrent ctx =
   let jobs = Deque.fromList (List.range 0 67)
@@ -223,6 +355,27 @@ let tests = Test.describe "persistent vector" [
     33) (fun _ stats ->
     RuntimeStats.count "only nodes and leaf buffers" (2 * blocks 33) stats.allocations)),
   Test.test "a type-changing map can recycle nodes" mapping,
-  Test.test "refilling a shortened leaf keeps bounded storage" (stable "vectorCycle" 1040 0),
-  Test.test "oscillating across a full root keeps bounded storage" (stable "vectorHeight" 1024 6)
+  Test.test "refilling a shortened leaf keeps bounded storage" (stable "vectorCycle" 1040 32),
+  Test.test "a full leaf can return through a binding" (stable "vectorHeightLeaf" 32 32),
+  Test.test "an immediate pop of a pushed full root avoids the extra level" (stable "vectorHeight" 1024 32),
+  Test.test "an immediate pop of a tall root avoids the extra path" (stable "vectorHeightTall" 32768 32768),
+  Test.test "piped operations transfer the full root" (stable "vectorHeightPipe" 1024 1024),
+  Test.test "keeping the input does not copy a full root" (stable "vectorHeightShared" 1024 1055),
+  Test.test "an offset full root transfers its existing children" shifted,
+  Test.test "a newly padded child array retains its reserved storage" (stable "vectorNewEdge" 64 64),
+  Test.test "a shared leaf gains one spare through a single path copy" (sharedPadding "vectorNewLeafShared" 1039 3),
+  Test.test "a shared interior edge gains a spare above the leaf" (sharedPadding "vectorNewEdgeShared" 1056 2),
+  Test.test "a shared spare needs no copying" (stable "vectorSpareShared" 1040 2109),
+  Test.test "observed growth still builds the intermediate vector" observed,
+  Test.test "a partial leaf acquires exactly one padding slot" (padding 31),
+  Test.test "an aligned edge acquires one empty child" (padding 64),
+  Test.test "an interior path preserves its new empty child" (padding 1056),
+  Test.test "immediate end operations preserve full roots and wide words" whole,
+  Test.test "padding on either side of a full leaf" (boundary 32),
+  Test.test "padding on either side of the first full branch" (boundary 1024),
+  Test.test "padding on either side of a tall branch" (boundary 32768),
+  Test.test "two tasks can take different physical ends of the same vector" sharedEnds,
+  Test.test "a returned function keeps its environment" closureResult,
+  Test.property "end operations agree structurally across shared and rearranged slices" (Test.tuple3 Test.int Test.int Test.int) history,
+  Test.property "end operations preserve raw Float slots" (Test.tuple2 (Test.list Test.floatAll) Test.floatAll) floating
 ]

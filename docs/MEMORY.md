@@ -212,6 +212,14 @@ retired; IDs are not reused).
   logical elements. Shape and padding affect structural equality, so compare
   `toArray` results for content equality. `forall` and `Test.vector` generate
   and shrink through `fromList`.
+  A push immediately consumed by pop uses the right edge's physical end,
+  including the leading gap. At a full root, shrink and compaction would
+  discard the entire new level. Existing spare slots would regain their
+  original contents. In either case the worker can return the original
+  tree. Otherwise it extends only the first array that needs a new padding
+  slot, copying shared paths as usual. An intermediate vector observed
+  elsewhere still materializes. Separate direct and piped worker entries
+  preserve operand order and the generic calling convention.
 
 - `Deque 'a` adapts the padded finger tree in [Lorenzen, Leijen and
   Swierstra, §4.3](https://doi.org/10.1145/3607840) to both ends. An outer

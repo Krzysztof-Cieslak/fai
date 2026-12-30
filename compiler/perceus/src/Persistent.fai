@@ -252,6 +252,52 @@ let refill n v =
     | Some (x, rest) -> if x = n then refill (n - 1) rest else -1
     | None -> -1
 
+let throughBinding n v =
+  if n <= 0 then
+    Vector.length v
+  else
+    let grown = Vector.push n v
+    match Vector.pop grown with
+    | Some (x, rest) -> if x = n then throughBinding (n - 1) rest else -1
+    | None -> -1
+
+let pipeEnd n v =
+  if n <= 0 then
+    Vector.length v
+  else
+    match v |> Vector.push n |> Vector.pop with
+    | Some (x, rest) -> if x = n then pipeEnd (n - 1) rest else -1
+    | None -> -1
+
+let keepHeight n =
+  let input = vector 1024
+  let at = refill n input
+  at + indexed 1023 input
+
+let shiftedHeight n =
+  let input = vector 1024
+  let middle = Vector.drop 15 input
+  refill n middle + indexed 32 input
+
+let keepPartial size n =
+  let input = vector size
+  let at = refill n input
+  at + indexed (size - 1) input
+
+let keepSpare n =
+  match Vector.pop (vector 1040) with
+  | Some (last, input) -> refill n input + indexed 1038 input + last
+  | None -> -1
+
+let observed n v =
+  if n <= 0 then
+    Vector.length v
+  else
+    let grown = Vector.push n v
+    match Vector.pop grown with
+    | Some (x, rest) -> if x = n && Vector.last grown = Some x then observed (n - 1) rest else -1
+    | None -> -1
+
 let mappedVector n =
   let flags = Vector.map (fun x -> x % 2 = 0) (vector n)
   let verify i even = if i >= 0 && even = (i % 2 = 0) then i + 1 else -1
@@ -301,6 +347,16 @@ let select name =
   | "emptyPops" -> Some (fun n -> emptyLoop n Deque.empty)
   | "vectorCycle" -> Some (fun n -> refill n (vector 1040))
   | "vectorHeight" -> Some (fun n -> refill n (vector 1024))
+  | "vectorHeightLeaf" -> Some (fun n -> throughBinding n (vector 32))
+  | "vectorHeightTall" -> Some (fun n -> throughBinding n (vector 32768))
+  | "vectorHeightPipe" -> Some (fun n -> pipeEnd n (vector 1024))
+  | "vectorHeightShared" -> Some keepHeight
+  | "vectorHeightShifted" -> Some shiftedHeight
+  | "vectorHeightObserved" -> Some (fun n -> observed n (vector 1024))
+  | "vectorNewEdge" -> Some (fun n -> throughBinding n (vector 64))
+  | "vectorNewLeafShared" -> Some (fun n -> keepPartial 1039 n)
+  | "vectorNewEdgeShared" -> Some (fun n -> keepPartial 1056 n)
+  | "vectorSpareShared" -> Some keepSpare
   | "vectorMap" -> Some mappedVector
   | "vectorReverse" -> Some reversed
   | _ -> None

@@ -187,6 +187,10 @@ Snapshots copy only affected paths. Slices clamp both bounds and include the
 start but exclude the end. They preserve complete subtrees and release excluded
 elements. Concatenation visits the right input by leaf and shares aligned
 blocks. `Test.vector` and `forall` build from lists so indices stay valid.
+An immediately popped push can return the new item and the existing tree
+without building a transient level. Where ordinary growth would leave a
+new slot, the result gains the same padding: the first live item in a leaf,
+or `Empty` in a branch. Direct and piped calls retain operand order.
 
 Subset checks visit the existing tree or table directly. `List.drop` and
 `List.dropWhile` transfer a suffix without rebuilding its first link, including
