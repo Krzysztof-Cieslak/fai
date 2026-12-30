@@ -182,6 +182,15 @@ retired; IDs are not reused).
   the group before borrowing or native call-graph analysis. A changed body
   invalidates all affected copies. An unchanged rejection cuts off there.
 
+  A complete read of a private return cell can move its owned words and
+  scalar bits together. The generated code checks the full header expected
+  by that handler, including its one local reference, before any transfer.
+  The only producers are private dynamic constructions with a verified
+  link. No user input can enter that path. A matching reconstruction can
+  replace the tag and bitmap in place. A final scalar pop releases the
+  empty storage after the transfer. Sparse reads and incompatible
+  reconstructions keep the usual ownership steps.
+
 - A fold over a user tree can use the same context technique when it
   threads a uniform accumulator through two children in either order.
   The first child supplies the state for an optional callback, the second

@@ -49,6 +49,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Read-only arguments passed unchanged can stay borrowed across all visits.
   Small mutually recursive traversals in one file, such as a rose tree and
   its list of children, can share the same native frame.
+  Complete transfers from private pending cells can now move scalar and
+  reference fields together without separately acquiring the parent link.
 - The compiler writes tokens directly into arrays and releases temporary
   layout data after parsing. Ordinary checks keep the standard library's
   syntax and referenced names without retaining its token buffers. Type

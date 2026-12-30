@@ -121,7 +121,7 @@ class NativeControls(unittest.TestCase):
             verify.controls("Unclassified", result, result)
 
     def branches(self, cost):
-        entry = {"imports": ["fai_reset_fields"], "selfCalls": 0, "dupCalls": 2}
+        entry = {"imports": ["fai_reset_fields", "fai_free"], "selfCalls": 0, "dupCalls": 0}
         return {"native": {"BranchFields.eval": entry}, "signatures": "t", "locals": "l",
                 "counters": {"allocations": cost}}
 
@@ -130,9 +130,21 @@ class NativeControls(unittest.TestCase):
 
     def test_dropping_the_cell_does_not_transfer_storage(self):
         changed = self.branches(100024)
-        changed["native"]["BranchFields.eval"]["imports"] = ["fai_take_fields"]
+        changed["native"]["BranchFields.eval"]["imports"] = ["fai_take_fields", "fai_free"]
         with self.assertRaisesRegex(ValueError, "reusable child transfers"):
             verify.controls("BranchFields", changed, self.branches(200038))
+
+    def test_last_pop_must_transfer_the_parent(self):
+        changed = self.branches(100024)
+        changed["native"]["BranchFields.eval"]["dupCalls"] = 1
+        with self.assertRaisesRegex(ValueError, "reusable child transfers"):
+            verify.controls("BranchFields", changed, self.branches(200038))
+
+    def test_scalar_transfer_must_release_its_shell(self):
+        changed = self.branches(200038)
+        changed["native"]["BranchFields.eval"]["imports"] = ["fai_reset_fields"]
+        with self.assertRaisesRegex(ValueError, "reusable child transfers"):
+            verify.controls("BranchFields", self.branches(100024), changed)
 
     def test_static_savings_cannot_hide_a_recursive_branch_call(self):
         changed = self.branches(200038)
