@@ -590,8 +590,15 @@ fn take_ready(dir: &Mutex<Readiness>) -> impl Iterator<Item = Parked> + use<> {
 pub fn register<S: Source>(source: &mut S) -> io::Result<Arc<IoSource>> {
     let r = reactor();
     let io = IoSource::new(WATCH_BOTH);
-    r.registry.register(source, Token(io.token), Interest::READABLE | Interest::WRITABLE)?;
+    // Publish the token before registering so an immediate readiness event
+    // cannot arrive before the source table entry exists.
     r.sources.lock().expect("reactor sources").insert(io.token, Arc::clone(&io));
+    if let Err(error) =
+        r.registry.register(source, Token(io.token), Interest::READABLE | Interest::WRITABLE)
+    {
+        r.sources.lock().expect("reactor sources").remove(&io.token);
+        return Err(error);
+    }
     Ok(io)
 }
 
@@ -978,8 +985,8 @@ fn connect_address_with(
 }
 
 /// Waits for a registered non-blocking connect while its caller owns the socket
-/// and registration. Probe completion before parking: an edge may predate the
-/// registration, and `take_error` surfaces an asynchronously refused connection.
+/// and registration. Probe completion before parking so an edge that predates
+/// registration cannot hang, and check `take_error` for asynchronous failures.
 fn finish_connect(stream: &mut TcpStream, src: &Arc<IoSource>) -> Result<(), String> {
     loop {
         if scheduler::is_cancelled() {
@@ -989,11 +996,54 @@ fn finish_connect(stream: &mut TcpStream, src: &Arc<IoSource>) -> Result<(), Str
         if let Some(error) = stream.take_error().map_err(|e| e.to_string())? {
             return Err(error.to_string());
         }
-        match stream.peer_addr() {
-            Ok(_) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotConnected => wait_locked(&src.write, readiness),
-            Err(e) => return Err(e.to_string()),
+        if is_connected(stream).map_err(|e| e.to_string())? {
+            return Ok(());
         }
+        wait_locked(&src.write, readiness);
+    }
+}
+
+/// Reports whether a non-blocking TCP handshake has finished.
+/// On Windows, Winsock can satisfy `getpeername` before connecting finishes, so
+/// query `SO_CONNECT_TIME` instead: it stays `u32::MAX` (or `WSAENOTCONN`) until
+/// the socket is connected, then reports elapsed whole seconds.
+#[cfg(windows)]
+fn is_connected(stream: &TcpStream) -> io::Result<bool> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        SO_CONNECT_TIME, SOCKET, SOCKET_ERROR, SOL_SOCKET, WSAENOTCONN, WSAGetLastError, getsockopt,
+    };
+
+    let mut seconds: u32 = u32::MAX;
+    let mut len: i32 = std::mem::size_of::<u32>() as i32;
+    // SAFETY: `stream` owns a live Winsock handle for this call, and `seconds`
+    // and `len` are valid initialized stack storage matching `SO_CONNECT_TIME`.
+    let rc = unsafe {
+        getsockopt(
+            stream.as_raw_socket() as SOCKET,
+            SOL_SOCKET,
+            SO_CONNECT_TIME,
+            (&raw mut seconds).cast::<u8>(),
+            &raw mut len,
+        )
+    };
+    if rc == SOCKET_ERROR {
+        // SAFETY: called immediately after the failing Winsock call on this thread.
+        let code = unsafe { WSAGetLastError() };
+        if code == WSAENOTCONN {
+            return Ok(false);
+        }
+        return Err(io::Error::from_raw_os_error(code));
+    }
+    Ok(seconds != u32::MAX)
+}
+
+#[cfg(not(windows))]
+fn is_connected(stream: &TcpStream) -> io::Result<bool> {
+    match stream.peer_addr() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -3750,16 +3800,7 @@ mod tests {
         let r = block_on(Box::new(move || {
             let mut client = TcpStream::connect(addr).expect("connect");
             let src = register(&mut client).expect("register");
-            // Wait for the connection to complete, checking directly each iteration
-            // (an already-completed connect's readiness can predate registration and
-            // not be re-reported by an edge-triggered poll, so a bare wait could hang).
-            loop {
-                match client.peer_addr() {
-                    Ok(_) => break,
-                    Err(e) if e.kind() == io::ErrorKind::NotConnected => wait_writable(&src),
-                    Err(e) => panic!("connect: {e}"),
-                }
-            }
+            finish_connect(&mut client, &src).expect("connect");
             // Read the peer's byte, parking on readability until it arrives.
             let mut buf = [0u8; 1];
             let n = loop {
@@ -3775,6 +3816,12 @@ mod tests {
 
         assert_eq!(of_imm(r), 1, "the task connected, then woke to read the byte");
         peer.join().expect("peer thread");
+    }
+
+    #[test]
+    fn is_connected_reports_true_for_connected_pair() {
+        let (client, _peer) = connected_pair();
+        assert!(is_connected(&client).expect("is_connected"));
     }
 
     /// Unwraps a `Result` value built by the net ops: `Ok` (tag 0) yields the
