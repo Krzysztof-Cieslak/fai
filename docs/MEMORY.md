@@ -130,6 +130,10 @@ retired; IDs are not reused).
   their reconstructions. A raw count of remaining visits and groups of
   callbacks after the last child distinguishes the final application:
   consuming a partial can release saved arguments inside its body.
+  The ownership verifier and bootstrap checker trace the sole entrance to
+  each tag handler. They check each count adjustment against the remaining
+  siblings and any postorder calls, including the decrement before the
+  final group tests whether to pass Unit to its continuation.
   Native code can transfer all the slots of a compact local owner and reuse
   its shell within the same block. Shared or immortal inputs take the checked
   runtime path. The memory query follows exclusive input descendants and

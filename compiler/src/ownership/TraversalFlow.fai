@@ -1,0 +1,123 @@
+module TraversalFlow
+
+// Each private tag selects one handler. Only the last tag can use a
+// fallthrough, and only the empty link can reach the return block.
+internal type Graph = { blocks : Dict Int Owned.Block, incoming : Dict Int (List Owned.Block) }
+
+internal graph : List Owned.Block -> Graph
+let graph blocks =
+  let connect table block =
+    let add known id = Dict.insert id (block :: Dict.getOr [] id known) known
+    List.foldl add table (Anf.targets block.exit)
+  {
+    blocks = Dict.fromList (List.map (fun b -> (b.label.id, b)) blocks),
+    incoming = List.foldl connect Dict.empty blocks
+  }
+
+internal definition : Int -> List Owned.Step -> Option Anf.Operator
+let definition id steps =
+  match steps with
+  | [] -> None
+  | Owned.Eval b _ :: tail -> if b.id = id then Some b.op else definition id tail
+  | _ :: tail -> definition id tail
+
+internal shift : List Owned.Step -> Int -> Int -> Int -> Bool
+let shift steps id before delta =
+  if delta = 0 then
+    id = before
+  else
+    match definition id steps with
+    | Some (Anf.Arithmetic "+" source change) ->
+      source = before && definition change steps = Some (Anf.Literal delta)
+    | _ -> false
+
+internal application : Owned.Step -> List (Int * Int * List Int)
+let application step =
+  match step with
+  | Owned.Eval { id, op = (Anf.Apply callee args | Anf.ApplyBorrowed callee args) | _ } None -> [
+    (id, callee, args)
+  ]
+  | _ -> []
+
+let parents graph label = Dict.getOr [] label graph.incoming
+
+let sole graph source target =
+  match parents graph target with
+  | [block] -> block.label.id = source
+  | _ -> false
+
+let tested state tag block =
+  match block.exit with
+  | Anf.Branch flag yes no ->
+    match definition flag block.steps with
+    | Some (Anf.Compare "=" number observed) ->
+      if observed = tag && definition number block.steps = Some (Anf.Literal state) then
+        Some (yes, no)
+      else
+        None
+    | _ -> None
+  | _ -> None
+
+let cases graph tag count state id acc =
+  match Dict.get id graph.blocks with
+  | None -> None
+  | Some block ->
+    if state = count then
+      Some (List.reverse (block :: acc))
+    else
+      match tested state tag block with
+      | Some (here, more) ->
+        if sole graph id here && sole graph id more then
+          match Dict.get here graph.blocks with
+          | Some branch -> cases graph tag count (state + 1) more (branch :: acc)
+          | None -> None
+        else
+          None
+      | None -> None
+
+internal handlers : Graph -> Int -> Int -> Int -> Int -> Option (Int * List Owned.Block)
+let handlers graph up frame result count =
+  let read step =
+    match step with
+    | Owned.Eval { id, op = Anf.Tag source TagLayout.Mixed | _ } None ->
+      if source = frame then [id] else []
+    | _ -> []
+  match Dict.get up graph.blocks with
+  | Some block ->
+    match List.concatMap read block.steps with
+    | [tag] ->
+      match tested 0 tag block with
+      | Some (done, pending) ->
+        let final = Option.map (fun b -> b.exit) (Dict.get done graph.blocks)
+        if count > 0 && sole graph up done && sole graph up pending && final = Some (Anf.Return result) then
+          Option.map (fun rows -> (done, rows)) (cases graph tag count 1 pending [])
+        else
+          None
+      | None -> None
+    | _ -> None
+  | None -> None
+
+// The join carries Unit only along the zero edge. Return the check itself
+// so a postorder callback can prove it consumed one pending group first.
+internal handoff : Graph -> Int -> Int -> Int -> Owned.Block -> Option Owned.Block
+let handoff graph callback count carry block =
+  let split last more =
+    match (last.exit, more.exit) with
+    | (Anf.Jump _ [unit], Anf.Jump _ [callee]) ->
+      match (parents graph last.label.id, parents graph more.label.id) with
+      | ([check], [other]) ->
+        if callee = callback && definition unit last.steps = Some (Anf.Immediate 1) && check.label.id = other.label.id && tested 0 count check = Some (last.label.id, more.label.id) then
+          Some check
+        else
+          None
+      | _ -> None
+    | _ -> None
+  if block.label.params <> [carry] then
+    None
+  else
+    match parents graph block.label.id with
+    | [a, b] ->
+      match split a b with
+      | None -> split b a
+      | result -> result
+    | _ -> None

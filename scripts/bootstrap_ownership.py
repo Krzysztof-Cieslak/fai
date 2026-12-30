@@ -568,6 +568,66 @@ def traversal_paths(paths):
     return stages
 
 
+def callback_guard(blocks, definitions, incoming, label, carry, f, count):
+    """Find the zero test whose two arms forward Unit and the original callback."""
+    edges = incoming.get(label, [])
+    if len(edges) != 2 or blocks[label].get("params") != [carry]:
+        return None
+    checks = incoming.get(edges[0], [])
+    if len(checks) != 1 or incoming.get(edges[1]) != checks:
+        return None
+    [guard] = checks
+    branch = blocks[guard]["exit"]
+    if branch[0] != "branch" or sorted(branch[2:]) != sorted(edges):
+        return None
+    defs = definitions[guard]
+    op, args = defs.get(branch[1], ([], []))
+    last, more = branch[2:]
+    final = blocks[last]["exit"]
+    if (op == ["compare", "="] and len(args) == 2 and args[1] == count
+            and defs.get(args[0]) == [["literal", 0], []]
+            and final[:2] == ["jump", label] and len(final[2]) == 1
+            and definitions[last].get(final[2][0]) == [["immediate", 1], []]
+            and blocks[more]["exit"] == ["jump", label, [f]]):
+        return guard
+    return None
+
+
+def shift(defs, target, source, delta):
+    if delta == 0:
+        return target == source
+    op, args = defs.get(target, ([], []))
+    return (op == ["arithmetic", "+"] and len(args) == 2 and args[0] == source
+            and defs.get(args[1]) == [["literal", delta], []])
+
+
+def traversal_handlers(kind, blocks, definitions, incoming, up, frame, result, count):
+    """Follow the private tag dispatch in order and rule out alternate entrances."""
+    tags = [reg for reg, item in definitions[up].items() if item == [["tag", ["mixed"]], [frame]]]
+    check(len(tags) == 1, f"invalid {kind} tag read")
+
+    def cases(label, expected):
+        check(label in blocks, f"missing {kind} case")
+        end = blocks[label]["exit"]
+        check(end[0] == "branch", f"missing {kind} dispatch")
+        defs = definitions[label]
+        op, args = defs.get(end[1], ([], []))
+        check(op == ["compare", "="] and len(args) == 2 and args[1] == tags[0]
+              and defs.get(args[0]) == [["literal", expected], []]
+              and len(end) == 4, f"invalid {kind} dispatch")
+        check(all(incoming.get(dest) == [label] for dest in end[2:]), f"unguarded {kind} dispatch")
+        return end[2:]
+
+    done, branch = cases(up, 0)
+    check(done in blocks and blocks[done]["exit"] == ["return", result], f"invalid {kind} result")
+    handlers = {}
+    for state in range(1, count + 1):
+        here, branch = cases(branch, state) if state < count else (branch, None)
+        check(here in blocks and here not in handlers, f"repeated or missing {kind} handler")
+        handlers[here] = state
+    return done, handlers
+
+
 def fold_traversal(fn, types, blocks, down, up, paths):
     """Check pushes, sparse transfers, and the depth used to index temporary storage."""
     check(len(fn["parameters"]) == 3 and isinstance(paths, list) and 0 < len(paths) <= 8,
@@ -587,60 +647,18 @@ def fold_traversal(fn, types, blocks, down, up, paths):
     def handoff(label, carry, value, calls):
         if not calls:
             return carry == f and value == acc
-        if (len(calls) != 1 or calls[0][0] != value or calls[0][1][:1] != [f]
-                or acc not in calls[0][1][1:] or blocks[label].get("params") != [carry]):
-            return False
-        # The terminal path carries Unit; only the other edge retains f.
-        edges = incoming.get(label, [])
-        if len(edges) != 2:
-            return False
-        checks = incoming.get(edges[0], [])
-        if len(checks) != 1 or incoming.get(edges[1]) != checks:
-            return False
-        branch = blocks[checks[0]]["exit"]
-        if branch[0] != "branch" or sorted(branch[2:]) != sorted(edges):
-            return False
-        defs = definitions[checks[0]]
-        op, args = defs.get(branch[1], ([], []))
-        last, more = branch[2:]
-        final = blocks[last]["exit"]
-        return (op == ["compare", "="] and len(args) == 2 and args[1] == depth
-                and defs.get(args[0]) == [["literal", 0], []]
-                and final[:2] == ["jump", label] and len(final[2]) == 1
-                and definitions[last].get(final[2][0]) == [["immediate", 1], []]
-                and blocks[more]["exit"] == ["jump", label, [f]])
+        return (len(calls) == 1 and calls[0][0] == value and calls[0][1][:1] == [f]
+                and acc in calls[0][1][1:]
+                and callback_guard(blocks, definitions, incoming, label, carry, f, depth) is not None)
 
-    def shift(defs, target, source, delta):
-        op, args = defs.get(target, ([], []))
-        return (op == ["arithmetic", "+"] and len(args) == 2 and args[0] == source
-                and defs.get(args[1]) == [["literal", delta], []])
-
-    def cases(label, expected):
-        check(label in blocks, "missing fold case")
-        end = blocks[label]["exit"]
-        check(end[0] == "branch", "missing fold dispatch")
-        defs = definitions[label]
-        op, args = defs.get(end[1], ([], []))
-        check(op == ["compare", "="] and len(args) == 2
-              and defs.get(args[0]) == [["literal", expected], []]
-              and definitions[up].get(args[1]) == [["tag", ["mixed"]], [frame]],
-              "invalid fold dispatch")
-        check(all(incoming.get(dest) == [label] for dest in end[2:]), "unguarded fold dispatch")
-        return end[2:]
-
-    done, branch = cases(up, 0)
-    check(done in blocks and blocks[done]["exit"] == ["return", result], "invalid fold result")
-    resumes = {}
-    for state, path in enumerate(paths, 1):
+    done, resumes = traversal_handlers("fold", blocks, definitions, incoming, up, frame, result, len(paths))
+    for path in paths:
         check(isinstance(path, list) and len(path) == 4, "invalid fold path")
         tag, width, children, shell = path
         check(type(tag) is int and 0 <= tag <= 2047 and type(width) is int and 2 <= width <= 8
               and isinstance(children, list) and len(children) == 2
               and all(type(i) is int and 0 <= i < width for i in children)
               and children[0] != children[1] and shell is None, "invalid fold slots")
-        here, branch = cases(branch, state) if state < len(paths) else (branch, None)
-        check(here in blocks and here not in resumes, "repeated or missing fold handler")
-        resumes[here] = state
 
     builds, opens = {}, {}
     for label, block in blocks.items():
@@ -712,6 +730,63 @@ def fold_traversal(fn, types, blocks, down, up, paths):
     check(len(builds) == len(paths) and builds == opens, "fold lost a saved field")
 
 
+def map_flow(blocks, definitions, down, up, n, stages, returns):
+    """Pair each map transition with the corresponding guard and pending call count."""
+    incoming = predecessors(blocks)
+    start, resume = blocks[down]["params"], blocks[up]["params"]
+    counted = len(start) == n + 2
+    check(not counted or n == 2, "map counter without a callback")
+    result, frame = resume[n - 1:n + 1]
+    done, handlers = traversal_handlers("map", blocks, definitions, incoming, up, frame, result, len(stages))
+    by_tag = {tag: label for label, tag in handlers.items()}
+    check(blocks[0]["exit"][:2] == ["jump", down], "invalid initial map entry")
+    assigned = set()
+    for label, block in blocks.items():
+        end, defs = block["exit"], definitions[label]
+        if end[0] == "return":
+            check(label == done, "unguarded map result")
+        if end[0] != "jump" or end[1] not in (up, down):
+            continue
+        args = end[2]
+        check(len(args) == len(start), "invalid map jump width")
+        if label == 0:
+            check(not counted or defs.get(args[-1]) == [["literal", 0], []], "invalid initial map count")
+            continue
+        if end[1] == down:
+            tag = defs[args[n]][0][1]
+            (_, _, children, _), index = stages[tag]
+            source = resume if index else start
+        else:
+            source = resume if label in returns else start
+        calls = [operands for op, operands in defs.values() if op[0] in ("apply", "applyBorrowed")]
+        check(all(n == 2 and operands[:1] == source[:1] for operands in calls), "invalid map callback")
+        guard = label
+        if end[1] == up and calls:
+            guard = callback_guard(blocks, definitions, incoming, label, args[0], source[0], args[-1])
+            check(counted and guard is not None, "invalid map callback handoff")
+        else:
+            check(n == 1 or args[0] == source[0], "invalid map callback transfer")
+
+        if end[1] == down and not index:
+            last = by_tag[tag + len(children) - 1]
+            # The final handler branches only for a group of postorder calls.
+            extra = len(children) - 1 + int(blocks[last]["exit"][0] == "branch")
+            check(not counted or shift(defs, args[-1], start[-1], extra), "invalid map push")
+        elif end[1] == down:
+            check(handlers.get(label) == tag - 1, "incorrect map handler for a sibling")
+            check(not counted or shift(defs, args[-1], resume[-1], -1), "invalid map descent")
+            assigned.add(label)
+        elif label in returns:
+            check(handlers.get(guard) in returns[label], "incorrect map handler for a completed node")
+            delta = -1 if calls else 0
+            check(not counted or shift(definitions[guard], args[-1], resume[-1], delta),
+                  "invalid map completion count")
+            assigned.add(guard)
+        else:
+            check(not counted or args[-1] == start[-1], "map leaf changed the pending count")
+    check(assigned == handlers.keys(), "missing map handler")
+
+
 def traversal(fn, types, blocks):
     """Verify the private headers and the source of every parent and pending child."""
     layout = fn.get("traversal")
@@ -737,12 +812,13 @@ def traversal(fn, types, blocks):
     cursor, context = blocks[down]["params"][n - 1:n + 1]
     mapped, pending = blocks[up]["params"][n - 1:n + 1]
     private = {context, pending}
-    visits = set()
+    visits, returns, definitions = set(), {}, {}
     for label, block in blocks.items():
         end = block["exit"]
         check(end[0] not in ("link", "recur") and (end[0] != "return" or end[1] == mapped),
               "invalid traversal exit")
         defs = {s[1]: s[3:5] for s in block["steps"] if s[0] == "eval"}
+        definitions[label] = defs
         copies = {s[1] for s in block["steps"] if s[0] == "dup"}
         check(not copies.intersection(private), "duplicated context")
         for op, args in defs.values():
@@ -790,12 +866,16 @@ def traversal(fn, types, blocks):
                   and defs.get(parent) == [["immediate", 1], []],
                   "nonempty initial context")
         elif end[1] == up:
-            check(parent == context or any(finish(p) for p in paths), "invalid context return")
+            if parent != context:
+                returns[label] = {tag for tag, (path, pos) in stages.items()
+                                  if pos == len(path[2]) - 1 and finish(path)}
+                check(returns[label], "invalid context return")
         else:
             op, fields = defs.get(parent, ([], []))
             check(len(op) == 2 and op[0] == "make" and type(op[1]) is int and op[1] in stages,
                   "invalid context tag")
             state = op[1]
+            check(state not in visits, "repeated traversal state")
             visits.add(state)
             (_, width, children, shell), index = stages[state]
             check(cell(parent, state, width), "incorrect context width")
@@ -823,6 +903,7 @@ def traversal(fn, types, blocks):
                   and all(read(fields[i], source, i, width) for i in children[index + 1:]),
                   "invalid pending child")
     check(visits == stages.keys(), "missing traversal state")
+    map_flow(blocks, definitions, down, up, n, stages, returns)
 
 
 def project(fn, calls):
