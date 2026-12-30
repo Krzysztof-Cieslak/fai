@@ -489,7 +489,8 @@ def moves(fn, types, blocks, loans):
                 args = step[4]
                 check(args[:2] == [buffer, cursor] and step[-1] is None,
                       "changed buffer or index in a slot transfer")
-                rep = {"int": "int", "float": "float", "uniform": "word", "dynamic": "word"}[element]
+                rep = {"int": "int", "float": "float", "immediate": "word",
+                       "uniform": "word", "dynamic": "word"}[element]
                 check(mode in {"shadow", "proven", "checked"}, "unknown array guard")
                 if kind == "takeSlot":
                     check(state is None and len(args) == 2 and types[step[1]] == rep, "invalid slot take")

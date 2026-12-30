@@ -28,6 +28,17 @@ let extend value xs =
 
 let increasing i xs = Array.unsafeGet i xs < Array.unsafeGet (i + 1) xs
 
+let markFlags i xs =
+  if i >= Array.length xs then xs else markFlags (i + 2) (Array.unsafeSet i true xs)
+
+let countFlags i total xs =
+  if i >= Array.length xs then
+    total
+  else if Array.unsafeGet i xs then
+    countFlags (i + 1) (total + 1) xs
+  else
+    countFlags (i + 1) total xs
+
 public main : Runtime -> Unit / { Concurrency, Console }
 let main rt =
   let say text = rt.console.writeLine text
@@ -60,5 +71,15 @@ let main rt =
   let (first, second) =
     Async.parallel2 rt.concurrency (fun _ -> copy 2 original next) (fun _ -> fill 2 text next)
   let _ = flag (first = original && second = [| text, text |] && next = [| "a", "b" |])
+  let _ = flag (markFlags 0 [||] = [||] && markFlags 0 [| false |] = [| true |])
+  let kept = Array.repeat 23 false
+  let (even, odd) =
+    Async.parallel2 rt.concurrency (fun _ -> markFlags 0 kept) (fun _ -> markFlags 1 kept)
+  let _ = show (countFlags 0 0 even)
+  let _ = show (countFlags 0 0 odd)
+  let _ = show (countFlags 0 0 kept)
+  let _ = flag (Array.map (fun b -> not b) odd = even)
+  let _ = flag (Array.unsafeGet 0 (Array.unsafeSet 0 'λ' [| 'a' |]) = 'λ')
+  let _ = flag (Array.unsafeGet 0 (Array.unsafeSet 0 () [| () |]) = ())
   let many = through (fun n -> n + 1) 20000 (Array.range 0 20000) (Array.repeat 20000 0)
   show (Array.unsafeGet 19999 many)

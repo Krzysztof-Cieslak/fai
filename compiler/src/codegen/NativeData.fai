@@ -150,8 +150,7 @@ let get elem bounds borrowed array index builder =
       let (value, c) = load base 32 b
       if elem = DataOp.Integer then
         readInteger false value c
-      else
-        NativeOps.call "fai_dup" [value] c
+      else if elem = DataOp.ImmediateSlot then (value, c) else NativeOps.call "fai_dup" [value] c
 
 let uniform elem value builder =
   match elem with
@@ -223,7 +222,7 @@ let write append elem array index value builder =
   let (base, a) = address array index builder
   let (item, b) = if elem = DataOp.Integer then encodeInteger value a else (value, a)
   let c =
-    if append || elem = DataOp.FloatSlot then
+    if append || elem = DataOp.FloatSlot || elem = DataOp.ImmediateSlot then
       NativeOps.store item base 32 b
     else
       let (previous, next) = load base 32 b

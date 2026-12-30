@@ -90,6 +90,8 @@ let exposed calls fn temporaryFields known step =
     else
       match op with
       | Anf.Field base _ _ | Anf.FieldAt base _ | Anf.Part base _ -> Set.insert base known
+      | Anf.Native (DataOp.Get DataOp.ImmediateSlot _ | DataOp.TakeSlot DataOp.ImmediateSlot _) _ ->
+        known
       | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_bytes_is_utf8_borrowed" | _ }) _ ->
         // Validation returns a Boolean and never retains the source. In
         // contrast, a clamped full-width slice acquires the original buffer.
@@ -168,6 +170,8 @@ let sizes fn table binding =
 
 let safeFields fn known binding =
   match binding.op with
+  | Anf.Native (DataOp.Get DataOp.ImmediateSlot _ | DataOp.TakeSlot DataOp.ImmediateSlot _) _ ->
+    Set.insert binding.id known
   | Anf.Field _ _ _ ->
     if Dict.get binding.id fn.compactFields = Some ValueShape.Immediate then
       Set.insert binding.id known

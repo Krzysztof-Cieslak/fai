@@ -138,6 +138,22 @@ let genericTest needle index array =
   let different = needle <> Array.unsafeGet index array
   equal && not different
 
+let invert i flags =
+  if i < 0 then
+    flags
+  else
+    let before = Array.unsafeGet i flags
+    invert (i - 1) (Array.unsafeSet i (before = false) flags)
+
+let flags values =
+  let source = Array.fromList values
+  let flipped = invert (Array.length source - 1) source
+  let show = (Test.list Test.bool).show
+  Expect.all [
+    Expect.equal show (List.map not values) (Array.toList flipped),
+    Expect.equal show values (Array.toList source)
+  ]
+
 let membership (values, key) =
   let floats = List.map Float.fromBits values
   let input = Array.fromList floats
@@ -210,6 +226,7 @@ tests : Test.Suite Test.Context { }
 let tests = Test.describe "native readers and value transfers" [
   Test.test "long list keys preserve equality, ordering and hashing" deepKeys,
   Test.property "array partitions preserve full-width values, Float order and aliases" (Test.list integer) partitions,
+  Test.property "inverting flags preserves the original array" (Test.list Test.bool) flags,
   Test.property "array membership agrees with bitwise list membership" (Test.tuple2 (Test.list integer) integer) membership,
   Test.test "borrowed comparisons distinguish signed zeros and NaN payloads" special,
   Test.property "indirect sums preserve all 64 bits and shared inputs" (Test.list integer) indirectSums,

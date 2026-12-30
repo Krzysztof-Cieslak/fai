@@ -47,6 +47,7 @@ let element value =
   match value with
   | DataOp.Integer -> text "int"
   | DataOp.FloatSlot -> text "float"
+  | DataOp.ImmediateSlot -> text "immediate"
   | DataOp.Uniform -> text "uniform"
   | DataOp.Dynamic -> text "dynamic"
 

@@ -330,6 +330,8 @@ let lifted known binding =
 
 let permanent known binding =
   match binding.op with
+  | Anf.Native (DataOp.Get DataOp.ImmediateSlot _ | DataOp.TakeSlot DataOp.ImmediateSlot _) _ ->
+    Set.insert binding.id known
   | Anf.Native (DataOp.TagInteger DataOp.Proven) _ | Anf.Native (DataOp.TagInteger DataOp.Shadow) _ ->
     Set.insert binding.id known
   | Anf.Native (DataOp.ImmediateCompare _ | DataOp.TextClass) _ -> Set.insert binding.id known

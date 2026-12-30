@@ -213,6 +213,36 @@ class NativeControls(unittest.TestCase):
                     "counters": {"allocations": 450069}}
         verify.controls("Ranges", enabled, disabled)
 
+    def array_layouts(self):
+        generic = {"entry": {"name": "loop"}, "imports": ["fai_box_float", "fai_array_set"]}
+        functions = {"ArrayLayouts.copy": generic, "ArrayLayouts.through": generic,
+                     "ArrayLayouts.countFlags": {"dupCalls": 0},
+                     "ArrayLayouts.markFlags": {"dropCalls": 0, "imports": ["fai_drop", "fai_array_set"]}}
+        on = {"native": functions, "counters": {"allocations": 1}, "signatures": "t", "locals": "l",
+              "objects": dict.fromkeys(functions, "native")}
+        return on, {**on, "objects": dict.fromkeys(functions, "ordinary")}
+
+    def test_uniform_bridge_can_still_release_arguments_of_a_flag_loop(self):
+        verify.controls("ArrayLayouts", *self.array_layouts())
+
+    def test_flag_read_must_skip_element_acquisition(self):
+        on, off = self.array_layouts()
+        on["native"]["ArrayLayouts.countFlags"]["dupCalls"] = 1
+        with self.assertRaisesRegex(ValueError, "immediate array"):
+            verify.controls("ArrayLayouts", on, off)
+
+    def test_flag_store_must_skip_element_release(self):
+        on, off = self.array_layouts()
+        on["native"]["ArrayLayouts.markFlags"]["dropCalls"] = 1
+        with self.assertRaisesRegex(ValueError, "immediate array"):
+            verify.controls("ArrayLayouts", on, off)
+
+    def test_flag_store_still_needs_its_shared_fallback(self):
+        on, off = self.array_layouts()
+        on["native"]["ArrayLayouts.markFlags"]["imports"].remove("fai_array_set")
+        with self.assertRaisesRegex(ValueError, "immediate array"):
+            verify.controls("ArrayLayouts", on, off)
+
     def borrowed_slots(self):
         def sample(borrow):
             readers = ["fai_equal_borrowed", "fai_string_length_borrowed"]

@@ -2173,6 +2173,13 @@ server:
      `Dict`/`Set` keys. A boxed element is one uniform slot word; **`Array Float`
     stores its elements as raw, inline `f64`s** (D133, the array peer of D113/#86 —
     an unboxed `Array Int` is unnecessary, a small `Int` being an inline immediate).
+  - **Immediate slots.** A typed array operation carries its element class
+    into generated loops, where the original parameter type may be unavailable.
+    For `Bool`, `Char` and `Unit`, the slot is a tagged word with no child
+    owner. A read needs no acquisition, and an in-place replacement can omit
+    the old load and release. A generic read still checks for raw Float
+    storage, and an `Int` slot can still hold a full-width box. Sharing and
+    final release of the buffer are independent of the element class.
   - **Array storage primitives.** The original `Prim.array{WithCapacity,Length,
     Get,Set,Push}` were the first *polymorphic* builtins, quantified over the
     element type and instantiated per use. `length`/`get` borrow the array, `set`/`push`

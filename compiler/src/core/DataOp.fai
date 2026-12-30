@@ -1,12 +1,14 @@
 module DataOp
 
-// Concrete slot operations keep scalar values in registers. Generic reads
-// still consult the array descriptor, including for a boxed Float result.
+// An immediate slot holds a tagged word with no child owner. A uniform
+// slot can own a reference, and a generic read also has to check for
+// raw Float storage.
 internal type Element =
   | Integer
   | FloatSlot
   | Uniform
   | Dynamic
+  | ImmediateSlot
 
 internal type Bounds =
   | Checked
@@ -85,6 +87,7 @@ let element ty =
   match ty with
   | Poly.Apply "Int" [] -> Integer
   | Poly.Apply "Float" [] -> FloatSlot
+  | Poly.Apply _ [] -> if ValueShape.field ty = ValueShape.Immediate then ImmediateSlot else Uniform
   | Poly.Apply _ _ -> Uniform
   | _ -> Dynamic
 

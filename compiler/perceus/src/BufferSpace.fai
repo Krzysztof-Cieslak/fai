@@ -19,6 +19,23 @@ let boolLoop n total =
 
 let booleans n = boolLoop n 0
 
+let toggle n flags =
+  if n <= 0 then
+    flags
+  else
+    let i = (n - 1) % 64
+    let flag = Array.unsafeGet i flags
+    toggle (n - 1) (Array.unsafeSet i (flag = false) flags)
+
+let countFlags flags = Array.foldl (fun n b -> if b then n + 1 else n) 0 flags
+
+let privateFlags n = countFlags (toggle n (Array.repeat 64 false))
+
+let sharedFlags n =
+  let original = Array.repeat 64 false
+  let changed = toggle n original
+  countFlags changed + 100 * countFlags original
+
 let measuredInput n = Array.init n (fun i -> Int.toFloat i)
 
 let ends xs =
@@ -244,6 +261,8 @@ let select name =
   match name with
   | "shared" -> Some shared
   | "booleans" -> Some booleans
+  | "privateFlags" -> Some privateFlags
+  | "sharedFlags" -> Some sharedFlags
   | "reversedFloats" -> Some reversed
   | "retainedFloats" -> Some retainedReverse
   | "partitions" -> Some partitions

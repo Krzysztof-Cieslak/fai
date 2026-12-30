@@ -41,6 +41,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Reads and in-place updates of `Array Bool`, `Array Char` and `Array Unit`
+  skip reference counting for their elements. Shared buffers still copy
+  on update.
 - Eligible postorder reductions and short-circuit tree searches now run
   in one native frame, including small mutually recursive groups in one
   file. Pending calls can reuse up to four consumed cells, preserving
