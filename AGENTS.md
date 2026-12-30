@@ -347,6 +347,10 @@ slots of every header. A consuming use in any continuation needs an owner.
 their represented source component. Each member keeps its public calling
 convention and a separate descending header. Tail transfers inherit the
 current link. The size budget includes the copies in all callable entries.
+The native backend checks a private return cell's full compact header
+before a complete transfer. A matching reconstruction overwrites the same
+storage. A final transfer moves the parent and scalar bits before freeing
+the empty cell. User input retains its independent shared-copy check.
 `contextRejected` explains a failed attempt in the memory query.
 For both maps and folds, the first parameter of each private loop header
 and final-call join can carry the incoming callback. Escape analysis tracks

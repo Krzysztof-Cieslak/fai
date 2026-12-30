@@ -556,8 +556,23 @@ let branch ctx state block flag yes no =
   else
     // An uncovered match edge is retained as a terminal trap. There are
     // no subsequent owners or observers to prepare for on that edge.
-    let onYes = if Set.member yes ctx.traps then [] else block.yes
-    let onNo = if Set.member no ctx.traps then [] else block.no
+    let releases dest taken drops =
+      if Set.member dest ctx.traps then
+        []
+      else
+        match ctx.fn.original.traversal with
+        | Some { kind = Anf.Returning _, up | _ } ->
+          // The return dispatcher's zero edge owns only the empty link.
+          // A user constructor needs its own immediate discriminator.
+          let immediate =
+            if taken && block.label.id = up.id then
+              List.head (List.reverse up.params)
+            else
+              Anf.immediateOn (fun id -> TraversalFlow.definition id block.steps) flag taken
+          List.filter (fun id -> id <> flag && Some id <> immediate) drops
+        | _ -> drops
+    let onYes = releases yes true block.yes
+    let onNo = releases no false block.no
     let (l, b) = cleanup left onYes block.freeYes a
     let (r, c) = cleanup right onNo block.freeNo b
     let d = Flow.close (Machine.Branch condition (route l left yesArgs) (route r right noArgs)) c
@@ -651,20 +666,34 @@ let emitBlock ctx state block =
       registers = table,
       tokens = tokens
     }
+  let pending = if ctx.definition.native then NativeFields.resume ctx.fn block else None
   let rebuilding =
-    if ctx.definition.native && Option.isSome ctx.fn.original.traversal then
+    if ctx.definition.native && Option.isNone pending && Option.isSome ctx.fn.original.traversal then
       NativeFields.traversal ctx.fn block.steps
     else
       None
   let resume buffer =
     Option.map (fun group -> (buffer, group)) (Dict.get block.label.id buffer.plan.opens)
   let code =
-    match (Option.andThen resume ctx.fold, rebuilding) with
-    | (Some (buffer, group), _) ->
+    match (pending, Option.andThen resume ctx.fold, rebuilding) with
+    | (Some saved, _, _) ->
+      let owner = slot table saved.group.owner
+      let (loaded, start) =
+        NativeFields.takePending ctx.fn.original.repr saved owner table initial.builder
+      let opened = { initial with builder = start, registers = loaded }
+      match saved.next with
+      | None -> steps ctx opened saved.group.rest
+      | Some plan ->
+        let ready = steps ctx opened plan.work
+        let fields = List.map (slot ready.registers) plan.fields
+        let mask = NativeLayout.bitmap ctx.fn.original.repr plan.fields
+        let filled = NativeFields.fill mask owner plan.tag fields ready.builder
+        steps ctx (computed ready plan.id (owner, filled)) plan.rest
+    | (None, Some (buffer, group), _) ->
       let (loaded, ready) =
         NativeFold.pop buffer group (slot table buffer.plan.frame) (slot table buffer.plan.level) table initial.builder
       steps ctx { initial with builder = ready, registers = loaded } group.rest
-    | (None, None) ->
+    | (None, None, None) ->
       match Dict.get block.label.id ctx.paths.opens with
       | None -> steps ctx initial block.steps
       | Some group ->
@@ -672,18 +701,13 @@ let emitBlock ctx state block =
           NativeFields.detach true group (slot table group.owner) table initial.builder
         let saved = Dict.insert (Owned.Recycled group.owner) token initial.tokens
         steps ctx { initial with builder = ready, registers = loaded, tokens = saved } group.rest
-    | (None, Some plan) ->
+    | (None, None, Some plan) ->
       let owner = slot table plan.group.owner
       let (loaded, token, started) =
         NativeFields.detach false plan.group owner table initial.builder
       let ready = steps ctx { initial with builder = started, registers = loaded } plan.work
       let fields = List.map (slot ready.registers) plan.fields
-      let mask = NativeLayout.bitmap ctx.fn.original.repr plan.fields
-      let rebuilt =
-        if mask = 0 then
-          reconstruct ctx ready.registers None token plan.tag fields ready.builder
-        else
-          NativeFields.scalar mask token plan.tag fields ready.builder
+      let rebuilt = reconstruct ctx ready.registers None token plan.tag fields ready.builder
       steps ctx (computed ready plan.id rebuilt) plan.rest
   let cleaned =
     match block.exit with

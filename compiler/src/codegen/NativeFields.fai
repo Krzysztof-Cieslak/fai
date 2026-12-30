@@ -254,16 +254,17 @@ let select compact fn steps =
 
 // No call, conversion or release may occur between the loads and the
 // transfer. A shared parent first acquires its children in the runtime.
-let read owner offset registers fields builder =
+let read layout owner offset registers fields builder =
   match fields with
   | [] -> (registers, builder)
   | id :: rest ->
-    let (value, next) = Flow.emit Machine.I64 (Machine.Load Machine.I64 owner offset) builder
-    read owner (offset + 8) (Dict.insert id [value] registers) rest next
+    let ty = layout id
+    let (value, next) = Flow.emit ty (Machine.Load ty owner offset) builder
+    read layout owner (offset + 8) (Dict.insert id [value] registers) rest next
 
 internal transfer : Group -> Int -> Dict Int (List Int) -> Dict Owned.Token Int -> Flow.Builder -> Dict Int (List Int) * Dict Owned.Token Int * Flow.Builder
 let transfer group value registers tokens builder =
-  let (loaded, start) = read value 8 registers group.fields builder
+  let (loaded, start) = read (fun _ -> Machine.I64) value 8 registers group.fields builder
   if group.reset then
     let (ptr, next) = NativeOps.call "fai_reset_fields" [value] start
     (loaded, Dict.insert (Owned.Recycled group.owner) ptr tokens, next)
@@ -285,14 +286,14 @@ internal type Rebuild = {
   work : List Owned.Step
 }
 
-rebuild : Anf.Function -> Group -> List Owned.Step -> List Owned.Step -> Option Rebuild
-let rebuild fn group saved steps =
+rebuild : Dict Int Anf.Rep -> Bool -> Group -> List Owned.Step -> List Owned.Step -> Option Rebuild
+let rebuild repr scalar group saved steps =
   match steps with
   | Owned.Eval { id, op = Anf.Make tag fields | _ } (Some (Owned.Recycled owner)) :: rest ->
     let fits field =
-      match Dict.get field fn.repr with
+      match Dict.get field repr with
       | Some Anf.Word -> true
-      | Some Anf.Real -> pending fn owner
+      | Some Anf.Real -> scalar
       | _ -> false
     if owner = group.owner && List.length fields = List.length group.fields && tag >= 0 && tag <= 2047 && List.all fits fields then
       Some {
@@ -306,7 +307,7 @@ let rebuild fn group saved steps =
     else
       None
   | (Owned.Eval _ None | Owned.Dup _ | Owned.Drop _ as step) :: rest ->
-    if List.length saved < 16 then rebuild fn group (step :: saved) rest else None
+    if List.length saved < 16 then rebuild repr scalar group (step :: saved) rest else None
   | _ -> None
 
 complete : Owned.Function -> List Owned.Step -> Option Group
@@ -326,8 +327,59 @@ let complete fn steps =
 internal traversal : Owned.Function -> List Owned.Step -> Option Rebuild
 let traversal fn steps =
   match complete fn steps with
-  | Some group -> rebuild fn.original group [] group.rest
+  | Some group -> rebuild fn.original.repr false group [] group.rest
   | None -> None
+
+// A return handler receives a compiler-created cell. Its parent link
+// cannot be published, duplicated or observed by user code. Match the
+// entire read group, including every raw slot, before taking any owner.
+internal type Pending = { group : Group, header : Int, next : Option Rebuild }
+
+let ordinal label tag points =
+  match points with
+  | [] -> None
+  | p :: rest -> if p.resume = label then Some tag else ordinal label (tag + 1) rest
+
+let header mask tag width = Int.or (NativeLayout.header tag width) (Int.shiftLeft mask 51)
+
+internal resume : Owned.Function -> Owned.Block -> Option Pending
+let resume fn block =
+  match (fn.original.traversal, block.steps) with
+  | (Some { kind = Anf.Returning plan | _ }, Owned.Eval { op = Anf.Field base 0 width | _ } None :: _) ->
+    if width < 1 || width > 8 || not (pending fn.original base) then
+      None
+    else
+      match (ordinal block.label.id 1 plan.points, collect base width 0 [] block.steps) with
+      | (Some tag, Some group) ->
+        let next = if group.reset then rebuild fn.original.repr true group [] group.rest else None
+        let mask = NativeLayout.bitmap fn.original.repr group.fields
+        if (group.reset && Option.isNone next) || (not group.reset && mask = 0) then
+          None
+        else
+          Some { group = group, header = header mask tag width, next = next }
+      | _ -> None
+  | _ -> None
+
+// All possible producers are private dynamic constructions. Check that
+// invariant (tag, width, bitmap and exactly one local owner) before the
+// transfer, independently of the input's original ownership. The private
+// layout is never used for an application-provided tree node.
+internal takePending : Dict Int Anf.Rep -> Pending -> Int -> Dict Int (List Int) -> Flow.Builder -> Dict Int (List Int) * Flow.Builder
+let takePending repr plan owner registers builder =
+  let (header, a) = Flow.emit Machine.I64 (Machine.AtomicLoad owner) builder
+  let (valid, b) = Flow.emit Machine.I8 (Machine.Imm Machine.Equal header plan.header) a
+  let (local, c) = Flow.reserve [] b
+  let (invalid, d) = Flow.reserve [] c
+  let e = Flow.close Machine.Trap (Flow.cold invalid (Flow.branch valid local invalid d))
+  let layout id = NativeLayout.machine (Dict.getOr Anf.Word id repr)
+  let (loaded, f) = read layout owner 8 registers plan.group.fields (Flow.enter local e)
+  if plan.group.reset then
+    (loaded, f)
+  else
+    let (dead, g) = NativeOps.constant (plan.header - 1) f
+    let release = Machine.signature "fai_free" [Machine.I64] []
+    let (_, h) = Flow.apply [] (Machine.Call release [owner]) (NativeOps.store dead owner 0 g)
+    (loaded, h)
 
 // A loop can consume a node, choose a direction, and rebuild it as a
 // path on either edge. A token named by the same owner can originate in
@@ -395,7 +447,7 @@ let paths enabled fn =
 // overwrite the header directly. Shared and immortal owners use the runtime.
 internal detach : Bool -> Group -> Int -> Dict Int (List Int) -> Flow.Builder -> Dict Int (List Int) * Int * Flow.Builder
 let detach delayed group value registers builder =
-  let (loaded, a) = read value 8 registers group.fields builder
+  let (loaded, a) = read (fun _ -> Machine.I64) value 8 registers group.fields builder
   let (header, b) = Flow.emit Machine.I64 (Machine.AtomicLoad value) a
   let (count, c) = bits Machine.BitAnd header 0xffffffffff b
   let (own, d) = Flow.emit Machine.I8 (Machine.Imm Machine.Equal count 1) c
@@ -412,30 +464,24 @@ let detach delayed group value registers builder =
   let (token, h) = NativeOps.call "fai_reset_fields" [value] (Flow.enter shared g)
   (loaded, parameter ready, Flow.enter ready (Flow.jump ready [token] h))
 
-let replace mask fallback token tag values builder =
+internal fill : Int -> Int -> Int -> List Int -> Flow.Builder -> Flow.Builder
+let fill mask token tag values builder =
+  let (shape, start) = NativeOps.constant (header mask tag (List.length values)) builder
+  let store state (i, value) = NativeOps.store value token (8 * i) state
+  let words = shape :: values
+  List.foldl store start (List.zip (List.range 0 (List.length words)) words)
+
+internal reconstructWith : (Flow.Builder -> NativeOps.Emission) -> Int -> Int -> List Int -> Flow.Builder -> NativeOps.Emission
+let reconstructWith fallback token tag values builder =
   let (reuse, a) = Flow.reserve [] builder
   let (fresh, b) = Flow.reserve [] a
   let (done, c) = Flow.reserve [Machine.I64] b
   let (present, d) = Flow.emit Machine.I8 (Machine.Imm Machine.Different token 0) c
   let e = Flow.enter reuse (Flow.branch present reuse fresh d)
-  let shape = Int.or (NativeLayout.header tag (List.length values)) (Int.shiftLeft mask 51)
-  let (header, f) = NativeOps.constant shape e
-  let store state (i, value) = NativeOps.store value token (8 * i) state
-  let words = header :: values
-  let g = List.foldl store f (List.zip (List.range 0 (List.length words)) words)
+  let g = fill 0 token tag values e
   let next = Flow.enter fresh (Flow.jump done [token] g)
   let (cell, h) = fallback next
   (parameter done, Flow.enter done (Flow.jump done [cell] h))
-
-internal reconstructWith : (Flow.Builder -> NativeOps.Emission) -> Int -> Int -> List Int -> Flow.Builder -> NativeOps.Emission
-let reconstructWith fallback token tag values = replace 0 fallback token tag values
-
-// All uniform fields transferred before this reset. The new shape can
-// mark scalar slots, including a saved Int carried as raw bits. Both the
-// local store and the fallback allocation receive the same bitmap.
-internal scalar : Int -> Int -> Int -> List Int -> Flow.Builder -> NativeOps.Emission
-let scalar mask token tag fields =
-  replace mask (NativeOps.dataWith mask tag fields None) token tag fields
 
 internal reconstruct : Option String -> Int -> Int -> List Int -> Flow.Builder -> NativeOps.Emission
 let reconstruct literal token tag values builder =

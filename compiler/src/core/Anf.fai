@@ -489,6 +489,18 @@ let targets exit =
   | Branch _ yes no -> [yes, no]
   | _ -> []
 
+// A Bit discriminator is the original value's low bit. Only the edge
+// that establishes a nonzero bit can omit the corresponding release.
+internal immediateOn : (Int -> Option Operator) -> Int -> Bool -> Option Int
+let immediateOn lookup flag yes =
+  match lookup flag with
+  | Some (Compare op a b) ->
+    match (lookup a, lookup b) with
+    | (Some (Tag root (TagLayout.Bit _)), Some (Literal 0)) ->
+      if (op = "<>" && yes) || (op = "=" && not yes) then Some root else None
+    | _ -> None
+  | _ -> None
+
 internal fail : String -> Builder -> Builder
 let fail message builder =
   // A failed value uses a sentinel ID; later coercions cannot explain

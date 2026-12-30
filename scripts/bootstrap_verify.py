@@ -264,10 +264,10 @@ def controls(name, enabled, disabled):
     elif name == "BranchFields":
         for run in (enabled, disabled):
             entry = run["native"]["BranchFields.eval"]
-            # Each branch transfers its children into a pending cell;
-            # only the final scalar pop acquires the parent separately.
+            # Each branch transfers its children into a pending cell.
+            # The verified final transfer releases the empty cell directly.
             check("fai_reset_fields" in entry["imports"] and "fai_data_field" not in entry["imports"]
-                  and entry["selfCalls"] == 0 and entry["dupCalls"] == 2,
+                  and "fai_free" in entry["imports"] and entry["selfCalls"] == entry["dupCalls"] == 0,
                   "recursive branch lost its reusable child transfers")
         check(savings > 0, "the constant tree did not exercise permanent storage")
     elif name == "DecimalSlots":

@@ -541,11 +541,4 @@ let storage inputs width token =
 // The low-bit test observes an immediate on one branch. A drop on that
 // edge cannot free anything (for example, the [] arm of list reversal).
 internal immediate : Inputs -> Int -> Bool -> Option Int
-let immediate inputs flag yes =
-  match Dict.get flag inputs.ops with
-  | Some (Anf.Compare op a b) ->
-    match (Dict.get a inputs.ops, Dict.get b inputs.ops) with
-    | (Some (Anf.Tag root (TagLayout.Bit _)), Some (Anf.Literal 0)) ->
-      if (op = "<>" && yes) || (op = "=" && not yes) then Some root else None
-    | _ -> None
-  | _ -> None
+let immediate inputs flag yes = Anf.immediateOn (fun id -> Dict.get id inputs.ops) flag yes

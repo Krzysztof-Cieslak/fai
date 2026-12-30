@@ -190,7 +190,7 @@ let nativeSlots _ =
         | Machine.Load Machine.F64 _ 16 -> true
         | _ -> false
       let raw = List.any (fun block -> List.any direct block.ops) entry.blocks
-      Some (raw, List.member "fai_marshal_float" calls, List.member "fai_make_data_scalar" calls)
+      Some (raw, List.member "fai_marshal_float" calls, List.member "fai_free" calls)
     | _ -> None
   Expect.all [
     Expect.isTrue "the checked private layout supports a direct scalar load" (emitted settings = Some (true, false, true)),
@@ -198,6 +198,52 @@ let nativeSlots _ =
       native = false
     } = Some (false, true, false))
   ]
+
+let headers source check =
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf name) (DataTests.source source)
+  match reply.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let fn = def.entry
+    let selected block =
+      match NativeFields.resume fn block with
+      | Some transition -> [(transition.header, Option.isSome transition.next)]
+      | None -> []
+    check (List.concatMap selected fn.blocks)
+  | _ -> Expect.fail source
+
+let privateSlots _ =
+  let initial = NativeLayout.header 1 2
+  let scalar = Int.or (NativeLayout.header 2 2) (Int.shiftLeft 2 51)
+  let local visits =
+    Expect.isTrue "the first visit replaces a uniform sibling; the second moves raw bits" (visits = [
+      (initial, true),
+      (scalar, false)
+    ])
+  let guarded fn =
+    let compared op =
+      match op with
+      | Machine.Imm Machine.Equal _ word -> word = initial || word = scalar
+      | _ -> false
+    let checks = List.filter compared (ScalarCodeTests.operations fn)
+    let calls = ScalarCodeTests.calls fn
+    List.length checks = 2 && List.member "fai_free" calls && not (List.member "fai_dup" calls || List.member "fai_make_data_scalar" calls)
+  Expect.all [headers difference local, ScalarCodeTests.inspect difference guarded]
+
+let padded _ =
+  let source =
+    "type T = Tip Int | Fork T Unit T\nlet f t = match t with | Tip n -> n | Fork a _ b -> f a - f b"
+  headers source (fun visits ->
+    Expect.isTrue "an unread padding slot prevents a complete transfer" (List.isEmpty visits))
+
+let immediate source =
+  let inspect fn =
+    let calls = ScalarCodeTests.calls fn
+    not (List.member "fai_drop" calls) && List.member "fai_reset_fields" calls && List.member "fai_free" calls
+  ScalarCodeTests.inspect source inspect
+
+let boxedLeaf _ =
+  let source = tree ++ "let f t = match t with | Tip _ -> 0 | Fork a b -> f a - f b"
+  ScalarCodeTests.inspect source (fun fn -> List.member "fai_drop" (ScalarCodeTests.calls fn))
 
 let edited _ =
   let db = FunctionalBackend.empty 4096
@@ -238,6 +284,13 @@ let tests = Test.describe "reusable return contexts" [
   Test.test "a pending Float uses a scalar slot" (fun _ ->
     contexts "type T = Num Float | Diff T T\nlet f t = match t with | Num x -> x | Diff a b -> f a - f b" 2),
   Test.test "a private scalar bypasses generic field conversion" nativeSlots,
+  Test.test "each private transfer checks its exact local header" privateSlots,
+  Test.test "a sparse return uses ordinary ownership" padded,
+  Test.test "an empty input and empty context have no fields to release" (fun _ ->
+    immediate "type T = End | Fork T T\nlet f t = match t with | End -> 1 | Fork a b -> f a - f b"),
+  Test.test "the negative edge of a boxed test can select the immediate input" (fun _ ->
+    immediate "type T = Fork T T | End\nlet f t = match t with | Fork a b -> f a - f b | _ -> 1"),
+  Test.test "a boxed leaf still releases its unused payload" boxedLeaf,
   Test.test "a list reduction can save its head after the tail" (fun _ ->
     contexts "let f xs = match xs with | [] -> 0 | x :: more -> x - f more" 1),
   Test.test "sixteen visits can use all 128 field positions" (fun _ -> contexts (broad false) 16),
