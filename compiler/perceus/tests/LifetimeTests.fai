@@ -996,6 +996,35 @@ let foldCallback rt path temp =
   let input = Fork (Fork (Tip 0) (Tip 1)) (Fork (Tip 2) (Tip 3))
   foldTree (stepWithFile rt.fs path temp) Test.pass input
 
+type Reading =
+  | ReadNow Bool
+  | ReadLater (Unit -> Bool / { FileSystem })
+  | ReadBoth Reading Reading
+
+let scheduleRead f t =
+  match t with
+  | ReadNow _ -> ReadNow (f ())
+  | ReadLater _ -> ReadLater f
+  | ReadBoth l r -> ReadBoth (scheduleRead f l) (scheduleRead f r)
+
+makeRead : FileSystem -> Path -> Io.Temporary -> Reading / { FileSystem }
+let makeRead fs path temp =
+  let read _ = fs.temporaryPath temp = Ok path
+  scheduleRead read (ReadBoth (ReadNow false) (ReadLater (fun _ -> false)))
+
+savedTreeReader : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let savedTreeReader rt path temp =
+  match makeRead rt.fs path temp with
+  | ReadBoth (ReadNow first) (ReadLater read) ->
+    let held = exists rt.fs path true
+    let last = read ()
+    Expect.all [
+      Expect.isTrue "both reads reached the same file" (first && last),
+      held,
+      exists rt.fs path false
+    ]
+  | _ -> Expect.fail "the saved reader was lost"
+
 type Tagged 'a =
   | Site 'a
   | Tagged (Tagged 'a) Io.Temporary (Tagged 'a)
@@ -1126,6 +1155,7 @@ let tests = Test.describe "last use of native resources" [
   Test.test "the final leaf takes the last owner of a partial callback" (withOwner treeCallback),
   Test.test "the callback after the final child consumes its last saved owner" (withOwner finalBoundary),
   Test.test "the final fold leaf can release its partial callback's saved owner" (withOwner foldCallback),
+  Test.test "a callback stored by another leaf keeps its file beyond the caller" (withOwner savedTreeReader),
   Test.test "a fold releases an ignored branch tag before the first leaf" (withOwner (ignoredTag false)),
   Test.test "a retained branch owns its ignored tag during the fold" (withOwner (ignoredTag true)),
   Test.test "a pending fold releases the first child before the next call" (withOwner (foldPayload false)),

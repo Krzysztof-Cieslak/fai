@@ -65,18 +65,40 @@ let observe scan binding =
 // A parameter belongs to the caller's frame. Rebinding it can therefore
 // depend on the callee's eventual profile. A new local cell would be
 // overwritten on the next iteration and must always escape on that edge.
-let block recursive scan item =
+let block recursive joins scan item =
   let next = List.foldl observe scan item.bindings
   match (recursive, item.exit) with
   | (Some name, Anf.Recur args) -> forward name 0 args next
   | (Some name, Anf.Link holes args) ->
     forward name 0 args (List.foldl (fun state hole -> keep state hole.cell) next holes)
+  | (_, Anf.Jump target (first :: rest)) ->
+    let forwarded =
+      match Dict.get target joins with
+      | Some callback -> Dict.get first next.origins = Some callback
+      | None -> false
+    List.foldl keep (if forwarded then next else keep next first) rest
   | (_, Anf.Branch _ _ _) -> next
   | _ -> List.foldl keep next (Anf.operands item.exit)
 
+// Traversal headers and the final-call joins carry the callback in
+// position zero. Treat every such formal as a possible alias, including
+// at a join that can also receive Unit. A jump between these slots only
+// forwards the caller's owner. Every use of every alias still contributes
+// to the minimum application arity or marks the callback as retained.
+let traversal recursive fn origins =
+  match (recursive, fn.traversal, fn.arguments) with
+  | (Some _, Some { kind = Anf.Mapping | _ }, [callback, _]) | (Some _, Some { kind = Anf.Folding | _ }, [callback, _, _]) ->
+    let register (known, joins) block =
+      match block.label.params with
+      | first :: _ -> (Dict.insert first callback known, Dict.insert block.label.id callback joins)
+      | [] -> (known, joins)
+    List.foldl register (origins, Dict.empty) fn.blocks
+  | _ -> (origins, Dict.empty)
+
 let scan recursive slots fn =
-  let origins = Dict.fromList (List.map (fun id -> (id, id)) slots)
-  let result = List.foldl (block recursive) { origins = origins, uses = Dict.empty } fn.blocks
+  let initial = Dict.fromList (List.map (fun id -> (id, id)) slots)
+  let (origins, joins) = traversal recursive fn initial
+  let result = List.foldl (block recursive joins) { origins = origins, uses = Dict.empty } fn.blocks
   result.uses
 
 internal summarize : Anf.Definition -> Summary

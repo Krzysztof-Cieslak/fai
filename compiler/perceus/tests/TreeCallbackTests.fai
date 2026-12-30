@@ -1,0 +1,46 @@
+module TreeCallbackTests
+
+let onlyInput cells stats = Expect.all [
+  RuntimeStats.count "only input cells" cells stats.allocations,
+  RuntimeStats.count "captured callbacks stay in the caller" 0 stats.closureAllocations,
+  RuntimeStats.count "saved prefixes stay in the caller" 0 stats.partialAllocations
+]
+
+let height = 100001
+
+let odd = (height + 1) / 2
+
+let captured ctx =
+  RuntimeStats.measure ctx "treeCapturedMap" height height (onlyInput (2 * odd + height / 2 + 1))
+
+let partial ctx =
+  let answer = height + height * (height + 1) / 2 + (height + 1) * height
+  RuntimeStats.measure ctx "treePartialFold" height answer (onlyInput (2 * height + 1))
+
+let ascending ctx =
+  RuntimeStats.measure ctx "treeCapturedFold" height (odd * odd + odd * height) (onlyInput height)
+
+let changingMap =
+  RuntimeStats.bounded "treeChangingMap" 7 8193 (fun _ -> 64) (fun _ -> onlyInput 193)
+
+let changingFold =
+  let answer n = 560 * n + 33 * n * (n + 1) / 2 + 32
+  RuntimeStats.bounded "treeChangingFold" 7 65537 answer (fun _ -> onlyInput 64)
+
+let escaped ctx =
+  let n = 127
+  let answer = n + n * (n + 1) / 2 + (n + 1) * n
+  RuntimeStats.measure ctx "treeEscaped" n answer (fun stats -> Expect.all [
+    RuntimeStats.count "one captured target" 1 stats.closureAllocations,
+    RuntimeStats.count "one saved prefix per leaf" (n + 1) stats.partialAllocations
+  ])
+
+tests : Test.Suite Test.Context { Env, ProcessHost.Process }
+let tests = Test.describe "tree callback storage" [
+  Test.test "a mixed map can retain its capture across trailing calls" captured,
+  Test.test "a consumed fold borrows the caller's frame for its callback" partial,
+  Test.test "a fold that only calls between visits can use a captured function" ascending,
+  Test.test "each nested map finishes with its own saved prefix" changingMap,
+  Test.test "a fresh partial at every shared fold needs no extra heap storage" changingFold,
+  Test.test "an under-applied callback survives in the mapped tree" escaped
+]

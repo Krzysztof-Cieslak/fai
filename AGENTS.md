@@ -332,6 +332,10 @@ Only complete compact uniform transfers can use a direct rewrite, after
 an atomic check for one local owner. Shared paths retain the original tree.
 The ownership verifier checks the context links. `contextLoop` reports this
 traversal separately from the callback's own stack and heap costs.
+For both maps and folds, the first parameter of each private loop header
+and final-call join can carry the incoming callback. Escape analysis tracks
+uses across all of those positions. A saturated callback can stay in its
+caller's frame; storing it or returning a partial keeps heap storage.
 An eligible user tree fold carries its accumulator through the first
 subtree and any intervening callback, then visits the second subtree in
 tail position. A consumed node can hold the pending work. Shared branches

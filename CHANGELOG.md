@@ -41,6 +41,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Tree maps and folds can keep a captured callback or partial application
+  in the caller's stack frame through the traversal. Callbacks stored in
+  the result or applied to too few arguments retain heap storage.
 - An immediate `Vector.pop` after `Vector.push` can skip building a temporary
   tree level. The result keeps the same alignment and spare slots as the two
   separate operations, including on slices and shared vectors.

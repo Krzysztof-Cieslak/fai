@@ -56,6 +56,43 @@ let closureHead = "let make seed xs = map (fun x -> seed + x) xs"
 
 let partialHead = "let make seed xs = map (add seed) xs"
 
+let branches = "type T 'a = Leaf 'a | Fork (T 'a) (T 'a) | Both (T 'a) 'a (T 'a) 'a\n"
+
+let treeMap =
+  branches ++ "let visit f t = match t with | Leaf x -> Leaf (f x) | Fork l r -> Fork (visit f l) (visit f r) | Both l x r y -> Both (visit f l) (f x) (visit f r) (f y)\n"
+
+let treeFold =
+  "type T 'a = Leaf 'a | Fork (T 'a) 'a (T 'a)\nlet visit f s t = match t with | Leaf x -> f s x | Fork l x r -> visit f (f (visit f s l) x) r\n"
+
+let pending =
+  "type T 'a = End | Fork (T 'a) 'a (T 'a)\nlet visit f s t = match t with | End -> s | Fork l x r -> visit f (f x (visit f s r)) l\n"
+
+let treeStorage =
+  "public type T = Tip Int | Cached (Int -> Int) | Fork T T\npublic visit : (Int -> Int) -> T -> T\nlet visit f t = match t with | Tip i -> Tip (f i) | Fork l r -> Fork (visit f l) (visit f r) | Cached g -> Cached "
+
+let mixedArity =
+  "type T 'a 'b = Tip 'a | Fork (T 'a 'b) 'b (T 'a 'b)\nlet visit f t = match t with | Tip x -> Tip (f x x) | Fork l y r -> Fork (visit f l) (f y) (visit f r)\n"
+
+let traversalEdit _ =
+  let root = put "M" "let make n t = Helper.visit (fun i -> n + i) t" base
+  let run text db =
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["Helper", "M"] (put "Helper" text db)
+  let original = treeStorage ++ "g"
+  let retained = treeStorage ++ "f"
+  let before = run original root
+  let same = run (original ++ "\n") before.db
+  let changed = run retained same.db
+  let invalid = run (treeStorage ++ "missing") changed.db
+  let repaired = run original invalid.db
+  let dependent = FunctionalBackend.OwnershipOf (id "make")
+  Expect.all [
+    Expect.isTrue "the original visit only calls the function" (placements before = Some stack),
+    Expect.isTrue "spacing keeps the caller's ownership cached" (not (List.member dependent same.trace.runs)),
+    Expect.isTrue "saving the callback changes its caller's storage" (placements changed = Some heap && List.member dependent changed.trace.runs),
+    Expect.isTrue "the updated objects match a clean build" (changed.output = (run retained root).output),
+    Expect.isTrue "repair restores the original placement and code" (not (List.isEmpty invalid.output.diagnostics) && placements repaired = Some stack && repaired.output = before.output)
+  ]
+
 let imported symbol run =
   match Dict.get "M.make" run.output.objects with
   | Some batch -> List.member symbol batch.dataImports
@@ -151,5 +188,38 @@ let tests = Test.describe "callback storage and escape" [
     stackCase (map ++ closureHead) "FAI_STACK_CLOSURE_DESC"),
   Test.test "a known partial mapper uses a frame cell" (fun _ ->
     stackCase (map ++ add ++ partialHead) "FAI_STACK_PAP_DESC"),
+  Test.test "a map with a trailing callback still requires one argument" (fun _ -> profile treeMap "visit" [
+    Escape.Applied 1,
+    Escape.Retained
+  ]),
+  Test.test "a fold calls the same function at a leaf and when resuming" (fun _ -> profile treeFold "visit" [
+    Escape.Applied 2,
+    Escape.Retained,
+    Escape.Retained
+  ]),
+  Test.test "an application only on the ascending path still constrains arity" (fun _ -> profile pending "visit" [
+    Escape.Applied 2,
+    Escape.Retained,
+    Escape.Retained
+  ]),
+  Test.test "a mixed map can use the caller's captured closure" (fun _ ->
+    stackCase (treeMap ++ "let make n t = visit (fun i -> n + i) t") "FAI_STACK_CLOSURE_DESC"),
+  Test.test "a tree fold can use the caller's partial application" (fun _ ->
+    stackCase (treeFold ++ "let step k a b = k + a + b\nlet make n t = visit (step n) 0 t") "FAI_STACK_PAP_DESC"),
+  Test.test "an under-applied map callback can escape inside a leaf" (fun _ ->
+    cells (treeMap ++ "let make n t = visit (fun i j -> i + j + n) t") heap),
+  Test.test "a partial application only on resumption still retains the target" (fun _ ->
+    cells (mixedArity ++ "let make n t = visit (fun x y -> n + x + y) t") heap),
+  Test.test "the smaller call arity can come from a pending sibling" (fun _ -> profile mixedArity "visit" [
+    Escape.Applied 1,
+    Escape.Retained
+  ]),
+  Test.test "a function in the accumulator remains an escaping value" (fun _ -> cells (treeFold ++ "let make n t = visit (fun s _ -> s) (fun x -> x + n) t") [
+    ClosureUse.Static,
+    ClosureUse.Heap
+  ]),
+  Test.test "a leaf can keep the callback even if another leaf invokes it" (fun _ ->
+    cells (treeStorage ++ "f\nlet make n t = visit (fun i -> i + n) t") heap),
+  Test.test "a change in one leaf invalidates storage in an importing caller" traversalEdit,
   Test.test "storage edits invalidate callers and agree with a clean build" arityEdit
 ]

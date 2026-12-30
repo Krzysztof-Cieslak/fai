@@ -47,6 +47,9 @@ let captured =
 
 let partial = "let invoke fn x = fn x\nlet choose op x = if x then op false else true\n"
 
+let foldCallback =
+  "type T 'a = Leaf 'a | Fork (T 'a) (T 'a)\nlet visit op s t = match t with | Leaf x -> op s x | Fork l r -> visit op (visit op s l) r\nlet choose flag s x = if flag then s else x\nlet f flag t = visit (choose flag) true t"
+
 let stored =
   "type Large = | Large Float Float Float Float Float Float Float Float Float\n" ++ "type Small = | Small Bool Bool Bool Bool Bool Bool Bool Bool Bool\n" ++ "let f (Large a _ _ _ _ _ _ _ b) = Small (a = b) true true true true true true true true"
 
@@ -224,6 +227,14 @@ let tests = Test.describe "memory bounds and evidence" [
   Test.test "a named callback accounts for its uniform bridge" (fun _ ->
     source ("let inc n = n + 1\n" ++ called "inc") (fun report ->
       has MemoryCost.Bridge report && report.cost.total.unique.allocation = MemoryCost.MayRepeat && report.cost.traversal.unique.allocation = zero)),
+  Test.test "a saturated fold prefix can stay in the caller's frame" (fun _ ->
+    source foldCallback (fun report ->
+      has MemoryCost.ContextLoop report && has MemoryCost.StackClosure report && report.cost.total.unique.allocation = zero)),
+  Test.test "a fold prefix without stack storage retains its own heap cost" (fun _ ->
+    inspect (FunctionalBackend.configure { FunctionalOptimize.enabled with
+      stack = false
+    } (DataTests.source foldCallback)) (fun report ->
+      has MemoryCost.ContextLoop report && has (MemoryCost.HeapPartial 48) report && report.cost.total.unique.allocation = once)),
   Test.test "a constructor callback creates a separate payload cell" (fun _ ->
     source ("type Wrapper = | Wrap Bool\n" ++ called "Wrap") (fun report ->
       has (MemoryCost.Applied (Global.name "M" "Wrap")) report && has (MemoryCost.FreshCell 16) report && report.cost.total.unique.allocation = MemoryCost.MayRepeat && report.cost.traversal.unique.cells = zero)),
