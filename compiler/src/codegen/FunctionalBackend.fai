@@ -374,7 +374,11 @@ let includeHelper controls id rest seen known helper variants =
   let small = Dict.size helper.body.nodes <= 16 && FunctionalOptimize.leaf helper
   if Dict.isEmpty variants && (expand || helper.signature.arity = 0 || small) then
     let extra = if expand then candidates controls helper else []
-    helpers controls (List.append extra rest) seen (Dict.insert id helper known)
+    let prepared =
+      // Inlined bodies bypass their ordinary lowering entry. Keep the worker
+      // reference and its signature together in the caller's helper table.
+      CollectionTransfer.expose controls helper
+    helpers controls (List.append extra rest) seen (Dict.insert id prepared known)
   else
     helpers controls rest seen known
 

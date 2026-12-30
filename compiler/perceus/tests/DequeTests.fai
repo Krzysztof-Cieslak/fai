@@ -117,12 +117,48 @@ let shared ctx =
   RuntimeStats.measure ctx "dequeShared" 4092 8183 (fun stats ->
     Expect.isTrue "only the changed fingers and their spares are copied" (stats.allocations > 4094 && stats.allocations <= 4093 + 40))
 
-let rotate =
-  RuntimeStats.bounded "dequeRotate" 257 8192 (fun n ->
-    n % 127) (fun n stats ->
-    RuntimeStats.count "one new entry per turn" (128 + n) stats.allocations)
+let rotate name length answer =
+  RuntimeStats.bounded name 257 8192 answer (fun _ stats -> storage length stats)
 
-tests : Test.Suite Test.Context { Env, ProcessHost.Process }
+let moveFront q =
+  match Deque.popFront q with
+  | None -> Deque.singleton (-1)
+  | Some (x, rest) -> Deque.pushBack x rest
+
+let moveBack q =
+  match Deque.popBack q with
+  | Some (x, rest) -> Deque.pushFront x rest
+  | _ -> Deque.singleton (-1)
+
+let ordinary pop push q =
+  match pop q with
+  | Some (x, rest) -> push x rest
+  | None -> Deque.singleton (-1)
+
+let sameShape (xs, flip) =
+  let input = Deque.fromList xs
+  let q = if flip then Deque.reverse input else input
+  let front = moveFront q
+  let back = moveBack q
+  Expect.all [
+    Expect.isTrue "front movement preserves the exact tree" (front = ordinary Deque.popFront Deque.pushBack q),
+    Expect.isTrue "back movement preserves the exact tree" (back = ordinary Deque.popBack Deque.pushFront q),
+    Expect.isTrue "the retained input still has its original ends" (agrees input xs)
+  ]
+
+let concurrentMoves ctx =
+  let q = Deque.fromList (List.range 0 4092)
+  let (front, back) =
+    Async.parallel2 ctx.runtime.concurrency (fun _ -> moveFront q) (fun _ -> moveBack q)
+  Expect.all [
+    Expect.isTrue "both workers preserve the original" (agrees q (List.range 0 4092)),
+    Expect.isTrue "the front worker moves just the first element" (agrees front (List.append (List.range 1 4092) [
+      0
+    ])),
+    Expect.isTrue "the back worker moves just the last element" (agrees back (4091 :: List.range 0 4091))
+  ]
+
+tests : Test.Suite Test.Context { Concurrency, Env, ProcessHost.Process }
 let tests = Test.describe "persistent deque" [
   Test.test "absent pops need no tuple or Some" (fun ctx ->
     RuntimeStats.measure ctx "emptyPops" 4096 0 (fun stats ->
@@ -139,5 +175,18 @@ let tests = Test.describe "persistent deque" [
   Test.test "draining alternating ends reuses all inner cells" drain,
   Test.test "mapping a reversed queue and folding reuse all storage" mapped,
   Test.test "a shared cascading carry copies a logarithmic path" shared,
-  Test.test "moving the front to the back keeps bounded live storage" rotate
+  Test.property "opposite pushes preserve the ordinary pop and push representation" (Test.tuple2 (Test.list Test.int) Test.bool) sameShape,
+  Test.test "shared rotations keep the other task's snapshot" concurrentMoves,
+  Test.test "moving the front to the back reuses the removed cell" (rotate "dequeRotate" 127 (fun n ->
+    n % 127)),
+  Test.test "an inlined rotation helper reuses the removed cell" (rotate "dequeRotateHelper" 127 (fun n ->
+    n % 127)),
+  Test.test "moving the back of a reversed queue reuses the removed cell" (rotate "dequeRotateBack" 127 (fun n ->
+    n % 127)),
+  Test.test "the first removal from two reversed items resets direction" (rotate "dequeRotateTwo" 2 (fun n ->
+    1 - n % 2)),
+  Test.test "a singleton transfers both cells" (rotate "dequeRotateOne" 1 (fun _ -> 0)),
+  Test.test "retaining the original rotation input copies only shared cells" (fun ctx ->
+    RuntimeStats.measure ctx "dequeRotateShared" 65537 (126 + 65537 % 127) (fun stats ->
+      Expect.isTrue "copy each original cell at most once" (stats.allocations > 128 && stats.allocations <= 256)))
 ]

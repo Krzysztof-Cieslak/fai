@@ -1596,7 +1596,8 @@ let repeated options typed loop helpers step =
 
 specialize : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> NativeRule.Wrappers -> Set Global.Name -> TextCheck -> Adapter -> FunctionInfo.Typed -> Result Anf.Definition String
 let specialize options helpers factories producers wrappers totals scan adapter source =
-  let typed = FunctionAliases.expose (ChunkFold.expose options source)
+  let aliases = FunctionAliases.expose (ChunkFold.expose options source)
+  let typed = CollectionTransfer.expose options aliases
   let ctx = context options helpers factories producers wrappers totals typed
   let lambdas = ctx.lambdas
   match lower ctx (-1) [] typed.body.parameters typed.body.root scan with

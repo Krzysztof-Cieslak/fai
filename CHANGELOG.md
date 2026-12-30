@@ -41,6 +41,10 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Moving a popped deque item straight to the opposite end can reuse its
+  storage through a carry. Reinserting the minimum of a priority queue can
+  likewise recycle its root. Both optimizations apply inside small inlined
+  helpers. Retained snapshots keep their original contents.
 - Direct calls can return a popped item and the remaining collection in
   registers. A match on an eligible `Deque`, `PriorityQueue` or `Vector` pop
   avoids its temporary tuple. `List.partition` and `Vector.splitAt` can

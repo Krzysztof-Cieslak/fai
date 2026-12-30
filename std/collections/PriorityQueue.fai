@@ -88,6 +88,16 @@ let pop queue =
 example: pop empty = None
 example: pop (singleton 7 "task") = Some (7, "task", empty)
 
+// Reinsert the popped entry with the same tie behavior as insert. Its
+// six-slot root pays for the singleton after the two subheaps merge.
+internal reinsert : PriorityQueue 'p 'a -> Option (PriorityQueue 'p 'a)
+let reinsert queue =
+  match queue with
+  | Empty -> None
+  | Node _ _ p value left right ->
+    let rest = merge left right
+    Some (merge (Node 1 1 p value Empty Empty) rest)
+
 // Merge adjacent heaps in rounds. The number of merges halves each
 // round while the maximum right-spine length grows by at most one.
 let pairs queues =

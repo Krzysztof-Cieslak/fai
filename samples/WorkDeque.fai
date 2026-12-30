@@ -17,6 +17,15 @@ example: match Deque.popBack revised with
 | None -> false
 | Some (last, rest) -> last = "write" && Deque.toList rest = ["recover", "read"]
 
+/// Put the current job at the back without changing the earlier schedule.
+public postpone : Deque String -> Deque String
+let postpone jobs =
+  match Deque.popFront jobs with
+  | None -> jobs
+  | Some (job, rest) -> Deque.pushBack job rest
+example: Deque.toList (postpone revised) = ["read", "write", "recover"]
+example: postpone Deque.empty = Deque.empty
+
 /// Tasks can also hold a queue of follow-up tasks.
 type TaskPlan =
   | Plan String (Deque TaskPlan)
