@@ -211,6 +211,19 @@ retired; IDs are not reused).
   storage until the prefix is reached again. The unconditional heap bound
   still allows repeated allocations.
 
+  A small integer reader with one sibling return and at most one
+  subsequent scalar return can also borrow the input graph. An atomic
+  header read must establish at least two local references, excluding
+  published and permanent counts. The entry releases its reference and
+  reads through the remaining owner. All other arguments and the result
+  are raw integers. Only projections, tag tests, scalar operations and
+  private rows are allowed, so no code can release the other owner while
+  the reader runs. The extra loop is limited to 64 blocks and steps in
+  total. Reaching 32 pending rows transfers to the original loop at the
+  current cursor. Each row's full header distinguishes a saved sibling
+  from raw bits. The cursor and each sibling acquire one owner, including
+  repeated references to the same subtree. No visit runs twice.
+
   `ReturnSum` checks the ordered visits of a binary Int reduction. Each
   recursive branch must add the two results, with only invariant or literal
   Int contributions to the first result. With an incoming total `k`, a

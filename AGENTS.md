@@ -359,6 +359,11 @@ When every handler transfers a complete two-field cell and its storage
 stays private, the first 32 shared levels can occupy this call's frame.
 A tagged byte count identifies each row. A heap link ends this prefix;
 an enclosing row can be recovered after the heap path unwinds.
+Small Int readers can borrow descendants while another local owner
+retains the input. At the frame limit they acquire the current cursor
+and each saved sibling before continuing in the ordinary loop.
+Published inputs, callbacks and other owning arguments keep the
+ordinary reference counts.
 If every recursive pair contributes through wrapping Int additions, the
 first child can take a running total and the second child can continue in
 tail position. Only the first child needs a return point. A different use

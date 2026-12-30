@@ -797,6 +797,47 @@ let layouts incoming arrays args builder =
     let (raw, next) = NativeData.layout (slot incoming id) builder
     layouts incoming rest (raw :: args) next
 
+// Scalar readers can run from a retained root while all saved values
+// fit in the frame. Their branch cleanups release only borrowed words
+// and immediates. The ordinary loop still owns all overflow handling.
+let readBlock ctx plan ordinary state block =
+  let entry = label ctx.labels block.label.id
+  let opened = Flow.enter entry state.builder
+  let table = install ctx.fn.original.repr state.registers block.label.params entry.params
+  let start =
+    if block.label.id = plan.down then
+      NativeReturnReads.limit plan ordinary entry.params opened
+    else
+      opened
+  let read current action =
+    match action with
+    | Owned.Eval binding _ ->
+      match NativeReturnReads.operation plan ctx.fn.original.repr (slot current.registers) binding current.builder with
+      | Some value -> computed current binding.id value
+      | None -> step ctx current action
+    | _ -> current
+  let body = List.foldl read { state with builder = start, registers = table } block.steps
+  { body with builder = exit ctx body { block with no = [], yes = [] } }
+
+let readers ctx input builder =
+  let selected =
+    match (ctx.returns, ctx.prefix) with
+    | (Some buffer, []) -> NativeReturnReads.select buffer ctx.fn
+    | _ -> None
+  match selected with
+  | None -> Flow.jump ctx.header input builder
+  | Some plan ->
+    let blocks = ctx.fn.blocks
+    let (labels, a) = reserve ctx.fn.original.repr [] blocks Dict.empty builder
+    let fast = { ctx with choices = Dict.empty, header = label labels 0, labels = labels }
+    let initial = {
+      builder = NativeReturnReads.start ctx.header fast.header input a,
+      layouts = Dict.empty,
+      registers = Dict.empty,
+      tokens = Dict.empty
+    }
+    (List.foldl (readBlock fast plan (label ctx.labels plan.down)) initial blocks).builder
+
 // Both versions have the same incoming owners, scalar slots and exit
 // actions. Only the proved updates omit their count test. A slow String
 // transition may return to the guard after producing a nonempty result.
@@ -943,7 +984,7 @@ let emit definition fn =
     | Some proof -> versioned context selection.blocks proof input c
     | None ->
       let initial = {
-        builder = Flow.jump header input c,
+        builder = readers context input c,
         layouts = Dict.empty,
         registers = Dict.empty,
         tokens = tokens

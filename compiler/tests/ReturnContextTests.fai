@@ -236,13 +236,16 @@ let privateSlots _ =
       (scalar, false)
     ])
   let guarded fn =
-    let compared op =
+    let compared expected op =
       match op with
-      | Machine.Imm Machine.Equal _ word -> word = initial || word = scalar
+      | Machine.Imm Machine.Equal _ word -> word = expected
       | _ -> false
-    let checks = List.filter compared (ScalarCodeTests.operations fn)
+    let checks word =
+      // Each header is checked on ordinary resume and when acquiring
+      // the pending rows of a retained traversal at the frame limit.
+      List.length (List.filter (compared word) (ScalarCodeTests.operations fn))
     let calls = ScalarCodeTests.calls fn
-    List.length checks = 2 && List.member "fai_free" calls && not (List.member "fai_dup" calls || List.member "fai_make_data_scalar" calls)
+    checks initial = 2 && checks scalar = 2 && List.member "fai_free" calls && not (List.member "fai_make_data_scalar" calls)
   Expect.all [headers difference local, ScalarCodeTests.inspect difference guarded]
 
 let padded _ =

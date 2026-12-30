@@ -340,6 +340,7 @@ let ordinal label tag points =
   | [] -> None
   | p :: rest -> if p.resume = label then Some tag else ordinal label (tag + 1) rest
 
+internal header : Int -> Int -> Int -> Int
 let header mask tag width = Int.or (NativeLayout.header tag width) (Int.shiftLeft mask 51)
 
 internal resume : Owned.Function -> Owned.Block -> Option Pending

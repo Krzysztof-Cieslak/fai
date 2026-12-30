@@ -46,8 +46,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   file. Pending calls can reuse up to four consumed cells, preserving
   shared inputs, full-width numbers and callback order. Integer tree sums
   can pass a running total directly into the second child. For binary
-  reductions, up to 32 shared levels can fit in the frame. `fai query
-  memory` reports the traversal, this reservation (`stackContexts`) and
+  reductions, up to 32 shared levels can fit in the frame. Small integer
+  reductions can borrow a locally retained tree through those levels.
+  `fai query memory` reports the traversal, this reservation (`stackContexts`) and
   any remaining costs. See [Postorder](samples/Postorder.fai).
 - The compiler writes tokens directly into arrays and releases temporary
   layout data after parsing. Ordinary checks keep the standard library's
