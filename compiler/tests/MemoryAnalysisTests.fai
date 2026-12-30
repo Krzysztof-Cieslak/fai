@@ -326,6 +326,9 @@ let tests = Test.describe "memory bounds and evidence" [
   Test.test "a store preserves the independent full-width integer box" (fun _ ->
     store "let f xs x = Array.unsafeSet 0 (x + 1) xs" (fun report ->
       report.cost.total.unique.allocation = once && has MemoryCost.IntegerBox report)),
+  Test.test "a bounded integer overwrite retains the buffer copy cost alone" (fun _ ->
+    store "let f xs i n = if n <= 0 then Array.unsafeSet i (i % 7) xs else f xs i (n - 1)\nlet call i = f [| 0 |] i 1" (fun report ->
+      privateStore report && report.cost.total.always.allocation = once && not (has MemoryCost.IntegerBox report) && report.cost.total.unique.deallocation = MemoryCost.NoneFreed)),
   Test.test "only a shared Float array needs the fallback box" (fun _ ->
     store "let f xs = Array.unsafeSet 0 0.5 xs" (fun report ->
       privateStore report && report.cost.total.always.allocation = MemoryCost.AtMost 2 && has MemoryCost.FallbackBox report)),

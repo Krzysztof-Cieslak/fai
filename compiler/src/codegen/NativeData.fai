@@ -128,6 +128,21 @@ let peek bounds borrowed array index builder =
   let (base, b) = address array index a
   load base 32 b
 
+// Both words are borrowed, with the same uniform Int encoding. In shadow
+// mode also exclude the Float descriptor: raw bits can look like an Int.
+let equalIntAt different bounds proof borrowed array index other builder =
+  let (slot, a) = peek bounds borrowed array index builder
+  let ready =
+    if proof = DataOp.Shadow then
+      let (descriptor, b) = load array 8 a
+      let (floats, c) = NativeOps.address "FAI_FLOAT_ARRAY_DESC" b
+      let (uniform, d) = test Machine.Different descriptor floats c
+      let e = guard uniform "fai_bce_unsound_panic" d
+      checkTag proof other (checkTag proof slot e)
+    else
+      a
+  NativeCompare.emit (if different then "<>" else "=") ValueShape.Words slot other ready
+
 // A nonempty array describes its slot layout. For raw Float slots the
 // other generic operand is a boxed Float of the same type. Compare all
 // bits, including the sign of zero and the payload of a NaN.
@@ -166,6 +181,7 @@ let get elem bounds borrowed array index builder =
 let uniform elem value builder =
   match elem with
   | DataOp.Integer -> encodeInteger value builder
+  | DataOp.TaggedInt proof -> tagInteger proof value builder
   | DataOp.FloatSlot -> NativeOps.box Anf.Real value builder
   | _ -> (value, builder)
 
@@ -237,7 +253,7 @@ let write append elem array index value builder =
     | DataOp.TaggedInt proof -> tagInteger proof value a
     | _ -> (value, a)
   let c =
-    if append || elem = DataOp.FloatSlot || elem = DataOp.ImmediateSlot then
+    if append || not (DataOp.ownsSlot elem) then
       NativeOps.store item base 32 b
     else
       let (previous, next) = load base 32 b
@@ -255,11 +271,21 @@ let write append elem array index value builder =
     let (length, f) = word Machine.Add index one e
     NativeOps.store length array 24 f
 
+// Validate the old slot only after the index check succeeds. The
+// replacement itself is checked when encoded on either ownership path.
+let destination elem bounds array index builder =
+  let ready = checked bounds false false array index builder
+  if elem = DataOp.TaggedInt DataOp.Shadow then
+    let (previous, next) = peek DataOp.Proven false array index ready
+    checkTag DataOp.Shadow previous next
+  else
+    ready
+
 // The ownership pass supplies one owner of the array and one of any
 // boxed element. Only a sole local reference can take the direct store.
 internal overwrite : DataOp.Element -> DataOp.Bounds -> Int -> Int -> Int -> Flow.Builder -> NativeOps.Emission
 let overwrite elem proof array index value builder =
-  let ready = checked proof false false array index builder
+  let ready = destination elem proof array index builder
   (array, write false elem array index value ready)
 
 let modify append elem array index value builder =
@@ -420,10 +446,12 @@ let operation borrowed op args builder =
     storeProduct width proof array index fields builder
   | (DataOp.ByteAt proof, [buffer, i]) -> byteAt proof borrowed buffer i builder
   | (DataOp.Get elem proof, [array, i]) -> get elem proof borrowed array i builder
+  | (DataOp.EqualIntAt different bounds proof, [array, i, other]) ->
+    equalIntAt different bounds proof borrowed array i other builder
   | (DataOp.TakeSlot elem proof, [array, i]) -> takeSlot elem proof array i builder
   | (DataOp.PutSlot elem proof, [array, i, item]) -> putSlot elem proof array i item builder
   | (DataOp.SetAt elem proof, [array, i, item]) ->
-    modify false elem array i item (checked proof false false array i builder)
+    modify false elem array i item (destination elem proof array i builder)
   | (DataOp.Push DataOp.Integer, [array, value]) ->
     let (item, a) = encodeInteger value builder
     appendInteger array item a

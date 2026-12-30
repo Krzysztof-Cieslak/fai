@@ -41,6 +41,7 @@ internal type Code =
   | ByteAt Bounds
   | Get Element Bounds
   | EqualAt Bool Bounds
+  | EqualIntAt Bool Bounds Bounds
   | SetAt Element Bounds
   | TakeSlot Element Bounds
   | PutSlot Element Bounds
@@ -93,6 +94,14 @@ let element ty =
   | Poly.Apply _ _ -> Uniform
   | _ -> Dynamic
 
+// At a tagged Int overwrite the proof covers the previous contents
+// as well as the new value. Shared buffers still take the copy path.
+internal ownsSlot : Element -> Bool
+let ownsSlot elem =
+  match elem with
+  | ImmediateSlot | FloatSlot | TaggedInt _ -> false
+  | _ -> true
+
 internal borrowed : Code -> List Bool
 let borrowed op =
   match op with
@@ -102,7 +111,7 @@ let borrowed op =
   | TextByte -> [true, false]
   | TextEnd -> [true, false, false]
   | TextClass -> [true, false, false, false, false]
-  | EqualAt _ _ -> [true, true, true]
+  | EqualAt _ _ | EqualIntAt _ _ _ -> [true, true, true]
   | StoreProduct width _ -> List.map (fun _ -> false) (List.range 0 (width + 2))
   | ByteAt _ | Get _ _ | TakeSlot _ _ | ImmediateCompare _ | Structural _ _ | RawOrder -> [
     true,

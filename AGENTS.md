@@ -516,6 +516,13 @@ An outer array may hold inner arrays with this guarantee. A callback
 constructed once and used only by a direct `Array.foldl` receives the
 source element and its own captures. Its accumulator remains unknown.
 Each inner array still needs its own index proof.
+An integer overwrite can skip both boxing and the old slot's release
+when the incoming array and replacement each have immediate evidence.
+An increasing scan can bound the next value by the previous slot plus
+one, including through a minimum. The proof must also exclude negative
+results and wrapping for this recurrence. A generic slot equality can
+compare words directly when every caller supplies a proven integer
+array and a tagged Int. Other callers retain both layout paths.
 Helpers referenced by contracts keep conservative entry assumptions: generated
 contract inputs are independent of the module's ordinary call sites.
 

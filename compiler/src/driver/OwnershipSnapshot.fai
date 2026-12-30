@@ -97,6 +97,11 @@ let native value =
   | DataOp.ByteAt policy -> tag "byte" [bounds policy]
   | DataOp.Get ty policy -> tag "get" [element ty, bounds policy]
   | DataOp.EqualAt different policy -> tag "equalAt" [bool different, bounds policy]
+  | DataOp.EqualIntAt different policy proof -> tag "equalIntAt" [
+    bool different,
+    bounds policy,
+    bounds proof
+  ]
   | DataOp.SetAt ty policy -> tag "set" [element ty, bounds policy]
   | DataOp.TakeSlot ty policy -> tag "takeSlot" [element ty, bounds policy]
   | DataOp.PutSlot ty policy -> tag "putSlot" [element ty, bounds policy]

@@ -2201,6 +2201,18 @@ server:
     source element to the second argument and transfer the captured
     facts by position. Keep the accumulator general across calls.
     An escaping callback or ambiguous construction loses this evidence.
+    In a forward update, let `L = 2^60`, strictly greater than every
+    legal array index. The invariant `0 <= a[k] <= L + k` holds for a
+    zero-based range and writes bounded by `L`. Reading slot `i - 1`
+    and adding one bounds the result by `L + i`. A checked minimum of
+    already computed raw Ints preserves that upper bound. Track the
+    lower bound and overflow separately: even `2*L + 1` fits an
+    immediate. Require the invariant across every incoming edge.
+    In-place overwrites skip the previous release only when both values
+    are proven immediate. Preserve the ownership guard and shared copy.
+    A polymorphic equality can compare tagged words only when both the
+    source and needle have integer evidence from all callers. Its shadow
+    check also rejects a raw Float descriptor before interpreting the bits.
   - **Immediate slots.** A typed array operation carries its element class
     into generated loops, where the original parameter type may be unavailable.
     For `Bool`, `Char` and `Unit`, the slot is a tagged word with no child

@@ -113,11 +113,16 @@ let floor term =
   | Length _ | ByteLength _ | ItemLength _ _ | Unsigned _ _ -> 0
   | _ -> min
 
+// The signed allocation limit divided by the eight-byte slot width
+// gives a strict upper limit, even before charging for the header.
+internal lengthLimit : Int
+let lengthLimit = 0x1000000000000000
+
 let ceiling term =
   match term with
   | Literal n -> n
   | Unsigned _ high -> high
-  | Length _ | ItemLength _ _ -> 0x0fffffffffffffff
+  | Length _ | ItemLength _ _ -> lengthLimit - 1
   | _ -> max
 
 let plus x y = if y > 0 then x <= max - y else x >= min - y

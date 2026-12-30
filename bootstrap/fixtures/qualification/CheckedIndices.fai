@@ -47,6 +47,16 @@ let products n =
   Array.foldl (fun total xs ->
     total + Array.foldl (fun acc ys -> acc + dot 0 0 xs ys) 0 right) 0 left
 
+let advance item xs i cells =
+  if i >= Array.length cells then
+    cells
+  else
+    let cost = if item = Array.unsafeGet (i - 1) xs then 0 else 1
+    let left = Array.unsafeGet (i - 1) cells + 1
+    let top = Array.unsafeGet i cells + cost
+    let next = if left < top then left else top
+    advance item xs (i + 1) (Array.unsafeSet i next cells)
+
 public main : Runtime -> Unit / { Console }
 let main rt =
   let show n = rt.console.writeLine (Int.toString n)
@@ -73,4 +83,8 @@ let main rt =
   let _ = show (Array.sum limits)
   let _ = show (Array.sum changed)
   let _ = show (products 0)
-  show (products 5)
+  let _ = show (products 5)
+  let original = Array.repeat 6 0
+  let updated = advance 2 (Array.init 5 (fun i -> i % 3)) 1 original
+  let _ = show (Array.sum updated)
+  show (Array.sum original)
