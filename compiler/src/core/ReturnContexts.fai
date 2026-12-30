@@ -5,7 +5,7 @@ module ReturnContexts
 // link. No recursive call, callback or helper ever receives a private cell.
 type Loop = { down : Dict Global.Name Anf.Label, handlers : Dict Int Anf.Label, up : Anf.Label }
 
-type Scope = { fixed : List Int, link : Int, names : Dict Int Int }
+type Scope = { fixed : List Int, link : Int, names : Dict Int Int, resumed : Bool }
 
 type Output = { build : Anf.Builder, points : List Anf.ReturnPoint, tag : Int }
 
@@ -23,10 +23,13 @@ let slot scope id = Dict.getOr (-1) id scope.names
 
 let enter fn down =
   let args = prefix down.params
+  let fixed = prefix args
+  let original = List.append (List.take (List.length fn.arguments - 1) fixed) [last args]
   {
-    fixed = prefix args,
+    fixed = fixed,
     link = last down.params,
-    names = Dict.fromList (List.zip fn.arguments args)
+    names = Dict.fromList (List.zip fn.arguments original),
+    resumed = false
   }
 
 let remember source before after table =
@@ -99,6 +102,22 @@ let unpack fn site frame cells live names state =
 
 let transfer target fixed child link = Anf.jump target (List.append fixed [child, link])
 
+// Count suspended calls whose continuation actually refers to the
+// callback. Popping one and pushing another can cancel in a single step.
+// This count is bounded by the number of live pending cells.
+let adjust scope needed final state =
+  let delta = (if needed then 1 else 0) - (if scope.resumed then 1 else 0)
+  let (count, a) = ReusableContexts.adjust (-1) delta [last scope.fixed] state
+  let (carry, b) = ReusableContexts.handoff (-1) (prefix scope.fixed) count final a
+  (List.append carry count, b)
+
+let descend member target scope needed child link builder =
+  if member.plan.callback then
+    let (fixed, a) = adjust scope needed false builder
+    transfer target fixed child link a
+  else
+    transfer target scope.fixed child link builder
+
 let suspend member scope cells visit out =
   let fn = member.plan.fn
   let site = visit.call.origin
@@ -111,15 +130,16 @@ let suspend member scope cells visit out =
   let child = slot scope visit.child
   let (words, a) = List.foldl (store site) ([], out.build) saved
   let (frame, b) = pack site out.tag (List.reverse words) cells scope.link a
-  let c = transfer next scope.fixed child frame b
+  let c = descend member next scope visit.needsCallback child frame b
   let initial = Dict.fromList (List.zip (prefix fn.arguments) fixed)
   let names = Dict.insert visit.call.id current initial
   let (link, loaded, storage, d) =
     unpack fn site (last args) cells visit.live names (Anf.enter here c)
-  let restored = { fixed = fixed, link = link, names = loaded }
+  let restored = { fixed = fixed, link = link, names = loaded, resumed = visit.needsCallback }
   let point = {
     cells = cells,
     child = child,
+    needsCallback = visit.needsCallback,
     push = out.build.current.id,
     resume = here.id,
     saved = List.zip saved (List.map (slot restored) visit.live),
@@ -128,11 +148,16 @@ let suspend member scope cells visit out =
   let (ready, e) = List.foldl (copy fn) (restored, d) visit.constants
   (ready, storage, { build = e, points = point :: out.points, tag = out.tag + 1 })
 
-let process member scope storage out bindings route =
+let process member finalUse scope storage out bindings route =
   let copyAll = List.foldl (copy member.plan.fn) (scope, out.build)
   match route.visits with
   | [] ->
-    let (next, final) = copyAll bindings
+    let (next, final) =
+      if finalUse then
+        let (carry, start) = adjust scope false true out.build
+        List.foldl (copy member.plan.fn) ({ scope with fixed = carry }, start) bindings
+      else
+        copyAll bindings
     (next, { out with build = final })
   | visit :: rest ->
     let before = List.takeWhile (fun b -> b.id <> visit.call.id) bindings
@@ -144,7 +169,7 @@ let process member scope storage out bindings route =
         storage
     let (next, cells, more) = suspend member ready available visit { out with build = start }
     let tail = List.drop (List.length before + 1) bindings
-    process member next cells more tail { route with visits = rest }
+    process member finalUse next cells more tail { route with visits = rest }
 
 let finish member scope exit builder =
   let use = slot scope
@@ -153,20 +178,24 @@ let finish member scope exit builder =
   | Anf.Trap -> Anf.finish Anf.Trap builder
   | Anf.Branch test yes no -> Anf.branch (use test) (label yes) (label no) builder
   | Anf.Jump dest args -> Anf.jump (label dest) (List.map use args) builder
-  | Anf.Recur args -> transfer (label 0) scope.fixed (use (last args)) scope.link builder
+  | Anf.Recur args -> descend member (label 0) scope false (use (last args)) scope.link builder
   | Anf.Return value -> transfer member.loop.up scope.fixed (use value) scope.link builder
   | Anf.Link _ _ -> Anf.fail "unavailable constructor destination" builder
 
 let block member (scopes, out) original =
   let id = original.label.id
   let label = Dict.getOr missing id member.labels
-  let incoming = Dict.getOr { fixed = [], link = -1, names = Dict.empty } id scopes
+  let incoming = Dict.getOr { fixed = [], link = -1, names = Dict.empty, resumed = false } id scopes
   let parameter names (old, fresh) = Dict.insert old fresh names
-  let pairs = List.zip original.label.params label.params
+  let pairs = if id = 0 then [] else List.zip original.label.params label.params
   let scope = { incoming with names = List.foldl parameter incoming.names pairs }
   let start = { out with build = Anf.enter label out.build }
   let route = Dict.getOr { cells = [], visits = [] } id member.plan.routes
-  let (final, body) = process member scope [] start original.bindings route
+  let handoff =
+    match original.exit with
+    | Anf.Return _ -> member.plan.callback
+    | _ -> false
+  let (final, body) = process member handoff scope [] start original.bindings route
   let ended =
     if List.all (fun id -> Dict.member id final.names) (Anf.operands original.exit) then
       finish member final original.exit body.build
@@ -218,18 +247,28 @@ let emit entry plans =
     let shape = entry.fn.shape
     let initial = Anf.begin shape.inputs
     let args = initial.current.params
+    let leading = List.append (prefix shape.inputs) (if entry.callback then [Anf.Raw] else [])
     let header (table, state) plan =
-      let (label, next) = Anf.reserve (List.append shape.inputs [Anf.Word]) state
+      let (label, next) = Anf.reserve (List.append leading [Anf.Word, Anf.Word]) state
       (Dict.insert plan.name label table, next)
     let (headers, a) = List.foldl header (Dict.empty, initial) plans
     let down = Dict.getOr missing entry.name headers
-    let (up, b) = Anf.reserve (List.append (prefix shape.inputs) [shape.output, Anf.Word]) a
+    let (up, b) = Anf.reserve (List.append leading [shape.output, Anf.Word]) a
     let (empty, c) = Anf.add (-1) Anf.Word (Anf.Immediate 1) b
-    let start = Anf.jump down (List.append args [empty]) c
+    let start =
+      if entry.callback then
+        let (zero, ready) = Anf.add (-1) Anf.Raw (Anf.Literal 0) c
+        Anf.jump down (List.append (prefix args) [zero, last args, empty]) ready
+      else
+        Anf.jump down (List.append args [empty]) c
     let (cases, d) = dispatch up count start
     let loop = { down = headers, handlers = cases, up = up }
     let out = List.foldl (lower loop) { build = d, points = [], tag = 1 } plans
-    let plan = { entries = Dict.values headers, points = List.reverse out.points }
+    let plan = {
+      callback = entry.callback,
+      entries = Dict.values headers,
+      points = List.reverse out.points
+    }
     let traversal = { down = down, kind = Anf.Returning plan, paths = [], up = up }
     match Anf.function (-1) shape [] args out.build with
     | Ok fn ->
@@ -239,9 +278,16 @@ let emit entry plans =
         None
     | Err _ -> None
 
-internal optimize : Global.Name -> Anf.Function -> Result Anf.Function Anf.ContextFailure
-let optimize name fn =
-  match ReturnPlan.analyze { fn = fn, members = Set.singleton name, name = name } with
+internal optimize : FunctionInfo.Typed -> Anf.Function -> Result Anf.Function Anf.ContextFailure
+let optimize typed fn =
+  let name = typed.body.id
+  let input = {
+    callback = ReturnPlan.callback typed,
+    fn = fn,
+    members = Set.singleton name,
+    name = name
+  }
+  match ReturnPlan.analyze input with
   | Ok plan ->
     match emit plan [plan] with
     | Some loop -> Ok loop

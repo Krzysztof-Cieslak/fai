@@ -83,19 +83,21 @@ internal type Path = { children : List Int, shell : Option Shell, tag : Int, wid
 internal type ReturnPoint = {
   cells : List (Int * Int),
   child : Int,
+  needsCallback : Bool,
   push : Int,
   resume : Int,
   saved : List (Int * Int),
   target : Int
 }
 
-internal type ReturnLoop = { entries : List Label, points : List ReturnPoint }
+internal type ReturnLoop = { callback : Bool, entries : List Label, points : List ReturnPoint }
 
 internal type ContextFailure =
   | ContextLayout
   | ContextOwner
   | ContextSpace
   | ContextArguments
+  | ContextCallback
   | ContextControl
   | ContextBudget
 
@@ -123,6 +125,21 @@ internal type Function = {
   shape : Shape,
   traversal : Option Traversal
 }
+
+// An unchanged uniform argument can retain the caller's loan at both
+// headers. Only the cursor changes; a callback has its own last-use rule.
+internal invariants : Function -> List (Int * List Int)
+let invariants fn =
+  match fn.traversal with
+  | Some { kind = Returning { callback = false, entries | _ }, up | _ } ->
+    let labels = up :: entries
+    let at i label = Option.withDefault (-1) (List.head (List.drop i label.params))
+    let position i =
+      match (List.head (List.drop i fn.arguments), List.head (List.drop i fn.shape.inputs)) with
+      | (Some id, Some Word) -> [(id, List.map (at i) labels)]
+      | _ -> []
+    List.concatMap position (List.range 0 (List.length fn.arguments - 1))
+  | _ -> []
 
 internal type Scan = {
   cursors : Set Int,

@@ -21,6 +21,18 @@ let height t =
 
 let build n t = if n <= 0 then t else build (n - 1) (Diff t (Number n))
 
+let combine op t =
+  match t with
+  | Number n -> n
+  | Diff l r -> op (combine op l) (combine op r)
+  | Sum l r -> combine op l + combine op r
+
+let count key t =
+  match t with
+  | Number n -> if key = "all" || n = 0 then 1 else 0
+  | Diff l r -> count key l + count key r
+  | Sum l r -> count key l + count key r
+
 type Effect =
   | Read (Unit -> Int / { Console })
   | Subtract Effect Effect
@@ -42,4 +54,6 @@ let main rt =
   let _ = show (height tree)
   let _ = show (value (Sum tree (Number 1)))
   let _ = show (value tree)
+  let _ = show (combine (fun a b -> a - b) (build 4096 (Number 0)))
+  let _ = show (count "all" (build 4096 (Number 0)))
   show (run (Subtract (Subtract (read 9) (read 2)) (read 3)))

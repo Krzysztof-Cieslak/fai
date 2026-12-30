@@ -14,6 +14,7 @@ type Schedule = {
 }
 
 type Context = {
+  callback : Bool,
   done : Int,
   entries : Dict Int Anf.Label,
   flow : TraversalFlow.Graph,
@@ -23,6 +24,8 @@ type Context = {
 }
 
 let last ids = Option.withDefault (-1) (List.head (List.reverse ids))
+
+let first ids = Option.withDefault (-1) (List.head ids)
 
 let prefix ids = List.take (List.length ids - 1) ids
 
@@ -128,16 +131,87 @@ let safe ctx block step =
     | _ -> not (List.any private (Anf.inputs op))
   | _ -> true
 
+// A pushed return point adds a demand if its continuation needs the
+// callback. Reconstruct that fact from the selected handler: another
+// descent always needs it, a terminal segment only when it applies it.
+let callbackEdge ctx block current target args =
+  let before = last current.fixed
+  let callee = first current.fixed
+  let carry = first args
+  let actual = last (prefix (prefix args))
+  let terminal = target = ctx.up.id
+  let guard =
+    if terminal then
+      TraversalFlow.handoff ctx.flow callee actual carry block
+    else if carry = callee then Some block else None
+  match guard with
+  | None -> false
+  | Some check ->
+    let prior = Dict.get check.label.id ctx.schedule.resumes
+    let application last step =
+      match step with
+      | Owned.Eval { op = Anf.Apply _ _ | _ } None -> Some true
+      | Owned.Eval { op = Anf.ApplyBorrowed _ _ | _ } None -> Some false
+      | _ -> last
+    let final = List.foldl application None block.steps
+    let use = not terminal || Option.isSome final
+    let consuming =
+      not terminal || Option.isNone final || (final = Some true && not (List.member (Owned.Drop callee) block.steps))
+    let valid =
+      match prior with
+      | None -> current.root >= 0
+      | Some previous ->
+        previous.frame.parent = current.parent && previous.point.needsCallback = use
+    let pending =
+      match Dict.get block.label.id ctx.schedule.pushes with
+      | Some pushed -> if pushed.point.needsCallback then 1 else 0
+      | None -> 0
+    let delta = pending - (if Option.isSome prior && use then 1 else 0)
+    let value = last (prefix args)
+    valid && consuming && value <> callee && value <> carry && TraversalFlow.shift check.steps actual before delta
+
+let callbackUses ctx block region =
+  match region with
+  | None -> List.isEmpty (List.concatMap TraversalFlow.application block.steps)
+  | Some current ->
+    let callee = first current.fixed
+    let carry = if List.length block.label.params = 1 then first block.label.params else -1
+    let other id = id <> callee && id <> carry
+    let transferring =
+      match block.exit with
+      | Anf.Jump target _ -> target = ctx.up.id || Dict.member target ctx.entries
+      | _ -> false
+    let valid step =
+      match step with
+      | Owned.Eval { op = (Anf.Apply id args | Anf.ApplyBorrowed id args) | _ } None ->
+        transferring && id = callee && List.all other args
+      | Owned.Eval binding _ -> List.all other (Anf.inputs binding.op)
+      | _ -> true
+    List.all valid block.steps
+
 let transfer ctx block region target args =
   let link = last args
   let private id = Set.member id ctx.schedule.links
   let ordinary = not (List.any private (prefix args))
   if block.label.id = 0 then
-    ordinary && prefix args = ctx.fn.original.arguments && TraversalFlow.definition link block.steps = Some (Anf.Immediate 1)
+    let original =
+      if ctx.callback then
+        let count = last (prefix (prefix args))
+        [
+          first args,
+          last (prefix args)
+        ] = ctx.fn.original.arguments && TraversalFlow.definition count block.steps = Some (Anf.Literal 0)
+      else
+        prefix args = ctx.fn.original.arguments
+    ordinary && original && TraversalFlow.definition link block.steps = Some (Anf.Immediate 1)
   else
     match region with
     | Some current ->
-      let same = prefix (prefix args) = current.fixed
+      let same =
+        if ctx.callback then
+          callbackEdge ctx block current target args
+        else
+          prefix (prefix args) = current.fixed
       if target = ctx.up.id then
         ordinary && same && link = current.parent && not (Dict.member block.label.id ctx.schedule.pushes)
       else
@@ -165,7 +239,7 @@ let pass ctx block regions =
         Dict.insert dest incoming known)
     List.foldl assign (true, regions) targets
   let valid ok = (ok, regions)
-  if not (List.all (safe ctx block) block.steps) then
+  if not (List.all (safe ctx block) block.steps) || (ctx.callback && not (callbackUses ctx block incoming)) then
     valid false
   else
     match block.exit with
@@ -194,7 +268,7 @@ let walk ctx =
   ok
 
 let header fn flow reps label =
-  let tracked id = Set.member id fn.loans
+  let tracked id = Set.member id fn.loans && not (Set.member id fn.cursors)
   match Dict.get label.id flow.blocks with
   | Some block ->
     label.id > 0 && block.label = label && Set.isEmpty block.inherited && not (List.any tracked label.params) && List.map (fun id ->
@@ -220,8 +294,9 @@ let valid fn loop plan =
   let count = List.length plan.points
   let flow = TraversalFlow.graph fn.blocks
   let frame = last loop.up.params
-  let up = List.append (prefix shape.inputs) [shape.output, Anf.Word]
-  let down = List.append shape.inputs [Anf.Word]
+  let leading = List.append (prefix shape.inputs) (if plan.callback then [Anf.Raw] else [])
+  let up = List.append leading [shape.output, Anf.Word]
+  let down = List.append leading [Anf.Word, Anf.Word]
   let initial =
     match Dict.get 0 flow.blocks with
     | Some { exit = Anf.Jump id _ | _ } -> id = loop.down.id
@@ -231,7 +306,12 @@ let valid fn loop plan =
     count >= 1 && count <= 16 && List.sum (List.map slots plan.points) <= 128 && Dict.size entries <= 4
   let headers =
     Dict.size entries = List.length plan.entries && Dict.get loop.down.id entries = Some loop.down && not (Dict.member loop.up.id entries) && header fn flow up loop.up && List.all (header fn flow down) plan.entries
-  if not (initial && List.isEmpty loop.paths && bounded && headers && distinct fn.blocks) || List.head (List.reverse shape.inputs) <> Some Anf.Word then
+  let callback =
+    if plan.callback then
+      shape.inputs = [Anf.Word, Anf.Word] && Dict.size entries = 1
+    else
+      not (List.any (fun p -> p.needsCallback) plan.points)
+  if not (initial && List.isEmpty loop.paths && bounded && headers && callback && distinct fn.blocks) || List.head (List.reverse shape.inputs) <> Some Anf.Word then
     false
   else
     match TraversalFlow.handlers flow loop.up.id frame (slot loop.up) count with
@@ -247,6 +327,7 @@ let valid fn loop plan =
       match collect fn flow frame 1 (List.zip plan.points handlers) start with
       | None -> false
       | Some schedule -> walk {
+        callback = plan.callback,
         done = done,
         entries = entries,
         flow = flow,

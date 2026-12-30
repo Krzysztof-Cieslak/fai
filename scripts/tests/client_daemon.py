@@ -171,6 +171,7 @@ let clean cc f = Wire.cleanup cc f
 let allocating cc x = Wire.cleanup cc (fun _ -> [x])
 type Expr = Number Int | Minus Expr Expr
 let value tree = match tree with | Number x -> x | Minus a b -> value a - value b
+let reduce op t = match t with | Number x -> x | Minus a b -> op (reduce op a) (reduce op b)
 """
         write(self.source, source)
         info = json.loads(self.invoke("build-info").stdout)
@@ -217,6 +218,11 @@ let value tree = match tree with | Number x -> x | Minus a b -> value a - value 
         assert value["assuming"]["total"]["allocation"]["maxObjects"] == 0
         assert any(row["kind"] == "contextLoop" and "2 return points" in row["message"]
                    for row in value["findings"]), value
+        combine = self.compare("query", "memory", "Main.reduce", "--explain")
+        assert combine["total"]["stack"] == "unknown" and combine["traversal"]["stack"] == "constant"
+        assert combine["conditions"][0]["parameter"] == {"name": "t", "index": 2}
+        assert any(row["kind"] == "unknownCallback" and row["parameter"]["name"] == "op"
+                   for row in combine["findings"]), combine
         length = self.compare("query", "memory", "Array.length")
         assert length["total"]["allocation"]["maxObjects"] == 0
         cleanup = self.compare("query", "memory", "Main.clean")

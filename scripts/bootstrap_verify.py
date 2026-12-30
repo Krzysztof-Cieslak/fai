@@ -34,7 +34,8 @@ def scalar_answers():
 
 
 CASES = {
-    "ReturnVisits": ("4097\n9223372036846385152\n9223372036846385151\n9\n2\n3\n4\n", "no-return-contexts"),
+    "ReturnVisits": ("4097\n9223372036846385152\n9223372036846385151\n-8390656\n4097\n9\n2\n3\n4\n",
+                     "no-return-contexts"),
     "TextValidation": ("1\n0\n-1\n-6\n-1\n-200\n20000\n100\n", "no-fusion"),
     "MapArguments": ("30006\n6\n-9223372036854775808\n42\n42\n-9223372036854775808\n-9223372036854775808\n"
                      "λ🦀\nsource\n3\n4\n17\nprefix\n0\n27\n", "no-callbacks"),
@@ -177,7 +178,7 @@ def controls(name, enabled, disabled):
           f"{name}: control changed inference")
     savings = disabled["counters"]["allocations"] - enabled["counters"]["allocations"]
     if name == "ReturnVisits":
-        for member in ("value", "height", "run"):
+        for member in ("value", "height", "run", "combine", "count"):
             key = "ReturnVisits." + member
             on, off = (run["native"][key] for run in (enabled, disabled))
             check(on["selfCalls"] == 0 and off["selfCalls"] > 0,

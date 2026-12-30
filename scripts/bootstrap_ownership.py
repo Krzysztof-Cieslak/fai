@@ -298,6 +298,23 @@ def destinations(block, types):
 def cursor_aliases(fn, types, blocks, loans):
     cursors = set(fn["cursors"])
     tree = fn.get("tree")
+    layout = fn.get("traversal")
+    if layout and layout[0] == "return":
+        _, _, up, plan = layout
+        required = set()
+        for i, reg in enumerate(fn["parameters"][:-1]):
+            if reg in loans and types[reg] == "word":
+                check(not plan["callback"], "a consuming callback cannot be a cursor loan")
+                required.add(reg)
+                required.update(blocks[label]["params"][i] for label in [up, *plan["entries"]])
+        check(tree is None and cursors == required, "invalid invariant return loans")
+        for block in blocks.values():
+            exit = block["exit"]
+            if exit[0] == "jump":
+                target = blocks[exit[1]]["params"]
+                check([i in cursors for i in exit[2]] == [i in cursors for i in target],
+                      "return jump changes an invariant loan")
+        return cursors
     if not cursors:
         check(tree is None, "tree root without descendant loans")
         return set()
@@ -798,19 +815,24 @@ def return_traversal(fn, types, blocks, down, up, plan):
     loans, compact = set(fn["loans"]), dict(fn.get("compactFields", []))
     args = fn["signature"]["arguments"]
     check(args and args[-1] == "word", "missing return cursor")
+    callback = plan.get("callback")
+    check(type(callback) is bool and (not callback or (args == ["word", "word"] and len(entries) == 1)),
+          "invalid return callback")
+    leading = [*args[:-1], "int"] if callback else args[:-1]
     for label in [up, *entries]:
         block = blocks[label]
         actual = [types.get(i) for i in block["params"]]
-        expected = [*args[:-1], fn["signature"]["result"]] if label == up else args
-        check(not block["inherited"] and not loans.intersection(block["params"])
-              and actual == [*expected, "word"], "invalid return header")
+        expected = fn["signature"]["result"] if label == up else "word"
+        check(not block["inherited"] and not (loans - set(fn.get("cursors", []))).intersection(block["params"])
+              and actual == [*leading, expected, "word"], "invalid return header")
     result, frame = blocks[up]["params"][-2:]
     definitions = {label: {s[1]: s[3:5] for s in b["steps"] if s[0] == "eval"}
                    for label, b in blocks.items()}
     registers = [i for block in blocks.values() for i in block.get("params", [])]
     registers.extend(s[1] for block in blocks.values() for s in block["steps"] if s[0] == "eval")
     check(len(set(registers)) == len(registers), "repeated return register")
-    done, handlers = traversal_handlers("return", blocks, definitions, predecessors(blocks),
+    incoming = predecessors(blocks)
+    done, handlers = traversal_handlers("return", blocks, definitions, incoming,
                                         up, frame, result, len(points))
     private = {blocks[label]["params"][-1] for label in [up, *entries]}
     writes, loads, pushes, opened, restores = set(), set(), {}, {}, {}
@@ -818,6 +840,8 @@ def return_traversal(fn, types, blocks, down, up, plan):
     for tag, point in enumerate(points, 1):
         check(isinstance(point, dict) and all(type(point.get(key)) is int
               for key in ("push", "resume", "child", "target")), "invalid return point")
+        check(type(point.get("needsCallback")) is bool and (callback or not point["needsCallback"]),
+              "unexpected callback demand")
         push, pop = point["push"], point["resume"]
         check(push in blocks and push not in pushes and handlers.get(pop) == tag
               and point["target"] in entries, "misdirected return point")
@@ -831,7 +855,7 @@ def return_traversal(fn, types, blocks, down, up, plan):
                       for source, width in cells), "invalid return cells")
         size += sum(width for _, width in cells)
         end = blocks[push]["exit"]
-        check(end[:2] == ["jump", point["target"]] and len(end[2]) == len(args) + 1
+        check(end[:2] == ["jump", point["target"]] and len(end[2]) == len(leading) + 2
               and end[2][-2] == point["child"], "invalid return descent")
         cell, owner, offset, rows = end[2][-1], frame, 0, []
         stores, reads = definitions[push], definitions[pop]
@@ -892,25 +916,69 @@ def return_traversal(fn, types, blocks, down, up, plan):
     regions = {i: (blocks[i]["params"][:-2], blocks[i]["params"][-1], blocks[i]["params"][-2])
                for i in entries}
     regions.update({i: (blocks[up]["params"][:-2], link, None) for i, (link, _) in opened.items()})
+
+    def callback_edge(label, end, fixed, called, root):
+        f, before = fixed
+        carry, actual, value, _ = end[2]
+        terminal = end[1] == up
+        if terminal:
+            guard = callback_guard(blocks, definitions, incoming, label, carry, f, actual)
+            check(guard is not None, "invalid return callback handoff")
+            if called:
+                check(called == "apply" and ["drop", f] not in blocks[label]["steps"],
+                      "last callback must consume its owner")
+        else:
+            check(carry == f, "changed return callback")
+            guard = label
+        check(value not in (f, carry), "return callback escaped")
+        consumed = 0
+        if guard in handlers:
+            used = bool(called) or not terminal
+            check(points[handlers[guard] - 1]["needsCallback"] == used, "wrong pending callback demand")
+            consumed = int(used)
+        else:
+            check(root is not None, "missing return callback guard")
+        added = int(label in pushes and pushes[label][0]["needsCallback"])
+        check(shift(definitions[guard], actual, before, added - consumed), "wrong return callback count")
+
     for label, block in blocks.items():
         end = block["exit"]
         defs = definitions[label]
+        called = False
+        region = regions.get(label)
         for step in block["steps"]:
             check(step[0] != "dup" or step[1] not in private, "duplicated return link")
         for reg, (op, operands) in defs.items():
+            if callback:
+                f = region[0][0] if region else None
+                params = block.get("params", [])
+                carry = params[0] if len(params) == 1 else None
+                if op[0] in ("apply", "applyBorrowed"):
+                    check(f is not None and operands[:1] == [f] and not {f, carry}.intersection(operands[1:])
+                          and end[0] == "jump" and end[1] in (down, up), "wrong return callee")
+                    called = op[0]
+                else:
+                    check(not {f, carry}.intersection(operands), "return callback escaped")
             if private.intersection(operands):
                 check((label == up and op == ["tag", ["mixed"]] and operands == [frame])
                       or (label, reg) in loads
                       or ((label, reg) in writes and not private.intersection(operands[1:])),
                       "private return link escaped")
         if label == 0:
-            check(end[:2] == ["jump", down] and end[2][:-1] == fn["parameters"]
+            check(end[:2] == ["jump", down] and len(end[2]) == len(leading) + 2
                   and defs.get(end[2][-1]) == [["immediate", 1], []], "invalid initial return link")
+            if callback:
+                check([end[2][0], end[2][2]] == fn["parameters"]
+                      and defs.get(end[2][1]) == [["literal", 0], []], "invalid initial callback count")
+            else:
+                check(end[2][:-1] == fn["parameters"], "changed initial return arguments")
         elif end[0] == "jump" and end[1] in [up, *entries]:
             check(label in regions and regions[label] is not None, "missing return region")
             fixed, parent, root = regions[label]
-            check(len(end[2]) == len(args) + 1 and end[2][:-2] == fixed
+            check(len(end[2]) == len(leading) + 2 and (callback or end[2][:-2] == fixed)
                   and not private.intersection(end[2][:-1]), "invalid return arguments")
+            if callback:
+                callback_edge(label, end, fixed, called, root)
             if end[1] == up:
                 check(end[2][-1] == parent, "wrong enclosing return link")
                 continue
@@ -942,7 +1010,6 @@ def return_traversal(fn, types, blocks, down, up, plan):
             check(end[0] in ("branch", "jump") and not private.intersection(
                 end[1:2] if end[0] == "branch" else end[2]), "invalid return transfer")
             for target in end[2:] if end[0] == "branch" else end[1:2]:
-                region = regions.get(label)
                 check(target not in [0, up, *entries] and target in blocks
                       and (regions.setdefault(target, region) == region or blocks[target]["exit"] == ["trap"]
                            or (region is None and target in handlers)), "crossed return regions")

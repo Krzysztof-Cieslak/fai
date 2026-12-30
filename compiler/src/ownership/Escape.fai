@@ -87,7 +87,7 @@ let block recursive joins scan item =
 // to the minimum application arity or marks the callback as retained.
 let traversal recursive fn origins =
   match (recursive, fn.traversal, fn.arguments) with
-  | (Some _, Some { kind = Anf.Mapping | _ }, [callback, _]) | (Some _, Some { kind = Anf.Folding | _ }, [callback, _, _]) ->
+  | (Some _, Some { kind = Anf.Mapping | _ }, [callback, _]) | (Some _, Some { kind = Anf.Folding | _ }, [callback, _, _]) | (Some _, Some { kind = Anf.Returning { callback = true | _ } | _ }, [callback, _]) ->
     let register (known, joins) block =
       match block.label.params with
       | first :: _ -> (Dict.insert first callback known, Dict.insert block.label.id callback joins)

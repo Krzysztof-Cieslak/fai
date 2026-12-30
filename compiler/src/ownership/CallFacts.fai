@@ -194,6 +194,35 @@ let sources fn =
   else
     List.foldl (fun seen b -> products fn.counts seen b.bindings) Set.empty fn.blocks
 
+// A jump between invariant slots forwards the same reference. Compute
+// the ordinary requirements of every alias before choosing the caller's
+// convention. Any use in another position still needs its usual owner.
+let invariants fn facts =
+  match (fn.traversal, Anf.invariants fn) with
+  | (Some { kind = Anf.Returning plan, up | _ }, (_ :: _ as aliases)) ->
+    let count = List.length fn.arguments - 1
+    let headers = up :: plan.entries
+    let visit known block =
+      let used = List.foldl (uses fn.repr true Set.empty) known block.bindings
+      let exit =
+        match block.exit with
+        | Anf.Jump dest args ->
+          if List.any (fun label -> label.id = dest) headers then
+            Anf.Jump dest (List.drop count args)
+          else
+            block.exit
+        | _ -> block.exit
+      List.foldl ordinary used (outgoing [] exit)
+    let seen = List.foldl visit Dict.empty fn.blocks
+    let join acc id =
+      match (acc, requirement seen id) with
+      | (ScalarBorrow.Forward a, ScalarBorrow.Forward b) -> ScalarBorrow.Forward (List.append a b)
+      | _ -> ScalarBorrow.Observed
+    let collect table (id, slots) =
+      Dict.insert id (List.foldl join (requirement seen id) slots) table
+    List.foldl collect facts aliases
+  | _ -> facts
+
 internal summarize : Anf.Definition -> ScalarBorrow.Summary
 let summarize definition =
   let fn = definition.entry
@@ -206,7 +235,7 @@ let summarize definition =
   let observed =
     match definition.scan with
     | Some scan -> Dict.insert scan.root (ScalarBorrow.Forward scan.forward) facts
-    | None -> facts
+    | None -> invariants fn facts
   let parameter id =
     if Anf.special (Dict.getOr Anf.Word id fn.repr) then
       ScalarBorrow.Observed

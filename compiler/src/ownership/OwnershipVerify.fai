@@ -506,7 +506,12 @@ let validLoans fn =
     | Some root -> Set.member root matched
     | None -> true
   let valid =
-    Set.isEmpty cursors || (single && List.isEmpty fn.original.captures && List.all word (Set.toList cursors))
+    match fn.original.traversal with
+    | Some { kind = Anf.Returning _ | _ } ->
+      let required = Owned.invariantLoans fn.original external
+      Option.isNone fn.tree && Set.size required = Set.size cursors && Set.isEmpty (Set.difference required cursors)
+    | _ ->
+      Set.isEmpty cursors || (single && List.isEmpty fn.original.captures && List.all word (Set.toList cursors))
   let expected =
     // The same members can be inserted in different orders when following
     // the original declarations and when gathering derived loans.

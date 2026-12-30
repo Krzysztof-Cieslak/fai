@@ -8,12 +8,14 @@ internal type Visit = {
   child : Int,
   constants : List Anf.Binding,
   live : List Int,
+  needsCallback : Bool,
   target : Global.Name
 }
 
 internal type Route = { cells : List (Int * Int), visits : List Visit }
 
 internal type Plan = {
+  callback : Bool,
   count : Int,
   fn : Anf.Function,
   name : Global.Name,
@@ -21,13 +23,24 @@ internal type Plan = {
   slots : Int
 }
 
-internal type Input = { fn : Anf.Function, members : Set Global.Name, name : Global.Name }
+internal type Input = {
+  callback : Bool,
+  fn : Anf.Function,
+  members : Set Global.Name,
+  name : Global.Name
+}
 
 let last ids = Option.withDefault (-1) (List.head (List.reverse ids))
 
 let prefix ids = List.take (List.length ids - 1) ids
 
 let simple rep = rep = Anf.Word || rep = Anf.Raw || rep = Anf.Real
+
+internal callback : FunctionInfo.Typed -> Bool
+let callback typed =
+  match Poly.split typed.signature.arity typed.signature.scheme with
+  | Some ([Poly.Apply "->" _, _], _, _) -> true
+  | _ -> false
 
 internal candidate : FunctionInfo.Typed -> Bool
 let candidate typed =
@@ -40,8 +53,8 @@ let candidate typed =
     | Some (args, _, _) ->
       match List.reverse args with
       | Poly.Apply name _ :: rest ->
-        (name = "List" || String.contains name ".") && List.all (fun ty ->
-          Anf.resourceFree ty || ty = Poly.atom "Float") rest
+        (name = "List" || String.contains name ".") && (callback typed || List.all (fun ty ->
+          Anf.resourceFree ty || ty = Poly.atom "Float") rest)
       | _ -> false
     | _ -> false
 
@@ -104,7 +117,8 @@ let visit input calls constants binding =
   | Anf.Direct target args ->
     let fn = input.fn
     let fixed = prefix fn.arguments
-    let keep = Set.difference (Dict.getOr Set.empty binding.id calls) (Set.fromList fixed)
+    let later = Dict.getOr Set.empty binding.id calls
+    let keep = Set.difference later (Set.fromList fixed)
     let live = List.filter (fun id -> not (Dict.member id constants)) (Set.toList keep)
     let restore = List.filter (fun b -> Set.member b.id keep) (Dict.values constants)
     let fits id =
@@ -120,7 +134,14 @@ let visit input calls constants binding =
     else if List.length restore > 4 then
       Err Anf.ContextBudget
     else
-      Ok { call = binding, child = last args, constants = restore, live = live, target = target }
+      Ok {
+        call = binding,
+        child = last args,
+        constants = restore,
+        live = live,
+        needsCallback = input.callback && Set.member (last fixed) later,
+        target = target
+      }
   | _ -> Err Anf.ContextControl
 
 let visits input calls constants pending reversed =
@@ -239,6 +260,28 @@ let compatible input b =
   | Anf.Closure _ _ -> false
   | _ -> true
 
+// The callback is forwarded unchanged and used only as a callee. A
+// terminal segment can consume it at its original last application. Keep
+// joins that might bypass that segment or retain the callback ordinary.
+let callbackPath input block work =
+  let callee = last (prefix input.fn.arguments)
+  let use binding =
+    match binding.op with
+    | Anf.Apply id args -> id = callee && not (List.member callee args)
+    | op -> recursive input.members binding || not (List.member callee (Anf.inputs op))
+  let test binding =
+    match binding.op with
+    | Anf.Tag _ _ | Anf.Literal _ | Anf.Compare _ _ _ -> true
+    | _ -> false
+  let valid =
+    match block.exit with
+    | Anf.Return id -> id <> callee
+    | Anf.Recur _ -> true
+    | Anf.Branch _ _ _ -> List.isEmpty work && List.all test block.bindings
+    | Anf.Trap -> List.isEmpty block.bindings
+    | _ -> false
+  valid && List.all use block.bindings
+
 // A pure reconstruction is reserved for constructor destinations and
 // shape-preserving maps. The general traversal handles work on results.
 let reconstruction block =
@@ -274,6 +317,8 @@ let collect input live regions plan blocks =
       | _ -> false
     if other || (region = -2 && block.exit <> Anf.Trap) || not (List.all (compatible input) block.bindings) then
       Err Anf.ContextControl
+    else if input.callback && not (callbackPath input block work) then
+      Err Anf.ContextCallback
     else if List.isEmpty work && Option.isNone (tail block.exit) then
       if Set.member id live.recursive && not (tested (last plan.fn.arguments) block) then
         Err Anf.ContextOwner
@@ -297,11 +342,23 @@ let collect input live regions plan blocks =
 internal analyze : Input -> Result Plan Anf.ContextFailure
 let analyze input =
   let fn = input.fn
-  let initial = { count = 0, fn = fn, name = input.name, routes = Dict.empty, slots = 0 }
+  let initial = {
+    callback = input.callback,
+    count = 0,
+    fn = fn,
+    name = input.name,
+    routes = Dict.empty,
+    slots = 0
+  }
   if fn.id >= 0 || not (List.isEmpty fn.captures) || Option.isSome fn.traversal || not (simple fn.shape.output && List.all simple fn.shape.inputs) || Dict.get (last fn.arguments) fn.repr <> Some Anf.Word then
     Err Anf.ContextLayout
   else if List.length fn.blocks > 64 || List.foldl cost 0 fn.blocks > 512 then
     Err Anf.ContextBudget
+  else if input.callback && not (List.any (fun block ->
+    List.any ContextPlan.applies block.bindings) fn.blocks) then
+    // A parameter that is only forwarded may be borrowed by the ordinary
+    // entry. It must not acquire an earlier, consuming release point.
+    Err Anf.ContextCallback
   else
     let live =
       List.foldr (liveness input.members) {

@@ -149,6 +149,7 @@ let describe parameters why =
       | Anf.ContextOwner -> "An input node or recursive child is still needed elsewhere."
       | Anf.ContextSpace -> "The live values and parent links do not fit in the consumed cells."
       | Anf.ContextArguments -> "An argument other than the recursive input changes."
+      | Anf.ContextCallback -> "The callback's last use could not be established."
       | Anf.ContextControl -> "The call is outside a supported sequence of visits and returns."
       | Anf.ContextBudget -> "The traversal exceeds the compiler's code size limit."
     plain "contextRejected" ("Kept recursive calls. " ++ message)

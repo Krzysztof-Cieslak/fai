@@ -338,6 +338,11 @@ cells with a private parent link per cell. Invariant arguments remain in
 loop parameters. Scalar slots preserve all Int and Float bits. `ReturnFrames`
 and `ReturnTransfer` verify the layouts, dispatch, parent and child paths.
 An inlined helper can reuse a resumed cell across its result branches.
+An invariant postorder callback stays in the loop arguments. Its pending
+count includes only continuations that will need the callback. The final
+application can consume its saved arguments before the traversal returns.
+Read-only invariant arguments can keep their loans in the corresponding
+slots of every header. A consuming use in any continuation needs an owner.
 `contextRejected` explains a failed attempt in the memory query.
 For both maps and folds, the first parameter of each private loop header
 and final-call join can carry the incoming callback. Escape analysis tracks

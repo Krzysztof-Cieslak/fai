@@ -75,6 +75,25 @@ let additions i tree = if i <= 0 then tree else additions (i - 1) (Add tree (Num
 
 let rebuilt n = eval (rewrite (additions n (Num n)))
 
+type Branch 'a =
+  | Value 'a
+  | Fork (Branch 'a) (Branch 'a)
+
+let reduce op t =
+  match t with
+  | Value x -> x
+  | Fork a b -> op (reduce op a) (reduce op b)
+
+let branch i t = if i <= 0 then t else branch (i - 1) (Fork t (Value i))
+
+let captured n =
+  let input = branch n (Value n)
+  reduce (fun a b -> a - b + n) input
+
+let step n a b = a + b - n
+
+let partial n = reduce (step n) (branch n (Value n))
+
 internal select : String -> Option (Int -> Int)
 let select key =
   match key with
@@ -87,4 +106,6 @@ let select key =
   | "returnNestedShared" -> Some (nested true)
   | "returnSimplify" -> Some simplifyDeep
   | "returnRebuilt" -> Some rebuilt
+  | "returnCaptured" -> Some captured
+  | "returnPartial" -> Some partial
   | _ -> None

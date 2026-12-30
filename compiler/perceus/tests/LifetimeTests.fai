@@ -1018,6 +1018,41 @@ let foldCallback rt path temp =
   let input = Fork (Fork (Tip 0) (Tip 1)) (Fork (Tip 2) (Tip 3))
   foldTree (stepWithFile rt.fs path temp) Test.pass input
 
+let postorder combine t =
+  match t with
+  | Tip x -> x
+  | Fork a b -> combine (postorder combine a) (postorder combine b)
+
+let leafTotal visit t =
+  match t with
+  | Tip x -> visit x
+  | Fork a b -> leafTotal visit a + leafTotal visit b
+
+let samples = Fork (Fork (Tip 1) (Tip 2)) (Fork (Tip 4) (Tip 8))
+
+checkCallback : FileSystem -> Path -> Io.Temporary -> Int -> Int -> Int / { FileSystem }
+let checkCallback fs path temp a b =
+  let valid = fs.temporaryPath temp = Ok path
+  let sum = a + b
+  let correct = exists fs path (sum <> 15)
+  if valid && correct = Test.pass then sum else -100
+
+postorderOwner : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let postorderOwner rt path temp =
+  let result = postorder (checkCallback rt.fs path temp) samples
+  Expect.equal Int.toString 15 result
+
+readLast : FileSystem -> Path -> Io.Temporary -> Int -> Int / { FileSystem }
+let readLast fs path temp x =
+  let valid = fs.temporaryPath temp = Ok path
+  let correct = exists fs path (x <> 8)
+  if valid && correct = Test.pass then x else -100
+
+lastLeaf : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let lastLeaf rt path temp =
+  let total = leafTotal (readLast rt.fs path temp) samples
+  Expect.equal Int.toString 15 total
+
 type Reading =
   | ReadNow Bool
   | ReadLater (Unit -> Bool / { FileSystem })
@@ -1170,6 +1205,8 @@ let hashCallback rt path temp =
 tests : Test.Suite Test.Context { Clock, Concurrency, FileSystem, Net, Tls }
 let tests = Test.describe "last use of native resources" [
   Test.test "a pending sibling owns its file through the left descent" (withOwner pendingOwner),
+  Test.test "a postorder callback consumes its file in the last combine" (withOwner postorderOwner),
+  Test.test "a postorder leaf reader can release its file before the unwind" (withOwner lastLeaf),
   Test.test "a promoted dictionary value lives through the join and dies at replacement" (withOwner orderedOwner),
   Test.test "an owned hash dictionary transfers the final value to its callback" (withOwner (hashOwner false)),
   Test.test "a retained hash dictionary keeps its value alive" (withOwner (hashOwner true)),

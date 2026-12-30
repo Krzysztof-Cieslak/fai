@@ -256,6 +256,7 @@ let traversal loop =
   let point p = object [
     ("cells", array (List.map pair p.cells)),
     ("child", number p.child),
+    ("needsCallback", bool p.needsCallback),
     ("push", number p.push),
     ("resume", number p.resume),
     ("saved", array (List.map pair p.saved)),
@@ -265,6 +266,7 @@ let traversal loop =
     match loop.kind with
     | Anf.Returning plan ->
       ("return", object [
+        ("callback", bool plan.callback),
         ("entries", ids (List.map (fun label -> label.id) plan.entries)),
         ("points", array (List.map point plan.points))
       ])

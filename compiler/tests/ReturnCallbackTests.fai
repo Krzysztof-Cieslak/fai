@@ -1,0 +1,206 @@
+module ReturnCallbackTests
+
+let name = Global.name "M" "f"
+
+let generic =
+  "type T 'a = Tip 'a | Fork (T 'a) (T 'a)\nlet f op t = match t with | Tip x -> x | Fork a b -> op (f op a) (f op b)"
+
+let leaves =
+  "type T = Tip Int | Fork T T\nlet f visit t = match t with | Tip x -> visit x | Fork a b -> f visit a - f visit b"
+
+let mixed =
+  "type T = Tip Int | Across T Int T | After T T Int\nlet f op t = match t with | Tip x -> x | Across l x r -> op (f op l) x - f op r | After l r x -> op (f op l - f op r) x"
+
+let keys =
+  "type T = Tip String | Fork T T\nlet f a b t =\n  match t with\n  | Tip x -> if x = a then 1 else 0\n  | Fork l r ->\n    let left = f a b l\n    let right = f a b r\n    if a = b then left + right else left - right"
+
+let helper =
+  "type T = Tip Int | Fork T T\nlet weight key = if key = \"a\" then 1 else 2\nlet f key t = match t with | Tip n -> n | Fork a b -> (f key a - f key b) * weight key"
+
+let returned =
+  "type T = Tip String | Fork T T\nlet f key t = match t with | Tip x -> if key = x then key else x | Fork a b -> f key a ++ f key b"
+
+let inspect settings source test =
+  let db = FunctionalBackend.configure settings (DataTests.source source)
+  let (_, answer) = Query.get (FunctionalBackend.OwnershipOf name) db
+  match answer.result with
+  | Ok (FunctionalBackend.Function def) -> Expect.all [
+    Expect.isTrue "verified callback transfers" (OwnershipVerify.check def = Ok ()),
+    Expect.isTrue "the native entry still compiles" (Result.isOk (NativeBatch.emit def)),
+    test def
+  ]
+  | _ ->
+    let result = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db
+    Expect.fail (source ++ " " ++ String.join "; " (List.map (fun d ->
+      d.issue.message) result.output.diagnostics))
+
+let settings = FunctionalOptimize.enabled
+
+let optimized options source =
+  let check def =
+    let fn = def.entry.original
+    let recursive b =
+      match b.op with
+      | Anf.Direct target _ -> target = name
+      | _ -> false
+    Expect.all [
+      Expect.isTrue "the callback stays in the caller's loop" (Option.isSome fn.traversal),
+      Expect.isTrue "there is no recursive boundary" (not (List.any (fun b ->
+        List.any recursive b.bindings) fn.blocks))
+    ]
+  inspect options source check
+
+let consumed _ =
+  let (_, answer) = Query.get (FunctionalBackend.MemoryOf name) (DataTests.source generic)
+  match answer.result with
+  | Ok (FunctionalBackend.Memory report) ->
+    let traversal = report.cost.traversal
+    Expect.all [
+      Expect.isTrue "the callback is a separate cost" (report.cost.total.always.stack = MemoryCost.UnknownDepth && List.any (fun site ->
+        site.reason = MemoryCost.Callback 0) report.sites),
+      Expect.isTrue "only sharing requires traversal storage" (traversal.unique.allocation = MemoryCost.AtMost 0 && traversal.always.cells = MemoryCost.MayRepeat),
+      Expect.isTrue "recursive depth is independent of the callback" (traversal.always.stack = MemoryCost.Constant)
+    ]
+  | _ -> Expect.fail generic
+
+let ordinary source =
+  inspect settings source (fun def ->
+    Expect.isTrue "unsupported callback lifetime keeps the call" (Option.isNone def.entry.original.traversal))
+
+let loans options source mask count =
+  let check def =
+    let fn = def.entry
+    let charged step =
+      match step with
+      | Owned.Drop id | Owned.Dup id | Owned.Reset id -> Set.member id fn.cursors
+      | _ -> false
+    Expect.all [
+      Expect.isTrue "the invariant does not take a context field" (Option.isSome fn.original.traversal),
+      Expect.isTrue "the calling convention preserves the actual uses" (fn.signature.borrowed = mask),
+      Expect.equal Int.toString count (Set.size fn.cursors),
+      Expect.isTrue "the loan has no reference count operations" (not (List.any (fun b ->
+        List.any charged b.steps) fn.blocks))
+    ]
+  inspect options source check
+
+let wrongLoan _ =
+  let check def =
+    let fn = def.entry
+    let broken = { fn with cursors = Set.fromList fn.original.arguments }
+    Expect.isTrue "a cursor cannot be exchanged for either read-only invariant" (OwnershipVerify.function def.calls broken = Err "invalid cursor or parameter loans")
+  inspect settings keys check
+
+let corrupt source change =
+  let check def =
+    let fn = def.entry
+    match fn.original.traversal with
+    | Some ({ kind = Anf.Returning plan | _ } as loop) ->
+      let (altered, blocks) = change loop plan fn.blocks
+      let original = { fn.original with
+        traversal = Some { loop with kind = Anf.Returning altered }
+      }
+      let bad = { def with entry = { fn with blocks = blocks, original = original } }
+      Expect.isTrue "an unproved callback transfer must not reach emission" (OwnershipVerify.check bad = Err "invalid reusable traversal context" && Result.isErr (NativeBatch.emit bad))
+    | _ -> Expect.fail source
+  inspect settings source check
+
+let count previous next _ plan blocks =
+  let change step =
+    match step with
+    | Owned.Eval ({ op = Anf.Literal n | _ } as b) None ->
+      if n = previous then Owned.Eval { b with op = Anf.Literal next } None else step
+    | _ -> step
+  let rewrite block =
+    let active =
+      if previous = 0 then
+        block.label.id = 0
+      else
+        List.any (fun point ->
+          point.push = block.label.id || point.resume = block.label.id) plan.points
+    if active then { block with steps = List.map change block.steps } else block
+  (plan, List.map rewrite blocks)
+
+let wrongUse _ plan blocks =
+  let flip point = { point with needsCallback = not point.needsCallback }
+  ({ plan with points = List.map flip plan.points }, blocks)
+
+let wrongCallee _ plan blocks =
+  let change step =
+    match step with
+    | Owned.Eval ({ op = Anf.Apply _ (x :: xs) | _ } as b) None ->
+      Owned.Eval { b with op = Anf.Apply x (x :: xs) } None
+    | _ -> step
+  (plan, List.map (fun block -> { block with steps = List.map change block.steps }) blocks)
+
+let inverted _ plan blocks =
+  let rewrite block =
+    match block.exit with
+    | Anf.Branch test yes no ->
+      if List.any (fun p -> p.resume = block.label.id) plan.points then
+        { block with exit = Anf.Branch test no yes }
+      else
+        block
+    | _ -> block
+  (plan, List.map rewrite blocks)
+
+let lent _ plan blocks =
+  let change step =
+    match step with
+    | Owned.Eval ({ op = Anf.Apply callee args | _ } as b) None -> [
+      Owned.Eval { b with op = Anf.ApplyBorrowed callee args } None,
+      Owned.Drop callee
+    ]
+    | _ -> [step]
+  (plan, List.map (fun block -> { block with steps = List.concatMap change block.steps }) blocks)
+
+let schedule _ =
+  let check def =
+    match def.entry.original.traversal with
+    | Some { kind = Anf.Returning plan | _ } ->
+      let demand = List.map (fun point -> point.needsCallback) plan.points
+      Expect.isTrue "the earlier visit needs the callback, the final visit only for a trailing call" (demand = [
+        true,
+        false,
+        true,
+        true
+      ])
+    | _ -> Expect.fail mixed
+  inspect settings mixed check
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "postorder callbacks" [
+  Test.test "read-only invariants stay borrowed at both headers" (fun _ ->
+    loans settings keys [true, true, false] 6),
+  Test.test "the borrow control carries owners instead" (fun _ ->
+    loans { settings with borrow = false } keys [false, false, false] 0),
+  Test.test "a helper used only on return can borrow a fixed key" (fun _ ->
+    loans { settings with inline = false } helper [true, false] 3),
+  Test.test "a result alias still needs an owner" (fun _ ->
+    loans settings returned [false, false] 0),
+  Test.test "the fixed slots are exact" wrongLoan,
+  Test.test "polymorphic results can flow into a binary callback" (fun _ ->
+    optimized settings generic),
+  Test.test "leaf-only applications do not keep the callback during the unwind" (fun _ ->
+    optimized settings leaves),
+  Test.test "applications can separate visits and follow the final child" (fun _ ->
+    optimized settings mixed),
+  Test.test "ordinary dispatch still consumes the last owner" (fun _ ->
+    optimized { settings with callbacks = false } mixed),
+  Test.test "the callback cost stays separate from traversal" consumed,
+  Test.test "each return point carries its own callback liveness" schedule,
+  Test.test "a forwarded callback with no uses keeps its loan" (fun _ ->
+    ordinary "type T = End | Node T T\nf : (Int -> Int) -> T -> Int\nlet f g t = match t with | End -> 1 | Node a b -> f g a - f g b"),
+  Test.test "a callback stored in the result must escape" (fun _ ->
+    ordinary "type T = End | Node T T\nlet f g t = match t with | End -> g | Node a b -> if f g a 1 > 0 then f g b else g"),
+  Test.test "the callback count starts at zero" (fun _ -> corrupt generic (count 0 1)),
+  Test.test "another descent still needs the callback" (fun _ -> corrupt generic (count 1 0)),
+  Test.test "a final combine removes exactly one pending demand" (fun _ ->
+    corrupt generic (count (-1) (-2))),
+  Test.test "a leaf-only callback consumes its last demand on the second descent" (fun _ ->
+    corrupt leaves (count (-1) 0)),
+  Test.test "the stored liveness must agree with actual calls" (fun _ -> corrupt mixed wrongUse),
+  Test.test "an operand cannot stand in for the callback" (fun _ -> corrupt generic wrongCallee),
+  Test.test "an extra release after the last callback would change its lifetime" (fun _ ->
+    corrupt generic lent),
+  Test.test "only the last invocation can pass Unit" (fun _ -> corrupt generic inverted)
+]
