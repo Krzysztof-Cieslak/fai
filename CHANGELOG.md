@@ -41,6 +41,10 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Eligible recursive binary tree maps, including `Dict.map`, now traverse
+  with constant native stack space. The compiler reuses consumed nodes for
+  unfinished branches and copies shared paths, preserving callback order.
+  `fai query memory --explain` identifies the traversal as `contextLoop`.
 - Moving a popped deque item straight to the opposite end can reuse its
   storage through a carry. Reinserting the minimum of a priority queue can
   likewise recycle its root. Both optimizations apply inside small inlined

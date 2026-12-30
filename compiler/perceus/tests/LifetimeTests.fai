@@ -846,8 +846,60 @@ let partitionOwner rt path temp =
     Expect.isTrue "the other list owns only the two absent values" (no = [None, None])
   ]
 
+type Tree 'a =
+  | Tip 'a
+  | Fork (Tree 'a) (Tree 'a)
+
+let transform f tree =
+  match tree with
+  | Tip x -> Tip (f x)
+  | Fork l r -> Fork (transform f l) (transform f r)
+
+treeOwner : Bool -> Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let treeOwner shared rt path temp =
+  let visit item =
+    match item with
+    | Some owner ->
+      Expect.isTrue "the left callback reads the handle" (rt.fs.temporaryPath owner = Ok path)
+    | None -> exists rt.fs path shared
+  let input = Fork (Tip (Some temp)) (Tip None)
+  let verify result =
+    match result with
+    | Fork (Tip l) (Tip r) -> Expect.all [l, r]
+    | _ -> Expect.fail "a mapped leaf was lost"
+  if shared then
+    let result = transform visit input
+    let before = exists rt.fs path true
+    let retained =
+      match input with
+      | Fork (Tip (Some owner)) _ -> rt.fs.temporaryPath owner = Ok path
+      | _ -> false
+    Expect.all [verify result, before, Expect.isTrue "the snapshot kept the file" retained]
+  else
+    verify (transform visit input)
+
+// A partial application retains its saved arguments until its last
+// consuming call. The last callback can observe the saved file's release
+// immediately after reading it, even with several right ancestors pending.
+visitWithFile : FileSystem -> Path -> Io.Temporary -> Int -> Test.Check / { FileSystem }
+let visitWithFile fs path temp number =
+  let valid = fs.temporaryPath temp = Ok path
+  let kept = exists fs path (number <> 3)
+  Expect.all [Expect.isTrue "the callback received its saved owner" valid, kept]
+
+treeCallback : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let treeCallback rt path temp =
+  let visit = visitWithFile rt.fs path temp
+  let input = Fork (Fork (Tip 0) (Tip 1)) (Fork (Tip 2) (Tip 3))
+  match transform visit input with
+  | Fork (Fork (Tip a) (Tip b)) (Fork (Tip c) (Tip d)) -> Expect.all [a, b, c, d]
+  | _ -> Expect.fail "unexpected mapped shape"
+
 tests : Test.Suite Test.Context { Clock, Concurrency, FileSystem, Net, Tls }
 let tests = Test.describe "last use of native resources" [
+  Test.test "the final leaf takes the last owner of a partial callback" (withOwner treeCallback),
+  Test.test "a pending right subtree does not retain a consumed left handle" (withOwner (treeOwner false)),
+  Test.test "a retained tree keeps the left handle through the right callback" (withOwner (treeOwner true)),
   Test.test "partition transfers each file to its selected list" (withOwner partitionOwner),
   Test.test "a singleton supplies the final predicate owner" (withOwner (partitionPredicate [1])),
   Test.test "the last predicate call consumes its saved argument" (withOwner (partitionPredicate [

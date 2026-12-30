@@ -36,7 +36,8 @@ let check options blocks expected =
     projections = Dict.empty,
     replacedCall = false,
     repr = Dict.fromList (List.map (fun id -> (id, Anf.Raw)) (List.range 2 20)),
-    shape = { inputs = [Anf.Word, Anf.Word, Anf.Raw, Anf.Raw], output = Anf.Raw }
+    shape = { inputs = [Anf.Word, Anf.Word, Anf.Raw, Anf.Raw], output = Anf.Raw },
+    traversal = None
   }
   let result = IndexProof.optimize options fn
   let actual = List.concatMap (fun b -> List.concatMap proof b.bindings) result.blocks
@@ -89,7 +90,8 @@ let boxLength operation expected =
     projections = Dict.empty,
     replacedCall = false,
     repr = Dict.fromList [(0, Anf.Word), (5, Anf.Raw), (10, Anf.Word)],
-    shape = { inputs = [Anf.Word], output = Anf.Word }
+    shape = { inputs = [Anf.Word], output = Anf.Word },
+    traversal = None
   }
   match (IndexProof.optimize enabled fn).blocks with
   | [{ bindings = [_, item] | _ }] ->
@@ -139,7 +141,8 @@ let boxedRead options load value expected =
     projections = Dict.empty,
     replacedCall = false,
     repr = Dict.fromList [(0, Anf.Word), (2, Anf.Raw), (8, Anf.Raw), (10, Anf.Word)],
-    shape = { inputs = [Anf.Word, Anf.Raw], output = Anf.Word }
+    shape = { inputs = [Anf.Word, Anf.Raw], output = Anf.Word },
+    traversal = None
   }
   let result = IndexProof.optimize options fn
   match result.blocks with
@@ -181,7 +184,8 @@ let shifted options name amount divisor expected =
       (6, Anf.Raw),
       (7, Anf.Word)
     ],
-    shape = { inputs = List.map (fun _ -> Anf.Raw) input, output = Anf.Word }
+    shape = { inputs = List.map (fun _ -> Anf.Raw) input, output = Anf.Word },
+    traversal = None
   }
   let result = IndexProof.optimize options fn
   let last = List.head (List.reverse (List.concatMap (fun b -> b.bindings) result.blocks))

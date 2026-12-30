@@ -134,7 +134,8 @@ let array _ =
     projections = Dict.empty,
     replacedCall = false,
     repr = Dict.fromList [(0, Anf.Word), (1, Anf.Raw), (2, Anf.Word)],
-    shape = shape
+    shape = shape,
+    traversal = None
   }
   let links = Reset.parents fn
   let steps = [field 2 3 2, Owned.Drop 2, build 4 2]

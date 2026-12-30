@@ -73,6 +73,26 @@ retired; IDs are not reused).
 
 ## Decision log
 
+- Shape-preserving maps can use tail recursion modulo reusable contexts
+  ([Lorenzen, Leijen and Swierstra, §3](https://doi.org/10.1145/3607840)).
+  A flat match rebuilds the same constructor with two recursive results in
+  their original positions. A node may have up to eight uniform slots and
+  one intervening callback. An unchanged integer field keeps its original
+  word. A raw Float sibling, another recursive path, a changing callback or
+  an unsupported computation retains ordinary recursion.
+
+  A private descending loop replaces the first child with a parent link.
+  On return, the second loop runs any middle callback and replaces the
+  second child with the link before descending again. It finally restores
+  the constructor with both completed children. If leaves invoke a callback,
+  a raw count of remaining right visits distinguishes the final application:
+  consuming a partial can release saved arguments inside its body.
+  Native code can transfer all the slots of a compact local owner and reuse
+  its shell within the same block. Shared or immortal inputs take the checked
+  runtime path. The memory query follows exclusive input descendants and
+  private frames separately. No proof of exclusivity passes to a callback's
+  result. This covers both user trees and `Dict.map`.
+
 - A direct match that passes every popped field once and in order to the
   opposite deque push or the matching priority-queue insertion can use an
   internal library operation. Each worker runs the same removal and insertion

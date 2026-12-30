@@ -128,6 +128,17 @@
     "after": "List.foldl (fun acc lane -> action lane acc) builder (List.take count (lanes reg id))",
     "tests": {
       "LocalCellTests": [
+        "an unobserved group releases all its fields in reverse order"
+      ]
+    }
+  },
+  {
+    "module": "NativeFields",
+    "fault": "Release the unselected components of a transferred product in forward order",
+    "before": "List.foldr keep (registers, builder)",
+    "after": "List.foldl (fun state pair -> keep pair state) (registers, builder)",
+    "tests": {
+      "LocalCellTests": [
         "reverse-order field release follows the intervening operation"
       ]
     }

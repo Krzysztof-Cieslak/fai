@@ -295,6 +295,15 @@ times, so dropping the tail never performs look-ahead effects or traps.
 Ordinary self-tail calls become loop back-edges even when the function also has
 non-tail recursive calls. Those calls retain the normal stack and evaluation
 order; constructor-modulo recursion keeps its stricter reordering checks.
+An eligible shape-preserving binary map uses two private loop headers.
+The first descent stores a parent link and the remaining child in the node.
+The second stores the completed first child and the parent. A final transition
+restores the original constructor. The optional callback stays in a loop
+argument; a count of pending right visits lets the last leaf consume it.
+Only complete compact uniform transfers can use a direct rewrite, after
+an atomic check for one local owner. Shared paths retain the original tree.
+The ownership verifier checks the context links. `contextLoop` reports this
+traversal separately from the callback's own stack and heap costs.
 Mutually tail-recursive functions share uniform loop slots. Each selected
 member binds its parameters to fresh locals, keeping its layout and ownership
 assumptions separate from other members and unused padding. Entry wrappers

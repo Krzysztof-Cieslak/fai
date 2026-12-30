@@ -85,6 +85,24 @@ let order _ =
     | _ -> false
   expect triple lifetime
 
+// A branch which never projects the tuple releases the whole group.
+// Its cleanup uses the ordinary group drop, independently of the transfer
+// of the middle owner on the other edge.
+let whole _ =
+  let text =
+    "let f x y z observe fallback =\n  let values = (x, y, z)\n  if observe () then\n    match values with | (_, middle, _) -> middle\n  else fallback"
+  let releases op =
+    match op with
+    | Machine.Call { name = "fai_drop" | _ } [arg] -> [arg]
+    | _ -> []
+  let lifetime def =
+    match NativeBatch.emit def with
+    | Ok { functions = entry :: _ | _ } ->
+      List.member "pack" (sequence def) && List.any (fun block ->
+        List.concatMap releases block.ops = [2, 1, 0]) entry.blocks
+    | _ -> false
+  expect text lifetime
+
 let twoReads =
   "\n  let first = match pair with | (first, _) -> first\n  let ignored = observe first\n  match pair with | (_, last) -> last"
 
@@ -144,6 +162,7 @@ let tests = Test.describe "local ownership groups" [
     projected ("let f x y observe =\n  let pair = (x,y)" ++ twoReads)),
   Test.test "the scalar replacement control retains the private cell" control,
   Test.test "reverse-order field release follows the intervening operation" order,
+  Test.test "an unobserved group releases all its fields in reverse order" whole,
   Test.test "a captured pair remains a cell" (fun _ ->
     ordinary "let f x y =\n  let pair = (x, y)\n  fun _ -> pair"),
   Test.test "a returned pair remains a cell" (fun _ -> ordinary "let f x y = (x,y)"),

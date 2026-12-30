@@ -128,6 +128,7 @@ LiteralLawTests	property	interspersed separators leave the word unchanged
 LiteralLawTests	property	octal literals preserve every bit
 LiteralLawTests	property	quoted strings preserve UTF-8 runs and short escapes
 LiteralLawTests	property	signed words and unsigned magnitudes agree
+LocalCellTests	test	an unobserved group releases all its fields in reverse order
 LocalCellTests	test	reverse-order field release follows the intervening operation
 LocalityCallTests	test	repeated inputs lose their first-iteration origin
 LocalityCallTests	test	reports preserve every input definition

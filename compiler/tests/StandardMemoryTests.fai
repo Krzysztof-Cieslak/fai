@@ -116,6 +116,7 @@ let conditional = [
   ("Deque.mapDigit", "function traversal uniqueCell:3"),
   ("Deque.refill", "function total uniqueCell:3"),
   ("Deque.smaller", "function total uniqueCell:1 uniqueCell:2 uniqueCell:3"),
+  ("Dict.map", "function traversal uniqueGraph:2"),
   ("HashDict.placeEntry", "function total uniqueBuffer:2"),
   ("HashSet.placeEntry", "function total uniqueBuffer:2"),
   ("List.append", "function total uniqueSpine:1"),

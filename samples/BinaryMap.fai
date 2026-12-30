@@ -1,0 +1,18 @@
+module BinaryMap
+
+public type Tree 'a =
+  | Leaf 'a
+  | Node (Tree 'a) (Tree 'a)
+
+/// Transform leaves from left to right. The two recursive results occupy
+/// the original child positions, so the traversal can use a constant stack.
+public map : ('a -> 'b / 'e) -> Tree 'a -> Tree 'b / 'e
+let map f tree =
+  match tree with
+  | Leaf x -> Leaf (f x)
+  | Node left right -> Node (map f left) (map f right)
+
+let input = Node (Node (Leaf 1) (Leaf 2)) (Leaf 3)
+example: map Int.toString input = Node (Node (Leaf "1") (Leaf "2")) (Leaf "3")
+example: map (fun x -> x + 1) input = Node (Node (Leaf 2) (Leaf 3)) (Leaf 4)
+forall tree: map identity tree = tree

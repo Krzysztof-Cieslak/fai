@@ -1,0 +1,140 @@
+module ReusableContextTests
+
+let tree =
+  "type Tree 'a = Leaf 'a | Node (Tree 'a) (Tree 'a)\nlet f g tree = match tree with | Leaf x -> Leaf (g x) | Node l r -> "
+
+let binary = tree ++ "Node (f g l) (f g r)"
+
+let indexed =
+  "type T 'a = Empty | Branch Int (T 'a) Int 'a (T 'a)\nlet f g tree = match tree with | Empty -> Empty | Branch n l k x r -> Branch n (f g l) k (g k x) (f g r)"
+
+let simple =
+  "type T = End | Fork T T\nlet f t = match t with | End -> End | Fork l r -> Fork (f l) (f r)"
+
+let name = Global.name "M" "f"
+
+let settings = FunctionalOptimize.enabled
+
+let inspect options source check =
+  let db = FunctionalBackend.configure options (DataTests.source source)
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf name) db
+  match reply.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let steps = List.concatMap (fun b -> b.steps) def.entry.blocks
+    let recursive step =
+      match step with
+      | Owned.Eval { op = Anf.Direct target _ | _ } _ -> target = name
+      | _ -> false
+    Expect.all [
+      Expect.isTrue "the ownership schedule verifies" (OwnershipVerify.check def = Ok ()),
+      Expect.isTrue "the native batch verifies" (Result.isOk (NativeBatch.emit def)),
+      check def.entry.original.traversal (List.length (List.filter recursive steps)) steps
+    ]
+  | _ ->
+    let result = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db
+    Expect.fail (source ++ " " ++ String.join "; " (List.map (fun d ->
+      d.issue.message) result.output.diagnostics))
+
+let optimized source width =
+  let token step =
+    match step with
+    | Owned.Eval { op = Anf.Make _ fields | _ } storage ->
+      if List.length fields = width then [Option.isSome storage] else []
+    | _ -> []
+  inspect settings source (fun loop calls steps -> Expect.all [
+    Expect.isTrue "the two private headers carry a compatible context" (Option.map (fun t ->
+      t.width) loop = Some width),
+    Expect.equal Int.toString 0 calls,
+    Expect.isTrue "each of the three node shapes has storage" (List.concatMap token steps = [
+      true,
+      true,
+      true
+    ])
+  ])
+
+let ordinary options source =
+  inspect options source (fun loop calls _ ->
+    Expect.isTrue "an ineligible traversal keeps recursive calls" (Option.isNone loop && calls > 0))
+
+let corrupt change =
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf name) (DataTests.source binary)
+  match reply.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let fn = def.entry
+    let source = fn.original
+    let modified = { source with traversal = Option.map change source.traversal }
+    let bad = { def with entry = { fn with original = modified } }
+    Expect.isTrue "an invalid context must not justify reuse" (OwnershipVerify.check bad = Err "invalid reusable traversal context")
+  | _ -> Expect.fail "expected a verified traversal"
+
+let guarded _ =
+  let emitted options =
+    let input = FunctionalBackend.configure options (DataTests.source binary)
+    let run = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] input
+    match Dict.get "M.f" run.output.objects with
+    | Some { functions = entry :: _ | _ } ->
+      let reads op =
+        match op with
+        | Machine.AtomicLoad _ -> true
+        | _ -> false
+      let calls = ScalarCodeTests.calls entry
+      List.member "fai_reset_fields" calls && not (List.member "fai_reuse_compact2" calls) && List.any (fun b ->
+        List.any reads b.ops) entry.blocks
+    | _ -> false
+  Expect.isTrue "direct stores have a checked transfer and a shared fallback" (emitted settings && not (emitted { settings with
+    native = false
+  }))
+
+let edited _ =
+  let database = FunctionalBackend.empty 4096
+  let run text db =
+    let code = Bytes.fromString ("module M\n" ++ text ++ "\nlet untouched x = x + 1")
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] (FunctionalBackend.put "M" code db)
+  let changed = tree ++ "Node (f g l) (f g l)"
+  let before = run binary database
+  let after = run changed before.db
+  let broken = run (tree ++ "Node missing (f g r)") after.db
+  let repaired = run binary broken.db
+  let unused = FunctionalBackend.Object (Global.name "M" "untouched")
+  Expect.all [
+    Expect.isTrue "both valid versions compile" (List.isEmpty before.output.diagnostics && List.isEmpty after.output.diagnostics),
+    Expect.isTrue "changing the recursive child affects only its function" (before.output.objects <> after.output.objects && not (List.member unused after.trace.runs)),
+    Expect.isTrue "the newly rejected optimization agrees with a clean build" (after.output = (run changed database).output),
+    Expect.isTrue "repair recovers the original traversal" (not (List.isEmpty broken.output.diagnostics) && before.output = repaired.output)
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "reusable traversal contexts" [
+  Test.test "a binary map uses each child once" (fun _ -> optimized binary 2),
+  Test.test "a map can keep a key and size around its middle callback" (fun _ ->
+    optimized indexed 5),
+  Test.test "a leafless binary tree needs no callback" (fun _ -> optimized simple 2),
+  Test.test "eight ordered fields fit a single context" (fun _ ->
+    optimized "type T = End | Fork Bool T Bool Bool Bool Bool T Bool\nlet f t = match t with | End -> End | Fork a l b c d e r h -> Fork a (f l) b c d e (f r) h" 8),
+  Test.test "the ninth field falls outside the compact proof" (fun _ ->
+    ordinary settings "type T = End | Fork T Bool Bool Bool Bool Bool Bool Bool T\nlet f t = match t with | End -> End | Fork l a b c d e h i r -> Fork (f l) a b c d e h i (f r)"),
+  Test.test "a mismatched context width fails verification" (fun _ ->
+    corrupt (fun loop -> { loop with width = 3 })),
+  Test.test "duplicating a child index fails verification" (fun _ ->
+    corrupt (fun loop -> { loop with left = loop.right })),
+  Test.test "swapping the two headers fails verification" (fun _ ->
+    corrupt (fun loop -> { loop with down = loop.up, up = loop.down })),
+  Test.test "complete node transfers use guarded compact stores" guarded,
+  Test.test "the loop control disables the transformation" (fun _ ->
+    ordinary { settings with loops = false } binary),
+  Test.test "the constructor control disables the transformation" (fun _ ->
+    ordinary { settings with constructors = false } binary),
+  Test.test "repeating a child keeps recursion" (fun _ ->
+    ordinary settings (tree ++ "Node (f g l) (f g l)")),
+  Test.test "swapping children keeps the written order" (fun _ ->
+    ordinary settings (tree ++ "Node (f g r) (f g l)")),
+  Test.test "a changed callback cannot cross a descent" (fun _ ->
+    ordinary settings (tree ++ "Node (f g l) (f (fun x -> g x) r)")),
+  Test.test "a new constructor tag keeps the original construction" (fun _ ->
+    ordinary settings "type T = End | A T T | B T T\nlet f t = match t with | A a b -> B (f a) (f b) | B l r -> B l r | End -> End"),
+  Test.test "a raw Float sibling keeps its descriptor" (fun _ ->
+    ordinary settings "type T = End | Fork T Float T\nlet f t = match t with | End -> End | Fork l x r -> Fork (f l) x (f r)"),
+  Test.test "a trap between recursions stays at the original call" (fun _ ->
+    ordinary settings "type T = End | Fork T Int T\nlet f t = match t with | End -> End | Fork l x r -> Fork (f l) (1 / x) (f r)"),
+  Test.test "a later use of the input and subsequent repair match clean compilation" edited
+]

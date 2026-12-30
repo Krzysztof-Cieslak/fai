@@ -71,6 +71,11 @@ internal type Exit =
 
 internal type Block = { bindings : List Binding, exit : Exit, label : Label }
 
+// A branching traversal has two private loop headers with the same slots:
+// invariant arguments, the current tree, its context and an optional count
+// of pending right subtrees for the final callback handoff.
+internal type Traversal = { down : Label, left : Int, right : Int, up : Label, width : Int }
+
 internal type Function = {
   arguments : List Int,
   blocks : List Block,
@@ -81,7 +86,8 @@ internal type Function = {
   projections : Dict Int Bool,
   replacedCall : Bool,
   repr : Dict Int Rep,
-  shape : Shape
+  shape : Shape,
+  traversal : Option Traversal
 }
 
 internal type Scan = {
@@ -658,5 +664,6 @@ let function id shape captures arguments builder =
         replacedCall = not (Set.isEmpty builder.replacedCalls) && List.any (fun b ->
           Set.member b.label.id builder.replacedCalls) live,
         repr = builder.repr,
-        shape = shape
+        shape = shape,
+        traversal = None
       }

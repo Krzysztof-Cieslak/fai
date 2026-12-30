@@ -265,8 +265,11 @@ let tests = Test.describe "memory bounds and evidence" [
   Test.test "a loop exit can allocate once" (fun _ ->
     source "let f n x = if n <= 0 then [x] else f (n - 1) x" (fun report ->
       report.cost.total.always.allocation = once && report.cost.total.always.stack = MemoryCost.Constant)),
-  Test.test "a non-tail call can grow the stack" (fun _ ->
+  Test.test "a branching constructor can keep the pending child in its node" (fun _ ->
     source "type T = | End | Node T T\nlet f t = match t with | End -> End | Node a b -> Node (f a) (f b)" (fun report ->
+      report.cost.total.always.stack = MemoryCost.Constant && report.cost.total.unique.allocation = zero && has (MemoryCost.UniqueCell 0 24 MemoryCost.Graph) report && has MemoryCost.ContextLoop report)),
+  Test.test "a repeated child can grow the stack" (fun _ ->
+    source "type T = | End | Node T T\nlet f t = match t with | End -> End | Node a _ -> Node (f a) (f a)" (fun report ->
       report.cost.total.always.stack = MemoryCost.MayGrow && has MemoryCost.RecursiveCall report)),
   Test.test "reuse through both children requires an unshared graph" (fun _ ->
     source (tree ++ rebuild "f") (fun report ->

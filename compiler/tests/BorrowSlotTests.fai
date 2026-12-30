@@ -29,7 +29,8 @@ let fixture plain steps exit =
     projections = Dict.singleton 3 plain,
     replacedCall = false,
     repr = Dict.fromList types,
-    shape = signature
+    shape = signature,
+    traversal = None
   }
   let block = {
     exit = exit,

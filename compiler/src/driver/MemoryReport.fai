@@ -134,6 +134,8 @@ let describe parameters why =
   | MemoryCost.LinkedLoop ->
     plain "constructorLoop" "Construction continues through a loop with a destination slot."
   | MemoryCost.MutualLoop -> plain "mutualLoop" "The recursive group uses jumps within one frame."
+  | MemoryCost.ContextLoop ->
+    plain "contextLoop" "The traversal keeps pending siblings in reusable nodes and uses one native frame."
   | MemoryCost.RecursiveCall -> plain "recursiveCall" "A recursive call can add a stack frame."
   | MemoryCost.SourceError code ->
     plain "sourceError" ("The compiler could not verify this definition (" ++ code ++ ").")

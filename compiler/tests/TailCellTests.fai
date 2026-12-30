@@ -18,7 +18,7 @@ let destinations block =
   | Anf.Link holes _ -> [List.map (fun h -> h.index) holes]
   | _ -> []
 
-let inspect text expected =
+let inspectMode text expected context =
   match table text with
   | Err e -> Expect.fail (e ++ ": " ++ text)
   | Ok def ->
@@ -28,7 +28,10 @@ let inspect text expected =
       | _ -> false
     let live = List.any (fun block -> List.any calls block.steps) def.entry.blocks
     let indices = List.concatMap destinations def.entry.blocks
-    Expect.isTrue text (indices = expected && live = List.isEmpty expected && OwnershipVerify.check def = Ok ())
+    let ordinary = List.isEmpty expected && not context
+    Expect.isTrue text (indices = expected && live = ordinary && Option.isSome def.entry.original.traversal = context && OwnershipVerify.check def = Ok ())
+
+let inspect text expected = inspectMode text expected false
 
 let twice = "let twice n = n + n\n"
 
@@ -169,7 +172,9 @@ let tests = Test.describe "recursive construction" [
   Test.test "a forced initializer can trap" (fun _ -> inspect ("let value = 1 / 0\n" ++ snoc "Snoc (f rest) value") []),
   Test.test "an unproven recursive helper can diverge" (fun _ -> inspect ("let loop n = if n = 0 then 0 else loop (n - 1)\n" ++ snoc "Snoc (f rest) (loop x)") []),
   Test.test "a later host call retains its effect order" (fun _ -> inspect ("foreign \"host\" next : Int -> Int / { Clock }\n" ++ snoc "Snoc (f rest) (next x)") []),
-  Test.test "multiple recursive fields keep ordinary calls" (fun _ -> inspect "type T = | Base | Pair T T\nlet f v = match v with | Base -> Base | Pair l r -> Pair (f l) (f r)" []),
+  Test.test "a binary map uses a context with no open destination" (fun _ ->
+    inspectMode "type T = | Base | Pair T T\nlet f v = match v with | Base -> Base | Pair l r -> Pair (f l) (f r)" [] true),
+  Test.test "three recursive fields keep ordinary calls" (fun _ -> inspect "type T = | Base | Triple T T T\nlet f v = match v with | Base -> Base | Triple a b c -> Triple (f a) (f b) (f c)" []),
   Test.test "link three nested list nodes in order" (fun _ -> inspect "let f xs = match xs with | [] -> [] | x :: rest -> x :: x :: x :: f rest" [
     [1, 1, 1]
   ]),

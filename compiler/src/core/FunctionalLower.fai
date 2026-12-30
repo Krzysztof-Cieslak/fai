@@ -1427,7 +1427,12 @@ let lower ctx index captures params root scan =
     | None -> into active locals result root next
   let final = Anf.finish Anf.Trap (Anf.enter failure completed)
   let complete fn =
-    let known = if index < 0 then parameterCounts ctx.typed fn else fn
+    let traversal =
+      if ctx.self && ctx.options.loops && ctx.options.constructors && Dict.isEmpty ctx.routes then
+        ReusableContexts.optimize ctx.typed final fn
+      else
+        fn
+    let known = if index < 0 then parameterCounts ctx.typed traversal else traversal
     let optimized =
       if ctx.self && ctx.options.loops then ScalarLoops.optimize final known else known
     let privateCells =

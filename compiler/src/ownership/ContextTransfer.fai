@@ -1,0 +1,87 @@
+module ContextTransfer
+
+// Check the provenance used by the memory query against the final owned
+// jumps. A parent link must come from the previous context. Only a field
+// of the original tree or a saved right child can start another descent.
+let at index ids = Option.withDefault (-1) (List.head (List.drop index ids))
+
+let definition id steps =
+  let select step =
+    match step with
+    | Owned.Eval binding _ -> if binding.id = id then [binding.op] else []
+    | _ -> []
+  List.head (List.concatMap select steps)
+
+let field block width root index id =
+  definition id block.steps = Some (Anf.Field root index width) && not (List.member (Owned.Dup id) block.steps)
+
+let fits fn width fields =
+  List.length fields = width && List.all (fun id ->
+    Dict.get id fn.original.repr = Some Anf.Word) fields
+
+down : Owned.Function -> Anf.Traversal -> Int -> Owned.Block -> List Int -> Bool
+let down fn loop index block args =
+  let cursor = at index args
+  let parent = at (index + 1) args
+  let source = at index loop.down.params
+  let context = at (index + 1) loop.up.params
+  let read = field block loop.width
+  match definition parent block.steps with
+  | Some (Anf.Immediate 1) ->
+    block.label.id = 0 && List.take (index + 1) args = fn.original.arguments
+  | Some (Anf.Make 1 fields) ->
+    let saved = at (index + 1) loop.down.params
+    fits fn loop.width fields && at loop.left fields = saved && read source loop.left cursor && read source loop.right (at loop.right fields)
+  | Some (Anf.Make 2 fields) ->
+    fits fn loop.width fields && at loop.left fields = at index loop.up.params && read context loop.left (at loop.right fields) && read context loop.right cursor
+  | _ -> false
+
+up : Anf.Traversal -> Int -> Owned.Block -> List Int -> Bool
+let up loop index block args =
+  let parent = at (index + 1) args
+  let context = at (index + 1) loop.up.params
+  parent = at (index + 1) loop.down.params || field block loop.width context loop.right parent
+
+validLoop : Owned.Function -> Anf.Traversal -> Bool
+let validLoop fn loop =
+  let n = List.length fn.original.arguments
+  let column label i = at i label.params
+  let header label =
+    let slots = List.take (n + 1) label.params
+    let count = List.drop (n + 1) label.params
+    let rep id = Dict.get id fn.original.repr
+    let owned id = rep id = Some Anf.Word && not (Set.member id fn.loans)
+    let matches block = block.label = label && Set.isEmpty block.inherited
+    label.id <> 0 && List.length slots = n + 1 && List.all owned slots && (List.isEmpty count || List.map rep count = [
+      Some Anf.Raw
+    ]) && List.any matches fn.blocks
+  let privateSlots = [column loop.down n, column loop.up n]
+  let safe step =
+    match step with
+    | Owned.Dup id -> not (List.member id privateSlots)
+    | Owned.Eval binding _ ->
+      match binding.op with
+      | Anf.Tag _ _ | Anf.Field _ _ _ | Anf.Make 1 _ -> true
+      | op -> not (List.any (fun id -> List.member id privateSlots) (Anf.inputs op))
+    | _ -> true
+  let valid block =
+    let jump =
+      match block.exit with
+      | Anf.Jump target args ->
+        if target = loop.down.id then
+          down fn loop (n - 1) block args
+        else if target = loop.up.id then
+          up loop (n - 1) block args
+        else
+          not (List.any (fun id -> List.member id privateSlots) args)
+      | Anf.Recur _ | Anf.Link _ _ -> false
+      | Anf.Return result -> result = column loop.up (n - 1)
+      | _ -> true
+    jump && List.all safe block.steps
+  n >= 1 && n <= 2 && loop.width <= 8 && loop.left >= 0 && loop.left < loop.right && loop.right < loop.width && loop.down.id <> loop.up.id && header loop.down && header loop.up && List.all valid fn.blocks
+
+internal valid : Owned.Function -> Bool
+let valid fn =
+  match fn.original.traversal with
+  | Some loop -> validLoop fn loop
+  | None -> true

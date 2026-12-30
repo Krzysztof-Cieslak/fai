@@ -543,6 +543,56 @@ def compact_fields(fn, types, blocks):
                       "compact field disagrees with parameter layout")
 
 
+def traversal(fn, types, blocks):
+    """Verify the two private headers and the source of every parent link."""
+    layout = fn.get("traversal")
+    if layout is None:
+        return
+    check(isinstance(layout, list) and len(layout) == 5 and all(type(n) is int for n in layout),
+          "invalid traversal layout")
+    down, up, width, left, right = layout
+    check(0 <= left < right < width <= 8 and down != up and 0 not in (down, up)
+          and down in blocks and up in blocks, "invalid traversal headers")
+    n = len(fn["parameters"])
+    slots = ["word"] * (n + 1)
+    check(n in (1, 2) and len(blocks[down]["params"]) == len(blocks[up]["params"]),
+          "invalid traversal state")
+    for label in (down, up):
+        header = blocks[label]
+        check(not header["inherited"] and not set(header["params"]).intersection(fn["loans"])
+              and [types[i] for i in header["params"]] in (slots, slots + ["int"]),
+              "invalid traversal slots")
+    cursor, context = blocks[down]["params"][n - 1:n + 1]
+    mapped, pending = blocks[up]["params"][n - 1:n + 1]
+    for label, block in blocks.items():
+        end = block["exit"]
+        if end[0] != "jump" or end[1] not in (down, up):
+            continue
+        args = end[2]
+        check(len(args) >= n + 1, "missing context argument")
+        value, parent = args[n - 1:n + 1]
+        defs = {s[1]: s[3:5] for s in block["steps"] if s[0] == "eval"}
+        if end[1] == up:
+            check(parent == context or defs.get(parent) == [["field", right, width], [pending]],
+                  "invalid context return")
+        elif label == 0:
+            check(args[:n] == fn["parameters"] and defs.get(parent) == [["immediate", 1], []],
+                  "nonempty initial context")
+        else:
+            op, fields = defs.get(parent, ([], []))
+            check(len(fields) == width and all(types[i] == "word" for i in fields),
+                  "incorrect context width")
+            if op == ["make", 1]:
+                check(fields[left] == context and defs.get(value) == [["field", left, width], [cursor]]
+                      and defs.get(fields[right]) == [["field", right, width], [cursor]],
+                      "invalid first descent")
+            else:
+                check(op == ["make", 2] and fields[left] == mapped
+                      and defs.get(fields[right]) == [["field", left, width], [pending]]
+                      and defs.get(value) == [["field", right, width], [pending]],
+                      "invalid second descent")
+
+
 def project(fn, calls):
     types = dict(fn["registers"])
     blocks = {b["label"]: b for b in fn["blocks"]}
@@ -556,6 +606,7 @@ def project(fn, calls):
                                                    for slot, _ in counts),
           "invalid release classification target")
     compact_fields(fn, types, blocks)
+    traversal(fn, types, blocks)
     sig = fn["signature"]
     check(storage(blocks[0]) == ({} if sig["reuse"] is None else {INCOMING: sig["reuse"]}),
           "entry storage differs from the reuse convention")

@@ -555,6 +555,8 @@ let function calls fn =
       Err "invalid cursor or parameter loans"
     else if not (SlotTransfer.valid fn) then
       Err "array map did not preserve its private element slot"
+    else if not (ContextTransfer.valid fn) then
+      Err "invalid reusable traversal context"
     else
       match List.foldl (block ctx) None fn.blocks with
       | None -> Ok ()

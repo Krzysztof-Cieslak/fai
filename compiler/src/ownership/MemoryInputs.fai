@@ -348,6 +348,32 @@ let descendants fn spines copied params =
   else
     List.foldl block params fn.blocks
 
+// Only the descending cursor visits the original graph. The pending
+// contexts are private constructions, each transferred to one successor.
+// The completed subtree can contain arbitrary callback results and gains
+// no ownership evidence from either of those invariants.
+let traversal source params sizes =
+  match source.traversal with
+  | None -> (params, sizes)
+  | Some loop ->
+    let index = List.length source.arguments - 1
+    let slot i ids = Option.withDefault (-1) (List.head (List.drop i ids))
+    let root = slot index source.arguments
+    let cursor = slot index loop.down.params
+    let pending = slot (index + 1) loop.up.params
+    let forwarded table (i, id) =
+      let value = MemoryCost.held (Dict.getOr MemoryCost.Other id params)
+      Dict.insert (slot i loop.down.params) value (Dict.insert (slot i loop.up.params) value table)
+    let invariant = List.foldl forwarded params (indexed (List.take index source.arguments))
+    let tree =
+      match Dict.get root params with
+      | Some (MemoryCost.Formal i) -> Dict.insert cursor (MemoryCost.Descendant i) invariant
+      | _ -> invariant
+    let inherit (base, width) size table =
+      if base = root then Dict.insert (cursor, width) size table else table
+    let storage = Dict.insert (pending, loop.width) (compact loop.width) sizes
+    (Dict.insert pending MemoryCost.Fresh tree, Dict.foldl inherit storage sizes)
+
 internal analyze : Owned.Definition -> Owned.Function -> List Poly.Ty -> Set Int -> List Anf.Binding -> Inputs
 let analyze definition fn inputs fixed bindings =
   let source = fn.original
@@ -366,11 +392,11 @@ let analyze definition fn inputs fixed bindings =
       (known, if n <= 8 then sized else layouts)
     | _ -> (known, layouts)
   let (constants, widths) = Dict.foldl small (fixed, initial) source.counts
-  let args =
-    List.foldl (origin definition ops fixed copied) (descendants fn spines copied params) bindings
+  let (origins, layouts) = traversal source (descendants fn spines copied params) widths
+  let args = List.foldl (origin definition ops fixed copied) origins bindings
   {
     arguments = args,
-    bytes = List.foldl (sizes source) widths bindings,
+    bytes = List.foldl (sizes source) layouts bindings,
     constants = List.foldl (safeFields source) constants bindings,
     exposed = exposedInputs,
     ops = ops,
