@@ -48,7 +48,8 @@ let append facts binding base suffix =
       { facts with valid = false }
   | _ -> { facts with valid = false }
 
-let numeric kind = kind = DataOp.Integer || kind = DataOp.FloatSlot
+let scalarElement kind =
+  kind = DataOp.Integer || kind = DataOp.FloatSlot || kind = DataOp.ImmediateSlot
 
 inspect : Facts -> Anf.Binding -> Facts
 let inspect facts b =
@@ -62,9 +63,9 @@ let inspect facts b =
     append facts b base suffix
   | Anf.Native DataOp.Length [array] -> test (facts.kind = ArrayBuffer && derived facts array)
   | Anf.Native (DataOp.Get kind _) [array, _] ->
-    test (facts.kind = ArrayBuffer && numeric kind && derived facts array)
+    test (facts.kind = ArrayBuffer && scalarElement kind && derived facts array)
   | Anf.Native (DataOp.SetAt kind _) [array, _, _] ->
-    if facts.kind = ArrayBuffer && numeric kind && derived facts array then
+    if facts.kind = ArrayBuffer && scalarElement kind && derived facts array then
       { facts with aliases = Set.insert b.id facts.aliases, grown = Set.insert b.id facts.grown }
     else
       test false

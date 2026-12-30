@@ -42,9 +42,10 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Reads and in-place updates of `Array Bool`, `Array Char` and `Array Unit`
-  skip reference counting for their elements. A direct call returning one
-  of these arrays can release the last local reference without scanning
-  the elements. Shared buffers still copy on update.
+  skip reference counting for their elements. Eligible loops check for
+  one local owner on entry. Shared buffers still copy on update. Arrays
+  returned by direct calls can release their last local reference without
+  scanning the elements.
 - Eligible postorder reductions and short-circuit tree searches now run
   in one native frame, including small mutually recursive groups in one
   file. Pending calls can reuse up to four consumed cells, preserving

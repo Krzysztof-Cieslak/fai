@@ -492,10 +492,11 @@ and Float arrays retain raw slots. Repeat producers remain eligible for fusion.
 `Array.reverse` swaps initialized words directly in a unique buffer. A shared
 buffer with at least two slots is copied once; empty and singleton arrays pass
 through. Raw Float bits and existing child owners transfer intact.
-A bounded, scalar-only loop updating one numeric array can test its ownership
-once and use an in-place loop version. Shared inputs keep the ordinary
-copy-on-share path; retained aliases, other arrays, callbacks and growth prevent
-this specialization. Bounds checks and full-width element behavior are preserved.
+A bounded, scalar-only loop updating one array of Int, Float, Bool, Char or
+Unit can test ownership once and use an in-place loop. Shared inputs keep
+the ordinary copy-on-share path; retained aliases, other arrays, callbacks
+and growth prevent this specialization. Bounds checks and full-width
+element behavior are preserved.
 After a checked array access succeeds, its index bounds can justify later
 accesses to the same array. The first check remains in place; another array or
 wrapping index arithmetic needs its own proof. A write proven both unique and

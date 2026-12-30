@@ -2184,6 +2184,11 @@ server:
     normal release path. A generic read still checks for raw Float
     storage, and an `Int` slot can still hold a full-width box. Sharing and
     final release of the buffer are independent of the element class.
+    A small scalar loop that carries one array through same-buffer updates
+    can check for one local owner on entry. Immediate elements, like numeric
+    elements, cannot retain a buffer alias or publish it during a write.
+    The private loop keeps the original bounds policy. Other owners enter
+    the ordinary loop with its per-write copy-on-share checks.
   - **Array storage primitives.** The original `Prim.array{WithCapacity,Length,
     Get,Set,Push}` were the first *polymorphic* builtins, quantified over the
     element type and instantiated per use. `length`/`get` borrow the array, `set`/`push`
