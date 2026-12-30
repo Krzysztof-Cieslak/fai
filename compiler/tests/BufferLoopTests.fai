@@ -32,6 +32,45 @@ let ordinary =
 let float =
   "let loop i xs = if i >= Array.length xs then xs else loop (i+1) (Array.unsafeSet i (Array.unsafeGet i xs + 0.5) xs)"
 
+let mark =
+  "let loop i step n xs = if i >= n then xs else loop (i+step) step n (Array.unsafeSet i true xs)"
+
+let toggled =
+  "let loop i xs = if i < 0 then xs else loop (i-1) (Array.unsafeSet i (Array.unsafeGet i xs = false) xs)"
+
+let flagChecks _ =
+  let store op =
+    match op with
+    | Machine.Store _ _ 32 -> true
+    | _ -> false
+  let direct header block =
+    match block.exit with
+    | Machine.Jump (id, _) -> id = header && List.any store block.ops
+    | _ -> false
+  let run = ArrayBoundsTests.build mark
+  match Dict.get "M.loop" run.output.objects with
+  | Some { functions = ({ blocks = { exit = Machine.Jump (guard, _) | _ } :: _ | _ } as fn) :: _ | _ } ->
+    match List.head (List.drop guard fn.blocks) with
+    | Some { exit = Machine.Branch _ (fast, _) (slow, _), ops = [Machine.AtomicLoad _, Machine.Imm Machine.Equal _ 1] | _ } ->
+      let calls = List.sort (ScalarCodeTests.calls fn)
+      Expect.isTrue "the private store jumps back past the ownership guard" (fast <> slow && List.any (direct fast) fn.blocks && calls = [
+        "fai_array_index_panic",
+        "fai_array_index_panic",
+        "fai_array_set"
+      ])
+    | _ -> Expect.fail "missing local owner test"
+  | _ -> Expect.fail mark
+
+let invalidIndex _ =
+  let source = "let loop n xs = if n <= 0 then xs else loop (n-1) (Array.unsafeSet (-1) true xs)"
+  let run = ArrayBoundsTests.build source
+  match Dict.get "M.loop" run.output.objects with
+  | Some { functions = entry :: _ | _ } ->
+    let faults =
+      List.filter (fun name -> name = "fai_array_index_panic") (ScalarCodeTests.calls entry)
+    Expect.isTrue "both paths must reject a negative index" (List.length faults = 2)
+  | _ -> Expect.fail source
+
 let append value =
   "let loop n text = if n <= 0 then text else loop (n-1) (text ++ \"" ++ value ++ "\")"
 
@@ -75,6 +114,17 @@ tests : Test.Suite Test.Context { }
 let tests = Test.describe "private buffer loops" [
   Test.test "one numeric array can retain ownership across writes" (fun _ -> array ordinary true),
   Test.test "a raw Float read may precede its replacement" (fun _ -> array float true),
+  Test.test "one entry guard covers strided flag updates" flagChecks,
+  Test.test "the ownership guard cannot prove an index valid" invalidIndex,
+  Test.test "a Boolean read and write keep the same owner" (fun _ -> array toggled true),
+  Test.test "a Char update keeps the same buffer" (fun _ ->
+    array "let loop i xs = if i < 0 then xs else loop (i-1) (Array.unsafeSet i 'λ' xs)" true),
+  Test.test "a Unit overwrite can use the private buffer" (fun _ ->
+    array "let loop i xs = if i < 0 then xs else loop (i-1) (Array.unsafeSet i () xs)" true),
+  Test.test "a nullary replacement can overwrite a boxed constructor" (fun _ ->
+    array "type T = Empty | Text String\nlet loop i xs = if i < 0 then xs else loop (i-1) (Array.unsafeSet i Empty xs)" false),
+  Test.test "retaining the old flags prevents loop specialization" (fun _ ->
+    array "let loop i xs = if i < 0 then xs else\n  let ys = Array.unsafeSet i true xs\n  if Array.unsafeGet i xs then ys else loop (i-1) ys" false),
   Test.test "a second array may alias the first" (fun _ ->
     array "let loop i xs ys = if i >= Array.length xs then xs else loop (i+1) (Array.unsafeSet i (Array.unsafeGet i ys) xs) ys" false),
   Test.test "a callback might publish an array" (fun _ ->
