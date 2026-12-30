@@ -165,7 +165,7 @@ let joining ctx =
 
 let drain ctx =
   RuntimeStats.measure ctx "vectorDrain" 32769 32769 (fun stats -> Expect.all [
-    RuntimeStats.count "one removal result per item" (2 * blocks 32769 + 32769) stats.allocations,
+    RuntimeStats.count "only the input nodes and buffers" (2 * blocks 32769) stats.allocations,
     RuntimeStats.count "shrink in the live buffer" 0 stats.arrayCopies
   ])
 
@@ -178,7 +178,7 @@ let mapping ctx =
 let stable mode base cost =
   RuntimeStats.bounded mode 64 8192 (fun _ ->
     32) (fun n stats ->
-    RuntimeStats.count "end growth and pop result" (2 * blocks base + cost * n) stats.allocations)
+    RuntimeStats.count "only end growth" (2 * blocks base + cost * n) stats.allocations)
 
 let concurrent ctx =
   let jobs = Deque.fromList (List.range 0 67)
@@ -218,8 +218,11 @@ let tests = Test.describe "persistent vector" [
   Test.test "a shared update copies just one path" sharing,
   Test.test "a slice copies only its boundary paths" slicing,
   Test.test "aligned concatenation preserves the source leaves" joining,
-  Test.test "a full drain allocates only the returned pairs" drain,
+  Test.test "a full drain needs no temporary pairs" drain,
+  Test.test "splitting at zero transfers both owners in registers" (RuntimeStats.bounded "vectorSplit" 1 4096 (fun _ ->
+    33) (fun _ stats ->
+    RuntimeStats.count "only nodes and leaf buffers" (2 * blocks 33) stats.allocations)),
   Test.test "a type-changing map can recycle nodes" mapping,
-  Test.test "refilling a shortened leaf keeps bounded storage" (stable "vectorCycle" 1040 1),
-  Test.test "oscillating across a full root keeps bounded storage" (stable "vectorHeight" 1024 7)
+  Test.test "refilling a shortened leaf keeps bounded storage" (stable "vectorCycle" 1040 0),
+  Test.test "oscillating across a full root keeps bounded storage" (stable "vectorHeight" 1024 6)
 ]

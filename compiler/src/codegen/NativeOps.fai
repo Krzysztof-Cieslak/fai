@@ -175,6 +175,18 @@ let result kind owner builder =
     Flow.emit Machine.I64 (Machine.Imm Machine.BitOr bits (NativeLayout.header 0 1)) a
   call "fai_make_compact1" [header, owner] b
 
+// Absent lanes hold Unit and never need a tuple. A first-class result
+// additionally needs the standard Some cell around the present tuple.
+internal optionalTuple : Bool -> Int -> List Int -> Flow.Builder -> Emission
+let optionalTuple standard width values builder =
+  let kind = Option.withDefault (-1) (List.head (List.drop width values))
+  let (join, a) = Flow.reserve [Machine.I64] builder
+  let (none, some, b) = splitTag kind a
+  let (empty, c) = constant 1 (Flow.enter none b)
+  let (tuple, d) = data 0 (List.take width values) None (Flow.enter some (Flow.jump join [empty] c))
+  let (present, e) = if standard then data 1 [tuple] None d else (tuple, d)
+  (Option.withDefault (-1) (List.head join.params), Flow.enter join (Flow.jump join [present] e))
+
 internal wrap : Anf.Rep -> List Int -> Flow.Builder -> Emission
 let wrap rep values builder =
   match (rep, values) with
@@ -185,6 +197,7 @@ let wrap rep values builder =
   | (Anf.PointerOption, [owner]) -> call "fai_niche_a_to_std" [owner] builder
   | (Anf.Outcome, [owner, tag]) -> result tag owner builder
   | (Anf.Fields _, _) -> data 0 values None builder
+  | (Anf.OptionalFields n, _) -> optionalTuple true n values builder
   | (Anf.Split ok error, _) ->
     let kind = Option.withDefault (-1) (List.head (List.drop (Anf.owners rep) values))
     let (owner, next) = boxedPayload kind ok error values builder
@@ -193,6 +206,24 @@ let wrap rep values builder =
   | (Anf.Word, [value]) -> (value, builder)
   | (_, [value]) -> box rep value builder
   | _ -> (-1, builder)
+
+// Two empty collections have the same representation as a pair of Unit
+// values. Uniform owners are nonzero, so an OR of one proves that both
+// are immediate ones. Neither slot needs a release in that case.
+internal materialize : Bool -> Anf.Rep -> List Int -> Flow.Builder -> Emission
+let materialize permanent rep values builder =
+  match (permanent, rep, values) with
+  | (true, Anf.Fields 2, [x, y]) ->
+    let (bits, a) = Flow.emit Machine.I64 (Machine.Bin Machine.BitOr x y) builder
+    let (both, b) = Flow.emit Machine.I8 (Machine.Imm Machine.Equal bits 1) a
+    let (empty, c) = Flow.reserve [] b
+    let (ordinary, d) = Flow.reserve [] c
+    let (done, e) = Flow.reserve [Machine.I64] d
+    let (pair, f) =
+      address NativeLayout.emptyPairName (Flow.enter empty (Flow.branch both empty ordinary e))
+    let (cell, g) = data 0 values None (Flow.enter ordinary (Flow.jump done [pair] f))
+    (Option.withDefault (-1) (List.head done.params), Flow.enter done (Flow.jump done [cell] g))
+  | _ -> wrap rep values builder
 
 internal apply : Bool -> Int -> List Int -> Flow.Builder -> Emission
 let apply borrowed callee args builder =
@@ -420,6 +451,16 @@ let splitPayload rep kind payload ok error builder =
     let (right, d) = separate rep kind payload error (Flow.enter no (Flow.jump join left c))
     (join.params, Flow.enter join (Flow.jump join right d))
 
+internal optionalParts : Int -> Int -> Flow.Builder -> List Int * Flow.Builder
+let optionalParts n value builder =
+  let rep = Anf.OptionalFields n
+  let (kind, a) = optionTag Anf.PointerOption value builder
+  let (join, b) = Flow.reserve (NativeLayout.lanes rep) a
+  let (none, some, c) = splitTag kind b
+  let (empty, d) = tagged rep kind [] (Flow.enter none c)
+  let (present, e) = separate rep kind value n (Flow.enter some (Flow.jump join empty d))
+  (join.params, Flow.enter join (Flow.jump join present e))
+
 internal unwrap : Anf.Rep -> Int -> Flow.Builder -> List Int * Flow.Builder
 let unwrap rep value builder =
   match rep with
@@ -441,6 +482,9 @@ let unwrap rep value builder =
     let (payload, b) = field value 0 a
     ([payload, kind], drop value b)
   | Anf.Fields width -> extract value width 0 [] builder
+  | Anf.OptionalFields n ->
+    let (payload, a) = call "fai_std_to_niche_a" [value] builder
+    optionalParts n payload a
   | Anf.Split ok error ->
     let (kind, a) = tag value builder
     let (payload, b) = field value 0 a

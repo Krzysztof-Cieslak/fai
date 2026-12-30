@@ -241,6 +241,17 @@ let widthEdit _ =
   history (source "" "") (source " Int" " d") (fun a b ->
     recycledWidths a = [3] && recycledWidths b = [4])
 
+let packedEdit _ =
+  let prefix =
+    "f : Bool -> List 'a -> List 'a * List 'a\nlet f flag xs =\n  match xs with\n  | [] -> ([], [])\n  | x :: rest -> if flag then "
+  let direct = prefix ++ "(x :: rest, []) else ([], x :: rest)"
+  let retained = prefix ++ "(x :: rest, xs) else (xs, x :: rest)"
+  history direct retained (fun a b ->
+    a.entry.original.shape.output = Anf.Fields 2 && recycledWidths a = [
+      2,
+      2
+    ] && recycledWidths b = [])
+
 let mixedEdit _ =
   let source delta =
     "let f n s =\n  if n <= 0 then s\n  else if n = 1 then \"x\" ++ f 0 (s ++ \"" ++ delta ++ "\")\n  else f (n - 1) (s ++ \"y\")"
@@ -258,6 +269,7 @@ let mixedEdit _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "select reusable storage" [
+  Test.test "either returned register can receive the old link until a snapshot retains it" packedEdit,
   Test.test "a constructor width edit updates the reused cell past a short prefix" widthEdit,
   Test.test "mixed tail and ordinary recursion recheck the edited String transfer" mixedEdit,
   Test.test "each list merge branch reuses the input it advances" merge,

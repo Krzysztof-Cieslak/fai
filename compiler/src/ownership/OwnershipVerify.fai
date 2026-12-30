@@ -132,10 +132,13 @@ let validCall ctx binding =
   let result = Dict.get binding.id table
   let optional = result = Some Anf.Niche || result = Some Anf.PointerOption
   match binding.op with
-  | Anf.EmptyOption -> optional
+  | Anf.EmptyOption ->
+    match result with
+    | Some (Anf.OptionalFields n) -> n = 2 || n = 3
+    | _ -> optional
   | Anf.OptionCast id ->
     match (Dict.get id table, result) with
-    | (Some Anf.Niche, Some Anf.PointerOption) | (Some Anf.PointerOption, Some Anf.Niche) -> true
+    | (Some before, Some after) -> Anf.optionCast before after
     | _ -> false
   | Anf.Pair cursor owner ->
     result = Some Anf.IntState && Dict.get cursor table = Some Anf.Raw && word owner
@@ -149,10 +152,13 @@ let validCall ctx binding =
     | _ -> false
   | Anf.Unpack id tag ->
     match Dict.get id table with
+    | Some (Anf.OptionalFields n) -> tag = 1 && result = Some (Anf.Fields n)
     | Some (Anf.Split ok error) -> (tag = 0 || tag = 1) && result = Some (Anf.payload ok error tag)
     | _ -> false
   | Anf.Tagged tag id ->
     match result with
+    | Some (Anf.OptionalFields n) ->
+      (n = 2 || n = 3) && tag = 1 && Dict.get id table = Some (Anf.Fields n)
     | Some (Anf.Split ok error) ->
       (tag = 0 || tag = 1) && Dict.get id table = Some (Anf.payload ok error tag)
     | _ -> word id && ((optional && tag = 1) || (result = Some Anf.Outcome && (tag = 0 || tag = 1)))
@@ -170,7 +176,7 @@ let validCall ctx binding =
       match layout with
       | TagLayout.Constant _ -> result = Some Anf.Raw
       | _ -> false
-    | Some Anf.Niche | Some Anf.PointerOption | Some Anf.Outcome | Some (Anf.Split _ _) ->
+    | Some Anf.Niche | Some Anf.PointerOption | Some Anf.Outcome | Some (Anf.Split _ _) | Some (Anf.OptionalFields _) ->
       result = Some Anf.Raw && layout = TagLayout.General
     | _ -> false
   | Anf.Field base index width ->

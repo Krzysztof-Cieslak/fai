@@ -125,9 +125,17 @@ let operation ctx state binding reuse =
   | Anf.StringValue text -> one (NativeOps.address (NativeLayout.textName text) builder)
   | Anf.Box raw -> one (NativeOps.wrap (rep raw) (group raw) builder)
   | Anf.Unbox word -> NativeOps.unwrap (rep binding.id) (reg word) builder
-  | Anf.EmptyOption -> one (NativeOps.absent (rep binding.id) builder)
+  | Anf.EmptyOption ->
+    match rep binding.id with
+    | Anf.OptionalFields _ as layout ->
+      let (zero, next) = NativeOps.constant 0 builder
+      NativeOps.tagged layout zero [] next
+    | layout -> one (NativeOps.absent layout builder)
   | Anf.OptionCast value ->
-    one (NativeOps.optionCast (rep value) (rep binding.id) (reg value) builder)
+    match (rep value, rep binding.id) with
+    | (Anf.OptionalFields n, _) -> one (NativeOps.optionalTuple false n (group value) builder)
+    | (_, Anf.OptionalFields n) -> NativeOps.optionalParts n (reg value) builder
+    | (before, after) -> one (NativeOps.optionCast before after (reg value) builder)
   | Anf.Pair cursor owner -> ([reg owner, reg cursor], builder)
   | Anf.Pack fields -> (List.map reg fields, builder)
   | Anf.Part id index ->
@@ -137,12 +145,13 @@ let operation ctx state binding reuse =
   | Anf.First pair -> ([first (List.tail (group pair))], builder)
   | Anf.Tagged tag id ->
     match rep binding.id with
-    | Anf.Outcome | Anf.Split _ _ ->
+    | Anf.Outcome | Anf.Split _ _ | Anf.OptionalFields _ ->
       let (kind, next) = NativeOps.constant tag builder
       NativeOps.tagged (rep binding.id) kind (group id) next
     | _ -> ([reg id], builder)
   | Anf.Payload id -> ([reg id], builder)
-  | Anf.Encode id -> one (NativeOps.wrap (rep id) (group id) builder)
+  | Anf.Encode id ->
+    one (NativeOps.materialize ctx.definition.staticData (rep id) (group id) builder)
   | Anf.Decode id -> NativeOps.unwrap (rep binding.id) (reg id) builder
   | Anf.Arithmetic name a b ->
     match Dict.get binding.id ctx.affine.differences with
@@ -169,7 +178,7 @@ let operation ctx state binding reuse =
   | Anf.Component id index -> ([first (List.drop index (group id))], builder)
   | Anf.Tag base layout ->
     match rep base with
-    | Anf.Outcome | Anf.Split _ _ ->
+    | Anf.Outcome | Anf.Split _ _ | Anf.OptionalFields _ ->
       ([first (List.drop (Anf.owners (rep base)) (group base))], builder)
     | Anf.Niche | Anf.PointerOption -> one (NativeOps.optionTag (rep base) (reg base) builder)
     | _ -> one (NativeOps.discriminant layout (reg base) builder)

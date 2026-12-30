@@ -79,8 +79,8 @@ let sharing ctx =
 
 let releases ctx =
   RuntimeStats.measure ctx "priorityDrain" 1024 1024 (fun stats -> Expect.all [
-    RuntimeStats.count "one node and one pop result per item" 2048 stats.allocations,
-    RuntimeStats.count "no intermediate nodes in merge" (1024 * (56 + 32)) stats.allocatedBytes
+    RuntimeStats.count "one node per item" 1024 stats.allocations,
+    RuntimeStats.count "no pop triples or intermediate nodes in merge" (1024 * 56) stats.allocatedBytes
   ])
 
 tests : Test.Suite Test.Context { Env, ProcessHost.Process }
@@ -96,6 +96,5 @@ let tests = Test.describe "persistent priority queue" [
   Test.test "a retained heap copies only the right spine" sharing,
   Test.test "a unique drain releases each consumed node" releases,
   Test.test "a fixed heap stays bounded through pushes and pops" (RuntimeStats.bounded "priorityCycle" 32 8192 (fun _ ->
-    128) (fun n stats ->
-    RuntimeStats.count "one item and pop result per round" (128 + n * 2) stats.allocations))
+    128) (fun n stats -> RuntimeStats.count "one new item per round" (128 + n) stats.allocations))
 ]

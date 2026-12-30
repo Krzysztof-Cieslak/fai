@@ -22,6 +22,8 @@ def owner_width(rep):
             return 0
         if rep[0] == "fields" and len(args) == 1 and 1 <= args[0] <= 8:
             return args[0]
+        if rep[0] == "optionalFields" and len(args) == 1 and args[0] in (2, 3):
+            return args[0]
         if (rep[0] == "result" and len(args) == 2 and max(args) >= 2
                 and all(n == 0 or 2 <= n <= 7 for n in args)):
             return max(args)
@@ -92,6 +94,9 @@ def payload(rep, tag):
     check(type(tag) is int and tag in (0, 1), "invalid result tag")
     if rep == "result":
         return "word"
+    if isinstance(rep, list) and rep[:1] == ["optionalFields"]:
+        check(tag == 1, "absent option has no payload")
+        return ["fields", owner_width(rep)]
     check(isinstance(rep, list) and rep[0] == "result", "expected a split result")
     width = rep[1 + tag]
     return ["fields", width] if width else "word"
@@ -131,10 +136,15 @@ def group(op, args, result, types):
               and type(op[1]) is int and 0 <= op[1] < rep[1], "invalid owned field projection")
     elif op[0] == "optionCast":
         [base] = args
-        check((types[base], result) in (("option", "pointerOption"), ("pointerOption", "option")),
-              "invalid option conversion")
+        before = types[base]
+        other = result if before == "pointerOption" else before
+        check("pointerOption" in (before, result) and (other == "option" or (
+            isinstance(other, list) and other[:1] == ["optionalFields"] and owner_width(other) in (2, 3))),
+            "invalid option conversion")
     elif op[0] == "empty":
-        check(not args and result in ("option", "pointerOption"), "invalid empty option")
+        split = isinstance(result, list) and result[:1] == ["optionalFields"]
+        check(not args and (result in ("option", "pointerOption") or (split and owner_width(result) in (2, 3))),
+              "invalid empty option")
     elif op[0] == "tagged":
         [arg] = args
         if result in ("option", "pointerOption"):

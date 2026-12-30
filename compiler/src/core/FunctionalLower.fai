@@ -958,7 +958,13 @@ let value ctx names site builder =
     let (id, next) = expression ctx names site op builder
     let wanted = representation ctx site
     match (Dict.get id next.repr, wanted) with
-    | (Some Anf.Word, Anf.Fields _) | (Some (Anf.Fields _), Anf.Word) -> (id, next)
+    | (Some Anf.Word, Anf.Fields _) -> (id, next)
+    | (Some (Anf.Fields _), Anf.Word) ->
+      let ty = Dict.getOr Poly.unit site ctx.typed.types
+      if Anf.collectionPair ty && not (Anf.plainCollection ty) then
+        Anf.coerce site wanted id next
+      else
+        (id, next)
     | (Some Anf.Word, Anf.Outcome) | (Some Anf.Word, Anf.Split _ _) ->
       match op with
       | Functional.Local _ | Functional.Alias _ | Functional.Branch _ _ _ -> (id, next)
@@ -985,6 +991,21 @@ let deliver ctx destination site result builder =
 boundaryValue : Context -> EnvMap -> Anf.Rep -> Int -> Build -> Int * Build
 let boundaryValue ctx names wanted site builder =
   match (wanted, Dict.get site ctx.typed.body.nodes) with
+  | (Anf.OptionalFields _, Some (Functional.Reference { binding = "None", scope = "Prelude" })) ->
+    Anf.add site wanted Anf.EmptyOption builder
+  | (Anf.OptionalFields n, Some (Functional.Application head [arg])) ->
+    let body = ctx.typed.body
+    match (FunctionalOptimize.direct body head, Dict.get (FunctionalOptimize.bare body arg) body.nodes) with
+    | (Some { binding = "Some", scope = "Prelude" }, Some (Functional.Tuple ids)) ->
+      let (inputs, a) = values ctx names ids [] builder
+      let (product, b) = Anf.product arg (Anf.Fields n) inputs a
+      Anf.add site wanted (Anf.Tagged 1 product) b
+    | _ -> application ctx names site head [arg] builder
+  | (Anf.OptionalFields _ | Anf.Fields _, Some (Functional.Application head ids)) ->
+    application ctx names site head ids builder
+  | (Anf.Fields _, Some (Functional.Tuple ids)) ->
+    let (inputs, a) = values ctx names ids [] builder
+    Anf.product site wanted inputs a
   | (Anf.Word, Some (Functional.Sequence statements last)) ->
     let (locals, next) = bindings ctx names statements builder
     boundaryValue ctx locals wanted last next
@@ -1162,7 +1183,20 @@ let ordinaryChoice ctx names dest input arms builder =
       let (arg, next) =
         match arms with
         | [arm] -> scrutinee ctx names arm.pattern input builder
-        | _ -> value ctx names input builder
+        | _ ->
+          let body = ctx.typed.body
+          let site = FunctionalOptimize.bare body input
+          let ty = Dict.getOr Poly.unit site ctx.typed.types
+          match Dict.get site body.nodes with
+          | Some (Functional.Application head args) ->
+            if Anf.plainCollection ty && List.all OptionalCall.readsFields arms then
+              let (id, a) = application ctx names site head args builder
+              match Dict.get id a.repr with
+              | Some (Anf.OptionalFields _) -> (id, a)
+              | _ -> Anf.coerce site (representation ctx site) id a
+            else
+              value ctx names input builder
+          | _ -> value ctx names input builder
       let (observed, ready) = MatchLower.observe ctx.typed.targets input arg arms next
       cases ctx names dest (Whole arg observed) arms ready
 

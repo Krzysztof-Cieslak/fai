@@ -151,6 +151,31 @@ let recordFields ctx locals site value entries builder =
     let (bound, b) = pattern ctx locals child field a
     recordFields ctx bound site value rest b
 
+// Store a shared split once at its binding, including when a reference
+// is captured or used in another block. Destructuring the pair reads
+// the registers directly and does not need a materialized owner.
+let shared name body =
+  let reads site =
+    Dict.get (FunctionalOptimize.bare body site) body.nodes = Some (Functional.Local name)
+  let fields arm =
+    match arm.pattern with
+    | Functional.Pattern _ (Functional.TuplePattern _ | Functional.Any) -> true
+    | _ -> false
+  let binding n arm = if fields arm && reads arm.body then n - 1 else n
+  let count _ op n =
+    match op with
+    | Functional.Local slot -> if slot = name then n + 1 else n
+    | Functional.Sequence arms _ -> List.foldl binding n arms
+    | Functional.Match site arms -> if reads site && List.all fields arms then n - 1 else n
+    | _ -> n
+  Dict.size body.nodes > 512 || Dict.foldl count 0 body.nodes > 1
+
+let stored ctx site name value builder =
+  if Dict.get value builder.repr = Some (Anf.Fields 2) && Anf.collectionPair (Dict.getOr Poly.unit site ctx.typed.types) && shared name ctx.typed.body then
+    Anf.coerce site Anf.Word value builder
+  else
+    (value, builder)
+
 internal pattern : Context -> Locals -> Functional.Pattern -> Int -> Anf.Builder -> Locals * Anf.Builder
 let pattern ctx locals pat value builder = selected ctx locals pat value None builder
 
@@ -160,8 +185,12 @@ let selected ctx locals pat value observed builder =
   | Functional.Pattern site kind ->
     match kind with
     | Functional.Any -> (locals, builder)
-    | Functional.Bind name -> (Dict.insert name value locals, builder)
-    | Functional.As inner name -> pattern ctx (Dict.insert name value locals) inner value builder
+    | Functional.Bind name ->
+      let (id, next) = stored ctx site name value builder
+      (Dict.insert name id locals, next)
+    | Functional.As inner name ->
+      let (id, next) = stored ctx site name value builder
+      pattern ctx (Dict.insert name id locals) inner id next
     | Functional.Test literal -> (locals, test site value literal ctx.failure builder)
     | Functional.InvalidIntegerPattern ->
       (locals, Anf.fail "invalid integer pattern reached lowering" builder)
@@ -190,7 +219,11 @@ let selected ctx locals pat value observed builder =
           match nested ctx value args checked with
           | Some (slot, field, ready) -> (Dict.insert slot field locals, ready)
           | None -> fields ctx (Some ctor.head.tag) locals site value ctor.head.count 0 args checked
-        | (Some (Anf.Split _ _), [Functional.Pattern _ Functional.Any]) -> (locals, checked)
+        | (Some (Anf.Split _ _ | Anf.OptionalFields _), [Functional.Pattern _ Functional.Any]) ->
+          (locals, checked)
+        | (Some (Anf.OptionalFields n), [child]) ->
+          let (payload, ready) = Anf.add site (Anf.Fields n) (Anf.Unpack value 1) checked
+          pattern ctx locals child payload ready
         | (Some (Anf.Split ok error), [child]) ->
           let rep = Anf.payload ok error ctor.head.tag
           let (payload, ready) = Anf.add site rep (Anf.Unpack value ctor.head.tag) checked

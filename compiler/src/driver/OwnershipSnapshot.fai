@@ -33,6 +33,7 @@ let rep value =
   | Anf.IntState -> text "intState"
   | Anf.Fields n -> tag "fields" [number n]
   | Anf.Split ok error -> tag "result" [number ok, number error]
+  | Anf.OptionalFields n -> tag "optionalFields" [number n]
 
 signature : CallFacts.Signature -> String
 let signature sig = object [

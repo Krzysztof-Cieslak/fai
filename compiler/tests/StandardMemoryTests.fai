@@ -124,6 +124,8 @@ let conditional = [
   ("List.map", "function traversal uniqueSpine:2"),
   ("List.merge", "function total uniqueSpine:1 uniqueSpine:2"),
   ("List.mergeBy", "function traversal uniqueSpine:2 uniqueSpine:3"),
+  ("List.partition", "function traversal uniqueSpine:2"),
+  ("List.partitionOnto", "function traversal uniqueSpine:4"),
   ("List.reverse", "function total uniqueSpine:1"),
   ("List.reverseOnto", "function total uniqueSpine:2"),
   ("List.take", "function total uniqueSpine:2"),

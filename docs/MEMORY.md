@@ -73,6 +73,22 @@ retired; IDs are not reused).
 
 ## Decision log
 
+- A direct pop can deliver a presence tag and the uniform fields of its
+  optional pair or triple. The native convention follows the declared
+  collection and element types, including for a polymorphic producer.
+  Absent lanes contain Unit. A direct consumer can unpack a resource-free
+  instantiation when every arm tests presence or reads individual fields.
+  Other consumers recover the usual tuple pointer
+  on the present path; the first-class bridge also restores `Some`.
+  A pair of collections of the same input type can use the existing owned
+  pair convention. Repeated references to a named split share one tuple,
+  including through captures. A materialized pair of two immediate `1`
+  words, such as two empty lists, can reuse one permanent compact value.
+  Other pairs transfer both owners into their own cell. A final register
+  pack lets the chosen branch use a compatible reset for a returned field.
+  Both layouts preserve a matching product parameter's reuse opportunity
+  and leave callback and resource observations ordered.
+
 - `List.partition` reverses the spine, then transfers each link into one of
   two accumulators. The callback runs from the last element to the first,
   matching the original recursive evaluation order. The last invocation

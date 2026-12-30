@@ -107,8 +107,8 @@ let carries mode ctx =
 
 let drain ctx =
   RuntimeStats.measure ctx "dequeDrain" 8193 (8193 / 3) (fun stats -> Expect.all [
-    RuntimeStats.count "only the returned pairs" (8194 + 8193) stats.allocations,
-    RuntimeStats.count "no intermediate storage for borrowing from the middle" (8194 * 32 + 8193 * 24) stats.allocatedBytes
+    RuntimeStats.count "only the input tree and wrapper" 8194 stats.allocations,
+    RuntimeStats.count "no pop pairs or intermediate storage" (8194 * 32) stats.allocatedBytes
   ])
 
 let mapped ctx = RuntimeStats.measure ctx "dequeMap" 1024 (1024 * 1025 / 2) (storage 1024)
@@ -120,10 +120,13 @@ let shared ctx =
 let rotate =
   RuntimeStats.bounded "dequeRotate" 257 8192 (fun n ->
     n % 127) (fun n stats ->
-    RuntimeStats.count "one pop result and one new entry per turn" (128 + 2 * n) stats.allocations)
+    RuntimeStats.count "one new entry per turn" (128 + n) stats.allocations)
 
 tests : Test.Suite Test.Context { Env, ProcessHost.Process }
 let tests = Test.describe "persistent deque" [
+  Test.test "absent pops need no tuple or Some" (fun ctx ->
+    RuntimeStats.measure ctx "emptyPops" 4096 0 (fun stats ->
+      RuntimeStats.count "no fresh objects for None" 0 stats.allocations)),
   Test.property "interleaved operations and all retained snapshots follow a list" (Test.list Test.int) trace,
   Test.property "concatenate both ways and transform without changing the inputs" (Test.tuple2 (Test.list Test.int) (Test.list Test.int)) joining,
   Test.property "the arbitrary and its shrinker preserve logical contents" (Test.deque Test.int) generated,

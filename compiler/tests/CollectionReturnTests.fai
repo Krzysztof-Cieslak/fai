@@ -1,0 +1,184 @@
+module CollectionReturnTests
+
+let pop =
+  "pop : List 'a -> Option ('a * List 'a)\nlet pop xs = match xs with | [] -> None | x :: rest -> Some (x, rest)\n"
+
+let read = "read : List Int -> Int\nlet read xs = match pop xs with | None -> 0 | Some (x, _) -> x"
+
+let settings = { FunctionalOptimize.enabled with inline = false }
+
+let definition options text name check =
+  let db = FunctionalBackend.configure options (DataTests.source text)
+  let (_, answer) = Query.get (FunctionalBackend.OwnershipOf (Global.name "M" name)) db
+  match answer.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let entry = def.entry
+    let bindings = List.concatMap (fun block -> block.bindings) entry.original.blocks
+    let ops = List.map (fun b -> b.op) bindings
+    Expect.isTrue text (OwnershipVerify.check def = Ok () && Result.isOk (NativeBatch.emit def) && check entry.signature.shape.output ops)
+  | _ ->
+    let run = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db
+    Expect.fail ("no verified " ++ name ++ " for " ++ text ++ ": " ++ String.join "; " (List.map (fun d ->
+      d.issue.message) run.output.diagnostics))
+
+let layout options text expected = definition options text "pop" (fun rep _ -> rep = expected)
+
+let unpack op =
+  match op with
+  | Anf.Unpack _ 1 -> true
+  | _ -> false
+
+let allocates op =
+  match op with
+  | Anf.Encode _ | Anf.Make _ _ | Anf.OptionCast _ -> true
+  | _ -> false
+
+let immediate _ =
+  definition settings (pop ++ read) "read" (fun rep ops ->
+    rep = Anf.Raw && List.any unpack ops && not (List.any allocates ops))
+
+let bridge _ =
+  let code =
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      "M"
+    ] (FunctionalBackend.configure settings (DataTests.source (pop ++ read)))
+  match Dict.get "M.pop" code.output.objects with
+  | Some { functions = entry :: wrapper :: _ | _ } ->
+    let returns n fn = fn.signature.returns = List.map (fun _ -> Machine.I64) (List.range 0 n)
+    let alloc fn =
+      List.any (fun name -> String.take 9 name = "fai_make_") (ScalarCodeTests.calls fn)
+    Expect.isTrue "only the first-class wrapper builds a tuple and Some" (returns 3 entry && returns 1 wrapper && not (alloc entry) && alloc wrapper)
+  | _ -> Expect.fail "missing direct or first-class entry"
+
+let resource _ =
+  let suffix =
+    "read : List (Unit -> Int) -> Bool\nlet read xs = match pop xs with | Some _ -> true | None -> false"
+  definition settings (pop ++ suffix) "read" (fun _ ops ->
+    not (List.any unpack ops) && List.any allocates ops)
+
+let sharedPop body =
+  let suffix =
+    "read : List String -> List (String * List String)\nlet read xs = match pop xs with | None -> [] | " ++ body
+  let materializes op =
+    match op with
+    | Anf.OptionCast _ -> true
+    | _ -> false
+  definition settings (pop ++ suffix) "read" (fun _ ops ->
+    not (List.any unpack ops) && List.length (List.filter materializes ops) = 1)
+
+let split = "split : List 'a -> List 'a * List 'a\nlet split xs = (xs, xs)\n"
+
+let readSplit body =
+  let read = "read : List String -> List String\nlet read xs =\n  let p = split xs\n  " ++ body
+  definition settings (split ++ read) "read" (fun _ ops -> not (List.any allocates ops))
+
+let sharedSplit body =
+  let suffix = "read : List String -> List (List String * List String)\nlet read xs =\n  " ++ body
+  let encodes op =
+    match op with
+    | Anf.Encode _ -> true
+    | _ -> false
+  definition settings (split ++ suffix) "read" (fun _ ops ->
+    List.length (List.filter encodes ops) = 1)
+
+let emptyPair _ =
+  let code = split ++ "read : List Int -> List (List Int * List Int)\nlet read xs = [split xs]"
+  let compile enabled =
+    let db =
+      FunctionalBackend.configure { settings with staticData = enabled } (DataTests.source code)
+    (FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db).output.objects
+  let field item =
+    item.name = NativeLayout.emptyPairName && item.align = 8 && not item.export && not item.writable && List.isEmpty item.relocations && item.bytes = NativeLayout.bytes [
+      Int.or (NativeLayout.header 0 2 - 1) NativeLayout.immortal,
+      1,
+      1
+    ]
+  let check label n objects =
+    match Dict.get label objects with
+    | None -> Expect.fail ("missing " ++ label)
+    | Some batch ->
+      let repeated = NativeBatch.batch batch.functions batch.data
+      Expect.context label (Expect.all [
+        Expect.equal Int.toString n (List.length (List.filter field batch.data)),
+        Expect.isTrue "rebuilding the batch adds no duplicate or external reference" (repeated = batch && not (List.member NativeLayout.emptyPairName repeated.dataImports))
+      ])
+  let normal = compile true
+  let disabled = compile false
+  Expect.all [
+    check "M.read" 1 normal,
+    check "M.split" 1 normal,
+    check "M.read" 0 disabled,
+    check "M.split" 0 disabled
+  ]
+
+let edit _ =
+  let replace before after text = String.join after (String.split before text)
+  let api n =
+    "pop : Int -> List 'a -> Option ('a * List 'a)\nlet pop k xs = if k < " ++ n ++ " then None else match xs with | [] -> None | x :: rest -> Some (x, rest)"
+  let caller = "module M\n" ++ replace "pop xs" "Lib.pop 1 xs" read ++ "\nlet other n = n + 7"
+  let start = FunctionalBackend.configure settings (FunctionalBackend.empty 4096)
+  let db = FunctionalBackend.put "M" (Bytes.fromString caller) start
+  let run api state =
+    let code = Bytes.fromString ("module Lib\npublic " ++ api)
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      "Lib",
+      "M"
+    ] (FunctionalBackend.put "Lib" code state)
+  let before = run (api "0") db
+  let revised = api "2"
+  let changed = run revised before.db
+  let broken = run (api "missing") changed.db
+  let repaired = run (api "0") broken.db
+  let callerKey = FunctionalBackend.Object (Global.name "M" "read")
+  let clean run =
+    Expect.isTrue (String.join "; " (List.map (fun d ->
+      d.issue.message) run.output.diagnostics)) (List.isEmpty run.output.diagnostics)
+  Expect.all [
+    clean before,
+    clean changed,
+    Expect.isTrue "the body edit keeps the caller's direct entry" (not (List.member callerKey changed.trace.runs)),
+    Expect.isTrue "warm and clean builds agree" (changed.output = (run revised db).output),
+    Expect.isTrue "the invalid binding reports an error" (not (List.isEmpty broken.output.diagnostics)),
+    Expect.isTrue "repair restores the original objects" (repaired.output = before.output)
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "collection results" [
+  Test.test "a generic pop returns its presence and two owners" (fun _ ->
+    layout settings pop (Anf.OptionalFields 2)),
+  Test.test "a direct match consumes the returned fields" immediate,
+  Test.test "direct storage and first-class returns can share an empty pair" emptyPair,
+  Test.test "a repeatedly saved optional payload keeps one owner" (fun _ ->
+    sharedPop "Some p -> [p, p, p]"),
+  Test.test "a payload alias can be saved with its components" (fun _ ->
+    sharedPop "Some ((x, rest) as p) -> [p, (x, rest), p]"),
+  Test.test "a shared split is materialized once across branches" (fun _ ->
+    sharedSplit "let p = split xs\n  if xs = [] then [p, p] else [p, p, p]"),
+  Test.test "capturing a saved split shares the original tuple" (fun _ ->
+    sharedSplit "let p = split xs\n  let get () = p\n  [p, get (), p]"),
+  Test.test "naming a split for one destructuring leaves both fields in registers" (fun _ ->
+    readSplit "let (a, _) = p\n  a"),
+  Test.test "two separate destructurings still need no tuple" (fun _ ->
+    readSplit "let (a, _) = p\n  let (_, b) = p\n  if a = [] then b else a"),
+  Test.test "field reads in separate match arms still need no tuple" (fun _ ->
+    readSplit "match p with\n  | ([], b) -> b\n  | _ ->\n    match p with\n    | (a, _) -> a"),
+  Test.test "an indirect pop reconstructs the standard value" bridge,
+  Test.test "an uncertain callback field retains its tuple at a tag test" resource,
+  Test.test "a disabled result layout keeps the niche tuple pointer" (fun _ ->
+    layout { settings with results = false } pop Anf.PointerOption),
+  Test.test "a disabled spread layout keeps the niche tuple pointer" (fun _ ->
+    layout { settings with spread = false } pop Anf.PointerOption),
+  Test.test "disabling option layouts keeps both standard cells" (fun _ ->
+    layout { settings with niche = false } pop Anf.Word),
+  Test.test "a concrete raw Float product retains its scalar slots" (fun _ ->
+    layout settings "pop : List Float -> Option (Float * List Float)\nlet pop xs = Some (2.5, xs)" Anf.PointerOption),
+  Test.test "an unrelated optional tuple keeps its ordinary layout" (fun _ ->
+    layout settings "pop : Int -> Option (Int * Int)\nlet pop n = Some (n,n)" Anf.PointerOption),
+  Test.test "two lists can transfer independently" (fun _ ->
+    layout settings "pop : List 'a -> List 'a * List 'a\nlet pop xs = (xs, xs)" (Anf.Fields 2)),
+  Test.test "a matching tuple parameter keeps its reusable cell" (fun _ ->
+    layout settings "pop : List 'a -> List 'a * List 'a -> List 'a * List 'a\nlet pop xs p = p" Anf.Word),
+  Test.test "an existing optional payload can transfer its tuple directly" (fun _ ->
+    layout settings "pop : List 'a -> 'a * List 'a -> Option ('a * List 'a)\nlet pop xs p = Some p" Anf.PointerOption),
+  Test.test "collection return conventions survive private edits and repairs" edit
+]
