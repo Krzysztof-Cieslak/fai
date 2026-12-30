@@ -147,7 +147,7 @@ class PayloadGuardTests(unittest.TestCase):
 
 class TraversalTests(unittest.TestCase):
     def setUp(self):
-        self.fn = {"traversal": [1, 2, [[1, 2, [0, 1], None]]], "parameters": [0], "loans": []}
+        self.fn = {"traversal": ["map", 1, 2, [[1, 2, [0, 1], None]]], "parameters": [0], "loans": []}
         self.types = {i: "word" for i in range(14)}
         self.blocks = {
             0: {"steps": [["eval", 1, 0, ["immediate", 1], [], None]], "exit": ["jump", 1, [0, 1]]},
@@ -172,7 +172,7 @@ class TraversalTests(unittest.TestCase):
             ownership.traversal(self.fn, self.types, self.blocks)
 
     def test_the_two_child_slots_must_differ(self):
-        self.fn["traversal"][2][0][2][-1] = 0
+        self.fn["traversal"][3][0][2][-1] = 0
         with self.assertRaisesRegex(ValueError, "traversal slots"):
             ownership.traversal(self.fn, self.types, self.blocks)
 
@@ -192,13 +192,133 @@ class TraversalTests(unittest.TestCase):
             ownership.traversal(self.fn, self.types, self.blocks)
 
     def test_a_missing_third_transition_is_rejected(self):
-        self.fn["traversal"][2].append([2, 1, [0], None])
+        self.fn["traversal"][3].append([2, 1, [0], None])
         with self.assertRaisesRegex(ValueError, "missing traversal state"):
             ownership.traversal(self.fn, self.types, self.blocks)
 
     def test_outer_link_needs_its_own_field(self):
-        self.fn["traversal"][2][0][3] = [1, 2, 2]
+        self.fn["traversal"][3][0][3] = [1, 2, 2]
         with self.assertRaisesRegex(ValueError, "outer cell"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+
+class FoldTraversalTests(unittest.TestCase):
+    def setUp(self):
+        self.fn = {"traversal": ["fold", 1, 2, [[1, 3, [0, 2], None]]],
+                   "parameters": [0, 1, 2], "loans": []}
+        raw = {7, 11, 13, 18, 19, 20, 21, 25, 26}
+        self.types = {i: "int" if i in raw else "word" for i in range(27)}
+        self.blocks = {
+            0: {"steps": [["eval", 12, 0, ["immediate", 1], [], None],
+                          ["eval", 13, 0, ["literal", 0], [], None]],
+                "exit": ["jump", 1, [0, 1, 2, 12, 13]]},
+            1: {"params": [3, 4, 5, 6, 7], "inherited": [], "steps": [
+                ["eval", 14, 0, ["field", 0, 3], [5], None],
+                ["eval", 15, 0, ["field", 2, 3], [5], None],
+                ["reset", 5],
+                ["eval", 16, 0, ["immediate", 1], [], None],
+                ["eval", 17, 0, ["make", 1], [6, 16, 15], 5],
+                ["eval", 18, 0, ["literal", 1], [], None],
+                ["eval", 19, 0, ["arithmetic", "+"], [7, 18], None]],
+                "exit": ["jump", 1, [3, 4, 14, 17, 19]]},
+            2: {"params": [8, 9, 10, 11], "inherited": [], "steps": [
+                ["eval", 20, 0, ["tag", ["mixed"]], [10], None],
+                ["eval", 21, 0, ["literal", 0], [], None],
+                ["eval", 22, 0, ["compare", "="], [21, 20], None]],
+                "exit": ["branch", 22, 3, 4]},
+            3: {"steps": [], "exit": ["return", 9]},
+            4: {"steps": [["eval", 23, 0, ["field", 0, 3], [10], None],
+                          ["eval", 24, 0, ["field", 2, 3], [10], None],
+                          ["drop", 10],
+                          ["eval", 25, 0, ["literal", -1], [], None],
+                          ["eval", 26, 0, ["arithmetic", "+"], [11, 25], None]],
+                "exit": ["jump", 1, [8, 9, 24, 23, 26]]},
+        }
+
+    def test_ignore_only_verified_padding(self):
+        ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_reject_a_live_field_in_the_padding_slot(self):
+        self.blocks[1]["steps"][4][4][1] = 15
+        with self.assertRaisesRegex(ValueError, "fold padding"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_push_cannot_reuse_the_previous_depth(self):
+        self.blocks[1]["steps"][5][3][1] = 0
+        with self.assertRaisesRegex(ValueError, "fold push"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_pop_must_restore_one_level(self):
+        self.blocks[4]["steps"][3][3][1] = -2
+        with self.assertRaisesRegex(ValueError, "pop depth"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_swapping_parent_and_unvisited_child_is_invalid(self):
+        self.blocks[4]["exit"][2][2:4] = [23, 24]
+        with self.assertRaisesRegex(ValueError, "return link"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_context_field_must_be_owned(self):
+        self.fn["loans"] = [24]
+        with self.assertRaisesRegex(ValueError, "fold projection"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_resume_loads_must_be_in_storage_order(self):
+        steps = self.blocks[4]["steps"]
+        steps[:2] = steps[1::-1]
+        with self.assertRaisesRegex(ValueError, "fold projection"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_branching_on_the_wrong_tag_is_rejected(self):
+        self.blocks[2]["steps"][1][3][1] = 1
+        with self.assertRaisesRegex(ValueError, "fold dispatch"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_extra_incoming_edge_cannot_bypass_tag_test(self):
+        self.blocks[5] = {"steps": [], "exit": ["jump", 4, []]}
+        with self.assertRaisesRegex(ValueError, "fold dispatch"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_second_child_cannot_replace_the_accumulator(self):
+        self.blocks[4]["exit"][2][1] = 24
+        with self.assertRaisesRegex(ValueError, "fold accumulator"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_another_projection_cannot_alias_a_pending_field(self):
+        self.blocks[1]["steps"].insert(1, ["eval", 27, 0, ["field", 2, 3], [5], None])
+        with self.assertRaisesRegex(ValueError, "fold input"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def leaf(self):
+        self.blocks[5] = {"steps": [["eval", 27, 0, ["literal", 0], [], None],
+                                    ["eval", 28, 0, ["compare", "="], [27, 7], None]],
+                          "exit": ["branch", 28, 6, 7]}
+        self.blocks[6] = {"steps": [["eval", 29, 0, ["immediate", 1], [], None]],
+                          "exit": ["jump", 8, [29]]}
+        self.blocks[7] = {"steps": [["dup", 3]], "exit": ["jump", 8, [3]]}
+        self.blocks[8] = {"params": [30], "steps": [["eval", 31, 0, ["apply"], [3, 4], None]],
+                          "exit": ["jump", 2, [30, 31, 6, 7]]}
+
+    def test_only_the_last_callback_consumes_the_closure(self):
+        self.leaf()
+        ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_unit_cannot_replace_the_callback_with_siblings_left(self):
+        self.leaf()
+        self.blocks[5]["exit"][2:] = [7, 6]
+        with self.assertRaisesRegex(ValueError, "fold callback"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_leaf_callback_must_use_the_original_argument(self):
+        self.leaf()
+        self.blocks[8]["steps"][0][4] = [4, 3]
+        with self.assertRaisesRegex(ValueError, "fold callback"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_an_unchecked_callback_cannot_reach_the_resume_header(self):
+        self.leaf()
+        self.blocks[8]["exit"][2][0] = 31
+        with self.assertRaisesRegex(ValueError, "fold callback"):
             ownership.traversal(self.fn, self.types, self.blocks)
 
 

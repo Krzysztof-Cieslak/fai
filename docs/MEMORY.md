@@ -136,6 +136,24 @@ retired; IDs are not reused).
   private frames separately. No proof of exclusivity passes to a callback's
   result. This covers both user trees and `Dict.map`.
 
+- A fold over a user tree can use the same context technique when it
+  threads a uniform accumulator through two children in either order.
+  The first child supplies the state for an optional callback, the second
+  runs in tail position. A frame stores the parent link in the first
+  child's slot and Unit in ignored slots. A verified handoff permits the
+  final leaf to consume the last callback owner. Its guarded entry address
+  stays live across both loop headers.
+
+  In native code a null reset within the first 32 pending levels can save
+  the fields in a fixed block of up to 2 KiB. A private immediate carries
+  the nonzero tag, and the checked depth locates the row. The zero tag
+  ends the traversal. A heap link still owns its fields. The verifier
+  checks the depth updates, tag dispatch, padding, unique field transfers
+  and the origin of both child and parent. On deeper shared paths one
+  temporary cell per pending branch can be needed. This preserves the
+  traversal stack bound for arbitrary skew. Standard balanced readers
+  retain their unconditional traversal allocation bounds.
+
 - A direct match that passes every popped field once and in order to the
   opposite deque push or the matching priority-queue insertion can use an
   internal library operation. Each worker runs the same removal and insertion

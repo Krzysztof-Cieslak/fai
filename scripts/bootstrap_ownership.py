@@ -487,24 +487,29 @@ def moves(fn, types, blocks, loans):
     check(complete, "map lacks a complete iteration")
 
 
+def predecessors(blocks):
+    incoming = {}
+    for label, block in blocks.items():
+        end = block["exit"]
+        targets = end[2:] if end[0] == "branch" else end[1:2] if end[0] == "jump" else []
+        for target in targets:
+            incoming.setdefault(target, []).append(label)
+    return incoming
+
+
 def payload_guards(blocks):
     """Reconstruct the successful low-bit test before a borrowed payload load."""
     reads = [(label, step[4]) for label, block in blocks.items() for step in block["steps"]
              if step[0] == "eval" and step[3] == ["native", ["payloadInt"]]]
     if not reads:
         return
-    incoming = {}
-    for block in blocks.values():
-        end = block["exit"]
-        targets = end[2:] if end[0] == "branch" else end[1:2] if end[0] == "jump" else []
-        for label in targets:
-            incoming.setdefault(label, []).append(block)
+    incoming = predecessors(blocks)
     for label, operands in reads:
         [owner] = operands
         parents = incoming.get(label, [])
         check(label and owner in blocks[label]["inherited"] and len(parents) == 1,
               "unguarded result payload entry")
-        [parent] = parents
+        parent = blocks[parents[0]]
         edge = parent["exit"]
         check(edge[0] == "branch" and edge[2] == label and len(parent["steps"]) >= 3,
               "unexpected payload edge")
@@ -563,15 +568,162 @@ def traversal_paths(paths):
     return stages
 
 
+def fold_traversal(fn, types, blocks, down, up, paths):
+    """Check pushes, sparse transfers, and the depth used to index temporary storage."""
+    check(len(fn["parameters"]) == 3 and isinstance(paths, list) and 0 < len(paths) <= 8,
+          "invalid fold schedule")
+    for label, words in ((down, 4), (up, 3)):
+        block = blocks[label]
+        check(not block["inherited"] and not set(block["params"]).intersection(fn["loans"])
+              and [types.get(i) for i in block["params"]] == ["word"] * words + ["int"],
+              "invalid fold header")
+    f, acc, root, parent, depth = blocks[down]["params"]
+    callback, result, frame, level = blocks[up]["params"]
+    private = {parent, frame}
+    definitions = {label: {s[1]: s[3:5] for s in b["steps"] if s[0] == "eval"}
+                   for label, b in blocks.items()}
+    incoming = predecessors(blocks)
+
+    def handoff(label, carry, value, calls):
+        if not calls:
+            return carry == f and value == acc
+        if (len(calls) != 1 or calls[0][0] != value or calls[0][1][:1] != [f]
+                or acc not in calls[0][1][1:] or blocks[label].get("params") != [carry]):
+            return False
+        # The terminal path carries Unit; only the other edge retains f.
+        edges = incoming.get(label, [])
+        if len(edges) != 2:
+            return False
+        checks = incoming.get(edges[0], [])
+        if len(checks) != 1 or incoming.get(edges[1]) != checks:
+            return False
+        branch = blocks[checks[0]]["exit"]
+        if branch[0] != "branch" or sorted(branch[2:]) != sorted(edges):
+            return False
+        defs = definitions[checks[0]]
+        op, args = defs.get(branch[1], ([], []))
+        last, more = branch[2:]
+        final = blocks[last]["exit"]
+        return (op == ["compare", "="] and len(args) == 2 and args[1] == depth
+                and defs.get(args[0]) == [["literal", 0], []]
+                and final[:2] == ["jump", label] and len(final[2]) == 1
+                and definitions[last].get(final[2][0]) == [["immediate", 1], []]
+                and blocks[more]["exit"] == ["jump", label, [f]])
+
+    def shift(defs, target, source, delta):
+        op, args = defs.get(target, ([], []))
+        return (op == ["arithmetic", "+"] and len(args) == 2 and args[0] == source
+                and defs.get(args[1]) == [["literal", delta], []])
+
+    def cases(label, expected):
+        check(label in blocks, "missing fold case")
+        end = blocks[label]["exit"]
+        check(end[0] == "branch", "missing fold dispatch")
+        defs = definitions[label]
+        op, args = defs.get(end[1], ([], []))
+        check(op == ["compare", "="] and len(args) == 2
+              and defs.get(args[0]) == [["literal", expected], []]
+              and definitions[up].get(args[1]) == [["tag", ["mixed"]], [frame]],
+              "invalid fold dispatch")
+        check(all(incoming.get(dest) == [label] for dest in end[2:]), "unguarded fold dispatch")
+        return end[2:]
+
+    done, branch = cases(up, 0)
+    check(done in blocks and blocks[done]["exit"] == ["return", result], "invalid fold result")
+    resumes = {}
+    for state, path in enumerate(paths, 1):
+        check(isinstance(path, list) and len(path) == 4, "invalid fold path")
+        tag, width, children, shell = path
+        check(type(tag) is int and 0 <= tag <= 2047 and type(width) is int and 2 <= width <= 8
+              and isinstance(children, list) and len(children) == 2
+              and all(type(i) is int and 0 <= i < width for i in children)
+              and children[0] != children[1] and shell is None, "invalid fold slots")
+        here, branch = cases(branch, state) if state < len(paths) else (branch, None)
+        check(here in blocks and here not in resumes, "repeated or missing fold handler")
+        resumes[here] = state
+
+    builds, opens = {}, {}
+    for label, block in blocks.items():
+        end, defs = block["exit"], definitions[label]
+        calls = [(reg, args) for reg, (op, args) in defs.items()
+                 if op[0] in ("apply", "applyBorrowed")]
+        check(not any(s[0] in ("reset", "dup") and s[1] in private for s in block["steps"]),
+              "fold context duplicated or reset")
+        for op, operands in defs.values():
+            if private.intersection(operands):
+                check((op == ["tag", ["mixed"]] and label == up and operands == [frame])
+                      or (op[0] == "field" and label in resumes and operands == [frame])
+                      or (op[0] == "make" and frame not in operands), "fold link escaped")
+        if label == 0:
+            check(end[0:2] == ["jump", down] and len(end[2]) == 5 and end[2][:3] == fn["parameters"]
+                  and defs.get(end[2][3]) == [["immediate", 1], []]
+                  and defs.get(end[2][4]) == [["literal", 0], []], "invalid initial fold depth")
+        elif end[0:2] == ["jump", up]:
+            check(len(end[2]) == 4 and end[2][2:] == [parent, depth]
+                  and not private.intersection(end[2][:2]), "fold leaf changed the pending path")
+            check(handoff(label, end[2][0], end[2][1], calls), "invalid fold callback handoff")
+        elif end[0:2] == ["jump", down]:
+            check(len(end[2]) == 5 and not private.intersection(end[2]), "invalid fold jump")
+            callee, initial, child, link, count = end[2]
+            if label in resumes:
+                state = resumes[label]
+                _, width, (a, b), _ = paths[state - 1]
+                check(callee == callback and shift(defs, count, level, -1), "invalid fold pop depth")
+                reads = {}
+                for step in block["steps"]:
+                    if step[:2] == ["drop", frame]:
+                        break
+                    check(step[0] == "eval" and step[3][0] == "field" and step[3][2] == width
+                          and step[4] == [frame] and max(reads, default=-1) < step[3][1] < width
+                          and step[1] not in fn["loans"], "invalid fold projection")
+                    reads[step[3][1]] = step[1]
+                else:
+                    check(False, "fold did not release the pending cell")
+                check(reads.get(a) == link and reads.get(b) == child, "invalid fold return link")
+                payload = [reg for i, reg in reads.items() if i not in (a, b)]
+                check((not calls and not payload and initial == result)
+                      or (len(calls) == 1 and calls[0][0] == initial and calls[0][1][:1] == [callback]
+                          and sorted(calls[0][1][1:]) == sorted([result, *payload])),
+                      "invalid fold accumulator")
+                opens[state] = set(reads)
+            else:
+                op, fields = defs.get(link, ([], []))
+                check(len(op) == 2 and op[0] == "make" and type(op[1]) is int
+                      and 1 <= op[1] <= len(paths) and op[1] not in builds, "invalid fold tag")
+                state = op[1]
+                _, width, (a, b), _ = paths[state - 1]
+                check(len(fields) == width and fields[a] == parent and callee == f and initial == acc
+                      and shift(defs, count, depth, 1), "invalid fold push")
+                active = set()
+                for i, slot in enumerate(fields):
+                    field = child if i == a else slot
+                    if defs.get(field) == [["field", i, width], [root]]:
+                        active.add(i)
+                    else:
+                        check(i not in (a, b) and defs.get(field) == [["immediate", 1], []],
+                              "invalid fold padding")
+                reads = [reg for reg, (op, args) in defs.items() if op[0] == "field" and args == [root]]
+                check(len(reads) == len(active) and not set(reads).intersection(fn["loans"]),
+                      "invalid fold input projections")
+                builds[state] = active
+        else:
+            check(end[0] in ("branch", "trap") or (label == done and end[0] == "return")
+                  or (end[0] == "jump" and not private.intersection(end[2])), "invalid fold exit")
+    check(len(builds) == len(paths) and builds == opens, "fold lost a saved field")
+
+
 def traversal(fn, types, blocks):
     """Verify the private headers and the source of every parent and pending child."""
     layout = fn.get("traversal")
     if layout is None:
         return
-    check(isinstance(layout, list) and len(layout) == 3, "invalid traversal layout")
-    down, up, paths = layout
+    check(isinstance(layout, list) and len(layout) == 4 and layout[0] in ("map", "fold"),
+          "invalid traversal layout")
+    kind, down, up, paths = layout
     check(type(down) is int and type(up) is int and down != up and 0 not in (down, up)
           and down in blocks and up in blocks, "invalid traversal headers")
+    if kind == "fold":
+        return fold_traversal(fn, types, blocks, down, up, paths)
     stages = traversal_paths(paths)
     n = len(fn["parameters"])
     slots = ["word"] * (n + 1)

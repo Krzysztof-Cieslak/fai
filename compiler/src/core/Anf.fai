@@ -77,9 +77,14 @@ internal type Shell = { index : Int, tag : Int, width : Int }
 
 internal type Path = { children : List Int, shell : Option Shell, tag : Int, width : Int }
 
-// Private tags start at one, one per child in path order. Zero is the
-// empty context. Both headers carry the optional pending callback count.
-internal type Traversal = { down : Label, paths : List Path, up : Label }
+internal type TraversalKind =
+  | Mapping
+  | Folding
+
+// Private tags start at one. A map resumes once per child. A fold
+// transfers its last child directly, resuming only between visits.
+// Zero is the empty context.
+internal type Traversal = { down : Label, kind : TraversalKind, paths : List Path, up : Label }
 
 internal type Function = {
   arguments : List Int,

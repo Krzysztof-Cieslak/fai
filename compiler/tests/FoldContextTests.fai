@@ -1,0 +1,229 @@
+module FoldContextTests
+
+let name = Global.name "M" "f"
+
+let leaves =
+  "type T 'a = Leaf 'a | Pair (T 'a) (T 'a)\nlet f op acc t = match t with | Leaf x -> op acc x | Pair l r -> "
+
+let simple = leaves ++ "f op (f op acc l) r"
+
+let mixed =
+  "type T 'a = Empty | Fork (T 'a) (T 'a) | Node Unit (T 'a) 'a Unit (T 'a)\nlet f op acc t = match t with | Empty -> acc | Fork l r -> f op (f op acc l) r | Node _ l x _ r -> f op (op x (f op acc l)) r"
+
+let backwards =
+  "type T 'a = Empty | Node (T 'a) 'a (T 'a)\nlet f op acc t = match t with | Empty -> acc | Node l x r -> f op (op x (f op acc r)) l"
+
+let inside =
+  "type T 'a = Empty | Node 'a (T 'a) (T 'a) 'a\nlet f op acc t = match t with | Empty -> acc | Node x l r y -> f op (op y (f op acc l) x) r"
+
+let widest =
+  "type T 'a = Empty | Node (T 'a) 'a Unit Unit Unit Unit Unit (T 'a)\nlet f op acc t = match t with | Empty -> acc | Node l x _ _ _ _ _ r -> f op (op x (f op acc l)) r"
+
+let settings = FunctionalOptimize.enabled
+
+let inspect options code check =
+  let db = FunctionalBackend.configure options (DataTests.source code)
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf name) db
+  match reply.result with
+  | Ok (FunctionalBackend.Function def) ->
+    match NativeBatch.emit def with
+    | Ok { functions = entry :: _ | _ } -> check def entry
+    | Err why -> Expect.fail (code ++ ": " ++ why)
+    | _ -> Expect.fail "missing entry"
+  | Ok (FunctionalBackend.Rejected issue) -> Expect.fail (FunctionalReport.rejection issue)
+  | _ ->
+    let result = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db
+    Expect.fail (code ++ " " ++ String.join "; " (List.map (fun d ->
+      d.issue.message) result.output.diagnostics))
+
+let recursive fn =
+  let call step =
+    match step with
+    | Owned.Eval { op = Anf.Direct target _ | _ } _ -> target = name
+    | _ -> false
+  List.any (fun block -> List.any call block.steps) fn.blocks
+
+let selected options code paths size =
+  let check def entry =
+    let fn = def.entry
+    let transition loop = (loop.kind, List.map (fun path -> (path.width, path.children)) loop.paths)
+    let reserved = List.filter (fun n -> n >= 512) entry.slots
+    let calls = ScalarCodeTests.calls entry
+    let guarded op =
+      match op with
+      | Machine.Indirect _ _ _ _ -> true
+      | _ -> false
+    Expect.all [
+      Expect.isTrue "one transition for each pair of visits" (Option.map transition fn.original.traversal = Some (Anf.Folding, paths)),
+      Expect.isTrue "no residual self call" (not (recursive fn)),
+      Expect.isTrue "frame storage tracks the widest path" (reserved = size),
+      Expect.isTrue "heap and stack transfers have separate code paths" (List.isEmpty size || List.member "fai_take_fields" calls),
+      Expect.isTrue "only an invariant callback uses guarded dispatch" (List.any guarded (ScalarCodeTests.operations entry) = options.callbacks)
+    ]
+  inspect options code check
+
+let ordinary options code =
+  inspect options code (fun def _ ->
+    Expect.isTrue "retain the ordinary recursive call" (Option.isNone def.entry.original.traversal && recursive def.entry))
+
+let corrupt change =
+  let check def _ =
+    let fn = def.entry
+    let altered = { fn with blocks = List.map change fn.blocks }
+    let broken = { def with entry = altered }
+    Expect.isTrue "invalid frame evidence must stop native emission" (NativeBatch.emit broken = Err "invalid reusable traversal context")
+  inspect settings simple check
+
+let depth before after block =
+  let edit step =
+    match step with
+    | Owned.Eval ({ op = Anf.Literal n | _ } as b) _ ->
+      if n = before then Owned.Eval { b with op = Anf.Literal after } None else step
+    | _ -> step
+  { block with steps = List.map edit block.steps }
+
+let exchange block =
+  match (block.exit, List.head block.steps) with
+  | (Anf.Jump target [cb, acc, child, parent, level], Some (Owned.Eval { op = Anf.Field _ _ _ | _ } _)) -> { block with
+    exit = Anf.Jump target [cb, acc, parent, child, level]
+  }
+  | _ -> block
+
+let callback block =
+  match block.exit with
+  | Anf.Jump target [cb, result, link, depth] -> { block with
+    exit = Anf.Jump target [result, cb, link, depth]
+  }
+  | _ -> block
+
+let handler block =
+  match (block.exit, List.head block.steps) with
+  | (Anf.Jump _ [_, _, _, _, _], Some (Owned.Eval { op = Anf.Field _ _ _ | _ } _)) ->
+    List.any (fun step ->
+      match step with
+      | Owned.Drop _ -> true
+      | _ -> false) block.steps
+  | _ -> false
+
+let wrongState block =
+  match block.exit with
+  | Anf.Jump target [cb, _, child, parent, level] ->
+    if handler block then
+      { block with exit = Anf.Jump target [cb, cb, child, parent, level] }
+    else
+      block
+  | _ -> block
+
+let swappedCall block =
+  let edit step =
+    match step with
+    | Owned.Eval ({ op = Anf.Apply f [s, v] | _ } as b) token ->
+      Owned.Eval { b with op = Anf.Apply s [f, v] } token
+    | _ -> step
+  { block with steps = List.map edit block.steps }
+
+let extraEdge _ =
+  let check def _ =
+    let fn = def.entry
+    match List.find handler fn.blocks with
+    | None -> Expect.fail "missing handler"
+    | Some body ->
+      let extra = { body with
+        exit = Anf.Jump body.label.id [],
+        label = { body.label with id = 9001 },
+        steps = []
+      }
+      let altered = { fn with blocks = extra :: fn.blocks }
+      Expect.isTrue "every resume needs its own tag check" (not (ContextTransfer.valid altered))
+  inspect settings simple check
+
+let graph _ =
+  let (_, answer) = Query.get (FunctionalBackend.MemoryOf name) (DataTests.source mixed)
+  match answer.result with
+  | Ok (FunctionalBackend.Memory report) ->
+    let why reason = List.any (fun item -> item.reason = reason) report.sites
+    let traversal = report.cost.traversal
+    Expect.all [
+      Expect.isTrue "both widths come from the third input" (why (MemoryCost.UniqueCell 2 24 MemoryCost.Graph) && why (MemoryCost.UniqueCell 2 48 MemoryCost.Graph)),
+      Expect.isTrue "constant stack even with shared pending nodes" (why MemoryCost.ContextLoop && traversal.always.stack = MemoryCost.Constant),
+      Expect.isTrue "a shared path can outgrow the fixed slots" (traversal.always.cells = MemoryCost.MayRepeat),
+      Expect.isTrue "exclusive paths require no heap storage" (traversal.unique.allocation = MemoryCost.AtMost 0),
+      Expect.isTrue "callback costs stay separate" (report.cost.total.unique.allocation = MemoryCost.Unknown)
+    ]
+  | _ -> Expect.fail "missing fold report"
+
+let edited _ =
+  let db = FunctionalBackend.empty 4096
+  let run code state =
+    let contents = "module M\n" ++ code ++ "\nlet other x = x + 1"
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      "M"
+    ] (FunctionalBackend.put "M" (Bytes.fromString contents) state)
+  let changed = leaves ++ "f op (f op acc r) r"
+  let first = run simple db
+  let layout = run (simple ++ "\n") first.db
+  let second = run changed layout.db
+  let broken = run (leaves ++ "f op missing r") second.db
+  let last = run simple broken.db
+  Expect.all [
+    Expect.isTrue "a layout edit keeps lowering cached" (not (List.member (FunctionalBackend.Lower name) layout.trace.runs)),
+    Expect.isTrue "an unrelated entry is retained" (not (List.member (FunctionalBackend.Object (Global.name "M" "other")) second.trace.runs)),
+    Expect.isTrue "a repeated child withdraws the plan" (first.output.objects <> second.output.objects && second.output = (run changed db).output),
+    Expect.isTrue "repair restores the original entry" (not (List.isEmpty broken.output.diagnostics) && first.output = last.output)
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "fold contexts" [
+  Test.test "a leaf fold forwards its accumulator and final callback" (fun _ -> selected settings simple [
+    (2, [0, 1])
+  ] [512]),
+  Test.test "distinct alternatives use their own widths and padding" (fun _ -> selected settings mixed [
+    (2, [0, 1]),
+    (5, [1, 4])
+  ] [1280]),
+  Test.test "right to left recursion keeps the declared visit order" (fun _ -> selected settings backwards [
+    (3, [2, 0])
+  ] [768]),
+  Test.test "the accumulator can separate two saved callback arguments" (fun _ -> selected settings inside [
+    (4, [1, 2])
+  ] [1024]),
+  Test.test "the widest compact context fits two KiB" (fun _ -> selected settings widest [
+    (8, [0, 7])
+  ] [2048]),
+  Test.test "stack placement can be disabled independently" (fun _ -> selected { settings with
+    stack = false
+  } simple [(2, [0, 1])] []),
+  Test.test "ordinary native calls can perform the same transfer" (fun _ -> selected { settings with
+    native = false
+  } simple [(2, [0, 1])] []),
+  Test.test "runtime dispatch also supports the fold loop" (fun _ -> selected { settings with
+    callbacks = false
+  } simple [(2, [0, 1])] [512]),
+  Test.test "the loop control restores the original recursive call" (fun _ ->
+    ordinary { settings with loops = false } simple),
+  Test.test "the constructor control restores the original recursive call" (fun _ ->
+    ordinary { settings with constructors = false } simple),
+  Test.test "a repeated child needs its own owner" (fun _ ->
+    ordinary settings (leaves ++ "f op (f op acc l) l")),
+  Test.test "the continuation cannot change callbacks" (fun _ ->
+    ordinary settings (leaves ++ "f (fun s x -> op s x) (f op acc l) r")),
+  Test.test "a callback that captures a recursive argument keeps the original call" (fun _ ->
+    ordinary settings (leaves ++ "f op (f (fun s x -> f op (op s x) r) acc l) r")),
+  Test.test "a raw Float sibling requires its original layout" (fun _ ->
+    ordinary settings "type T = End | Node T Float T\nlet f op s t = match t with | End -> s | Node l x r -> f op (op (f op s l) x) r"),
+  Test.test "a ninth field exceeds the entry's storage budget" (fun _ ->
+    ordinary settings "type T 'a = End | Node (T 'a) 'a Unit Unit Unit Unit Unit Unit (T 'a)\nlet f op s t = match t with | End -> s | Node l x _ _ _ _ _ _ r -> f op (op x (f op s l)) r"),
+  Test.test "a duplicate accumulator is not a single transfer" (fun _ ->
+    ordinary settings "type T = End | Node T T\nlet f op s t =\n  match t with\n  | End -> s\n  | Node l r ->\n    let both = f op s l\n    f op (op both both) r"),
+  Test.test "an extra observation of a sibling stays in order" (fun _ ->
+    ordinary settings (leaves ++ "f op (if l = r then acc else f op acc l) r")),
+  Test.test "a new frame must advance depth" (fun _ -> corrupt (depth 1 0)),
+  Test.test "a final child must release one level" (fun _ -> corrupt (depth (-1) (-2))),
+  Test.test "a sibling cannot stand in for the parent" (fun _ -> corrupt exchange),
+  Test.test "a result cannot replace the invariant callback" (fun _ -> corrupt callback),
+  Test.test "a callback cannot stand in for the resumed accumulator" (fun _ -> corrupt wrongState),
+  Test.test "a leaf must call the original function" (fun _ -> corrupt swappedCall),
+  Test.test "a second edge cannot bypass the pending tag" extraEdge,
+  Test.test "only a unique graph proves constant heap use" graph,
+  Test.test "edited, invalid and repaired folds agree with a fresh build" edited
+]

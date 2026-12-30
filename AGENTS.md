@@ -328,6 +328,12 @@ Only complete compact uniform transfers can use a direct rewrite, after
 an atomic check for one local owner. Shared paths retain the original tree.
 The ownership verifier checks the context links. `contextLoop` reports this
 traversal separately from the callback's own stack and heap costs.
+An eligible user tree fold carries its accumulator through the first
+subtree and any intervening callback, then visits the second subtree in
+tail position. A consumed node can hold the pending work. Shared branches
+at the first 32 pending depths can store their fields in this invocation's
+frame. Private immediate tags identify these rows; no frame address enters
+a value. Deeper shared branches can require a temporary heap cell.
 Mutually tail-recursive functions share uniform loop slots. Each selected
 member binds its parameters to fresh locals, keeping its layout and ownership
 assumptions separate from other members and unused padding. Entry wrappers

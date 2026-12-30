@@ -41,6 +41,10 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Eligible binary folds over user trees now run in constant traversal stack
+  space. A consumed node can hold the next branch. Shared branches use
+  bounded frame storage at the first 32 pending levels and heap storage
+  beyond that depth.
 - `Deque.append` and direct `Deque.filter` calls on resource-free items can
   transfer storage from consumed digits and pairs. When a shared cell cannot
   supply storage for constant padding, the compiler can use a permanent value.

@@ -252,7 +252,10 @@ let block item = object [
 let traversal loop =
   let shell s = ids [s.tag, s.width, s.index]
   let path p = array [number p.tag, number p.width, ids p.children, JsonText.option shell p.shell]
-  array [number loop.down.id, number loop.up.id, array (List.map path loop.paths)]
+  tag (if loop.kind = Anf.Mapping then
+    "map"
+  else
+    "fold") [number loop.down.id, number loop.up.id, array (List.map path loop.paths)]
 
 function : Owned.Function -> String
 let function fn = object [

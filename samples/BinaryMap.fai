@@ -17,6 +17,14 @@ example: map Int.toString input = Node (Node (Leaf "1") (Leaf "2")) (Leaf "3")
 example: map (fun x -> x + 1) input = Node (Node (Leaf 2) (Leaf 3)) (Leaf 4)
 forall tree: map identity tree = tree
 
+/// The right subtree receives the state returned by the left subtree.
+public fold : ('s -> 'a -> 's / 'e) -> 's -> Tree 'a -> 's / 'e
+let fold step state tree =
+  match tree with
+  | Leaf x -> step state x
+  | Node left right -> fold step (fold step state left) right
+example: fold (fun s x -> 10 * s + x) 0 input = 123
+
 /// The same traversal can handle different numbers of children per node.
 public type Outline 'a =
   | Entry 'a

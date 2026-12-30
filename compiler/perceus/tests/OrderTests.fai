@@ -72,6 +72,17 @@ let manyOrder log =
     42
   | _ -> -1
 
+let foldBack op state tree =
+  match tree with
+  | Tip x -> op x state
+  | Fork l x r -> foldBack op (op x (foldBack op state r)) l
+
+let foldOrder log =
+  let input = Fork (Fork (Tip 1) 2 (Tip 3)) 4 (Fork (Tip 5) 6 (Tip 7))
+  let step x n = mark log x (n * 10 + x)
+  let answer = foldBack (mark log 8 step) (mark log 9 0) (mark log 10 input)
+  if input = Fork (Fork (Tip 1) 2 (Tip 3)) 4 (Fork (Tip 5) 6 (Tip 7)) then answer else -1
+
 // Each decimal pair records the exact arguments of one comparator call.
 // The always-positive case exhausts the depth budget on seven elements.
 let sortOrder inconsistent log =
@@ -286,6 +297,18 @@ let tests = Test.describe "observable evaluation order" [
   Test.test "hash set folds visit occupied slots in enumeration order" hashSetOrder,
   Test.test "a branching map completes the left subtree and middle callback before the right subtree" (observe treeOrder 42 (List.range 1 8)),
   Test.test "every constructor resumes at the next callback in source order" (observe manyOrder 42 (List.range 0 11)),
+  Test.test "a shared right-first fold keeps operand and callback order" (observe foldOrder 7654321 [
+    8,
+    9,
+    10,
+    7,
+    6,
+    5,
+    4,
+    3,
+    2,
+    1
+  ]),
   Test.test "List.partition calls the predicate once per item from right to left" (observe listPartition 42 [
     5,
     4,

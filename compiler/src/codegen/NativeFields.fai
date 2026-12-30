@@ -397,8 +397,8 @@ let detach delayed group value registers builder =
   let (token, h) = NativeOps.call "fai_reset_fields" [value] (Flow.enter shared g)
   (loaded, parameter ready, Flow.enter ready (Flow.jump ready [token] h))
 
-internal reconstruct : Option String -> Int -> Int -> List Int -> Flow.Builder -> NativeOps.Emission
-let reconstruct fallback token tag values builder =
+internal reconstructWith : (Flow.Builder -> NativeOps.Emission) -> Int -> Int -> List Int -> Flow.Builder -> NativeOps.Emission
+let reconstructWith fallback token tag values builder =
   let (reuse, a) = Flow.reserve [] builder
   let (fresh, b) = Flow.reserve [] a
   let (done, c) = Flow.reserve [Machine.I64] b
@@ -409,8 +409,13 @@ let reconstruct fallback token tag values builder =
   let words = header :: values
   let g = List.foldl store f (List.zip (List.range 0 (List.length words)) words)
   let next = Flow.enter fresh (Flow.jump done [token] g)
-  let (cell, h) =
-    match fallback with
+  let (cell, h) = fallback next
+  (parameter done, Flow.enter done (Flow.jump done [cell] h))
+
+internal reconstruct : Option String -> Int -> Int -> List Int -> Flow.Builder -> NativeOps.Emission
+let reconstruct literal token tag values builder =
+  let fallback next =
+    match literal with
     | Some name -> NativeOps.address name next
     | None -> NativeOps.data tag values None next
-  (parameter done, Flow.enter done (Flow.jump done [cell] h))
+  reconstructWith fallback token tag values builder

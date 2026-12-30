@@ -39,6 +39,7 @@ let simple typed pattern =
     | _ -> false
   | _ -> flat pattern
 
+internal arm : FunctionInfo.Typed -> Int -> Option Functional.Pattern
 let arm typed pattern =
   let body = typed.body
   let node id = Dict.get (FunctionalOptimize.bare body id) body.nodes
@@ -85,6 +86,7 @@ let column source site width fields (index, _) =
     List.find (fun field -> field.op = Anf.Field source index width && field.origin = site) fields
   Option.withDefault (-1) (Option.map (fun b -> b.id) found)
 
+internal sourceSite : List Anf.Binding -> Int -> Int
 let sourceSite fields source =
   let reads binding =
     match binding.op with
