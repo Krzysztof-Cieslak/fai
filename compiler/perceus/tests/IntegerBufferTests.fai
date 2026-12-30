@@ -1,0 +1,39 @@
+module IntegerBufferTests
+
+let count = RuntimeStats.count
+
+let ranges ctx =
+  let bytes = 32 + 4096 * 8
+  let check n stats = Expect.all [
+    count "one materialized source per iteration" n stats.allocations,
+    count "only the source buffer" (n * bytes) stats.allocatedBytes,
+    count "one live owner graph" 1 stats.peakLiveObjects,
+    count "neither traversal makes a copy" 0 stats.arrayCopies,
+    count "no retained mapping" 0 stats.retainedMappedBytes
+  ]
+  RuntimeStats.bounded "sharedRange" 2 512 (fun n -> n * 3 * 4095 * 2048) check ctx
+
+let mixed (offset, choice) =
+  let original = Array.range 0 17
+  let i = Int.and offset 15
+  let wide = if choice then 9223372036854775807 else -9223372036854775808
+  let changed = Array.unsafeSet i wide original
+  Expect.all [
+    count "a single boxed Int survives the scan" (136 - i + wide) (Array.sum changed),
+    count "the updated slot keeps all bits" wide (Array.unsafeGet i changed),
+    count "the retained source still has its original slot" i (Array.unsafeGet i original),
+    count "the retained source still sums independently" 136 (Array.sum original)
+  ]
+
+let residue bits =
+  let x = Float.toBits bits
+  let xs = Array.init 37 (fun i -> (x * i + x) % 7)
+  let reference = List.map (fun i -> (x * (i + 1)) % 7) (List.range 0 37)
+  Expect.isTrue "signed remainders after wrapping" (Array.toList xs = reference && Array.sum xs = List.sum reference)
+
+tests : Test.Suite Test.Context { Env, ProcessHost.Process }
+let tests = Test.describe "integer array storage" [
+  Test.test "two traversals retain exactly one source" ranges,
+  Test.property "one wide write preserves both snapshots" (Test.tuple2 Test.int Test.bool) mixed,
+  Test.property "a wrapped initializer can produce negative residues" Test.floatAll residue
+]

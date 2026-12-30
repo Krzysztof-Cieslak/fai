@@ -1,19 +1,20 @@
 module DataOp
 
-// An immediate slot holds a tagged word with no child owner. A uniform
-// slot can own a reference, and a generic read also has to check for
-// raw Float storage.
-internal type Element =
-  | Integer
-  | FloatSlot
-  | Uniform
-  | Dynamic
-  | ImmediateSlot
-
 internal type Bounds =
   | Checked
   | Proven
   | Shadow
+
+// TaggedInt is evidence at one instruction. Its register is a raw Int;
+// ImmediateSlot passes an already encoded Bool, Char or Unit. The index
+// and the element have independent proofs.
+internal type Element =
+  | Integer
+  | TaggedInt Bounds
+  | FloatSlot
+  | Uniform
+  | Dynamic
+  | ImmediateSlot
 
 internal type HashInput =
   | RawInt

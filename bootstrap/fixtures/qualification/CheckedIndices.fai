@@ -27,6 +27,14 @@ let wrapped xs index =
     -1
   else if next < 0 then -2 else if next >= Array.length xs then -3 else Array.unsafeGet next xs
 
+let twice n =
+  let xs = Array.range 0 n
+  Array.sum (Array.map (fun x -> x * 2) xs) + Array.sum xs
+
+let signed x =
+  let xs = Array.init 3 (fun i -> (x + i) % 7)
+  Array.unsafeGet 1 xs
+
 public main : Runtime -> Unit / { Console }
 let main rt =
   let show n = rt.console.writeLine (Int.toString n)
@@ -42,4 +50,13 @@ let main rt =
   let (value, index) = tagged values 4
   let _ = show (value + index)
   let _ = show (wrapped values 9223372036854775807)
-  show (wrapped values 1)
+  let _ = show (wrapped values 1)
+  let _ = show (twice (-1))
+  let _ = show (twice 0)
+  let _ = show (twice 7)
+  let _ = show (signed 9223372036854775807)
+  let limits = [| -4611686018427387904, 4611686018427387903 |]
+  let changed = Array.unsafeSet 1 9223372036854775807 limits
+  let _ = show (Array.unsafeGet 1 changed)
+  let _ = show (Array.sum limits)
+  show (Array.sum changed)

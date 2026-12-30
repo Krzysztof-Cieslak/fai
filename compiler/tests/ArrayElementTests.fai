@@ -1,0 +1,256 @@
+module ArrayElementTests
+
+let path = Library.key "Array"
+
+let standard =
+  "module Array\npublic range : Int -> Int -> Array Int\nlet range lo hi = [| lo, hi |]\npublic init : Int -> (Int -> 'a / 'e) -> Array 'a / 'e\nlet init n f = [| f n |]\npublic repeat : Int -> 'a -> Array 'a\nlet repeat n x = Prim.arrayRepeat n x\npublic length : Array 'a -> Int\nlet length xs = Prim.arrayLength xs\npublic unsafeGet : Int -> Array 'a -> 'a\nlet unsafeGet i xs = Prim.arrayGet xs i\npublic unsafeSet : Int -> 'a -> Array 'a -> Array 'a\nlet unsafeSet i x xs = Prim.arraySet xs i x\npublic push : 'a -> Array 'a -> Array 'a\nlet push x xs = Prim.arrayPush xs x\npublic sum : Array Int -> Int\nlet sum xs = Prim.arrayGet xs 0\npublic map : ('a -> 'b / 'e) -> Array 'a -> Array 'b / 'e\nlet map f xs = [| f (Prim.arrayGet xs 0) |]"
+
+let base = FunctionalBackend.put path (Bytes.fromString standard) (FunctionalBackend.empty 4096)
+
+let run text db =
+  let source = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+  FunctionalWorkspace.run ScalarWorkspace.Objects ["M", path] source
+
+let enabled = FunctionalOptimize.enabled
+
+let inspect result name =
+  let id = Global.qualified "" name
+  let (db, checked) = Query.get (FunctionalBackend.CheckedAccess id) result.db
+  let (next, owned) = Query.get (FunctionalBackend.OwnershipOf id) db
+  let target = NativeTarget.LinuxX64
+  let (_, worker) = Query.get (FunctionalBackend.WorkerUnit target id) next
+  match (checked.result, owned.result, worker.result, Dict.get name result.output.objects) with
+  | (Ok (FunctionalBackend.Body def), Ok (FunctionalBackend.Function fn), Ok (FunctionalBackend.Encoded unit), Some ({ functions = entry :: _ | _ } as batch)) ->
+    let ops = List.concatMap (fun b -> List.map (fun step -> step.op) b.bindings) def.entry.blocks
+    if List.isEmpty result.output.diagnostics && OwnershipVerify.check fn = Ok () && unit = MachineJson.jitUnit target batch then
+      Some (ops, entry)
+    else
+      None
+  | _ -> None
+
+let reads ops =
+  let access op =
+    match op with
+    | Anf.Native (DataOp.Get elem _) _ -> [elem]
+    | _ -> []
+  List.concatMap access ops
+
+let tagged = DataOp.TaggedInt DataOp.Proven
+
+let wide = DataOp.Integer
+
+let test text name expected =
+  let result = run text base
+  let details = String.join "; " (List.map (fun d -> d.issue.message) result.output.diagnostics)
+  match inspect result ("M." ++ name) with
+  | Some (ops, _) -> Expect.isTrue text (reads ops = expected)
+  | None -> Expect.fail (text ++ ": " ++ details)
+
+let read source kind = test ("f : Int -> Int -> Int\nlet f n i = Array.unsafeGet i (" ++ source ++ ")") "f" [
+  kind
+]
+
+let shared =
+  "public f : Int -> Int\nlet f n =\n  let xs = Array.range 0 n\n  Array.sum (Array.map (fun x -> x * 2) xs) + Array.sum xs"
+
+let tagTest op =
+  match op with
+  | Machine.Imm Machine.BitAnd _ 1 -> true
+  | _ -> false
+
+let kindOfLoop (ops, entry) =
+  let build op =
+    match op with
+    | Anf.Native (DataOp.PushReserved elem _) _ -> [elem]
+    | _ -> []
+  let calls = ScalarCodeTests.calls entry
+  let tags = List.length (List.filter tagTest (ScalarCodeTests.operations entry))
+  (reads ops, List.concatMap build ops, tags, List.member "fai_box_int" calls)
+
+let loops result =
+  let entries =
+    List.filter (fun name -> String.contains name "M.f$loop$") (Dict.keys result.output.objects)
+  let examine name =
+    match inspect result name with
+    | Some pair -> [kindOfLoop pair]
+    | None -> []
+  List.sort (List.concatMap examine entries)
+
+let observed options kind count boxed =
+  let result = run shared (FunctionalBackend.configure options base)
+  let scan = ([kind], [], count, false)
+  let fill = ([], [kind], 0, boxed)
+  Expect.isTrue "one materialized buffer, two separate traversals" (loops result = List.sort [
+    fill,
+    scan,
+    scan
+  ])
+
+let checked _ =
+  let source = "let f i = Array.unsafeGet i [| 7, -3 |]"
+  let select options = inspect (run source (FunctionalBackend.configure options base)) "M.f"
+  match (select enabled, select { enabled with shadow = true }) with
+  | (Some (ops, native), Some (shadow, verified)) ->
+    let calls = ScalarCodeTests.calls
+    let count fn = List.length (List.filter tagTest (ScalarCodeTests.operations fn))
+    Expect.all [
+      Expect.isTrue "an unknown index is checked before the direct shift" (reads ops = [
+        tagged
+      ] && count native = 0 && List.member "fai_array_index_panic" (calls native)),
+      Expect.isTrue "only the tag is speculative" (reads shadow = [
+        DataOp.TaggedInt DataOp.Shadow
+      ] && count verified = 1 && List.member "fai_array_index_panic" (calls verified) && List.member "fai_bce_unsound_panic" (calls verified))
+    ]
+  | _ -> Expect.fail source
+
+let reader =
+  "scan : Int -> Array Int -> Int\nlet scan i xs = if i <= 0 then Array.unsafeGet 0 xs else scan (i - 1) xs\n"
+
+let safe = reader ++ "let f n = scan n (Array.range 0 n)"
+
+let revised change =
+  let start = run safe base
+  let edit = run change start.db
+  let fresh = run change base
+  let back = run safe edit.db
+  let warm = run safe back.db
+  let code result = inspect result "M.scan"
+  let kinds result = Option.map (fun (ops, _) -> reads ops) (code result)
+  Expect.isTrue change (kinds start = Some [
+    tagged
+  ] && kinds edit = Some [
+    wide
+  ] && code edit = code fresh && edit.output = fresh.output && back.output = start.output && code back = code start && List.isEmpty warm.trace.runs)
+
+let stable _ =
+  let start = run safe base
+  let edit = run (safe ++ "\nlet unrelated x = x * 2") start.db
+  let key = FunctionalBackend.Object (Global.name "M" "scan")
+  Expect.isTrue "a stable projection stops before code generation" (Option.isSome (inspect start "M.scan") && not (List.member key edit.trace.runs) && inspect start "M.scan" = inspect edit "M.scan")
+
+let contentEdit _ =
+  let code last = reader ++ "let f n = scan n [| 0, " ++ last ++ " |]"
+  let first = run (code "1") base
+  let changed = run (code "4611686018427387904") first.db
+  let restored = run (code "1") changed.db
+  let fresh = run (code "4611686018427387904") base
+  let proof result =
+    let (_, response) = Query.get (FunctionalBackend.BoundsOf (Global.name "M" "scan")) result.db
+    match response.result with
+    | Ok (FunctionalBackend.BoundsFor info evidence) -> Some (info, evidence.elements)
+    | _ -> None
+  match (proof first, proof changed) with
+  | (Some (a, before), Some (b, after)) ->
+    Expect.isTrue "the lengths agree but the element facts change" (a = b && not (Set.isEmpty before) && Set.isEmpty after && inspect first "M.scan" <> inspect changed "M.scan" && changed.output = fresh.output && restored.output = first.output && proof restored = proof first)
+  | _ -> Expect.fail "missing array bounds"
+
+let budget _ =
+  let filler i = "\nlet unused" ++ Int.toString i ++ " () = 0"
+  let text = "module M\n" ++ safe ++ String.join "" (List.map filler (List.range 0 64))
+  let input = FunctionalBackend.put "M" (Bytes.fromString text) base
+  let db = FunctionalBackend.members ["M", path] input
+  let (_, result) = Query.get (FunctionalBackend.CheckedAccess (Global.name "M" "scan")) db
+  match result.result with
+  | Ok (FunctionalBackend.Body def) ->
+    let ops = List.concatMap (fun b -> List.map (fun step -> step.op) b.bindings) def.entry.blocks
+    Expect.isTrue "the complete file is required" (reads ops = [wide])
+  | _ -> Expect.fail "missing reader"
+
+let disabled _ =
+  let settings = { enabled with bounds = false }
+  let result =
+    run "let f n i = Array.unsafeGet i (Array.range 0 n)" (FunctionalBackend.configure settings base)
+  match inspect result "M.f" with
+  | Some (ops, entry) ->
+    Expect.isTrue "the checked path decodes all integer widths" (reads ops = [
+      wide
+    ] && List.any tagTest (ScalarCodeTests.operations entry) && List.member "fai_array_index_panic" (ScalarCodeTests.calls entry))
+  | _ -> Expect.fail "missing range consumer"
+
+let update newValue expected =
+  let code =
+    "let f i =\n  let xs = [| 1, 2 |]\n  let ys = Array.unsafeSet 0 (" ++ newValue ++ ") xs\n  (Array.unsafeGet i xs, Array.unsafeGet i ys)"
+  test code "f" [tagged, expected]
+
+let loop next expected =
+  let source =
+    "let scan i xs = if i <= 0 then Array.unsafeGet 0 xs else scan (i - 1) (" ++ next ++ ")\nlet f n = scan n [| 1, 2 |]"
+  test source "scan" [expected]
+
+let limits input =
+  let (upper, seed) = input
+  let edge = if upper then 4611686018427387903 else -4611686018427387904
+  let offset = Int.and seed 31 - 16
+  let inside = if upper then offset <= 0 else offset >= 0
+  read ("[| " ++ Int.toString (edge + offset) ++ " |]") (if inside then tagged else wide)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "integer array element evidence" [
+  Test.test "the range fill and both scans use only immediates" (fun _ ->
+    observed enabled tagged 0 false),
+  Test.test "disabling element facts leaves existing index proofs intact" (fun _ ->
+    observed { enabled with elementRanges = false } wide 1 true),
+  Test.test "shadow mode checks each loaded tag and encoded value" (fun _ ->
+    observed { enabled with shadow = true } (DataOp.TaggedInt DataOp.Shadow) 1 false),
+  Test.test "an unknown index retains its ordinary fault" checked,
+  Test.test "disabling bounds also disables element specialization" disabled,
+  Test.test "both signed endpoints fit" (fun _ ->
+    read "[| -4611686018427387904, 4611686018427387903 |]" tagged),
+  Test.test "the first negative box blocks the shortcut" (fun _ ->
+    read "[| 0, -4611686018427387905 |]" wide),
+  Test.test "the first positive box blocks the shortcut" (fun _ ->
+    read "[| 4611686018427387904, 0 |]" wide),
+  Test.property "both sides of the signed immediate boundaries" (Test.tuple2 Test.bool Test.int) limits,
+  Test.test "negative and wrapped dividends have a small signed remainder" (fun _ ->
+    read "Array.init n (fun j -> (j * 9223372036854775807 - i) % 7)" tagged),
+  Test.test "the largest safe divisor includes both remainder signs" (fun _ ->
+    read "Array.init n (fun j -> i % 4611686018427387904)" tagged),
+  Test.test "a larger divisor admits a wide remainder" (fun _ ->
+    read "Array.init n (fun j -> i % 4611686018427387905)" wide),
+  Test.test "an unknown divisor gives no proof" (fun _ ->
+    read "Array.init n (fun j -> j % i)" wide),
+  Test.test "a zero divisor stays partial" (fun _ -> read "Array.init n (fun j -> j % 0)" wide),
+  Test.test "a nonzero start can produce boxed elements" (fun _ ->
+    read "Array.range 9223372036854775806 n" wide),
+  Test.test "a wrapping increment cannot inherit an element range" (fun _ ->
+    read "Array.init n (fun j -> i + j)" wide),
+  Test.test "a repeated literal proves all initialized slots" (fun _ ->
+    read "Array.repeat n 42" tagged),
+  Test.test "a repeated boxed minimum keeps its full width" (fun _ ->
+    read "Array.repeat n (-9223372036854775808)" wide),
+  Test.test "one wide write invalidates only the new snapshot" (fun _ ->
+    update "9223372036854775807" wide),
+  Test.test "an unknown write can store a box" (fun _ -> update "i" wide),
+  Test.test "a bounded write preserves both snapshots" (fun _ -> update "i % 3" tagged),
+  Test.test "a narrow append preserves earlier immediate slots" (fun _ ->
+    read "Array.push 1 [| 2, 3 |]" tagged),
+  Test.test "a narrow append cannot narrow earlier boxes" (fun _ ->
+    read "Array.push 1 [| 9223372036854775807 |]" wide),
+  Test.test "a wide append cannot inherit an earlier proof" (fun _ ->
+    read "Array.push 9223372036854775807 [| 0 |]" wide),
+  Test.test "a branch can select either small array" (fun _ ->
+    read "if n = 0 then [| 1 |] else [| 2 |]" tagged),
+  Test.test "a branch can select an unrelated wide array" (fun _ ->
+    read "if n = 0 then [| 1 |] else [| i |]" wide),
+  Test.test "every update on a recursive edge must preserve the proof" (fun _ ->
+    loop "Array.unsafeSet 0 (i % 5) xs" tagged),
+  Test.test "a replacement array on a recursive edge can contain a box" (fun _ ->
+    loop "if i = 4 then [| -9223372036854775808 |] else xs" wide),
+  Test.test "a second caller can introduce a wide integer" (fun _ ->
+    revised (safe ++ "\nlet other n = scan n [| 9223372036854775807 |]")),
+  Test.test "a stored function can receive arbitrary arrays" (fun _ ->
+    revised (safe ++ "\nlet saved () = scan")),
+  Test.test "a contract can call a private reader independently" (fun _ ->
+    revised (safe ++ "\nexample: scan 1 [| 1 |] = 1")),
+  Test.test "a generated loop contributes its own caller" (fun _ ->
+    revised (safe ++ "\nlet other n = Array.init n (fun i -> scan i [| 9223372036854775807 |])")),
+  Test.test "a lifted closure can call the reader with unknown contents" (fun _ ->
+    revised (safe ++ "\nlet other xs = fun n -> scan n xs")),
+  Test.test "public input arrays stay general" (fun _ -> test ("public " ++ safe) "scan" [wide]),
+  Test.test "package-visible input arrays stay general" (fun _ -> test ("internal " ++ safe) "scan" [
+    wide
+  ]),
+  Test.test "the file budget discards all partial results" budget,
+  Test.test "a same-length edit revokes the consumer proof and reverts cleanly" contentEdit,
+  Test.test "an unrelated edit keeps the consumer object" stable
+]

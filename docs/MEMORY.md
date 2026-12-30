@@ -2185,6 +2185,16 @@ server:
      `Dict`/`Set` keys. A boxed element is one uniform slot word; **`Array Float`
     stores its elements as raw, inline `f64`s** (D133, the array peer of D113/#86 —
     an unboxed `Array Int` is unnecessary, a small `Int` being an inline immediate).
+  - **Integer element ranges.** Each array value has its own initialized
+    contents. An update can share the input's length proof even when it
+    stores a full-width box. Use the complete bounded file caller graph
+    to check the input and result facts of private entries, including
+    synthesized workers, lifted callers, joins and recursive edges. A
+    proven immediate read still has a raw Int result. A reserved append
+    checks its value independently of capacity and ownership. The private
+    `no-element-ranges` control retains ordinary slot conversions, while
+    `shadow-bounds` checks the loaded tag and the encoded value's round trip.
+    Keep the ordinary element scan on final release of an integer array.
   - **Immediate slots.** A typed array operation carries its element class
     into generated loops, where the original parameter type may be unavailable.
     For `Bool`, `Char` and `Unit`, the slot is a tagged word with no child

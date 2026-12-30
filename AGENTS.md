@@ -507,6 +507,11 @@ therefore cannot disappear from a private helper's bounds-check proof.
 Generated loops retain these entry and result facts in AOT objects and in run
 and contract worker images. Their ownership signatures and release points
 remain the same.
+The same file-local caller graph checks integer array contents separately
+from index bounds. A zero-based range or a builder storing only signed
+immediates can avoid the full-width box path. Every incoming call and loop
+edge must preserve the evidence. One wide write invalidates the updated
+value; a retained snapshot still has its own element facts.
 Helpers referenced by contracts keep conservative entry assumptions: generated
 contract inputs are independent of the module's ordinary call sites.
 

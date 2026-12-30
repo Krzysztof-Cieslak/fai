@@ -44,6 +44,8 @@ let tests = Test.describe "InstalledCommand" [
   ]),
   Test.describe "commands/run" (List.map (fun name ->
     Test.test name (CommandReplay.run "commands/run" name)) [
+    "a negative range index traps after construction in native code",
+    "a negative range index traps after construction in the worker",
     "build json envelope reports the artifact",
     "build produces a runnable binary",
     "build rejects integer overflow",

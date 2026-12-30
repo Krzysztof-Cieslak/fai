@@ -70,6 +70,21 @@ class OwnerPredicateTests(unittest.TestCase):
         self.last = ["eval", 4, 11, ["native", ["sliceOwned"]], [0, 1, 2], None]
         self.registers = {0: "int", 1: "int", 2: "word", 3: "word", 4: "word"}
 
+    def test_an_immediate_load_can_keep_an_ordinary_index_guard(self):
+        load = ["native", ["get", ["taggedInt", "proven"], "checked"]]
+        ownership.group(load, [2, 0], "int", self.registers)
+        self.assertEqual(ownership.access(load, [2, 0], {}), [True, True])
+        with self.assertRaisesRegex(ValueError, "tagged integer slot"):
+            ownership.group(load, [2, 0], "word", self.registers)
+
+    def test_a_reserved_append_needs_its_own_capacity_proof(self):
+        store = ["native", ["pushReserved", ["taggedInt", "shadow"], "shadow"]]
+        ownership.group(store, [2, 1], "word", self.registers)
+        self.assertEqual(ownership.access(store, [2, 1], {}), [False, False])
+        store[1][2] = "checked"
+        with self.assertRaisesRegex(ValueError, "tagged integer slot"):
+            ownership.group(store, [2, 1], "word", self.registers)
+
     def test_borrowed_application_transfers_every_argument(self):
         inputs = [2, 3, 4]
         ownership.group(["applyBorrowed"], inputs, "word", self.registers)

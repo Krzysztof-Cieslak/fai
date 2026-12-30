@@ -62,6 +62,14 @@ let tagInteger proof value builder =
     let (valid, d) = test Machine.Equal value decoded c
     (encoded, guard valid "fai_bce_unsound_panic" d)
 
+let checkTag proof word builder =
+  if proof = DataOp.Shadow then
+    let (bit, a) = Flow.emit Machine.I64 (Machine.Imm Machine.BitAnd word 1) builder
+    let (valid, b) = Flow.emit Machine.I8 (Machine.Imm Machine.Different bit 0) a
+    guard valid "fai_bce_unsound_panic" b
+  else
+    builder
+
 // An array lends the loaded word. A transferred field instead owns its
 // full-width box and releases it after extracting the payload.
 internal readInteger : Bool -> Int -> Flow.Builder -> NativeOps.Emission
@@ -148,9 +156,12 @@ let get elem bounds borrowed array index builder =
       Flow.emit Machine.F64 (Machine.Load Machine.F64 base 32) b
     else
       let (value, c) = load base 32 b
-      if elem = DataOp.Integer then
-        readInteger false value c
-      else if elem = DataOp.ImmediateSlot then (value, c) else NativeOps.call "fai_dup" [value] c
+      match elem with
+      | DataOp.Integer -> readInteger false value c
+      | DataOp.TaggedInt proof ->
+        Flow.emit Machine.I64 (Machine.Imm Machine.Shr value 1) (checkTag proof value c)
+      | DataOp.ImmediateSlot -> (value, c)
+      | _ -> NativeOps.call "fai_dup" [value] c
 
 let uniform elem value builder =
   match elem with
@@ -220,7 +231,11 @@ let putSlot elem proof array index value builder =
 
 let write append elem array index value builder =
   let (base, a) = address array index builder
-  let (item, b) = if elem = DataOp.Integer then encodeInteger value a else (value, a)
+  let (item, b) =
+    match elem with
+    | DataOp.Integer -> encodeInteger value a
+    | DataOp.TaggedInt proof -> tagInteger proof value a
+    | _ -> (value, a)
   let c =
     if append || elem = DataOp.FloatSlot || elem = DataOp.ImmediateSlot then
       NativeOps.store item base 32 b

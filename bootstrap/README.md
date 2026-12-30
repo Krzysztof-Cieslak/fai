@@ -87,7 +87,7 @@ build dependencies of each component.
 ## Choosing an optimization test
 
 Start with [OptimizationControlTests](../compiler/tests/OptimizationControlTests.fai).
-There is a named case for each of the 21 settings in
+There is a named case for each of the settings in
 [FunctionalOptimize.Options](../compiler/src/core/FunctionalOptimize.fai).
 Each checks which setting the driver changed, a specific transformation,
 the emitted object and worker code, an unchanged warm read, a source edit,
@@ -100,7 +100,7 @@ run the suites below, using the same command pattern as above.
 | Which dead cell supplies a constructor or a call? | `ReuseLawTests`, `ResetTests`, `ReusePathTests`, `DriverCacheTests`, `OwnershipEditTests` | `RebuildTests`, `PerceusTests` |
 | Can a captured environment live on the stack? | `EscapeTests`, `ForwardingLawTests`, `NativeCallbackTests`, `CompositionTests` | `LifetimeTests`, `MapOwnerTests`, `PerceusTests` |
 | Can a map move its elements? Can stages interleave? | `SlotTransferTests`, `ProductStoreTests`, `PipelineTests`, `ModuleFusionTests`, `IterationTests` | `MapOwnerTests`, `OrderTests`, `LifetimeTests` |
-| Can a loop omit a bounds, ownership or layout check? | `IndexProofTests`, `ArrayBoundsTests`, `BufferLoopTests`, `ArrayLayoutTests`, `NativeArrayTests` | `FixedSpaceTests`, `BufferSpaceTests` |
+| Can a loop omit a bounds, ownership or layout check? | `IndexProofTests`, `ArrayBoundsTests`, `ArrayElementTests`, `BufferLoopTests`, `ArrayLayoutTests`, `NativeArrayTests` | `FixedSpaceTests`, `BufferSpaceTests`, `IntegerBufferTests` |
 | How do arguments, results and fields travel? | `SpreadTests`, `StateLayoutTests`, `SumLayoutTests`, `OwnedReturnTests`, `ConstructorLayoutTests`, `IntegerBoxTests` | `MapOwnerTests`, `RebuildTests`, `PerceusTests` |
 | Can a value or call disappear without losing an effect? | `ConstantTests`, `InlineTests`, `DictionaryChoiceTests`, `DemandedResultTests`, `LocalCellTests`, `NativeLiteralTests` | `OrderTests`, `LifetimeTests` |
 | Can recursion become a constant-stack loop? | `ScalarRecursionTests`, `TailCellTests`, `MutualLoopsTests`, `ScalarLoopTests` | `FixedSpaceTests`, `RebuildTests`, `OrderTests` |

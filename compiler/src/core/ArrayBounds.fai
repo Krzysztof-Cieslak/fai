@@ -154,7 +154,7 @@ let basis inputs frame initializers table =
   let results = List.foldl (after initializers table e) Dict.empty frame.calls
   { entry = start, results = results }
 
-internal proof : RangeRelation.Table -> Global.Name -> Body -> IndexProof.Proof
+proof : RangeRelation.Table -> Global.Name -> Body -> IndexProof.Proof
 let proof table id body = basis (signature table id).entry body.entry body.initializers table
 
 type Pass =
@@ -308,11 +308,7 @@ let propose ctx lengths remaining =
   else
     propose { ctx with table = next } lengths (remaining - 1)
 
-internal solve : Bodies -> Set Global.Name -> RangeRelation.Table
-let solve bodies contracts =
-  let forbidden = Dict.foldl exclude contracts bodies
-  let local name body = body.private && not (Set.member name forbidden)
-  let eligible = Set.fromList (Dict.keys (Dict.filter local bodies))
+let ranges bodies eligible =
   let ctx = {
     bodies = bodies,
     eligible = eligible,
@@ -325,3 +321,31 @@ let solve bodies contracts =
   else
     let proposed = propose { ctx with table = lengths } lengths 6
     verify { ctx with table = proposed } 16
+
+internal type Proof = { elements : Set Int, indices : IndexProof.Proof }
+
+internal none : Proof
+let none = { elements = Set.empty, indices = IndexProof.none }
+
+// Use the same closed set of callers for both analyses. Project only the
+// decisions needed by this definition into its individual query result.
+internal solve : Bool -> Bodies -> Set Global.Name -> Dict Global.Name (RangeRelation.Signature * Proof)
+let solve elements bodies contracts =
+  let forbidden = Dict.foldl exclude contracts bodies
+  let local name body = body.private && not (Set.member name forbidden)
+  let eligible = Set.fromList (Dict.keys (Dict.filter local bodies))
+  let table = ranges bodies eligible
+  let indices = Dict.map (proof table) bodies
+  let at name = Dict.getOr IndexProof.none name indices
+  let prepare name b =
+    let extra = List.map (fun f -> (f.fn, f.evidence)) b.extra
+    ArrayElements.body (local name b) (at name) b.entry.fn b.entry.evidence extra
+  let sites =
+    if elements && not (Dict.isEmpty table) && List.any (fun b ->
+      ArrayElements.needed b.entry.fn) (Dict.values bodies) then
+      ArrayElements.solve (Dict.map prepare bodies)
+    else
+      Dict.empty
+  let project name shape =
+    (shape, { elements = Dict.getOr Set.empty name sites, indices = at name })
+  Dict.map project table

@@ -200,6 +200,10 @@ let validCall ctx binding =
       Some (Anf.rep ty)) spec.inputs && Dict.get binding.id table = Some (Anf.rep spec.output)
   | Anf.Native (DataOp.PushReserved DataOp.Dynamic _) _ | Anf.Native (DataOp.PushReserved _ DataOp.Checked) _ ->
     false
+  | Anf.Native (DataOp.Get (DataOp.TaggedInt DataOp.Checked) _ | DataOp.PushReserved (DataOp.TaggedInt DataOp.Checked) _) _ ->
+    false
+  | Anf.Native (DataOp.Push (DataOp.TaggedInt _) | DataOp.TakeSlot (DataOp.TaggedInt _) _ | DataOp.PutSlot (DataOp.TaggedInt _) _ | DataOp.SetAt (DataOp.TaggedInt _) _) _ ->
+    false
   | Anf.Native (DataOp.StoreProduct width _) args ->
     // The compact header has eight scalar bits. An empty product has
     // no record header for the ownership check to load.

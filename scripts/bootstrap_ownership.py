@@ -120,7 +120,15 @@ def payload(rep, tag):
 
 def group(op, args, result, types):
     """Verify payload widths separately from the block interpreter's owner counts."""
-    if op[0] == "native" and op[1][0] in {"regexSliceParts", "textPairsParts"}:
+    if (op[0] == "native" and len(op[1]) > 1 and isinstance(op[1][1], list)
+            and op[1][1][:1] == ["taggedInt"]):
+        name, element, policy = op[1]
+        check(element in (["taggedInt", "proven"], ["taggedInt", "shadow"])
+              and name in {"get", "pushReserved"}
+              and policy in ({"checked", "proven", "shadow"} if name == "get" else {"proven", "shadow"})
+              and [types[i] for i in args] == ["word", "int"]
+              and result == ("int" if name == "get" else "word"), "invalid tagged integer slot")
+    elif op[0] == "native" and op[1][0] in {"regexSliceParts", "textPairsParts"}:
         arity = 3 if op[1][0] == "regexSliceParts" else 2
         check(result == "result" and [types[i] for i in args] == ["word"] * arity,
               "native result requires uniform arguments and one owned payload")

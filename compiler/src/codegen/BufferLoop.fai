@@ -49,7 +49,9 @@ let append facts binding base suffix =
   | _ -> { facts with valid = false }
 
 let scalarElement kind =
-  kind = DataOp.Integer || kind = DataOp.FloatSlot || kind = DataOp.ImmediateSlot
+  match kind with
+  | DataOp.Integer | DataOp.TaggedInt _ | DataOp.FloatSlot | DataOp.ImmediateSlot -> true
+  | _ -> false
 
 inspect : Facts -> Anf.Binding -> Facts
 let inspect facts b =
