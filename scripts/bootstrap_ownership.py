@@ -543,16 +543,36 @@ def compact_fields(fn, types, blocks):
                       "compact field disagrees with parameter layout")
 
 
+def traversal_paths(paths):
+    """Expand the compact schedule to one entry per private constructor tag."""
+    check(isinstance(paths, list) and 0 < len(paths) <= 16, "invalid traversal paths")
+    stages = {}
+    for path in paths:
+        check(isinstance(path, list) and len(path) == 4, "invalid traversal path")
+        tag, width, children, shell = path
+        check(type(tag) is int and 0 <= tag <= 2047 and type(width) is int and 0 < width <= 8
+              and isinstance(children, list) and 0 < len(children) <= width
+              and all(type(i) is int and 0 <= i < width for i in children)
+              and children == sorted(set(children)), "invalid traversal slots")
+        if shell is not None:
+            check(isinstance(shell, list) and len(shell) == 3 and all(type(i) is int for i in shell)
+                  and 0 <= shell[0] <= 2047 and 0 <= shell[2] < shell[1] <= 8, "invalid outer cell")
+        for index in range(len(children)):
+            stages[len(stages) + 1] = (path, index)
+    check(len(stages) <= 16, "oversized traversal")
+    return stages
+
+
 def traversal(fn, types, blocks):
-    """Verify the two private headers and the source of every parent link."""
+    """Verify the private headers and the source of every parent and pending child."""
     layout = fn.get("traversal")
     if layout is None:
         return
-    check(isinstance(layout, list) and len(layout) == 5 and all(type(n) is int for n in layout),
-          "invalid traversal layout")
-    down, up, width, left, right = layout
-    check(0 <= left < right < width <= 8 and down != up and 0 not in (down, up)
+    check(isinstance(layout, list) and len(layout) == 3, "invalid traversal layout")
+    down, up, paths = layout
+    check(type(down) is int and type(up) is int and down != up and 0 not in (down, up)
           and down in blocks and up in blocks, "invalid traversal headers")
+    stages = traversal_paths(paths)
     n = len(fn["parameters"])
     slots = ["word"] * (n + 1)
     check(n in (1, 2) and len(blocks[down]["params"]) == len(blocks[up]["params"]),
@@ -564,33 +584,93 @@ def traversal(fn, types, blocks):
               "invalid traversal slots")
     cursor, context = blocks[down]["params"][n - 1:n + 1]
     mapped, pending = blocks[up]["params"][n - 1:n + 1]
+    private = {context, pending}
+    visits = set()
     for label, block in blocks.items():
         end = block["exit"]
-        if end[0] != "jump" or end[1] not in (down, up):
+        check(end[0] not in ("link", "recur") and (end[0] != "return" or end[1] == mapped),
+              "invalid traversal exit")
+        defs = {s[1]: s[3:5] for s in block["steps"] if s[0] == "eval"}
+        copies = {s[1] for s in block["steps"] if s[0] == "dup"}
+        check(not copies.intersection(private), "duplicated context")
+        for op, args in defs.values():
+            if op[0] not in ("tag", "field"):
+                check(not private.intersection(args) or (op[0] == "make" and pending not in args),
+                      "context escaped into a computation")
+        if end[0] != "jump":
+            continue
+        if end[1] not in (down, up):
+            check(not private.intersection(end[2]), "context escaped into a join")
             continue
         args = end[2]
         check(len(args) >= n + 1, "missing context argument")
         value, parent = args[n - 1:n + 1]
-        defs = {s[1]: s[3:5] for s in block["steps"] if s[0] == "eval"}
-        if end[1] == up:
-            check(parent == context or defs.get(parent) == [["field", right, width], [pending]],
-                  "invalid context return")
-        elif label == 0:
-            check(args[:n] == fn["parameters"] and defs.get(parent) == [["immediate", 1], []],
+
+        def read(slot, source, index, width):
+            expected = [["field", index, width], [source]]
+            return (slot not in copies and defs.get(slot) == expected
+                    and sum(item == expected for item in defs.values()) == 1)
+
+        def cell(slot, tag, width):
+            op, fields = defs.get(slot, ([], []))
+            return (op == ["make", tag] and len(fields) == width
+                    and all(types.get(i) == "word" for i in fields))
+
+        def finish(path):
+            tag, width, children, shell = path
+            result, link = value, parent
+            if shell is not None:
+                outer, size, index = shell
+                _, owner = defs.get(parent, ([], []))
+                if (len(owner) != 1 or not cell(value, outer, size)
+                        or not read(parent, owner[0], index, size)):
+                    return False
+                link = owner[0]
+                result = defs[value][1][index]
+                if any(not read(field, link, i, size)
+                       for i, field in enumerate(defs[value][1]) if i != index):
+                    return False
+            return (cell(result, tag, width) and defs[result][1][children[-1]] == mapped
+                    and read(link, pending, children[-1], width))
+
+        if label == 0:
+            check(end[1] == down and args[:n] == fn["parameters"]
+                  and defs.get(parent) == [["immediate", 1], []],
                   "nonempty initial context")
+        elif end[1] == up:
+            check(parent == context or any(finish(p) for p in paths), "invalid context return")
         else:
             op, fields = defs.get(parent, ([], []))
-            check(len(fields) == width and all(types[i] == "word" for i in fields),
-                  "incorrect context width")
-            if op == ["make", 1]:
-                check(fields[left] == context and defs.get(value) == [["field", left, width], [cursor]]
-                      and defs.get(fields[right]) == [["field", right, width], [cursor]],
-                      "invalid first descent")
+            check(len(op) == 2 and op[0] == "make" and type(op[1]) is int and op[1] in stages,
+                  "invalid context tag")
+            state = op[1]
+            visits.add(state)
+            (_, width, children, shell), index = stages[state]
+            check(cell(parent, state, width), "incorrect context width")
+            child = children[index]
+            link = fields[child]
+            if index == 0:
+                source = cursor
+                if shell is None:
+                    check(link == context, "invalid parent link")
+                else:
+                    outer, size, pos = shell
+                    _, owner = defs.get(value, ([], []))
+                    check(len(owner) == 1 and read(owner[0], cursor, pos, size)
+                          and cell(link, outer, size) and defs[link][1][pos] == context
+                          and all(read(field, cursor, i, size)
+                                  for i, field in enumerate(defs[link][1]) if i != pos),
+                          "invalid outer link")
+                    source = owner[0]
             else:
-                check(op == ["make", 2] and fields[left] == mapped
-                      and defs.get(fields[right]) == [["field", left, width], [pending]]
-                      and defs.get(value) == [["field", right, width], [pending]],
-                      "invalid second descent")
+                previous = children[index - 1]
+                check(fields[previous] == mapped and read(link, pending, previous, width),
+                      "invalid continuation link")
+                source = pending
+            check(read(value, source, child, width)
+                  and all(read(fields[i], source, i, width) for i in children[index + 1:]),
+                  "invalid pending child")
+    check(visits == stages.keys(), "missing traversal state")
 
 
 def project(fn, calls):

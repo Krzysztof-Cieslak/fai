@@ -318,11 +318,12 @@ times, so dropping the tail never performs look-ahead effects or traps.
 Ordinary self-tail calls become loop back-edges even when the function also has
 non-tail recursive calls. Those calls retain the normal stack and evaluation
 order; constructor-modulo recursion keeps its stricter reordering checks.
-An eligible shape-preserving binary map uses two private loop headers.
-The first descent stores a parent link and the remaining child in the node.
-The second stores the completed first child and the parent. A final transition
-restores the original constructor. The optional callback stays in a loop
-argument; a count of pending right visits lets the last leaf consume it.
+An eligible shape-preserving map uses two private loop headers. Each
+constructor can have a different sequence of recursive children. The current
+child's slot holds the parent link, with earlier results and later inputs in
+their original slots. A nested single-constructor product can supply a second
+cell. The optional callback stays in a loop argument. A count of remaining
+visits and trailing callback groups lets the final invocation consume it.
 Only complete compact uniform transfers can use a direct rewrite, after
 an atomic check for one local owner. Shared paths retain the original tree.
 The ownership verifier checks the context links. `contextLoop` reports this

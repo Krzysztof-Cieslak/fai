@@ -11,6 +11,18 @@ let indexed =
 let simple =
   "type T = End | Fork T T\nlet f t = match t with | End -> End | Fork l r -> Fork (f l) (f r)"
 
+let multiple =
+  "type T 'a = Tip 'a | One (T 'a) | Two (T 'a) (T 'a) | Three (T 'a) 'a (T 'a) 'a (T 'a)\nlet f g tree = match tree with | Tip x -> Tip (g x) | One t -> One (f g t) | Two l r -> Two (f g l) (f g r) | Three a x b y c -> Three (f g a) (g x) (f g b) (g y) (f g c)"
+
+let nested =
+  "type T 'a = Tip 'a | Box (Inner 'a) Bool\ntype Inner 'a = | Row (T 'a) 'a (T 'a)\nlet f g tree = match tree with | Tip x -> Tip (g x) | Box (Row l x r) flag -> Box (Row (f g l) (g x) (f g r)) flag"
+
+let padding =
+  "type T = End | Fork T Unit T\nlet f t = match t with | End -> End | Fork l _ r -> Fork (f l) () (f r)"
+
+let trailing =
+  "type T 'a = Leaf 'a | Fork 'a (T 'a) (T 'a) 'a\nlet f g t = match t with | Leaf x -> Leaf (g x) | Fork x l r y -> Fork (g x) (f g l) (f g r) (g y)"
+
 let name = Global.name "M" "f"
 
 let settings = FunctionalOptimize.enabled
@@ -43,7 +55,7 @@ let optimized source width =
     | _ -> []
   inspect settings source (fun loop calls steps -> Expect.all [
     Expect.isTrue "the two private headers carry a compatible context" (Option.map (fun t ->
-      t.width) loop = Some width),
+      List.map (fun p -> p.width) t.paths) loop = Some [width]),
     Expect.equal Int.toString 0 calls,
     Expect.isTrue "each of the three node shapes has storage" (List.concatMap token steps = [
       true,
@@ -55,6 +67,53 @@ let optimized source width =
 let ordinary options source =
   inspect options source (fun loop calls _ ->
     Expect.isTrue "an ineligible traversal keeps recursive calls" (Option.isNone loop && calls > 0))
+
+let schedule code visits count =
+  let check loop calls steps =
+    let stored step =
+      match step with
+      | Owned.Eval { op = Anf.Make _ _ | _ } token -> [Option.isSome token]
+      | _ -> []
+    let cells = List.concatMap stored steps
+    let fields path = (path.width, path.children)
+    Expect.all [
+      Expect.isTrue "one private state per recursive slot" (Option.map (fun t ->
+        List.map fields t.paths) loop = Some visits),
+      Expect.equal Int.toString 0 calls,
+      Expect.equal Int.toString count (List.length cells),
+      Expect.isTrue "each temporary and result cell has matching storage" (List.all identity cells)
+    ]
+  inspect settings code check
+
+let nestedChange _ =
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf name) (DataTests.source nested)
+  match reply.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let fn = def.entry
+    let source = fn.original
+    let wrong path = { path with shell = Option.map (fun s -> { s with index = 1 }) path.shell }
+    let corrupt loop = { loop with paths = List.map wrong loop.paths }
+    let modified = { source with traversal = Option.map corrupt source.traversal }
+    let bad = { def with entry = { fn with original = modified } }
+    Expect.isTrue "the outer link may only occupy the inner product's slot" (OwnershipVerify.check bad = Err "invalid reusable traversal context")
+  | _ -> Expect.fail "missing nested traversal"
+
+let memory text =
+  let (_, answer) = Query.get (FunctionalBackend.MemoryOf name) (DataTests.source text)
+  match answer.result with
+  | Ok (FunctionalBackend.Memory report) ->
+    let traversal = report.cost.traversal
+    let why reason = List.any (fun site -> site.reason = reason) report.sites
+    Expect.all [
+      Expect.isTrue "each input can contribute a node or require a copy" (traversal.always.cells = MemoryCost.MayRepeat),
+      Expect.isTrue "a unique graph pays for every pending cell" (traversal.unique.allocation = MemoryCost.AtMost 0),
+      Expect.isTrue "callbacks have their own stack and allocation bounds" (traversal.always.stack = MemoryCost.Constant && report.cost.total.always.stack = MemoryCost.UnknownDepth),
+      Expect.isTrue "the report names the context and the graph" (why MemoryCost.ContextLoop && List.any (fun site ->
+        match site.reason with
+        | MemoryCost.UniqueCell 1 _ MemoryCost.Graph -> true
+        | _ -> false) report.sites)
+    ]
+  | _ -> Expect.fail text
 
 let corrupt change =
   let (_, reply) = Query.get (FunctionalBackend.OwnershipOf name) (DataTests.source binary)
@@ -85,6 +144,21 @@ let guarded _ =
     native = false
   }))
 
+let badDispatch _ =
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf name) (DataTests.source multiple)
+  match reply.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let fn = def.entry
+    let entry = Option.map (fun loop -> loop.up.id) fn.original.traversal
+    let swap block =
+      match block.exit with
+      | Anf.Branch test a b ->
+        if Some block.label.id = entry then { block with exit = Anf.Branch test b a } else block
+      | _ -> block
+    let broken = { fn with blocks = List.map swap fn.blocks }
+    Expect.isTrue "the empty link must lead to the result" (OwnershipVerify.function def.calls broken = Err "invalid reusable traversal context")
+  | _ -> Expect.fail "missing mixed traversal"
+
 let edited _ =
   let database = FunctionalBackend.empty 4096
   let run text db =
@@ -105,6 +179,37 @@ let edited _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "reusable traversal contexts" [
+  Test.test "mixed paths retain separate size evidence" (fun _ -> memory multiple),
+  Test.test "a nested product has two independent reusable cells" (fun _ -> memory nested),
+  Test.test "a ternary map advances in field order" (fun _ ->
+    schedule "type T = End | Fork T T T\nlet f tree = match tree with | End -> End | Fork a b c -> Fork (f a) (f b) (f c)" [
+      (3, [0, 1, 2])
+    ] 4),
+  Test.test "mixed constructors have distinct continuation tags" (fun _ ->
+    schedule multiple [(1, [0]), (2, [0, 1]), (5, [0, 2, 4])] 10),
+  Test.test "a map can ignore and restore Unit padding" (fun _ -> schedule padding [(3, [0, 2])] 3),
+  Test.test "callbacks before the first and after the last child retain order" (fun _ ->
+    schedule trailing [(4, [1, 2])] 4),
+  Test.test "a nested single-case product supplies its own continuation cell" (fun _ ->
+    schedule nested [(3, [0, 2])] 6),
+  Test.test "a nested parent link must occupy its verified slot" nestedChange,
+  Test.test "swapping the empty and pending successors fails verification" badDispatch,
+  Test.test "the last of eight children still fits the compact frame" (fun _ ->
+    schedule "type T = End | Fork T T T T T T T T\nlet f t = match t with | End -> End | Fork a b c d e g h i -> Fork (f a) (f b) (f c) (f d) (f e) (f g) (f h) (f i)" [
+      (8, List.range 0 8)
+    ] 9),
+  Test.test "a duplicated final child keeps all calls" (fun _ ->
+    ordinary settings "type T = End | Fork T T T\nlet f tree = match tree with | End -> End | Fork a b c -> Fork (f a) (f b) (f a)"),
+  Test.test "an ignored Bool has more than one possible value" (fun _ ->
+    ordinary settings "type T = End | Fork T Bool T\nlet f t = match t with | End -> End | Fork l _ r -> Fork (f l) false (f r)"),
+  Test.test "a single incompatible alternative rejects the whole schedule" (fun _ ->
+    ordinary settings "type T = End | Two T T | Three T T T\nlet f t = match t with | End -> End | Two l r -> Two (f l) (f r) | Three a b c -> Three (f b) (f a) (f c)"),
+  Test.test "an extra action cannot consume a value already replaced by the callback" (fun _ ->
+    ordinary settings "type T = End | Fork Int T T Int\nlet f g t = match t with | End -> End | Fork x l r y -> Fork (g x x) (f g l) (f g r) (g x y)"),
+  Test.test "an outer scalar slot cannot hold a private link" (fun _ ->
+    ordinary settings "type T = End | Outer Float Row\ntype Row = | Pair T T\nlet f t = match t with | End -> End | Outer k (Pair a b) -> Outer k (Pair (f a) (f b))"),
+  Test.test "a refutable product is not a spare cell" (fun _ ->
+    ordinary settings "type T = End | Outer Row\ntype Row = Pair T T | Other\nlet f t = match t with | End -> End | Outer (Pair a b) -> Outer (Pair (f a) (f b)) | Outer Other -> End"),
   Test.test "a binary map uses each child once" (fun _ -> optimized binary 2),
   Test.test "a map can keep a key and size around its middle callback" (fun _ ->
     optimized indexed 5),
@@ -114,9 +219,13 @@ let tests = Test.describe "reusable traversal contexts" [
   Test.test "the ninth field falls outside the compact proof" (fun _ ->
     ordinary settings "type T = End | Fork T Bool Bool Bool Bool Bool Bool Bool T\nlet f t = match t with | End -> End | Fork l a b c d e h i r -> Fork (f l) a b c d e h i (f r)"),
   Test.test "a mismatched context width fails verification" (fun _ ->
-    corrupt (fun loop -> { loop with width = 3 })),
+    corrupt (fun loop -> { loop with
+      paths = List.map (fun p -> { p with width = 3 }) loop.paths
+    })),
   Test.test "duplicating a child index fails verification" (fun _ ->
-    corrupt (fun loop -> { loop with left = loop.right })),
+    corrupt (fun loop -> { loop with
+      paths = List.map (fun p -> { p with children = [0, 0] }) loop.paths
+    })),
   Test.test "swapping the two headers fails verification" (fun _ ->
     corrupt (fun loop -> { loop with down = loop.up, up = loop.down })),
   Test.test "complete node transfers use guarded compact stores" guarded,

@@ -1,51 +1,185 @@
 module ContextTransfer
 
-// Check the provenance used by the memory query against the final owned
-// jumps. A parent link must come from the previous context. Only a field
-// of the original tree or a saved right child can start another descent.
+// Check the generated control flow after ownership insertion. Only a
+// projected child can start a new descent. A private tag determines the
+// width, the position of the link, and which siblings are still inputs.
+type Visit = { child : Int, later : List Int, path : Anf.Path, previous : Option Int }
+
 let at index ids = Option.withDefault (-1) (List.head (List.drop index ids))
 
 let definition id steps =
-  let select step =
-    match step with
-    | Owned.Eval binding _ -> if binding.id = id then [binding.op] else []
-    | _ -> []
-  List.head (List.concatMap select steps)
+  match steps with
+  | [] -> None
+  | Owned.Eval binding _ :: tail -> if binding.id = id then Some binding.op else definition id tail
+  | _ :: tail -> definition id tail
 
 let field block width root index id =
-  definition id block.steps = Some (Anf.Field root index width) && not (List.member (Owned.Dup id) block.steps)
+  let expected = Anf.Field root index width
+  let reads step =
+    match step with
+    | Owned.Eval binding _ -> binding.op = expected
+    | _ -> false
+  definition id block.steps = Some expected && not (List.member (Owned.Dup id) block.steps) && List.length (List.filter reads block.steps) = 1
 
 let fits fn width fields =
   List.length fields = width && List.all (fun id ->
     Dict.get id fn.original.repr = Some Anf.Word) fields
 
-down : Owned.Function -> Anf.Traversal -> Int -> Owned.Block -> List Int -> Bool
-let down fn loop index block args =
+let visits path previous children =
+  match children with
+  | [] -> []
+  | child :: more ->
+    {
+      child = child,
+      later = more,
+      path = path,
+      previous = previous
+    } :: visits path (Some child) more
+
+let stages paths = List.concatMap (fun path -> visits path None path.children) paths
+
+let validPath path =
+  let small n tag = n > 0 && n <= 8 && tag >= 0 && tag <= 2047
+  let nested =
+    match path.shell with
+    | None -> true
+    | Some s -> small s.width s.tag && s.index >= 0 && s.index < s.width
+  nested && small path.width path.tag && not (List.isEmpty path.children) && path.children = Set.toList (Set.fromList path.children) && List.all (fun i ->
+    i >= 0 && i < path.width) path.children
+
+let untouched block shell source fields =
+  List.all (fun i ->
+    i = shell.index || field block shell.width source i (at i fields)) (List.range 0 shell.width)
+
+let first fn block path source previous cursor link =
+  match path.shell with
+  | None -> if link = previous then Some source else None
+  | Some s ->
+    match (definition cursor block.steps, definition link block.steps) with
+    | (Some (Anf.Field inner _ _), Some (Anf.Make tag fields)) ->
+      if field block s.width source s.index inner && tag = s.tag && fits fn s.width fields && at s.index fields = previous && untouched block s source fields then
+        Some inner
+      else
+        None
+    | _ -> None
+
+let down fn loop index block args state visit =
   let cursor = at index args
   let parent = at (index + 1) args
   let source = at index loop.down.params
   let context = at (index + 1) loop.up.params
-  let read = field block loop.width
+  let width = visit.path.width
+  let read = field block width
   match definition parent block.steps with
-  | Some (Anf.Immediate 1) ->
-    block.label.id = 0 && List.take (index + 1) args = fn.original.arguments
-  | Some (Anf.Make 1 fields) ->
-    let saved = at (index + 1) loop.down.params
-    fits fn loop.width fields && at loop.left fields = saved && read source loop.left cursor && read source loop.right (at loop.right fields)
-  | Some (Anf.Make 2 fields) ->
-    fits fn loop.width fields && at loop.left fields = at index loop.up.params && read context loop.left (at loop.right fields) && read context loop.right cursor
+  | Some (Anf.Make tag fields) ->
+    let link = at visit.child fields
+    let base =
+      match visit.previous with
+      | None -> first fn block visit.path source (at (index + 1) loop.down.params) cursor link
+      | Some prior ->
+        if at prior fields = at index loop.up.params && read context prior link then
+          Some context
+        else
+          None
+    match base with
+    | Some root ->
+      tag = state && fits fn width fields && read root visit.child cursor && List.all (fun i ->
+        read root i (at i fields)) visit.later
+    | _ -> false
   | _ -> false
 
-up : Anf.Traversal -> Int -> Owned.Block -> List Int -> Bool
-let up loop index block args =
+let up fn loop index block args visit =
   let parent = at (index + 1) args
-  let context = at (index + 1) loop.up.params
-  parent = at (index + 1) loop.down.params || field block loop.width context loop.right parent
+  let result = at index args
+  let frame = at (index + 1) loop.up.params
+  let path = visit.path
+  let finished value link =
+    match definition value block.steps with
+    | Some (Anf.Make tag fields) ->
+      tag = path.tag && fits fn path.width fields && at visit.child fields = at index loop.up.params && field block path.width frame visit.child link
+    | _ -> false
+  match path.shell with
+  | None -> finished result parent
+  | Some s ->
+    match (definition parent block.steps, definition result block.steps) with
+    | (Some (Anf.Field shell _ _), Some (Anf.Make tag fields)) ->
+      tag = s.tag && fits fn s.width fields && field block s.width shell s.index parent && untouched block s shell fields && finished (at s.index fields) shell
+    | _ -> false
+
+// A final callback can have a small branch that hands off its last
+// owner before entering the actual reconstruction block.
+let resume table loop verify fuel id =
+  if fuel <= 0 then
+    false
+  else
+    match Dict.get id table with
+    | None -> false
+    | Some block ->
+      let more = resume table loop verify (fuel - 1)
+      match block.exit with
+      | Anf.Jump dest args ->
+        if dest = loop.up.id || dest = loop.down.id then verify block dest args else more dest
+      | Anf.Branch _ yes no -> more yes && more no
+      | _ -> false
+
+let tested state tag block =
+  match block.exit with
+  | Anf.Branch flag yes no ->
+    match definition flag block.steps with
+    | Some (Anf.Compare "=" number observed) ->
+      if observed = tag && definition number block.steps = Some (Anf.Literal state) then
+        Some (yes, no)
+      else
+        None
+    | _ -> None
+  | _ -> None
+
+let dispatch fn table loop index tag state id remaining =
+  match remaining with
+  | [] -> false
+  | visit :: rest ->
+    let valid block dest args =
+      match rest with
+      | next :: _ ->
+        if List.isEmpty visit.later then
+          dest = loop.up.id && up fn loop index block args visit
+        else
+          dest = loop.down.id && down fn loop index block args (state + 1) next
+      | [] -> dest = loop.up.id && up fn loop index block args visit
+    let check = resume table loop valid 4
+    if List.isEmpty rest then
+      check id
+    else
+      match Option.andThen (tested state tag) (Dict.get id table) with
+      | None -> false
+      | Some (branch, more) ->
+        check branch && dispatch fn table loop index tag (state + 1) more rest
+
+let handlers fn table loop index states =
+  match Dict.get loop.up.id table with
+  | Some block ->
+    let frame = at (index + 1) loop.up.params
+    let reads step =
+      match step with
+      | Owned.Eval { id, op = Anf.Tag source TagLayout.Mixed | _ } _ ->
+        if source = frame then [id] else []
+      | _ -> []
+    match List.concatMap reads block.steps with
+    | [tag] ->
+      match tested 0 tag block with
+      | Some (done, rest) ->
+        Option.map (fun b ->
+          b.exit) (Dict.get done table) = Some (Anf.Return (at index loop.up.params)) && dispatch fn table loop index tag 1 rest states
+      | _ -> false
+    | _ -> false
+  | _ -> false
 
 validLoop : Owned.Function -> Anf.Traversal -> Bool
 let validLoop fn loop =
   let n = List.length fn.original.arguments
-  let column label i = at i label.params
+  let index = n - 1
+  let table = Dict.fromList (List.map (fun b -> (b.label.id, b)) fn.blocks)
+  let states = stages loop.paths
   let header label =
     let slots = List.take (n + 1) label.params
     let count = List.drop (n + 1) label.params
@@ -55,33 +189,79 @@ let validLoop fn loop =
     label.id <> 0 && List.length slots = n + 1 && List.all owned slots && (List.isEmpty count || List.map rep count = [
       Some Anf.Raw
     ]) && List.any matches fn.blocks
-  let privateSlots = [column loop.down n, column loop.up n]
+  let parent = at n loop.down.params
+  let frame = at n loop.up.params
+  let privateSlot id = id = frame || id = parent
   let safe step =
     match step with
-    | Owned.Dup id -> not (List.member id privateSlots)
+    | Owned.Dup id -> not (privateSlot id)
     | Owned.Eval binding _ ->
       match binding.op with
-      | Anf.Tag _ _ | Anf.Field _ _ _ | Anf.Make 1 _ -> true
-      | op -> not (List.any (fun id -> List.member id privateSlots) (Anf.inputs op))
+      | Anf.Tag _ _ | Anf.Field _ _ _ -> true
+      | Anf.Make _ fields -> not (List.member frame fields)
+      | op -> not (List.any privateSlot (Anf.inputs op))
     | _ -> true
   let valid block =
     let jump =
       match block.exit with
       | Anf.Jump target args ->
-        if target = loop.down.id then
-          down fn loop (n - 1) block args
+        let link = at n args
+        if block.label.id = 0 then
+          target = loop.down.id && List.take n args = fn.original.arguments && definition link block.steps = Some (Anf.Immediate 1)
+        else if target = loop.down.id then
+          match definition link block.steps with
+          | Some (Anf.Make state _) ->
+            match List.head (List.drop (state - 1) states) with
+            | Some visit -> state > 0 && down fn loop index block args state visit
+            | _ -> false
+          | _ -> false
         else if target = loop.up.id then
-          up loop (n - 1) block args
+          link = parent || List.any (fun visit ->
+            List.isEmpty visit.later && up fn loop index block args visit) states
         else
-          not (List.any (fun id -> List.member id privateSlots) args)
+          not (List.any privateSlot args)
       | Anf.Recur _ | Anf.Link _ _ -> false
-      | Anf.Return result -> result = column loop.up (n - 1)
+      | Anf.Return result -> result = at index loop.up.params
       | _ -> true
     jump && List.all safe block.steps
-  n >= 1 && n <= 2 && loop.width <= 8 && loop.left >= 0 && loop.left < loop.right && loop.right < loop.width && loop.down.id <> loop.up.id && header loop.down && header loop.up && List.all valid fn.blocks
+  n >= 1 && n <= 2 && List.all validPath loop.paths && List.length states <= 16 && loop.down.id <> loop.up.id && List.length loop.down.params = List.length loop.up.params && header loop.down && header loop.up && handlers fn table loop index states && List.all valid fn.blocks
 
 internal valid : Owned.Function -> Bool
 let valid fn =
   match fn.original.traversal with
   | Some loop -> validLoop fn loop
   | None -> true
+
+// Only a verified two-cell traversal gives the inner input a graph
+// precondition and the saved outer layer independent private storage.
+// In particular, a callback result never inherits either property.
+internal nested : Owned.Function -> Anf.Traversal -> List (Int * Int * Bool)
+let nested fn loop =
+  let n = List.length fn.original.arguments
+  let steps = stages loop.paths
+  let extra block =
+    let op id = definition id block.steps
+    match block.exit with
+    | Anf.Jump target args ->
+      let link = at n args
+      if target = loop.down.id then
+        match (op link, op (at (n - 1) args)) with
+        | (Some (Anf.Make tag _), Some (Anf.Field source _ width)) ->
+          match List.head (List.drop (tag - 1) steps) with
+          | Some { path = { shell = Some _ | _ }, previous = None | _ } -> [(source, width, false)]
+          | _ -> []
+        | _ -> []
+      else if target = loop.up.id then
+        match op link with
+        | Some (Anf.Field shell i width) ->
+          let matches visit =
+            Option.isSome visit.path.shell && List.isEmpty visit.later && up fn loop (n - 1) block args visit
+          if List.any matches steps then [(shell, width, true)] else []
+        | _ -> []
+      else
+        []
+    | _ -> []
+  if List.any (fun path -> Option.isSome path.shell) loop.paths then
+    List.concatMap extra fn.blocks
+  else
+    []

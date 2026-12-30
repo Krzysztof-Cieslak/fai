@@ -16,3 +16,20 @@ let input = Node (Node (Leaf 1) (Leaf 2)) (Leaf 3)
 example: map Int.toString input = Node (Node (Leaf "1") (Leaf "2")) (Leaf "3")
 example: map (fun x -> x + 1) input = Node (Node (Leaf 2) (Leaf 3)) (Leaf 4)
 forall tree: map identity tree = tree
+
+/// The same traversal can handle different numbers of children per node.
+public type Outline 'a =
+  | Entry 'a
+  | Group (Outline 'a) (Outline 'a)
+  | Section (Outline 'a) 'a (Outline 'a) (Outline 'a)
+
+public transform : ('a -> 'b / 'e) -> Outline 'a -> Outline 'b / 'e
+let transform f outline =
+  match outline with
+  | Entry x -> Entry (f x)
+  | Group a b -> Group (transform f a) (transform f b)
+  | Section a x b c -> Section (transform f a) (f x) (transform f b) (transform f c)
+
+let contents = Section (Entry 1) 2 (Group (Entry 3) (Entry 4)) (Entry 5)
+example: transform Int.toString contents = Section (Entry "1") "2" (Group (Entry "3") (Entry "4")) (Entry "5")
+forall outline: transform identity outline = outline

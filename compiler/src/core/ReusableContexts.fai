@@ -1,180 +1,12 @@
 module ReusableContexts
 
 // Tail recursion modulo reusable contexts (Lorenzen, Leijen and Swierstra,
-// FP², §3). On the way down a node holds the parent link instead of its
-// left child. On the way right it holds the completed left result, with
-// the parent link in the right slot. All three forms have the same layout.
-type Change = { arguments : List Int, index : Int, origin : Int }
-
-type Node = {
-  block : Int,
-  change : Option Change,
-  fields : List Anf.Binding,
-  left : Int,
-  origin : Int,
-  right : Int,
-  tag : Int
-}
-
-type Input = { callback : List Int, fn : Anf.Function, root : Int, typed : FunctionInfo.Typed }
-
+// FP² §3 and Appendix D). Each child visit has a private tag. The current
+// child slot holds the link to the enclosing context. Earlier slots already
+// contain results; later slots still own the corresponding input fields.
 let at index items = Option.withDefault (-1) (List.head (List.drop index items))
 
 let indexed items = List.zip (List.range 0 (List.length items)) items
-
-let word input id = Dict.get id input.fn.repr = Some Anf.Word
-
-let field input width (index, binding) =
-  binding.op = Anf.Field input.root index width && word input binding.id
-
-let flat pattern =
-  match pattern with
-  | Functional.Pattern _ (Functional.Bind _ | Functional.Any) -> true
-  | _ -> false
-
-let simple arm =
-  match arm.pattern with
-  | Functional.Pattern _ (Functional.Case _ fields) -> List.all flat fields
-  | _ -> false
-
-// Require a flat match on the changing parameter and the same resolved
-// constructor at the reconstruction. A matching numeric tag alone could
-// also describe a tuple or an unrelated union.
-let constructor input pattern site tag width =
-  let body = input.typed.body
-  let node id = Dict.get (FunctionalOptimize.bare body id) body.nodes
-  match (node body.root, node site, List.reverse body.parameters) with
-  | (Some (Functional.Match root arms), Some (Functional.Application head args), Functional.Pattern _ (Functional.Bind subject) :: _) ->
-    match (FunctionalOptimize.direct body head, List.find (fun arm ->
-      Functional.site arm.pattern = pattern) arms) with
-    | (Some name, Some { pattern = Functional.Pattern _ (Functional.Case matched _) | _ }) ->
-      match Dict.get name input.typed.targets with
-      | Some (FunctionInfo.Variant ctor) ->
-        name = matched && node root = Some (Functional.Local subject) && List.all simple arms && List.length args = width && ctor.head.count = width && ctor.head.tag = tag && TagLayout.scalars ctor = 0
-      | _ -> false
-    | _ -> false
-  | _ -> false
-
-// A field copied unchanged into the result may have been converted to
-// a raw integer and back. Keep the original word across both descents.
-let original repr ops id =
-  match Dict.get id ops with
-  | Some (Anf.Box raw) ->
-    match (Dict.get raw repr, Dict.get raw ops) with
-    | (Some Anf.Raw, Some (Anf.Unbox source)) -> source
-    | _ -> id
-  | _ -> id
-
-let recursive input columns binding =
-  match binding.op with
-  | Anf.Direct name args ->
-    let position = List.length input.callback
-    let child = at position args
-    if name = input.typed.body.id && args = List.append input.callback [
-      child
-    ] && word input binding.id && Dict.get child input.fn.compactFields = Some ValueShape.Uniform then
-      Dict.get child columns
-    else
-      None
-  | _ -> None
-
-// One saturated callback between the recursive calls can replace a
-// nonrecursive field. Its arguments must all be present in the saved node.
-let middle input columns output left right restore binding =
-  match binding.op with
-  | Anf.Apply callback args ->
-    let positions = List.map (fun id -> Dict.getOr (-1) (restore id) columns) args
-    let valid i = i >= 0 && i <> left && i <> right
-    match List.find (fun (_, id) -> id = binding.id) (indexed output) with
-    | Some (slot, _) ->
-      if input.callback = [
-        callback
-      ] && word input binding.id && left < slot && slot < right && List.member slot positions && List.all valid positions then
-        Some { arguments = positions, index = slot, origin = binding.origin }
-      else
-        None
-    | _ -> None
-  | _ -> None
-
-let plan input block made tag fields output restore first between second =
-  let ids = List.map (fun field -> field.id) fields
-  let columns = Dict.fromList (List.zip ids (List.range 0 (List.length fields)))
-  let result = List.map restore output
-  match (recursive input columns first, recursive input columns second) with
-  | (Some l, Some r) ->
-    let change = Option.andThen (middle input columns result l r restore) between
-    let matches (i, id) =
-      if i = l then
-        id = first.id
-      else if i = r then
-        id = second.id
-      else
-        Some i = Option.map (fun c -> c.index) change || id = at i ids
-    if l >= r || not (List.all matches (indexed result)) || (Option.isSome between && Option.isNone change) then
-      None
-    else
-      Some {
-        block = block.label.id,
-        change = change,
-        fields = fields,
-        left = l,
-        origin = made.origin,
-        right = r,
-        tag = tag
-      }
-  | _ -> None
-
-let branch input block =
-  match (block.exit, List.reverse block.bindings) with
-  | (Anf.Return result, ({ op = Anf.Make tag output | _ } as made) :: rest) ->
-    let width = List.length output
-    let ordered = List.reverse rest
-    let fields = List.take width ordered
-    let pattern = Option.withDefault (-1) (Option.map (fun b -> b.origin) (List.head fields))
-    if result <> made.id || width < 2 || width > 8 || tag < 0 || tag > 2047 || List.length fields <> width || not (List.all (field input width) (indexed fields)) || not (constructor input pattern made.origin tag width) then
-      None
-    else
-      let tail = List.drop width ordered
-      let ops = Dict.fromList (List.map (fun b -> (b.id, b.op)) tail)
-      let restore = original input.fn.repr ops
-      let keep binding =
-        match binding.op with
-        | Anf.Unbox _ -> Dict.get binding.id input.fn.repr <> Some Anf.Raw
-        | Anf.Box _ -> restore binding.id = binding.id
-        | _ -> true
-      match List.filter keep tail with
-      | [a, b] -> plan input block made tag fields output restore a None b
-      | [a, work, b] -> plan input block made tag fields output restore a (Some work) b
-      | _ -> None
-  | _ -> None
-
-// No other call may need a suspended frame. Restrict the base cases to
-// direct reconstruction and a single invocation of the invariant callback.
-let applies b =
-  match b.op with
-  | Anf.Apply _ _ -> true
-  | _ -> false
-
-let ordinary input block =
-  let valid binding =
-    match binding.op with
-    | Anf.Field base _ _ | Anf.Tag base _ -> base = input.root
-    | Anf.Apply head args -> input.callback = [head] && not (List.member input.root args)
-    | Anf.Immediate _ | Anf.Literal _ | Anf.StringValue _ | Anf.Compare _ _ _ | Anf.Box _ | Anf.Unbox _ | Anf.Make _ _ | Anf.Arithmetic _ _ _ | Anf.Negate _ ->
-      not (List.member input.root (Anf.inputs binding.op))
-    | _ -> false
-  match block.exit with
-  | Anf.Branch _ _ _ -> List.all valid block.bindings && not (List.any applies block.bindings)
-  | Anf.Return _ ->
-    List.all valid block.bindings && List.length (List.filter applies block.bindings) <= 1
-  | Anf.Trap -> List.isEmpty block.bindings
-  | _ -> false
-
-let select input =
-  let bad = List.filter (fun block -> not (ordinary input block)) input.fn.blocks
-  match bad with
-  | [block] -> branch input block
-  | _ -> None
 
 let replace index value items =
   List.map (fun (i, item) -> if i = index then value else item) (indexed items)
@@ -189,35 +21,39 @@ let read site frame width builder =
   let (reversed, next) = List.foldl (load site frame width) ([], builder) (List.range 0 width)
   (List.reverse reversed, next)
 
-let transform node callback fields state =
-  match node.change with
-  | None -> (fields, state)
-  | Some change ->
-    let args = List.map (fun i -> at i fields) change.arguments
-    let (result, next) = Anf.add change.origin Anf.Word (Anf.Apply (at 0 callback) args) state
-    (replace change.index result fields, next)
+let change callback (fields, state) work =
+  let args = List.map (fun i -> at i fields) work.arguments
+  let (result, next) = Anf.add work.origin Anf.Word (Anf.Apply (at 0 callback) args) state
+  (replace work.index result fields, next)
+
+let changes node lo hi = List.filter (fun work -> lo < work.index && work.index < hi) node.changes
 
 let test site tag kind yes no state =
   let (literal, a) = Anf.add site Anf.Raw (Anf.Literal kind) state
   let (condition, b) = Anf.add site Anf.Word (Anf.Compare "=" literal tag) a
   Anf.branch condition yes no b
 
-// When a leaf invokes the callback, count outstanding right visits.
-// Only the final leaf receives the caller's last owner. In particular,
-// a partial application can then release a saved argument inside its body.
-// There cannot be more pending visits than live input nodes.
-let depth site op pending state =
+// Each future descent needs an owner of the callback. So does a group
+// of callback uses after the last child. The pending count is bounded
+// by the number of slots in the live contexts, even on shared input.
+let adjust site delta pending state =
   match pending with
   | [current] ->
-    let (one, a) = Anf.add site Anf.Raw (Anf.Literal 1) state
-    let (next, b) = Anf.add site Anf.Raw (Anf.Arithmetic op current one) a
-    ([next], b)
+    if delta = 0 then
+      (pending, state)
+    else
+      let (amount, a) = Anf.add site Anf.Raw (Anf.Literal delta) state
+      let (next, b) = Anf.add site Anf.Raw (Anf.Arithmetic "+" current amount) a
+      ([next], b)
   | _ -> ([], state)
 
-let leaf site callback pending bindings state =
+// On the last invocation, pass Unit to the continuation so the call
+// itself consumes the last owner. A partial application can then release
+// its saved arguments inside its body at the original last use.
+let handoff site callback pending needed state =
   match pending with
   | [count] ->
-    if List.any applies bindings then
+    if needed then
       let (last, a) = Anf.reserve [] state
       let (more, b) = Anf.reserve [] a
       let (ready, c) = Anf.reserve [Anf.Word] b
@@ -230,44 +66,108 @@ let leaf site callback pending bindings state =
       (callback, state)
   | _ -> (callback, state)
 
-let resume node loop n state =
+let last path = at 0 (List.reverse path.children)
+
+let trailing node = List.any (fun op -> op.index > last node.path) node.changes
+
+// Opening the outer cell first lets a nested product lose its last
+// parent reference before it is opened in turn. The two independent
+// storage credits stay linked until the final child has returned.
+let openShell site shell root parent state =
+  match shell with
+  | None -> (root, parent, state)
+  | Some layer ->
+    let (xs, a) = read site root layer.width state
+    let fields = replace layer.index parent xs
+    let (saved, b) = Anf.add site Anf.Word (Anf.Make layer.tag fields) a
+    (at layer.index xs, saved, b)
+
+let closeShell site shell result link state =
+  match shell with
+  | None -> (result, link, state)
+  | Some layer ->
+    let (xs, a) = read site link layer.width state
+    let fields = replace layer.index result xs
+    let (outer, b) = Anf.add site Anf.Word (Anf.Make layer.tag fields) a
+    (outer, at layer.index xs, b)
+
+let jump label callback value parent pending =
+  Anf.jump label (List.append callback (value :: parent :: pending))
+
+let beginNode input node loop parent pending state =
   let site = node.origin
+  let path = node.path
+  let first = at 0 path.children
+  let (root, link, a) = openShell site path.shell input.root parent state
+  let (fields, b) = read site root path.width a
+  let (values, c) = List.foldl (change input.callback) (fields, b) (changes node (-1) first)
+  let (frame, d) = Anf.add site Anf.Word (Anf.Make node.first (replace first link values)) c
+  let extra = List.length path.children - 1 + (if trailing node then 1 else 0)
+  let (future, e) = adjust site extra pending d
+  jump loop.down input.callback (at first fields) frame future e
+
+let resume loop n (node, i) state =
+  let site = node.origin
+  let path = node.path
   let callback = List.take n loop.up.params
-  let value = at n loop.up.params
+  let result = at n loop.up.params
   let frame = at (n + 1) loop.up.params
-  let outstanding = List.drop (n + 2) loop.up.params
-  let next dest current parent count =
-    Anf.jump dest (List.append callback (current :: parent :: count))
+  let pending = List.drop (n + 2) loop.up.params
+  let current = at i path.children
+  let next = at (i + 1) path.children
+  let after = next < 0 && trailing node
+  let (later, a) = adjust site (if after then -1 else 0) pending state
+  let (carry, b) = handoff site callback later after a
+  let (fields, c) = read site frame path.width b
+  let parent = at current fields
+  let work = changes node current (if next < 0 then path.width else next)
+  let (values, d) = List.foldl (change callback) (replace current result fields, c) work
+  if next < 0 then
+    let (tree, e) = Anf.add site Anf.Word (Anf.Make path.tag values) d
+    let (outer, link, f) = closeShell site path.shell tree parent e
+    jump loop.up carry outer link later f
+  else
+    let waiting = replace next parent values
+    let (saved, e) = Anf.add site Anf.Word (Anf.Make (node.first + i + 1) waiting) d
+    let (remaining, f) = adjust site (-1) pending e
+    jump loop.down callback (at next fields) saved remaining f
+
+let dispatch loop n tag pending state =
+  match pending with
+  | [] -> Anf.finish Anf.Trap state
+  | [step] -> resume loop n step state
+  | ((node, i) as step) :: rest ->
+    let (here, a) = Anf.reserve [] state
+    let (more, b) = Anf.reserve [] a
+    let c = test node.origin tag (node.first + i) here more b
+    let d = resume loop n step (Anf.enter here c)
+    dispatch loop n tag rest (Anf.enter more d)
+
+let ascend loop n site nodes state =
+  let steps node = List.map (fun i -> (node, i)) (List.range 0 (List.length node.path.children))
   let (done, a) = Anf.reserve [] state
   let (pending, b) = Anf.reserve [] a
-  let (left, c) = Anf.reserve [] b
-  let (right, d) = Anf.reserve [] c
-  let (tag, e) = Anf.add site Anf.Raw (Anf.Tag frame TagLayout.Mixed) (Anf.enter loop.up d)
-  let f = test site tag 0 done pending e
-  let g = Anf.finish (Anf.Return value) (Anf.enter done f)
-  let h = test site tag 1 left right (Anf.enter pending g)
-  let (xs, i) = read site frame loop.width (Anf.enter left h)
-  let (updated, j) = transform node callback xs i
-  let waiting = replace node.right (at node.left xs) (replace node.left value updated)
-  let (saved, k) = Anf.add site Anf.Word (Anf.Make 2 waiting) j
-  let (remaining, lowered) = depth site "-" outstanding k
-  let l = next loop.down (at node.right xs) saved remaining lowered
-  let (ys, m) = read site frame loop.width (Anf.enter right l)
-  let (result, o) = Anf.add site Anf.Word (Anf.Make node.tag (replace node.right value ys)) m
-  next loop.up result (at node.right ys) outstanding o
+  let frame = at (n + 1) loop.up.params
+  let (tag, c) = Anf.add site Anf.Raw (Anf.Tag frame TagLayout.Mixed) (Anf.enter loop.up b)
+  let d = test site tag 0 done pending c
+  let e = Anf.finish (Anf.Return (at n loop.up.params)) (Anf.enter done d)
+  dispatch loop n tag (List.concatMap steps nodes) (Anf.enter pending e)
 
-let emit input node supply =
+let emit input site nodes supply =
   let fn = input.fn
   let count = List.length fn.arguments
-  let site = node.origin
-  let track = List.any (fun b -> b.label.id <> node.block && List.any applies b.bindings) fn.blocks
+  let plans = Dict.fromList (List.map (fun node -> (node.block, node)) nodes)
+  let leaf b = not (Dict.member b.label.id plans) && List.any ContextPlan.applies b.bindings
+  let track = List.any leaf fn.blocks || List.any trailing nodes
   let slots = List.append (Anf.words (count + 1)) (if track then [Anf.Raw] else [])
-  let obsolete block =
-    if block.label.id = node.block then List.drop (List.length node.fields) block.bindings else []
-  let remove table b = Dict.remove b.id table
+  let obsolete block = if Dict.member block.label.id plans then block.bindings else []
+  let retired = List.concatMap obsolete fn.blocks
+  let clear table = List.foldl (fun rest b -> Dict.remove b.id rest) table retired
   let initial = { supply with
     closed = [],
-    repr = List.foldl remove fn.repr (List.concatMap obsolete fn.blocks)
+    compactFields = clear fn.compactFields,
+    projections = clear fn.projections,
+    repr = clear fn.repr
   }
   let (start, a) = Anf.reserve slots initial
   let (up, b) = Anf.reserve slots a
@@ -275,13 +175,7 @@ let emit input node supply =
   let parent = at count start.params
   let outstanding = List.drop (count + 1) start.params
   let down = { start with params = List.append fn.arguments (parent :: outstanding) }
-  let loop = {
-    down = down,
-    left = node.left,
-    right = node.right,
-    up = up,
-    width = List.length node.fields
-  }
+  let loop = { down = down, paths = List.map (fun node -> node.path) nodes, up = up }
   let entry = { id = 0, params = args }
   let (empty, c) = Anf.add site Anf.Word (Anf.Immediate 1) (Anf.enter entry b)
   let (zero, ready) =
@@ -293,26 +187,21 @@ let emit input node supply =
   let d = Anf.jump down (List.append args (empty :: zero)) ready
   let visit builder block =
     let label = if block.label.id = 0 then down else block.label
-    if block.label.id = node.block then
-      let fields = List.map (fun b -> b.id) node.fields
-      let waiting = replace node.left parent fields
-      let here = { builder with bindings = List.reverse node.fields, current = label }
-      let (saved, ready) = Anf.add site Anf.Word (Anf.Make 1 waiting) here
-      let (raised, next) = depth site "+" outstanding ready
-      Anf.jump down (List.append input.callback (at node.left fields :: saved :: raised)) next
-    else
+    let start = Anf.enter label builder
+    match Dict.get block.label.id plans with
+    | Some node -> beginNode input node loop parent outstanding start
+    | None ->
       match block.exit with
       | Anf.Return value ->
-        let (carry, leafBlock) =
-          leaf site input.callback outstanding block.bindings (Anf.enter label builder)
-        let items = List.append carry (value :: parent :: outstanding)
-        Anf.jump up items { leafBlock with bindings = List.reverse block.bindings }
-      | _ -> { builder with closed = { block with label = label } :: builder.closed }
-  let result = resume node loop (List.length input.callback) (List.foldl visit d fn.blocks)
+        let (carry, body) = handoff site input.callback outstanding (leaf block) start
+        jump up carry value parent outstanding { body with bindings = List.reverse block.bindings }
+      | _ -> Anf.finish block.exit { start with bindings = List.reverse block.bindings }
+  let result = ascend loop (List.length input.callback) site nodes (List.foldl visit d fn.blocks)
   { fn with
     arguments = args,
     blocks = List.reverse result.closed,
     compactFields = result.compactFields,
+    projections = result.projections,
     replacedCall = true,
     repr = result.repr,
     traversal = Some loop
@@ -343,6 +232,6 @@ let optimize typed supply fn =
       root = at count fn.arguments,
       typed = typed
     }
-    match select input with
-    | None -> fn
-    | Some node -> emit input node supply
+    match ContextPlan.select input with
+    | [] -> fn
+    | first :: _ as nodes -> emit input first.origin nodes supply

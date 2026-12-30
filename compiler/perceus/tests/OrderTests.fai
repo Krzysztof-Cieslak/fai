@@ -47,6 +47,31 @@ let treeOrder log =
   | Fork (Fork (Tip 11) 12 (Tip 13)) 14 (Fork (Tip 15) 16 (Tip 17)) -> 42
   | _ -> -1
 
+type Many 'a =
+  | Only 'a
+  | Both 'a (Many 'a) (Many 'a) 'a
+  | Three (Many 'a) 'a (Many 'a) 'a (Many 'a)
+  | Wrap (Pair 'a) Unit
+
+type Pair 'a =
+  | Pair (Many 'a) 'a (Many 'a)
+
+let transformMany f t =
+  match t with
+  | Only x -> Only (f x)
+  | Both x a b y -> Both (f x) (transformMany f a) (transformMany f b) (f y)
+  | Three a x b y c -> Three (transformMany f a) (f x) (transformMany f b) (f y) (transformMany f c)
+  | Wrap (Pair a x b) _ -> Wrap (Pair (transformMany f a) (f x) (transformMany f b)) ()
+
+let manyOrder log =
+  let middle = Both 3 (Only 4) (Only 5) 6
+  let t = Three (Only 1) 2 middle 7 (Wrap (Pair (Only 8) 9 (Only 10)) ())
+  let callback x = mark log x (Int.toString (x + 10))
+  match transformMany (mark log 0 callback) t with
+  | Three (Only "11") "12" (Both "13" (Only "14") (Only "15") "16") "17" (Wrap (Pair (Only "18") "19" (Only "20")) _) ->
+    42
+  | _ -> -1
+
 // Each decimal pair records the exact arguments of one comparator call.
 // The always-positive case exhausts the depth budget on seven elements.
 let sortOrder inconsistent log =
@@ -260,6 +285,7 @@ let tests = Test.describe "observable evaluation order" [
   Test.test "hash dictionary folds evaluate operands first and follow slot order" hashDictOrder,
   Test.test "hash set folds visit occupied slots in enumeration order" hashSetOrder,
   Test.test "a branching map completes the left subtree and middle callback before the right subtree" (observe treeOrder 42 (List.range 1 8)),
+  Test.test "every constructor resumes at the next callback in source order" (observe manyOrder 42 (List.range 0 11)),
   Test.test "List.partition calls the predicate once per item from right to left" (observe listPartition 42 [
     5,
     4,

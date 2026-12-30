@@ -411,7 +411,8 @@ let descendants fn spines copied params =
 // contexts are private constructions, each transferred to one successor.
 // The completed subtree can contain arbitrary callback results and gains
 // no ownership evidence from either of those invariants.
-let traversal source params sizes =
+let traversal fn params sizes =
+  let source = fn.original
   match source.traversal with
   | None -> (params, sizes)
   | Some loop ->
@@ -430,8 +431,13 @@ let traversal source params sizes =
       | _ -> invariant
     let inherit (base, width) size table =
       if base = root then Dict.insert (cursor, width) size table else table
-    let storage = Dict.insert (pending, loop.width) (compact loop.width) sizes
-    (Dict.insert pending MemoryCost.Fresh tree, Dict.foldl inherit storage sizes)
+    let stored table path = Dict.insert (pending, path.width) (compact path.width) table
+    let storage = List.foldl stored sizes loop.paths
+    let layer (origins, sizes) (id, width, saved) =
+      let fact = if saved then MemoryCost.Fresh else Dict.getOr MemoryCost.Other cursor tree
+      (Dict.insert id fact origins, Dict.insert (id, width) (compact width) sizes)
+    let initial = (Dict.insert pending MemoryCost.Fresh tree, Dict.foldl inherit storage sizes)
+    List.foldl layer initial (ContextTransfer.nested fn loop)
 
 internal analyze : Owned.Definition -> Owned.Function -> List Poly.Ty -> Set Int -> Set Int -> List Anf.Binding -> Inputs
 let analyze definition fn inputs fixed alternatives bindings =
@@ -454,7 +460,7 @@ let analyze definition fn inputs fixed alternatives bindings =
       (known, if n <= 8 then sized else layouts)
     | _ -> (known, layouts)
   let (constants, widths) = Dict.foldl small (fixed, initial) source.counts
-  let (origins, layouts) = traversal source (descendants fn spines copied params) widths
+  let (origins, layouts) = traversal fn (descendants fn spines copied params) widths
   let args = List.foldl (origin definition ops fixed copied) origins bindings
   {
     arguments = args,
