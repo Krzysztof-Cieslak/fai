@@ -147,6 +147,8 @@ let describe parameters why =
       else
         "The " ++ decimal entries ++ " mutually recursive functions share"
     plain "contextLoop" (subject ++ " one native frame and " ++ points ++ ". Each pending call uses " ++ cells ++ " and can reuse unshared input storage.")
+  | MemoryCost.ReturnBuffer count bytes ->
+    size "stackContexts" bytes ("The frame can hold up to " ++ decimal count ++ " shared nodes at the start of a path. Shared nodes below a heap cell can need copies.")
   | MemoryCost.ContextRejected why ->
     let message =
       match why with

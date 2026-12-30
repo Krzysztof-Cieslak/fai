@@ -343,7 +343,11 @@ let immediateTag value = Flow.emit Machine.I64 (Machine.Imm Machine.Ushr value 1
 let compactTag value builder =
   // The low bits of the same header contain a possibly shared refcount.
   let (header, a) = Flow.emit Machine.I64 (Machine.AtomicLoad value) builder
-  let (tags, b) = Flow.emit Machine.I64 (Machine.Imm Machine.Ushr header 40) a
+  headerTag header a
+
+internal headerTag : Int -> Flow.Builder -> Emission
+let headerTag header builder =
+  let (tags, b) = Flow.emit Machine.I64 (Machine.Imm Machine.Ushr header 40) builder
   Flow.emit Machine.I64 (Machine.Imm Machine.BitAnd tags 2047) b
 
 internal discriminant : TagLayout.Layout -> Int -> Flow.Builder -> Emission

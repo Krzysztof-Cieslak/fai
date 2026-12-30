@@ -191,6 +191,17 @@ retired; IDs are not reused).
   empty storage after the transfer. Sparse reads and incompatible
   reconstructions keep the usual ownership steps.
 
+  A binary reduction whose handlers each move both fields and only
+  rebuild private links can reserve 32 rows in the current native frame.
+  Each row uses the checked compact layout. A null reset can extend this
+  prefix from the empty link or the preceding row. A tagged byte count
+  represents the prefix length. The dispatcher checks the offset before
+  addressing a row, and only a heap owner is passed to the deallocator.
+  No frame address travels in a Fai value. An owned input cell or overflow
+  can have a prefix as its parent, but deeper calls then use ordinary
+  storage until the prefix is reached again. The unconditional heap bound
+  still allows repeated allocations.
+
 - A fold over a user tree can use the same context technique when it
   threads a uniform accumulator through two children in either order.
   The first child supplies the state for an optional callback, the second

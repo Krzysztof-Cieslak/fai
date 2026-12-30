@@ -1245,6 +1245,10 @@ the input cells; retained paths can require temporary copies. A saved
 helper can still allocate. `contextRejected` explains why a candidate
 kept recursive calls, for example when the live values and their links
 would exceed the available storage. The stack bound includes those calls.
+`stackContexts` gives the frame space reserved for a shared input. For
+example, `Postorder.eval` can keep 32 pending binary nodes in 768 bytes.
+The prefix ends at the first reused heap cell or when all rows are full.
+Deeper shared paths can still need heap copies.
 For `Postorder.evalWith`, `traversal` excludes the function-value call
 while `total` also includes the supplied number reader. Passing an Int
 through that call can still require a box.

@@ -14,10 +14,29 @@ let deep left ctx =
 let shared ctx =
   let n = 100001
   RuntimeStats.measure ctx "returnShared" n (2 * (n - triangular n)) (fun stats -> Expect.all [
-    RuntimeStats.count "one independent frame per shared fork" (3 * n + 1) stats.allocations,
-    RuntimeStats.count "both visits use the same pending cell" (64 * n + 16) stats.allocatedBytes,
-    RuntimeStats.count "the first traversal retains every input node" (3 * n + 1) stats.peakLiveObjects
+    RuntimeStats.count "only overflow needs a temporary cell" (3 * n + 1 - 32) stats.allocations,
+    RuntimeStats.count "both visits use the same pending cell" (64 * n + 16 - 32 * 24) stats.allocatedBytes,
+    RuntimeStats.count "the first traversal retains every input node" (3 * n + 1 - 32) stats.peakLiveObjects
   ])
+
+let limit n extra ctx =
+  RuntimeStats.measure ctx "returnShared" n (2 * (n - triangular n)) (fun stats ->
+    RuntimeStats.count "the local prefix has space for 32 pending forks" (2 * n + 1 + extra) stats.allocations)
+
+let rightShared ctx =
+  let n = 100001
+  RuntimeStats.measure ctx "returnRightShared" n (2 * ((n + 1) / 2 - n)) (fun stats ->
+    RuntimeStats.count "outer scalar rows survive the heap suffix" (3 * n + 1 - 32) stats.peakLiveObjects)
+
+let balanced ctx =
+  RuntimeStats.measure ctx "returnBalanced" 14 0 (fun stats ->
+    RuntimeStats.count "each branch reuses the same bounded storage" 32767 stats.allocations)
+
+let mixed ctx =
+  let n = 41
+  let x = n - triangular n
+  RuntimeStats.measure ctx "returnAliases" n (x * (x + x) + x) (fun stats ->
+    RuntimeStats.count "a heap parent keeps the ordinary copy path" (2 * n + 3 + 3 * n) stats.allocations)
 
 let wide ctx =
   let n = 4096
@@ -41,8 +60,8 @@ let nested shared ctx =
 let repeated =
   RuntimeStats.bounded "returnAgain" 3 4097 (fun n ->
     (n + 1) * (n - triangular 65)) (fun n stats -> Expect.all [
-    RuntimeStats.count "temporary path released between calls" 196 stats.peakLiveObjects,
-    RuntimeStats.count "the final traversal consumes the input" (131 + 65 * n) stats.allocations
+    RuntimeStats.count "temporary path released between calls" 164 stats.peakLiveObjects,
+    RuntimeStats.count "the final traversal consumes the input" (131 + 33 * n) stats.allocations
   ])
 
 let simplified ctx =
@@ -110,8 +129,13 @@ let choose tree =
     if y = 0.0 then x else y
 
 let floating x =
-  let result = choose (Prefer (Number x) (Number 0.0))
-  Expect.equal Int.toString (Float.toBits x) (Float.toBits result)
+  let input = Prefer (Number x) (Number 0.0)
+  let saved = choose input
+  let result = choose input
+  Expect.all [
+    Expect.equal Int.toString (Float.toBits x) (Float.toBits saved),
+    Expect.equal Int.toString (Float.toBits x) (Float.toBits result)
+  ]
 
 type Reduction 'a =
   | Item 'a
@@ -192,6 +216,11 @@ let tests = Test.describe "return context storage" [
   Test.test "left-deep subtraction uses the consumed forks" (deep true),
   Test.test "right-deep subtraction preserves operand order" (deep false),
   Test.test "a retained tree is intact for a second evaluation" shared,
+  Test.test "the last local row fits" (limit 32 0),
+  Test.test "the first overflowing row uses the heap" (limit 33 1),
+  Test.test "shared right descent keeps every pending scalar" rightShared,
+  Test.test "a retained balanced tree needs no temporary cells" balanced,
+  Test.test "a shared subtree can follow a unique parent" mixed,
   Test.test "every pending left result can exceed the tagged range" wide,
   Test.test "two differently sized cells cover all live operands" (nested false),
   Test.test "shared products copy each consumed layer only once" (nested true),

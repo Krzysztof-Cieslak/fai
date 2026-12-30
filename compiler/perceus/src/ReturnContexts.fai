@@ -27,6 +27,22 @@ let shared n =
   let result = eval tree
   result + eval tree
 
+let rightShared n =
+  let tree = build false n (Num n)
+  eval tree + eval tree
+
+let balanced depth =
+  if depth <= 0 then Num depth else Add (balanced (depth - 1)) (balanced (depth - 1))
+
+let retained n =
+  let tree = balanced n
+  eval tree + eval tree
+
+let partialTree n =
+  let shared = build true n (Num n)
+  let joined = Mul shared (Add shared shared)
+  eval joined + eval shared
+
 // The left result must retain all 64 bits while the right child runs.
 let wide n =
   let k = 9223372036854775807 - n
@@ -100,6 +116,9 @@ let select key =
   | "returnLeft" -> Some (unique true)
   | "returnRight" -> Some (unique false)
   | "returnShared" -> Some shared
+  | "returnRightShared" -> Some rightShared
+  | "returnBalanced" -> Some retained
+  | "returnAliases" -> Some partialTree
   | "returnWide" -> Some wide
   | "returnAgain" -> Some (fun n -> repeat n 0 (build true 65 (Num n)))
   | "returnNested" -> Some (nested false)

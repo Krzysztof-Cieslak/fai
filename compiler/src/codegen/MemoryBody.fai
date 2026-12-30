@@ -11,6 +11,7 @@ type Context = {
   jumps : Set Global.Name,
   partners : Dict Global.Name Global.Name,
   permanent : Set Int,
+  returnBuffer : Bool,
   traps : Set Int
 }
 
@@ -190,7 +191,7 @@ let cleanup ctx flag yes dropped freed =
     [MemoryCost.Observe MemoryCost.DiscardedStorage MemoryEffects.released]
   else if List.any live dropped then MemoryEffects.release else []
 
-let traversal fn id =
+let traversal fn buffered id =
   match (fn.traversal, fn.contextFailure) with
   | (Some loop, _) ->
     if id <> loop.down.id then
@@ -201,7 +202,12 @@ let traversal fn id =
         let widest n point =
           let cells = List.length point.cells
           if cells > n then cells else n
-        notice (MemoryCost.ReturnLoop (List.length plan.entries) (List.length plan.points) (List.foldl widest 0 plan.points))
+        let loop =
+          MemoryCost.ReturnLoop (List.length plan.entries) (List.length plan.points) (List.foldl widest 0 plan.points)
+        if buffered then
+          List.append (notice loop) (notice (MemoryCost.ReturnBuffer NativeReturnBuffer.capacity NativeReturnBuffer.bytes))
+        else
+          notice loop
       | _ -> notice MemoryCost.ContextLoop
   | (None, Some why) -> if id = 0 then notice (MemoryCost.ContextRejected why) else []
   | _ -> []
@@ -222,7 +228,7 @@ let block ctx item =
         | Anf.Link _ _ -> notice MemoryCost.LinkedLoop
         | _ -> []
       List.append (cleanup ctx (-1) true [] item.freeYes) loop
-  let context = traversal ctx.fn.original item.label.id
+  let context = traversal ctx.fn.original ctx.returnBuffer item.label.id
   List.append (List.reverse steps) (located (-1) (List.append context end))
 
 let targets item =
@@ -297,6 +303,7 @@ let body def partners jumps inputs fn =
       jumps = jumps,
       partners = partners,
       permanent = permanent,
+      returnBuffer = NativeReturnBuffer.buffered (def.native && def.stack) fn,
       traps = Set.fromList (List.concatMap (fun b ->
         if b.exit = Anf.Trap && List.isEmpty b.steps && List.isEmpty b.storage then
           [b.label.id]

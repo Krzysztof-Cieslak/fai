@@ -1,0 +1,134 @@
+module NativeReturnBuffer
+
+// A shared node cannot provide storage. A chain of small private return
+// cells can instead occupy the first few rows of this call's frame. The
+// link is an odd byte count (1 for empty, 25 for one saved row, ...).
+// A heap cell may point back to this prefix, but only by that ordinal.
+internal type Buffer = { builds : Set Int, frame : Int, opened : Flow.Label, slot : Int }
+
+let stride = 24
+
+internal capacity : Int
+let capacity = 32
+
+internal bytes : Int
+let bytes = capacity * stride
+
+let last values = Option.withDefault (-1) (List.head (List.reverse values))
+
+// Ownership verification establishes the link and the dispatch order.
+// Require every handler to transfer the complete row. Its next use of
+// the same storage must be another private push, never a user result or
+// a token passed outside the handler.
+let eligible fn points =
+  let blocks = Dict.fromList (List.map (fun block -> (block.label.id, block)) fn.blocks)
+  let resumes = Set.fromList (List.map (fun point -> point.resume) points)
+  let pushes = Set.fromList (List.map (fun point -> point.push) points)
+  let pushed block id =
+    match block.exit with
+    | Anf.Jump _ args -> Set.member block.label.id pushes && last args = id
+    | _ -> false
+  let complete point =
+    match Dict.get point.resume blocks with
+    | None -> false
+    | Some block ->
+      match (point.cells, NativeFields.resume fn block) with
+      | ([(_, 2)], Some { next = None | _ }) -> true
+      | ([(_, 2)], Some { next = Some next | _ }) -> pushed block next.id
+      | _ -> false
+  let initial found block =
+    if Set.member block.label.id resumes || not (Set.member block.label.id pushes) then
+      found
+    else
+      match NativeFields.traversal fn block.steps with
+      | Some plan -> if pushed block plan.id then Set.insert plan.id found else found
+      | None -> found
+  if List.all complete points then List.foldl initial Set.empty fn.blocks else Set.empty
+
+let select enabled fn =
+  match fn.original.traversal with
+  | Some { kind = Anf.Returning plan, up | _ } ->
+    let builds = if enabled then eligible fn plan.points else Set.empty
+    if Set.isEmpty builds then None else Some (builds, last up.params)
+  | _ -> None
+
+internal buffered : Bool -> Owned.Function -> Bool
+let buffered enabled fn = Option.isSome (select enabled fn)
+
+internal prepare : Bool -> Owned.Function -> Int -> Flow.Builder -> Option Buffer * Flow.Builder
+let prepare enabled fn slot builder =
+  match select enabled fn with
+  | None -> (None, builder)
+  | Some (builds, frame) ->
+    let (opened, next) = Flow.reserve [Machine.I64, Machine.I64] builder
+    (Some { builds = builds, frame = frame, opened = opened, slot = slot }, next)
+
+internal slots : Option Buffer -> List Int -> List Int
+let slots storage sizes = if Option.isSome storage then List.append sizes [bytes] else sizes
+
+let address buffer offset builder =
+  let (base, next) = NativeOps.stack buffer.slot builder
+  Flow.emit Machine.I64 (Machine.Bin Machine.Add base offset) next
+
+let tagged link builder =
+  let (bit, a) = Flow.emit Machine.I64 (Machine.Imm Machine.BitAnd link 1) builder
+  Flow.emit Machine.I8 (Machine.Imm Machine.Different bit 0) a
+
+let inside offset builder =
+  let (limit, next) = NativeOps.constant (bytes - stride + 1) builder
+  Flow.emit Machine.I8 (Machine.Bin Machine.UnsignedLess offset limit) next
+
+// Parent minus one is the first unused byte, while an even parent is
+// a heap cell. Once the prefix has ended, all deeper pushes use the heap
+// or their own consumed input until execution returns to the prefix.
+let shared buffer tag fields builder =
+  let parent = Option.withDefault (-1) (List.head fields)
+  let (local, a) = Flow.reserve [] builder
+  let (heap, b) = Flow.reserve [] a
+  let (done, c) = Flow.reserve [Machine.I64] b
+  let (small, d) = tagged parent c
+  let (offset, e) = Flow.emit Machine.I64 (Machine.Imm Machine.Add parent (-1)) d
+  let (space, f) = inside offset e
+  let (fits, g) = Flow.emit Machine.I8 (Machine.Bin Machine.BitAnd small space) f
+  let (ptr, h) = address buffer offset (Flow.enter local (Flow.branch fits local heap g))
+  let i = NativeFields.fill 0 ptr tag fields h
+  let (next, j) = Flow.emit Machine.I64 (Machine.Imm Machine.Add parent stride) i
+  let (cell, k) = NativeOps.data tag fields None (Flow.enter heap (Flow.jump done [next] j))
+  (last done.params, Flow.enter done (Flow.jump done [cell] k))
+
+internal push : Buffer -> Int -> Int -> List Int -> Flow.Builder -> NativeOps.Emission
+let push buffer token tag fields =
+  NativeFields.reconstructWith (shared buffer tag fields) token tag fields
+
+internal location : Buffer -> Int * Int
+let location buffer =
+  let params = buffer.opened.params
+  (Option.withDefault (-1) (List.head params), last params)
+
+// Resolve the private link once, before dispatch. Only the machine
+// registers leading to a handler may contain a frame address. The
+// original link is what a subsequent descent takes with it.
+internal dispatch : Buffer -> Int -> Flow.Builder -> NativeOps.Emission
+let dispatch buffer link builder =
+  let (heap, a) = Flow.reserve [] builder
+  let (small, b) = Flow.reserve [] a
+  let (local, c) = Flow.reserve [] b
+  let (valid, d) = Flow.reserve [] c
+  let (bad, e) = Flow.reserve [] d
+  let (ordinal, f) = tagged link e
+  let (word, g) =
+    Flow.emit Machine.I64 (Machine.AtomicLoad link) (Flow.enter heap (Flow.branch ordinal small heap f))
+  let h = Flow.enter small (Flow.jump buffer.opened [link, word] g)
+  let (empty, i) = Flow.emit Machine.I8 (Machine.Imm Machine.Equal link 1) h
+  let (zero, j) = NativeOps.constant 0 i
+  let k =
+    Flow.close (Machine.Branch empty (Flow.edge buffer.opened [zero, zero]) (Flow.edge local [])) j
+  let (offset, l) =
+    Flow.emit Machine.I64 (Machine.Imm Machine.Add link (-1 - stride)) (Flow.enter local k)
+  let (fits, m) = inside offset l
+  let n = Flow.close Machine.Trap (Flow.cold bad (Flow.branch fits valid bad m))
+  let (ptr, o) = address buffer offset (Flow.enter valid n)
+  let (header, p) = Flow.emit Machine.I64 (Machine.Load Machine.I64 ptr 0) o
+  let (_, shape) = location buffer
+  let q = Flow.enter buffer.opened (Flow.jump buffer.opened [ptr, header] p)
+  NativeOps.headerTag shape q

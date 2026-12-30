@@ -194,9 +194,10 @@ def controls(name, enabled, disabled):
             on, off = (run["native"][key] for run in (enabled, disabled))
             check(on["selfCalls"] == 0 and off["selfCalls"] > 0,
                   f"{key}: expected private jumps and an ordinary recursive control")
-        # Height and the first evaluation retain the input. The second
-        # evaluation consumes it. No pending integer needs a separate box.
-        check(savings == -8192, "expected one pending cell per retained fork and evaluation")
+        # Height can hold its first 32 shared forks in the frame. The first
+        # evaluation starts with a unique Sum, so its remaining shared path
+        # follows a heap link. The second evaluation consumes the input.
+        check(savings == -(4096 - 32 + 4096), "unexpected shared return storage")
     elif name == "TextValidation":
         on = enabled["native"]["TextValidation.inspect"]["imports"]
         off = disabled["native"]["TextValidation.inspect"]["imports"]

@@ -154,13 +154,13 @@ let tree _ =
 let partial _ =
   let source =
     "type T = | End | A String String | B T T\nlet f v = match v with | End -> \"\" | A a _ -> a | B a b -> f a ++ f b"
-  let complete fn =
-    count "fai_take_fields" fn = 1 && count "fai_data_field" fn = 0 && count "fai_dup" fn = 1
+  let leaf fn = count "fai_data_field" fn = 0 && count "fai_dup" fn = 1
   Expect.all [
     ScalarCodeTests.configured { FunctionalOptimize.enabled with
       returnContexts = false
-    } source complete,
-    ScalarCodeTests.inspect source (fun fn -> complete fn && count "fai_reset_fields" fn = 1)
+    } source (fun fn -> leaf fn && count "fai_take_fields" fn = 1),
+    ScalarCodeTests.inspect source (fun fn ->
+      leaf fn && count "fai_reset_fields" fn = 1 && count "fai_free" fn = 1 && count "fai_take_fields" fn = 0)
   ]
 
 let borrowed _ =

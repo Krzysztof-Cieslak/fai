@@ -156,6 +156,7 @@ internal type Reason =
   | LinkedLoop
   | ContextLoop
   | ReturnLoop Int Int Int
+  | ReturnBuffer Int Int
   | ContextRejected Anf.ContextFailure
   | MutualLoop
   | RecursiveCall
