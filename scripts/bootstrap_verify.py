@@ -97,7 +97,7 @@ CASES = {
                  "11\n12\n13\n11\n12\n1\n", "no-fusion"),
     "CallbackStorage": ("300150000\n171172:171172:17\n2\n-9223372036854775808\n42\n42\n", "no-stack"),
     "CheckedIndices": ("5\n-4\n-3\n-1\n5\n-1\n42\n-1\n9\n-2\n3\n0\n0\n63\n-1\n"
-                       "9223372036854775807\n-1\n4611686018427387903\n", "shadow-bounds"),
+                       "9223372036854775807\n-1\n4611686018427387903\n0\n15\n", "shadow-bounds"),
     "Construction": ("10000100000\n250500\n125250\n14999950000\n1\n2\n3\n6\n"
                      "3\n13\n2\n12\n1\n11\n42\n", "no-reuse"),
     "VariantFields": ("item1:10002.0\nitem1:2.0\n-9223372036854775808:9221120237041090626\n"
@@ -466,6 +466,10 @@ def controls(name, enabled, disabled):
             check(not enabled["native"][key]["imports"]
                   and "fai_bce_unsound_panic" in disabled["native"][key]["imports"],
                   f"{key}: expected a call-free loop with shadow checks in the control")
+        dot = "CheckedIndices.dot"
+        check("fai_array_index_panic" in enabled["native"][dot]["imports"]
+              and "fai_bce_unsound_panic" in disabled["native"][dot]["imports"],
+              "the second array still needs its own length check")
     elif name == "Construction":
         check(savings >= 199_900, "recursive construction failed to reuse the unique spines")
         for member in ("build", "bump", "expand", "earlier"):

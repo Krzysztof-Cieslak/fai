@@ -11,6 +11,7 @@ type Fact =
   | Immediate
   | Empty
   | Integers
+  | IntegerArrays
 
 let join left right =
   if left = right then
@@ -20,6 +21,7 @@ let join left right =
     | (Pending, x) | (x, Pending) -> x
     | (Zero, Immediate) | (Immediate, Zero) -> Immediate
     | (Empty, Integers) | (Integers, Empty) -> Integers
+    | (Empty, IntegerArrays) | (IntegerArrays, Empty) -> IntegerArrays
     | _ -> Unknown
 
 let small value = value = Zero || value = Immediate
@@ -27,13 +29,16 @@ let small value = value = Zero || value = Immediate
 let element array =
   match array with
   | Integers -> Immediate
+  | IntegerArrays -> Integers
   | Empty | Pending -> Pending
   | _ -> Unknown
 
 let store array value =
   if array = Pending || value = Pending then
     Pending
-  else if small value then join array Integers else Unknown
+  else if small value then
+    join array Integers
+  else if value = Integers || value = Empty then join array IntegerArrays else Unknown
 
 let literal n =
   if n = 0 then
@@ -62,6 +67,7 @@ type Frame = {
 internal opaque type Body = {
   entry : Frame,
   extra : List Frame,
+  folds : Dict Int (Option FoldArguments.Call),
   local : Bool,
   scalars : Dict Int Fact
 }
@@ -87,9 +93,14 @@ let scalar fn facts known id =
 internal body : Bool -> IndexProof.Proof -> Anf.Function -> IndexProof.Evidence -> List (Anf.Function * IndexProof.Evidence) -> Body
 let body local proof fn evidence extra =
   let scalars = List.foldl (scalar fn (IndexProof.initial proof)) Dict.empty fn.arguments
+  let lifted =
+    // The expression arena numbers a lambda after its children. Process
+    // enclosing environments first. A missing parent contributes no facts.
+    List.reverse (List.map (fun (f, e) -> frame f e) extra)
   {
     entry = frame fn evidence,
-    extra = List.map (fun (f, e) -> frame f e) extra,
+    extra = lifted,
+    folds = FoldArguments.collect fn (List.map (fun item -> item.fn) lifted),
     local = local && List.length fn.arguments <= 12,
     scalars = scalars
   }
@@ -156,6 +167,9 @@ let step table frame state binding =
   | Anf.Native (DataOp.PushReserved DataOp.Integer _) [xs, x] ->
     save state id (store (value xs) (value x)) (small (value x))
   | Anf.Native (DataOp.SetAt DataOp.Integer _) [xs, _, x] -> record (store (value xs) (value x))
+  | Anf.Native (DataOp.Push DataOp.Uniform | DataOp.PushReserved DataOp.Uniform _) [xs, x] | Anf.Native (DataOp.SetAt DataOp.Uniform _) [xs, _, x] ->
+    record (store (value xs) (value x))
+  | Anf.Native (DataOp.Get DataOp.Uniform _) [xs, _] -> record (element (value xs))
   | Anf.Native (DataOp.Get DataOp.Integer _) [xs, _] ->
     let item = element (value xs)
     save state id item (small item)
@@ -192,7 +206,25 @@ let block table owner frame before b =
     | Anf.Link _ args -> returned (call state owner args) Unknown
     | _ -> state
 
-type Round = { sites : Dict Global.Name (Set Int), table : Table }
+// Only the element argument is supplied by the array. After the first
+// callback the accumulator can be an arbitrary result of the previous one.
+let environment body frames fn =
+  match (Dict.get fn.id body.folds, fn.arguments) with
+  | (Some (Some call), [_, item]) ->
+    if List.length fn.captures = List.length call.captures then
+      let lookup = read (Dict.getOr Dict.empty call.parent frames)
+      let captures = List.zip fn.captures (List.map lookup call.captures)
+      Dict.fromList ((item, element (lookup call.source)) :: captures)
+    else
+      Dict.empty
+  | _ -> Dict.empty
+
+internal type Sites = Dict Int (Set Int)
+
+type Round = { sites : Dict Global.Name Sites, table : Table }
+
+let decisions frame sites found =
+  if Set.isEmpty sites then found else Dict.insert frame.fn.id sites found
 
 observe : Table -> Global.Name -> Body -> Round -> Round
 let observe table owner body round =
@@ -202,11 +234,14 @@ let observe table owner body round =
   let inputs = (Dict.getOr { inputs = [], output = Unknown } owner table).inputs
   let args = Dict.fromList (List.zip body.entry.fn.arguments inputs)
   let state = scan round.table (Dict.union body.scalars args) body.entry
-  let nested current frame = (scan current Dict.empty frame).table
-  {
-    sites = Dict.insert owner state.sites round.sites,
-    table = List.foldl nested state.table body.extra
-  }
+  let nested (current, frames, sites) frame =
+    let args = environment body frames frame.fn
+    let next = scan current args frame
+    (next.table, Dict.insert frame.fn.id next.known frames, decisions frame next.sites sites)
+  let initial = decisions body.entry state.sites Dict.empty
+  let frames = Dict.singleton body.entry.fn.id state.known
+  let (updated, _, sites) = List.foldl nested (state.table, frames, initial) body.extra
+  { sites = Dict.insert owner sites round.sites, table = updated }
 
 let start _ body =
   let seed = if body.local then Pending else Unknown
@@ -230,7 +265,7 @@ let solveWith bodies table fuel =
       let closed = Dict.map complete table
       if closed = table then observed.sites else solveWith bodies closed (fuel - 1)
 
-internal solve : Dict Global.Name Body -> Dict Global.Name (Set Int)
+internal solve : Dict Global.Name Body -> Dict Global.Name Sites
 let solve bodies = solveWith bodies (Dict.map start bodies) 16
 
 internal needed : Anf.Function -> Bool
@@ -241,8 +276,9 @@ let needed fn =
     | _ -> false
   List.any (fun b -> List.any candidate b.bindings) fn.blocks
 
-internal apply : Bool -> Set Int -> Anf.Function -> Anf.Function
-let apply shadow sites fn =
+applyFrame : Bool -> Sites -> Anf.Function -> Anf.Function
+let applyFrame shadow all fn =
+  let sites = Dict.getOr Set.empty fn.id all
   let kind = DataOp.TaggedInt (DataOp.checked true shadow)
   let update b =
     if not (Set.member b.id sites) then
@@ -258,3 +294,11 @@ let apply shadow sites fn =
       | _ -> b
   let visit b = { b with bindings = List.map update b.bindings }
   if Set.isEmpty sites then fn else { fn with blocks = List.map visit fn.blocks }
+
+internal apply : Bool -> Sites -> Anf.Definition -> Anf.Definition
+let apply shadow sites def =
+  if Dict.isEmpty sites then
+    def
+  else
+    let rewrite = applyFrame shadow sites
+    { def with entry = rewrite def.entry, lambdas = Dict.map (fun _ fn -> rewrite fn) def.lambdas }

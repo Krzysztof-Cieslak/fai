@@ -7,12 +7,14 @@ let standard =
 
 let base = FunctionalBackend.put path (Bytes.fromString standard) (FunctionalBackend.empty 4096)
 
+internal run : String -> FunctionalBackend.Database -> FunctionalWorkspace.Run
 let run text db =
   let source = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
   FunctionalWorkspace.run ScalarWorkspace.Objects ["M", path] source
 
 let enabled = FunctionalOptimize.enabled
 
+internal inspect : FunctionalWorkspace.Run -> String -> Option (List Anf.Operator * Machine.Function)
 let inspect result name =
   let id = Global.qualified "" name
   let (db, checked) = Query.get (FunctionalBackend.CheckedAccess id) result.db
@@ -141,7 +143,7 @@ let contentEdit _ =
     | _ -> None
   match (proof first, proof changed) with
   | (Some (a, before), Some (b, after)) ->
-    Expect.isTrue "the lengths agree but the element facts change" (a = b && not (Set.isEmpty before) && Set.isEmpty after && inspect first "M.scan" <> inspect changed "M.scan" && changed.output = fresh.output && restored.output = first.output && proof restored = proof first)
+    Expect.isTrue "the lengths agree but the element facts change" (a = b && not (Dict.isEmpty before) && Dict.isEmpty after && inspect first "M.scan" <> inspect changed "M.scan" && changed.output = fresh.output && restored.output = first.output && proof restored = proof first)
   | _ -> Expect.fail "missing array bounds"
 
 let budget _ =

@@ -1,0 +1,50 @@
+module FoldArguments
+
+// The authenticated Array.foldl invokes its callback with the current
+// accumulator and one element of the source. Require a single construction
+// and a single use. A saved or forwarded closure can have other callers.
+internal type Call = { captures : List Int, parent : Int, source : Int }
+
+type Uses = Dict Int (Option Int)
+
+use : Uses -> Int -> Option Int -> Uses
+let use known id source = Dict.insert id (if Dict.member id known then None else source) known
+
+let ordinary known id = use known id None
+
+let binding known b =
+  match b.op with
+  | Anf.Direct { binding = "foldl", scope = "Array" } [callback, seed, xs] ->
+    use (ordinary (ordinary known seed) xs) callback (Some xs)
+  | _ -> List.foldl ordinary known (Anf.inputs b.op)
+
+let block known b = List.foldl ordinary (List.foldl binding known b.bindings) (Anf.operands b.exit)
+
+let created b =
+  match b.op with
+  | Anf.Closure site captures -> [(site, b.id, captures)]
+  | _ -> []
+
+let register parent uses calls (site, id, captures) =
+  let link =
+    if Dict.member site calls then
+      None
+    else
+      Option.map (fun source -> {
+        captures = captures,
+        parent = parent,
+        source = source
+      }) (Dict.getOr None id uses)
+  Dict.insert site link calls
+
+let frame calls fn =
+  let closures = List.concatMap (fun b -> List.concatMap created b.bindings) fn.blocks
+  if List.isEmpty closures then
+    calls
+  else
+    let uses = List.foldl block Dict.empty fn.blocks
+    List.foldl (register fn.id uses) calls closures
+
+internal collect : Anf.Function -> List Anf.Function -> Dict Int (Option Call)
+let collect entry lifted =
+  if List.isEmpty lifted then Dict.empty else List.foldl frame Dict.empty (entry :: lifted)

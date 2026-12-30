@@ -35,6 +35,18 @@ let signed x =
   let xs = Array.init 3 (fun i -> (x + i) % 7)
   Array.unsafeGet 1 xs
 
+let dot i total a b =
+  if i >= Array.length a then
+    total
+  else
+    dot (i + 1) (total + Array.unsafeGet i a * Array.unsafeGet i b) a b
+
+let products n =
+  let left = [| Array.range 0 n, Array.repeat n (-1) |]
+  let right = [| Array.repeat n 3 |]
+  Array.foldl (fun total xs ->
+    total + Array.foldl (fun acc ys -> acc + dot 0 0 xs ys) 0 right) 0 left
+
 public main : Runtime -> Unit / { Console }
 let main rt =
   let show n = rt.console.writeLine (Int.toString n)
@@ -59,4 +71,6 @@ let main rt =
   let changed = Array.unsafeSet 1 9223372036854775807 limits
   let _ = show (Array.unsafeGet 1 changed)
   let _ = show (Array.sum limits)
-  show (Array.sum changed)
+  let _ = show (Array.sum changed)
+  let _ = show (products 0)
+  show (products 5)

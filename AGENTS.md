@@ -512,6 +512,10 @@ from index bounds. A zero-based range or a builder storing only signed
 immediates can avoid the full-width box path. Every incoming call and loop
 edge must preserve the evidence. One wide write invalidates the updated
 value; a retained snapshot still has its own element facts.
+An outer array may hold inner arrays with this guarantee. A callback
+constructed once and used only by a direct `Array.foldl` receives the
+source element and its own captures. Its accumulator remains unknown.
+Each inner array still needs its own index proof.
 Helpers referenced by contracts keep conservative entry assumptions: generated
 contract inputs are independent of the module's ordinary call sites.
 

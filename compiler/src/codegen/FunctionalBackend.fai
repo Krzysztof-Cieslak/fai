@@ -783,15 +783,16 @@ let specializeAccess def options result =
         def.entry
       else
         IndexProof.apply options proof.indices def.entry
-    let next = ArrayElements.apply options.shadow proof.elements indexed
-    Query.Done (Body { def with entry = next })
+    let next = ArrayElements.apply options.shadow proof.elements { def with entry = indexed }
+    Query.Done (Body next)
   | _ -> Query.Done result
 
 let access id result options =
   match (result, options) with
   | (Body def, Options settings) ->
-    let needed =
-      ArrayBounds.needed def.entry || (settings.elementRanges && ArrayElements.needed def.entry)
+    let elements =
+      settings.elementRanges && (ArrayElements.needed def.entry || List.any ArrayElements.needed (Dict.values def.lambdas))
+    let needed = ArrayBounds.needed def.entry || elements
     if settings.bounds && needed && Option.isNone (Global.harness id) then
       Query.Demand (BoundsOf id) (specializeAccess def settings)
     else

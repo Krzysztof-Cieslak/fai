@@ -2195,6 +2195,12 @@ server:
     `no-element-ranges` control retains ordinary slot conversions, while
     `shadow-bounds` checks the loaded tag and the encoded value's round trip.
     Keep the ordinary element scan on final release of an integer array.
+    One nested layer can carry the guarantee for each inner array. The
+    enclosing slots still own those arrays. For a single-use literal
+    callback passed directly to the standard `Array.foldl`, bind the
+    source element to the second argument and transfer the captured
+    facts by position. Keep the accumulator general across calls.
+    An escaping callback or ambiguous construction loses this evidence.
   - **Immediate slots.** A typed array operation carries its element class
     into generated loops, where the original parameter type may be unavailable.
     For `Bool`, `Char` and `Unit`, the slot is a tagged word with no child
