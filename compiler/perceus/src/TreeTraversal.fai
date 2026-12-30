@@ -56,6 +56,72 @@ let iterate n tree = if n <= 0 then tree else iterate (n - 1) (change tree)
 
 let repeated n = check true 64 (17 * n) 1 (iterate n (grow true 64 (Leaf 64)))
 
+type Branches 'a =
+  | Value 'a
+  | Layer Unit (Branches 'a)
+  | Around 'a (Branches 'a) (Branches 'a) 'a
+  | Triple (Branches 'a) 'a (Branches 'a) 'a (Branches 'a)
+  | Inside Bool (Product 'a)
+
+type Product 'a =
+  | Product (Branches 'a) 'a (Branches 'a)
+
+let apply f t =
+  match t with
+  | Value x -> Value (f x)
+  | Layer _ child -> Layer () (apply f child)
+  | Around x a b y -> Around (f x) (apply f a) (apply f b) (f y)
+  | Triple a x b y c -> Triple (apply f a) (f x) (apply f b) (f y) (apply f c)
+  | Inside flag (Product a x b) -> Inside flag (Product (apply f a) (f x) (apply f b))
+
+// Vary the child that contains the long path. The verifier follows it
+// independently and checks every smaller result before the next step.
+let spine mode i tree =
+  if i <= 0 then
+    tree
+  else if mode = 0 then
+    spine mode (i - 1) (Triple (Value i) (i + 1) tree (i + 2) (Value (i + 3)))
+  else if mode = 1 then
+    spine mode (i - 1) (Inside (i % 2 = 0) (Product tree i (Value (i + 1))))
+  else if i % 2 = 0 then
+    spine mode (i - 1) (Layer () tree)
+  else
+    spine mode (i - 1) (Around i (Value (i + 1)) tree (i + 2))
+
+let inspect mode delta n i tree =
+  let v = i + delta
+  match tree with
+  | Value x -> if i = n + 1 && x = n + delta then n else -1
+  | Triple (Value a) b next c (Value d) ->
+    if mode = 0 && a = v && b = v + 1 && c = v + 2 && d = v + 3 then
+      inspect mode delta n (i + 1) next
+    else
+      -1
+  | Inside flag (Product next x (Value y)) ->
+    if mode = 1 && flag = (i % 2 = 0) && x = v && y = v + 1 then
+      inspect mode delta n (i + 1) next
+    else
+      -1
+  | Layer _ next -> if mode = 2 && i % 2 = 0 then inspect mode delta n (i + 1) next else -1
+  | Around a (Value b) next c ->
+    if mode = 2 && i % 2 = 1 && a = v && b = v + 1 && c = v + 2 then
+      inspect mode delta n (i + 1) next
+    else
+      -1
+  | _ -> -1
+
+let altered times tree =
+  if times <= 0 then tree else altered (times - 1) (apply (fun x -> x + 1) tree)
+
+let changed mode n = inspect mode 1 n 1 (altered 1 (spine mode n (Value n)))
+
+let snapshot mode n =
+  let before = spine mode n (Value n)
+  let after = altered 1 before
+  inspect mode 1 n 1 after + inspect mode 0 n 1 before
+
+let many times = inspect 1 times 64 1 (altered times (spine 1 64 (Value 64)))
+
 internal select : String -> Option (Int -> Int)
 let select name =
   match name with
@@ -65,4 +131,10 @@ let select name =
   | "treeBalanced" -> Some balanced
   | "treeSharedBalanced" -> Some sharedBalanced
   | "treeRepeated" -> Some repeated
+  | "treeThree" -> Some (changed 0)
+  | "treeThreeRetained" -> Some (snapshot 0)
+  | "treeNested" -> Some (changed 1)
+  | "treeNestedRetained" -> Some (snapshot 1)
+  | "treeAround" -> Some (changed 2)
+  | "treeNestedRepeated" -> Some many
   | _ -> None

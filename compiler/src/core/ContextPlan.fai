@@ -1,0 +1,305 @@
+module ContextPlan
+
+// A map visits each recursive field once in order. Other fields either
+// pass through, supply Unit padding, or are transformed by the same
+// callback. Work can precede, separate or follow the recursive visits.
+internal type Change = { arguments : List Int, index : Int, origin : Int }
+
+internal type Node = {
+  block : Int,
+  changes : List Change,
+  first : Int,
+  origin : Int,
+  path : Anf.Path
+}
+
+internal type Input = {
+  callback : List Int,
+  fn : Anf.Function,
+  root : Int,
+  typed : FunctionInfo.Typed
+}
+
+let at index items = Option.withDefault (-1) (List.head (List.drop index items))
+
+let indexed items = List.zip (List.range 0 (List.length items)) items
+
+let word input id = Dict.get id input.fn.repr = Some Anf.Word
+
+let flat pattern =
+  match pattern with
+  | Functional.Pattern _ (Functional.Bind _ | Functional.Any) -> true
+  | _ -> false
+
+let simple typed pattern =
+  match pattern with
+  | Functional.Pattern _ (Functional.Case name fields) ->
+    match Dict.get name typed.targets with
+    | Some (FunctionInfo.Variant ctor) -> List.length ctor.family = 1 && List.all flat fields
+    | _ -> false
+  | _ -> flat pattern
+
+let arm typed pattern =
+  let body = typed.body
+  let node id = Dict.get (FunctionalOptimize.bare body id) body.nodes
+  let valid item =
+    match item.pattern with
+    | Functional.Pattern _ (Functional.Case _ fields) -> List.all (simple typed) fields
+    | _ -> false
+  match (node body.root, List.reverse body.parameters) with
+  | (Some (Functional.Match root arms), Functional.Pattern _ (Functional.Bind subject) :: _) ->
+    if node root = Some (Functional.Local subject) && List.all valid arms then
+      Option.map (fun item ->
+        item.pattern) (List.find (fun item -> Functional.site item.pattern = pattern) arms)
+    else
+      None
+  | _ -> None
+
+// Comparing tags alone would accept an unrelated union or a tuple.
+// Preserve the declaration identity and storage class at both levels.
+let constructor typed pattern site tag width =
+  let body = typed.body
+  match (pattern, Dict.get (FunctionalOptimize.bare body site) body.nodes) with
+  | (Functional.Pattern _ (Functional.Case name fields), Some (Functional.Application head args)) ->
+    match Dict.get name typed.targets with
+    | Some (FunctionInfo.Variant ctor) ->
+      if FunctionalOptimize.direct body head = Some name && List.length args = width && ctor.head.count = width && ctor.head.tag = tag && tag >= 0 && tag <= 2047 && width >= 1 && width <= 8 && TagLayout.scalars ctor = 0 then
+        Some fields
+      else
+        None
+    | _ -> None
+  | _ -> None
+
+// An Int passed through the uniform boundary can come back through a
+// pair of inverse conversions. Keep the original full-width owner.
+let original repr ops id =
+  match Dict.get id ops with
+  | Some (Anf.Box raw) ->
+    match (Dict.get raw repr, Dict.get raw ops) with
+    | (Some Anf.Raw, Some (Anf.Unbox source)) -> source
+    | _ -> id
+  | _ -> id
+
+let column source site width fields (index, _) =
+  let found =
+    List.find (fun field -> field.op = Anf.Field source index width && field.origin = site) fields
+  Option.withDefault (-1) (Option.map (fun b -> b.id) found)
+
+let sourceSite fields source =
+  let reads binding =
+    match binding.op with
+    | Anf.Field id _ _ -> id = source
+    | _ -> false
+  Option.withDefault (-1) (Option.map (fun b -> b.origin) (List.find reads fields))
+
+let columns input source pattern pats fields result ops =
+  let width = List.length pats
+  let ids = List.map (column source (Functional.site pattern) width fields) (indexed pats)
+  let matches (i, part) =
+    let id = at i ids
+    match part with
+    | Functional.Pattern site Functional.Any ->
+      id < 0 && Dict.get site input.typed.types = Some Poly.unit && Dict.get (at i result) ops = Some (Anf.Immediate 1)
+    | _ -> id >= 0 && word input id && Dict.member id input.fn.compactFields
+  if sourceSite fields source = Functional.site pattern && List.all matches (indexed pats) then
+    Some ids
+  else
+    None
+
+let projection binding =
+  match binding.op with
+  | Anf.Field _ _ _ | Anf.Tag _ (TagLayout.Constant _) -> true
+  | _ -> false
+
+let onlyFields ids reads =
+  let expected = List.filter (fun id -> id >= 0) ids
+  let used =
+    List.concatMap (fun b ->
+      match b.op with
+      | Anf.Field _ _ _ -> [b.id]
+      | _ -> []) reads
+  List.sort expected = List.sort used
+
+type Action =
+  | Visit Int
+  | Transform Change
+
+let position action =
+  match action with
+  | Visit i -> i
+  | Transform change -> change.index
+
+let operation input slots result restore binding =
+  let index id = Dict.getOr (-1) (restore id) slots
+  match binding.op with
+  | Anf.Direct name args ->
+    let child = at (List.length input.callback) args
+    let i = index child
+    if name = input.typed.body.id && args = List.append input.callback [
+      child
+    ] && i >= 0 && at i result = binding.id && word input binding.id && Dict.get child input.fn.compactFields = Some ValueShape.Uniform then
+      Some (Visit i)
+    else
+      None
+  | Anf.Apply callback args ->
+    let indices = List.map index args
+    match List.find (fun (_, id) -> id = binding.id) (indexed result) with
+    | Some (i, _) ->
+      if input.callback = [
+        callback
+      ] && word input binding.id && List.member i indices && List.all (fun n -> n >= 0) indices then
+        Some (Transform { arguments = indices, index = i, origin = binding.origin })
+      else
+        None
+    | _ -> None
+  | _ -> None
+
+let schedule input ids result work restore =
+  let columns =
+    Dict.fromList (List.filter (fun (id, _) ->
+      id >= 0) (List.zip ids (List.range 0 (List.length ids))))
+  let add acc binding =
+    match operation input columns result restore binding with
+    | Some action -> action :: acc
+    | None -> acc
+  let actions = List.reverse (List.foldl add [] work)
+  let indices = List.map position actions
+  let children =
+    List.concatMap (fun action ->
+      match action with
+      | Visit i -> [i]
+      | _ -> []) actions
+  let changes =
+    List.concatMap (fun action ->
+      match action with
+      | Transform change -> [change]
+      | _ -> []) actions
+  let unchanged (i, id) = id < 0 || List.member i indices || at i result = id
+  let available change =
+    List.all (fun i -> i = change.index || not (List.member i indices)) change.arguments
+  if List.isEmpty children || List.length actions <> List.length work || indices <> Set.toList (Set.fromList indices) || not (List.all unchanged (indexed ids)) || not (List.all available changes) then
+    None
+  else
+    Some (children, changes)
+
+let analyze input block first reads ops restore pattern made actions shell outer =
+  match made.op with
+  | Anf.Make tag output ->
+    let width = List.length output
+    let root = input.root
+    let source =
+      match shell with
+      | Some layer -> at layer.index outer
+      | None -> root
+    let result = List.map restore output
+    match constructor input.typed pattern made.origin tag width with
+    | None -> None
+    | Some parts ->
+      match columns input source pattern parts reads result ops with
+      | None -> None
+      | Some ids ->
+        if not (onlyFields (List.append outer ids) reads) then
+          None
+        else
+          match schedule input ids result actions restore with
+          | None -> None
+          | Some (children, changes) -> Some {
+            block = block,
+            changes = changes,
+            first = first,
+            origin = made.origin,
+            path = { children = children, shell = shell, tag = tag, width = width }
+          }
+  | _ -> None
+
+// An irrefutable inner product can supply a second cell. The outer
+// layer must preserve all its other fields, and the inner value must
+// occupy exactly the same slot in the reconstruction.
+let branch input first block =
+  match (block.exit, List.reverse block.bindings) with
+  | (Anf.Return result, ({ op = Anf.Make tag output | _ } as made) :: rest) ->
+    let ordered = List.reverse rest
+    let fields = List.takeWhile projection ordered
+    let tail = List.drop (List.length fields) ordered
+    let ops = Dict.fromList (List.map (fun b -> (b.id, b.op)) tail)
+    let restore = original input.fn.repr ops
+    let keep binding =
+      match binding.op with
+      | Anf.Unbox _ -> Dict.get binding.id input.fn.repr <> Some Anf.Raw
+      | Anf.Box _ -> restore binding.id = binding.id
+      | Anf.Immediate 1 -> false
+      | _ -> true
+    let work = List.filter keep tail
+    let width = List.length output
+    let plan = analyze input block.label.id first fields ops restore
+    match arm input.typed (sourceSite fields input.root) with
+    | Some pattern ->
+      match constructor input.typed pattern made.origin tag width with
+      | Some parts ->
+        let nested = List.filter (fun (_, part) -> not (flat part)) (indexed parts)
+        if result <> made.id then
+          None
+        else
+          match nested with
+          | [] -> plan pattern made work None []
+          | [(i, inner)] ->
+            let normalized = List.map restore output
+            match (columns input input.root pattern parts fields normalized ops, List.reverse work) with
+            | (Some outer, child :: actions) ->
+              let same (j, id) = id < 0 || at j normalized = (if i = j then child.id else id)
+              if List.all same (indexed outer) then
+                plan inner child (List.reverse actions) (Some {
+                  index = i,
+                  tag = tag,
+                  width = width
+                }) outer
+              else
+                None
+            | _ -> None
+          | _ -> None
+      | _ -> None
+    | _ -> None
+  | _ -> None
+
+internal applies : Anf.Binding -> Bool
+let applies b =
+  match b.op with
+  | Anf.Apply _ _ -> true
+  | _ -> false
+
+let ordinary input block =
+  let valid binding =
+    match binding.op with
+    | Anf.Field base _ _ | Anf.Tag base _ -> base = input.root
+    | Anf.Apply head args -> input.callback = [head] && not (List.member input.root args)
+    | Anf.Immediate _ | Anf.Literal _ | Anf.StringValue _ | Anf.Compare _ _ _ | Anf.Box _ | Anf.Unbox _ | Anf.Make _ _ | Anf.Arithmetic _ _ _ | Anf.Negate _ ->
+      not (List.member input.root (Anf.inputs binding.op))
+    | _ -> false
+  match block.exit with
+  | Anf.Branch _ _ _ -> List.all valid block.bindings && not (List.any applies block.bindings)
+  | Anf.Return _ -> List.all valid block.bindings
+  | Anf.Trap -> List.isEmpty block.bindings
+  | _ -> false
+
+// Limit both the dispatch chain and the total number of fields copied by
+// generated transitions. A single unsupported arm retains ordinary calls.
+let collect input first space reversed blocks =
+  match blocks with
+  | [] -> if first <= 2 then [] else List.reverse reversed
+  | block :: rest ->
+    if ordinary input block then
+      collect input first space reversed rest
+    else
+      match branch input first block with
+      | None -> []
+      | Some node ->
+        let length = List.length node.path.children
+        let outer = Option.withDefault 0 (Option.map (fun layer -> layer.width) node.path.shell)
+        let size = space + (length + 1) * node.path.width + 2 * outer
+        if first + length > 17 || size > 128 then
+          []
+        else
+          collect input (first + length) size (node :: reversed) rest
+
+internal select : Input -> List Node
+let select input = collect input 1 0 [] input.fn.blocks

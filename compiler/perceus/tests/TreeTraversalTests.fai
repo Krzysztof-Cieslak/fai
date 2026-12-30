@@ -17,6 +17,23 @@ let deep mode copies ctx =
 let balanced mode copies ctx =
   RuntimeStats.measure ctx mode 15 (17 * 32768) (cost 32767 32768 copies)
 
+let storage cells bytes stats = Expect.all [
+  RuntimeStats.count "only the initial and retained result nodes" cells stats.allocations,
+  RuntimeStats.count "each credit retains its original width" bytes stats.allocatedBytes,
+  RuntimeStats.count "no additional live continuation" cells stats.peakLiveObjects,
+  RuntimeStats.count "no additional storage at peak" bytes stats.peakLiveBytes
+]
+
+let product mode bytes copies ctx =
+  let n = 100001
+  RuntimeStats.measure ctx mode n (copies * n) (storage (copies * (3 * n + 1)) (copies * (bytes * n + 16)))
+
+let mixed ctx =
+  let n = 100001
+  let odd = (n + 1) / 2
+  let even = n / 2
+  RuntimeStats.measure ctx "treeAround" n n (storage (2 * odd + even + 1) (56 * odd + 24 * even + 16))
+
 type Tree 'a =
   | End
   | Node (Tree 'a) 'a (Tree 'a)
@@ -59,6 +76,45 @@ let branchAliases _ =
     Expect.isTrue "the capture keeps its subtree" (collect [] shared = ["middle"])
   ]
 
+type Shape 'a =
+  | Tip 'a
+  | One Unit (Shape 'a)
+  | Many (Shape 'a) 'a (Shape 'a) 'a (Shape 'a)
+  | Packed (Row 'a) Bool
+
+type Row 'a =
+  | Row (Shape 'a) 'a (Shape 'a)
+
+let paint f t =
+  match t with
+  | Tip x -> Tip (f x)
+  | One _ child -> One () (paint f child)
+  | Many a x b y c -> Many (paint f a) (f x) (paint f b) (f y) (paint f c)
+  | Packed (Row a x b) flag -> Packed (Row (paint f a) (f x) (paint f b)) flag
+
+let assemble convert xs =
+  let step t x =
+    let value = convert x
+    let next = convert (x + 1)
+    let shared = Tip (convert (x - 1))
+    match Int.floorMod x 6 with
+    | 0 -> One () t
+    | 1 -> Many shared value shared next t
+    | 2 -> Many t next shared value shared
+    | 3 -> Many shared value t next shared
+    | 4 -> Packed (Row t value shared) true
+    | _ -> Packed (Row shared value t) false
+  List.foldl step (Tip (convert 9223372036854775807)) xs
+
+let polymorphic xs =
+  let original = assemble identity xs
+  let result = paint Int.toString original
+  Expect.all [
+    Expect.isTrue "every transformed slot matches construction at the result type" (result = assemble Int.toString xs),
+    Expect.isTrue "the shared source still has the old element type" (original = assemble identity xs),
+    Expect.isTrue "padding, tags, and direction survive a second transformation" (paint String.length result = assemble (Int.toString >> String.length) xs)
+  ]
+
 concurrent : Test.Context -> Test.Check / { Concurrency }
 let concurrent ctx =
   let c = ctx.runtime.concurrency
@@ -84,6 +140,14 @@ let concurrent ctx =
 
 tests : Test.Suite Test.Context { Concurrency, Env, ProcessHost.Process }
 let tests = Test.describe "branching traversal" [
+  Test.property "mixed type-changing maps agree with independent construction" (Test.list Test.int) polymorphic,
+  Test.test "a middle child can carry an unbounded path" (product "treeThree" 80 1),
+  Test.test "a shared ternary path needs just one new result" (product "treeThreeRetained" 80 2),
+  Test.test "two-cell contexts preserve both storage credits" (product "treeNested" 72 1),
+  Test.test "a shared nested product copies each layer once" (product "treeNestedRetained" 72 2),
+  Test.test "callbacks bracket a path with alternating padded nodes" mixed,
+  Test.test "repeated nested maps keep the original cells" (RuntimeStats.bounded "treeNestedRepeated" 1 4096 (fun _ ->
+    64) (fun _ -> storage 193 (72 * 64 + 16))),
   Test.test "two traversals can suspend at every shared node" concurrent,
   Test.test "left-skewed maps reuse both node layouts" (deep "treeLeft" 1),
   Test.test "right-skewed maps release each completed context" (deep "treeRight" 1),

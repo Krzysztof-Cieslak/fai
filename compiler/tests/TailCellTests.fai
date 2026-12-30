@@ -174,7 +174,9 @@ let tests = Test.describe "recursive construction" [
   Test.test "a later host call retains its effect order" (fun _ -> inspect ("foreign \"host\" next : Int -> Int / { Clock }\n" ++ snoc "Snoc (f rest) (next x)") []),
   Test.test "a binary map uses a context with no open destination" (fun _ ->
     inspectMode "type T = | Base | Pair T T\nlet f v = match v with | Base -> Base | Pair l r -> Pair (f l) (f r)" [] true),
-  Test.test "three recursive fields keep ordinary calls" (fun _ -> inspect "type T = | Base | Triple T T T\nlet f v = match v with | Base -> Base | Triple a b c -> Triple (f a) (f b) (f c)" []),
+  Test.test "three ordered children use a context without an open destination" (fun _ ->
+    inspectMode "type T = | Base | Triple T T T\nlet f v = match v with | Base -> Base | Triple a b c -> Triple (f a) (f b) (f c)" [] true),
+  Test.test "repeating one of three children keeps ordinary calls" (fun _ -> inspect "type T = | Base | Triple T T T\nlet f v = match v with | Base -> Base | Triple a b c -> Triple (f a) (f c) (f c)" []),
   Test.test "link three nested list nodes in order" (fun _ -> inspect "let f xs = match xs with | [] -> [] | x :: rest -> x :: x :: x :: f rest" [
     [1, 1, 1]
   ]),

@@ -147,7 +147,7 @@ class PayloadGuardTests(unittest.TestCase):
 
 class TraversalTests(unittest.TestCase):
     def setUp(self):
-        self.fn = {"traversal": [1, 2, 2, 0, 1], "parameters": [0], "loans": []}
+        self.fn = {"traversal": [1, 2, [[1, 2, [0, 1], None]]], "parameters": [0], "loans": []}
         self.types = {i: "word" for i in range(14)}
         self.blocks = {
             0: {"steps": [["eval", 1, 0, ["immediate", 1], [], None]], "exit": ["jump", 1, [0, 1]]},
@@ -159,7 +159,8 @@ class TraversalTests(unittest.TestCase):
                 ["eval", 9, 0, ["field", 0, 2], [8], None],
                 ["eval", 10, 0, ["field", 1, 2], [8], None],
                 ["eval", 11, 0, ["make", 2], [7, 9], 8]], "exit": ["jump", 1, [10, 11]]},
-            3: {"steps": [["eval", 12, 0, ["field", 1, 2], [8], None]], "exit": ["jump", 2, [13, 12]]},
+            3: {"steps": [["eval", 12, 0, ["field", 1, 2], [8], None],
+                          ["eval", 13, 0, ["make", 1], [11, 7], 8]], "exit": ["jump", 2, [13, 12]]},
         }
 
     def test_each_context_transfers_its_parent(self):
@@ -167,17 +168,37 @@ class TraversalTests(unittest.TestCase):
 
     def test_a_saved_child_cannot_replace_the_parent(self):
         self.blocks[2]["steps"][-1][4][1] = 10
-        with self.assertRaisesRegex(ValueError, "second descent"):
+        with self.assertRaisesRegex(ValueError, "continuation link"):
             ownership.traversal(self.fn, self.types, self.blocks)
 
     def test_the_two_child_slots_must_differ(self):
-        self.fn["traversal"][-1] = 0
-        with self.assertRaisesRegex(ValueError, "traversal headers"):
+        self.fn["traversal"][2][0][2][-1] = 0
+        with self.assertRaisesRegex(ValueError, "traversal slots"):
             ownership.traversal(self.fn, self.types, self.blocks)
 
     def test_a_return_cannot_use_the_completed_child_as_its_parent(self):
         self.blocks[3]["exit"][2][1] = 13
         with self.assertRaisesRegex(ValueError, "context return"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_never_accept_a_duplicate_read_of_a_pending_child(self):
+        self.blocks[1]["steps"].insert(1, ["eval", 14, 0, ["field", 1, 2], [2], None])
+        with self.assertRaisesRegex(ValueError, "pending child"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_a_repeated_parent_is_not_owned(self):
+        self.blocks[1]["steps"].insert(0, ["dup", 3])
+        with self.assertRaisesRegex(ValueError, "duplicated context"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_a_missing_third_transition_is_rejected(self):
+        self.fn["traversal"][2].append([2, 1, [0], None])
+        with self.assertRaisesRegex(ValueError, "missing traversal state"):
+            ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_outer_link_needs_its_own_field(self):
+        self.fn["traversal"][2][0][3] = [1, 2, 2]
+        with self.assertRaisesRegex(ValueError, "outer cell"):
             ownership.traversal(self.fn, self.types, self.blocks)
 
 

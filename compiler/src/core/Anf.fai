@@ -71,10 +71,15 @@ internal type Exit =
 
 internal type Block = { bindings : List Binding, exit : Exit, label : Label }
 
-// A branching traversal has two private loop headers with the same slots:
-// invariant arguments, the current tree, its context and an optional count
-// of pending right subtrees for the final callback handoff.
-internal type Traversal = { down : Label, left : Int, right : Int, up : Label, width : Int }
+// A pending node replaces the current child with a parent link. An
+// enclosing single-product layer can provide a second linked cell.
+internal type Shell = { index : Int, tag : Int, width : Int }
+
+internal type Path = { children : List Int, shell : Option Shell, tag : Int, width : Int }
+
+// Private tags start at one, one per child in path order. Zero is the
+// empty context. Both headers carry the optional pending callback count.
+internal type Traversal = { down : Label, paths : List Path, up : Label }
 
 internal type Function = {
   arguments : List Int,

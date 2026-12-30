@@ -943,6 +943,36 @@ let treeCallback rt path temp =
   | Fork (Fork (Tip a) (Tip b)) (Fork (Tip c) (Tip d)) -> Expect.all [a, b, c, d]
   | _ -> Expect.fail "unexpected mapped shape"
 
+type Boundary 'a =
+  | Item 'a
+  | Between 'a (Boundary 'a) (Boundary 'a) 'a
+  | Several (Boundary 'a) (Boundary 'a) (Boundary 'a)
+
+let visitBoundary f t =
+  match t with
+  | Item x -> Item (f x)
+  | Between x a b y -> Between (f x) (visitBoundary f a) (visitBoundary f b) (f y)
+  | Several a b c -> Several (visitBoundary f a) (visitBoundary f b) (visitBoundary f c)
+
+finalBoundary : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let finalBoundary rt path temp =
+  let before = Between 0 (Item 0) (Item 0) 0
+  let after = Between 0 (Item 1) (Item 2) 3
+  let input = Several before (Item 0) after
+  match visitBoundary (visitWithFile rt.fs path temp) input with
+  | Several (Between a (Item b) (Item c) d) (Item e) (Between f (Item g) (Item h) i) -> Expect.all [
+    a,
+    b,
+    c,
+    d,
+    e,
+    f,
+    g,
+    h,
+    i
+  ]
+  | _ -> Expect.fail "the outer constructor or callback order changed"
+
 orderedOwner : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
 let orderedOwner rt path temp =
   let entries = List.map (fun k -> (k, None)) (List.reverse (List.range 1 63))
@@ -1004,6 +1034,7 @@ let tests = Test.describe "last use of native resources" [
   Test.test "an owned hash set transfers the final key to its callback" (withOwner setOwner),
   Test.test "a direct hash fold keeps its partial callback through the final call" (withOwner hashCallback),
   Test.test "the final leaf takes the last owner of a partial callback" (withOwner treeCallback),
+  Test.test "the callback after the final child consumes its last saved owner" (withOwner finalBoundary),
   Test.test "a pending right subtree does not retain a consumed left handle" (withOwner (treeOwner false)),
   Test.test "a retained tree keeps the left handle through the right callback" (withOwner (treeOwner true)),
   Test.test "partition transfers each file to its selected list" (withOwner partitionOwner),

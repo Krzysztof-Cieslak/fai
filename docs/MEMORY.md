@@ -113,17 +113,22 @@ retired; IDs are not reused).
 
 - Shape-preserving maps can use tail recursion modulo reusable contexts
   ([Lorenzen, Leijen and Swierstra, §3](https://doi.org/10.1145/3607840)).
-  A flat match rebuilds the same constructor with two recursive results in
-  their original positions. A node may have up to eight uniform slots and
-  one intervening callback. An unchanged integer field keeps its original
-  word. A raw Float sibling, another recursive path, a changing callback or
-  an unsupported computation retains ordinary recursion.
+  Each supported arm rebuilds its own constructor with recursive results in
+  field order. Each cell has up to eight uniform slots. An unchanged integer
+  field keeps its original word. An ignored Unit field can provide padding.
+  A nested single-constructor product can provide a second linked cell:
+  the enclosing node saves the parent link in the product's slot and the
+  product remembers that node in the current child's slot. These are separate
+  credits, as in Appendix D. A raw Float sibling, a duplicated child,
+  a changing callback or an unsupported computation retains ordinary recursion.
 
   A private descending loop replaces the first child with a parent link.
-  On return, the second loop runs any middle callback and replaces the
-  second child with the link before descending again. It finally restores
-  the constructor with both completed children. If leaves invoke a callback,
-  a raw count of remaining right visits distinguishes the final application:
+  On each return, the second loop runs the next callbacks, then moves the
+  link to the next child or restores the original constructor. Consecutive
+  private tags identify each visit across all participating arms. Code
+  growth is limited to 16 visits and 128 total field positions across
+  their reconstructions. A raw count of remaining visits and groups of
+  callbacks after the last child distinguishes the final application:
   consuming a partial can release saved arguments inside its body.
   Native code can transfer all the slots of a compact local owner and reuse
   its shell within the same block. Shared or immortal inputs take the checked

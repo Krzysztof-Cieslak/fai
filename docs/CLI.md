@@ -1228,8 +1228,9 @@ Allow for additional kinds as the compiler gains new optimizations.
 `contextLoop` identifies a branching traversal that keeps unfinished work
 in reusable tree nodes. For example, `fai query memory Dict.map --explain`
 reports a constant traversal stack. The `uniqueGraph` condition lets the
-compiler reuse the nodes throughout both descents. A callback can have
-its own allocation and stack costs.
+compiler reuse the nodes throughout all descents, including a nested product
+when its fields supply a second reusable cell. A callback can have its own
+allocation and stack costs.
 
 The analyzer counts the base case once when at most one call into the same
 recursive group is possible along each path. Work before descent or after
