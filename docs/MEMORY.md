@@ -154,6 +154,15 @@ retired; IDs are not reused).
   traversal stack bound for arbitrary skew. Standard balanced readers
   retain their unconditional traversal allocation bounds.
 
+- Both traversal loops forward the original callback in their first slot.
+  Escape analysis includes every use of that slot, including the joins
+  that can receive Unit after the last call. A caller can keep a closure
+  or partial application in its own frame when every invocation supplies
+  enough arguments and no path retains the function. A value stored in
+  a constructor or transferred through a different slot still escapes.
+  A local callback created inside a loop cannot use this forwarding rule:
+  its frame slot could be overwritten by the next iteration.
+
 - A direct match that passes every popped field once and in order to the
   opposite deque push or the matching priority-queue insertion can use an
   internal library operation. Each worker runs the same removal and insertion

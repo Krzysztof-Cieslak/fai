@@ -3391,7 +3391,8 @@ Build/run it with `fai run Tasks.fai`; check the laws with `fai test Tasks.fai`.
   `samples/BinaryMap.fai` for maps and a binary fold that threads its state
   from one child to the next. Check for `contextLoop` in `fai query memory
   --explain`. Shared paths may need copies; other non-tail calls can still
-  grow the stack.
+  grow the stack. A fully applied callback that stays within the traversal
+  can use the caller's frame even when it captures a value.
   A single recursive result added to an evaluated `Int` can also use a hidden
   accumulator, relying on exact wrapping integer addition. Float sums retain
   their original grouping.

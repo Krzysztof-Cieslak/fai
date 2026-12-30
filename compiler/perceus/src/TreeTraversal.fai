@@ -172,6 +172,36 @@ let paddedShared n =
   let input = steps n Done
   visit plus 0 input + visit counted 0 input
 
+let increment by x = by + x
+
+let accumulate by total x = total + x + by
+
+let capturedMap n =
+  let changed = apply (fun x -> x + n) (spine 2 n (Value n))
+  inspect 2 n n 1 changed
+
+let partialFold n = fold (accumulate n) 0 (grow true n (Leaf n))
+
+let capturedFold n = visit (fun x total -> total + x + n) 0 (steps n Done)
+
+let repaint n t = if n <= 0 then t else repaint (n - 1) (apply (increment n) t)
+
+let changing n =
+  let result = repaint n (spine 1 64 (Value 64))
+  inspect 1 (n * (n + 1) / 2) 64 1 result
+
+let reread n result t =
+  if n <= 0 then
+    result + check true 32 0 1 t
+  else
+    reread (n - 1) (result + fold (accumulate n) 0 t) t
+
+// A unary application of a binary callback leaves a function in each
+// output leaf. Those partial applications must outlive the creating call.
+let deferred n = map (fun x y -> n + x + y) (grow true n (Leaf n))
+
+let escaped n = fold (fun total f -> total + f 0) 0 (deferred n)
+
 internal select : String -> Option (Int -> Int)
 let select name =
   match name with
@@ -194,4 +224,10 @@ let select name =
   | "treeFoldBalanced" -> Some folded
   | "treeFoldPadded" -> Some padded
   | "treeFoldPaddedShared" -> Some paddedShared
+  | "treeCapturedMap" -> Some capturedMap
+  | "treePartialFold" -> Some partialFold
+  | "treeCapturedFold" -> Some capturedFold
+  | "treeChangingMap" -> Some changing
+  | "treeChangingFold" -> Some (fun n -> reread n 0 (grow true 32 (Leaf 32)))
+  | "treeEscaped" -> Some escaped
   | _ -> None
