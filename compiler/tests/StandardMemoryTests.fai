@@ -306,6 +306,15 @@ let stack rows name =
     ] row = Json.String "unknown")
   ])
 
+let orderedStack rows name =
+  let row = Dict.getOr Json.Null name rows
+  let total = ToolData.get "total" row
+  Expect.context name (Expect.all [
+    Expect.equal identity "constant" (ToolData.text "stack" total),
+    Expect.equal identity "constant" (ToolData.text "stack" (ToolData.get "traversal" row)),
+    Expect.equal identity "mayRepeat" (ToolData.text "kind" (ToolData.get "dataCells" total))
+  ])
+
 let catalogue ctx =
   let options = NativeDriver.optimizations NativeDriver.Program "default"
   let empty = FunctionalBackend.configure options (FunctionalBackend.empty 0)
@@ -325,6 +334,10 @@ let catalogue ctx =
         Expect.all (List.reverse checks),
         stack rows "List.partition",
         stack rows "Dict.map",
+        orderedStack rows "Dict.insert",
+        orderedStack rows "Dict.remove",
+        orderedStack rows "Set.insert",
+        orderedStack rows "Set.remove",
         heapNodes rows "insert" ["uniqueGraph:3"] 1,
         heapNodes rows "merge" ["uniqueGraph:1", "uniqueGraph:2"] 0,
         heapNodes rows "pop" ["uniqueGraph:1"] 0,

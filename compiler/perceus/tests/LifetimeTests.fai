@@ -895,6 +895,25 @@ let treeCallback rt path temp =
   | Fork (Fork (Tip a) (Tip b)) (Fork (Tip c) (Tip d)) -> Expect.all [a, b, c, d]
   | _ -> Expect.fail "unexpected mapped shape"
 
+orderedOwner : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let orderedOwner rt path temp =
+  let entries = List.map (fun k -> (k, None)) (List.reverse (List.range 1 63))
+  let d = Dict.insert 32 (Some temp) (Dict.fromList entries)
+  let moved = Dict.remove 31 d
+  let live = exists rt.fs path true
+  let value =
+    match Dict.get 32 moved with
+    | Some (Some file) -> rt.fs.temporaryPath file = Ok path
+    | _ -> false
+  let changed = Dict.insert 32 None moved
+  let gone = exists rt.fs path false
+  Expect.all [
+    live,
+    Expect.isTrue "the promoted entry kept its payload" value,
+    gone,
+    Expect.isTrue "the replacement is still present" (Dict.get 32 changed = Some None)
+  ]
+
 hashOwner : Bool -> Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
 let hashOwner shared rt path temp =
   let table = HashDict.singleton 1 temp
@@ -931,6 +950,7 @@ let hashCallback rt path temp =
 
 tests : Test.Suite Test.Context { Clock, Concurrency, FileSystem, Net, Tls }
 let tests = Test.describe "last use of native resources" [
+  Test.test "a promoted dictionary value lives through the join and dies at replacement" (withOwner orderedOwner),
   Test.test "an owned hash dictionary transfers the final value to its callback" (withOwner (hashOwner false)),
   Test.test "a retained hash dictionary keeps its value alive" (withOwner (hashOwner true)),
   Test.test "an owned hash set transfers the final key to its callback" (withOwner setOwner),

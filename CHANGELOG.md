@@ -41,6 +41,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `Dict` and `Set` insertion and removal now rebalance in constant traversal
+  stack space. Removing an interior key can reuse the promoted node and its
+  path without building a temporary tuple. Shared versions stay intact.
 - `Dict` and `HashDict` build key and value lists without temporary entry
   pairs. Eligible `HashDict.foldl` and `HashSet.foldl` calls scan the table
   directly, preserving callback order and resource lifetimes.

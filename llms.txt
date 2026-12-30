@@ -1904,6 +1904,9 @@ toOption   : Result 'ok 'err -> Option 'ok
 and difference as well as single-key edits. Their internal tree shape may change;
 compare ordered entries when testing logical content equivalence.
 `Dict.keys` and `Dict.values` build their lists directly in key order.
+Single-key `Dict` and `Set` insertion and removal use constant traversal
+stack space. They recycle exclusively owned search paths and copy shared
+nodes as needed. Earlier versions keep their original keys and values.
 
 ```
 empty       : Dict 'k 'v

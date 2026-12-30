@@ -10,10 +10,8 @@ module Dict
 // dictionaries are built and queried only through these operations. `Prelude`
 // re-exports the name `Dict` so it stays usable unqualified.
 //
-// `insert`/`remove` rebuild the search path (immutable, so a shared tree is
-// copied); on a uniquely-owned tree reference counting recycles that path in
-// place — the matched node is reset before the recursive call, so a unique build
-// allocates O(n), not O(n log n). `map` likewise recycles a unique tree's nodes.
+// `insert` and `remove` temporarily store the search path in consumed nodes.
+// Reference counting copies shared paths, preserving earlier trees.
 public opaque type Dict 'k 'v =
   | DictEmpty
   | DictNode Int (Dict 'k 'v) 'k 'v (Dict 'k 'v)
@@ -91,21 +89,56 @@ let isEmpty d =
 example: isEmpty empty
 example: isEmpty (singleton 1 10) = false
 
-/// Insert or replace the value for `key`, rebalancing as needed (O(log n)).
-public insert : 'k -> 'v -> Dict 'k 'v -> Dict 'k 'v
-let insert key value d =
+// Each direction replaces the selected child by a parent link. The original
+// size stays in its slot. All three forms have five fields, as in the zipper
+// of Lorenzen, Leijen and Swierstra, FP² §4.1.
+type Path 'k 'v =
+  | Top
+  | FromLeft Int (Path 'k 'v) 'k 'v (Dict 'k 'v)
+  | FromRight Int (Dict 'k 'v) 'k 'v (Path 'k 'v)
+
+// Every ancestor gains one entry, loses one, or stays the same size.
+// Growth can only make the visited child too heavy; deletion can only
+// make its sibling too heavy. Replacements and misses keep the shape.
+let rebuild change path subtree =
+  match path with
+  | Top -> subtree
+  | FromLeft n up k v r ->
+    let heavy =
+      if change > 0 then
+        size subtree > delta * size r
+      else
+        change < 0 && size r > delta * size subtree
+    if heavy then
+      rebuild change up (balance subtree k v r)
+    else
+      rebuild change up (DictNode (n + change) subtree k v r)
+  | FromRight n l k v up ->
+    let heavy =
+      if change > 0 then
+        size subtree > delta * size l
+      else
+        change < 0 && size l > delta * size subtree
+    if heavy then
+      rebuild change up (balance l k v subtree)
+    else
+      rebuild change up (DictNode (n + change) l k v subtree)
+
+let descend key value path d =
   match d with
-  | DictEmpty -> singleton key value
-  | DictNode s l k v r ->
+  | DictEmpty -> rebuild 1 path (singleton key value)
+  | DictNode n l k v r ->
     let c = compare key k
     if c < 0 then
-      let l2 = insert key value l
-      if size l2 > delta * size r then balance l2 k v r else bin l2 k v r
+      descend key value (FromLeft n path k v r) l
     else if c > 0 then
-      let r2 = insert key value r
-      if size r2 > delta * size l then balance l k v r2 else bin l k v r2
+      descend key value (FromRight n l k v path) r
     else
-      DictNode s l key value r
+      rebuild 0 path (DictNode n l key value r)
+
+/// Insert or replace the value for `key`, rebalancing as needed (O(log n)).
+public insert : 'k -> 'v -> Dict 'k 'v -> Dict 'k 'v
+let insert key value d = descend key value Top d
 example: get 2 (insert 2 20 empty) = Some 20
 example: size (insert 1 10 (insert 1 99 empty)) = 1
 
@@ -155,18 +188,45 @@ let member key d =
 example: member 2 (insert 2 20 empty)
 forall k: member k empty = false
 
-// Detach the smallest entry of a non-empty tree given its parts, returning the
-// rest plus that entry. The non-rotating rebuild goes through `bin` (reused in
-// place once inlined).
-takeMin : Dict 'k 'v -> 'k -> 'v -> Dict 'k 'v -> (Dict 'k 'v * 'k * 'v)
-let takeMin l k v r =
+// A promoted entry carries its own node storage while we rebuild its
+// former ancestors and find its place between two ordered trees.
+type Pivot 'k 'v =
+  | Pivot Int 'k 'v Unit Unit
+
+let center l (Pivot _ k v _ _) r = bin l k v r
+
+// Bulk operations can leave arbitrary weight differences. Walk down the
+// heavier side until the two trees fit, then recompute sizes and balance
+// each ancestor in the same order as a recursive join.
+let restore path subtree =
+  match path with
+  | Top -> subtree
+  | FromLeft _ up k v r -> restore up (balance subtree k v r)
+  | FromRight _ l k v up -> restore up (balance l k v subtree)
+
+let attach path l pivot r =
+  if delta * size l < size r then
+    match r with
+    | DictEmpty -> restore path (center l pivot r)
+    | DictNode n rl rk rv rr -> attach (FromLeft n path rk rv rr) l pivot rl
+  else if delta * size r < size l then
+    match l with
+    | DictEmpty -> restore path (center l pivot r)
+    | DictNode n ll lk lv lr -> attach (FromRight n ll lk lv path) lr pivot r
+  else
+    restore path (center l pivot r)
+
+let join l k v r = attach Top l (Pivot 1 k v () ()) r
+
+// Follow the right tree's left spine. The previous candidate becomes
+// a path node and the smaller entry takes its place. No result tuple
+// travels back up the spine.
+let takeMin left path l pivot r =
   match l with
-  | DictEmpty -> (r, k, v)
-  | DictNode _ ll lk lv lr ->
-    match takeMin ll lk lv lr with
-    | (l2, mk, mv) ->
-      let rest = if size r > delta * size l2 then balance l2 k v r else bin l2 k v r
-      (rest, mk, mv)
+  | DictEmpty -> attach Top left pivot (rebuild (-1) path r)
+  | DictNode n ll lk lv lr ->
+    let (Pivot m k v _ _) = pivot
+    takeMin left (FromLeft m path k v r) ll (Pivot n lk lv () ()) lr
 
 // Merge two trees whose keys are all-less / all-greater (no separating key), by
 // promoting the right tree's minimum. Bulk operations may have removed arbitrary
@@ -178,25 +238,20 @@ let join2 l r =
   | DictNode _ _ _ _ _ ->
     match r with
     | DictEmpty -> l
-    | DictNode _ rl rk rv rr ->
-      match takeMin rl rk rv rr with
-      | (r2, mk, mv) -> join l mk mv r2
+    | DictNode n rl rk rv rr -> takeMin l Top rl (Pivot n rk rv () ()) rr
+
+let erase key path d =
+  match d with
+  | DictEmpty -> rebuild 0 path DictEmpty
+  | DictNode n l k v r ->
+    let c = compare key k
+    if c < 0 then
+      erase key (FromLeft n path k v r) l
+    else if c > 0 then erase key (FromRight n l k v path) r else rebuild (-1) path (join2 l r)
 
 /// Remove `key` if present, rebalancing as needed (O(log n)).
 public remove : 'k -> Dict 'k 'v -> Dict 'k 'v
-let remove key d =
-  match d with
-  | DictEmpty -> DictEmpty
-  | DictNode s l k v r ->
-    let c = compare key k
-    if c < 0 then
-      let l2 = remove key l
-      if size r > delta * size l2 then balance l2 k v r else bin l2 k v r
-    else if c > 0 then
-      let r2 = remove key r
-      if size l > delta * size r2 then balance l k v r2 else bin l k v r2
-    else
-      join2 l r
+let remove key d = erase key Top d
 example: get 2 (remove 2 (insert 2 20 (insert 1 10 empty))) = None
 example: size (remove 1 (insert 1 10 empty)) = 0
 
@@ -209,37 +264,30 @@ let update key f d =
   | Some v -> insert key v d
 example: get 1 (update 1 (fun _ -> Some 5) empty) = Some 5
 
-/// Link `l`, the entry `(k, v)`, and `r` (all of `l`'s keys below `k`, all of
-/// `r`'s above) into one balanced tree, even when the two sides differ widely.
-join : Dict 'k 'v -> 'k -> 'v -> Dict 'k 'v -> Dict 'k 'v
-let join l k v r =
-  if delta * size l < size r then
-    match r with
-    | DictEmpty -> bin l k v r
-    | DictNode _ rl rk rv rr -> balance (join l k v rl) rk rv rr
-  else if delta * size r < size l then
-    match l with
-    | DictEmpty -> bin l k v r
-    | DictNode _ ll lk lv lr -> balance ll lk lv (join lr k v r)
-  else
-    bin l k v r
+// Each parent contributes to just one side of the split. Carry both
+// results separately until the single final triple is needed.
+let splitUp path lower present higher =
+  match path with
+  | Top -> (lower, present, higher)
+  | FromLeft _ up k v r -> splitUp up lower present (join higher k v r)
+  | FromRight _ l k v up -> splitUp up (join l k v lower) present higher
 
-// Split a tree by `key` into (entries below, whether `key` was present, entries
-// above), rebuilding each side balanced.
-splitMember : 'k -> Dict 'k 'v -> (Dict 'k 'v * Bool * Dict 'k 'v)
-let splitMember key d =
+let splitDown key path d =
   match d with
-  | DictEmpty -> (DictEmpty, false, DictEmpty)
-  | DictNode _ l k v r ->
+  | DictEmpty -> splitUp path DictEmpty false DictEmpty
+  | DictNode n l k v r ->
     let c = compare key k
     if c < 0 then
-      match splitMember key l with
-      | (ll, present, lr) -> (ll, present, join lr k v r)
-    else if c > 0 then
-      match splitMember key r with
-      | (rl, present, rr) -> (join l k v rl, present, rr)
-    else
-      (l, true, r)
+      splitDown key (FromLeft n path k v r) l
+    else if c > 0 then splitDown key (FromRight n l k v path) r else splitUp path l true r
+
+splitMember : 'k -> Dict 'k 'v -> (Dict 'k 'v * Bool * Dict 'k 'v)
+let splitMember key d =
+  // Bulk operations often exhaust one side first. Keep the empty triple
+  // constant when there is no path to reconstruct.
+  match d with
+  | DictEmpty -> (DictEmpty, false, DictEmpty)
+  | _ -> splitDown key Top d
 
 /// The left-biased union: every key of either map, keeping the left map's value
 /// where both have a key.

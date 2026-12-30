@@ -161,6 +161,49 @@ let converted _ =
   ScalarCodeTests.inspect source (fun fn ->
     count "fai_take_fields" fn = 0 && count "fai_reset_fields" fn = 0)
 
+let descent =
+  "type T = | End | Fork Int T String T\ntype P = | Root | L Int P String T | R Int T String P\nlet f n path tree =\n  match tree with\n  | End -> path\n  | Fork k a s b -> if k < n then f n (L k path s b) a else f n (R k a s path) b"
+
+let path _ =
+  let atomic op =
+    match op with
+    | Machine.AtomicLoad _ -> true
+    | _ -> false
+  let emits options fast =
+    let check fn =
+      let transfers =
+        count "fai_reset_fields" fn > 0 && List.any atomic (ScalarCodeTests.operations fn)
+      transfers = fast && (count "fai_reuse_compact4" fn = 0) = fast
+    ScalarCodeTests.configured options descent check
+  let options = FunctionalOptimize.enabled
+  Expect.all [emits options true, emits { options with native = false } false]
+
+let noPath text =
+  let (_, answer) =
+    Query.get (FunctionalBackend.OwnershipOf (Global.name "M" "f")) (DataTests.source text)
+  match answer.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let selection = NativeFields.paths true def.entry
+    Expect.isTrue text (Set.isEmpty selection.builds && Dict.isEmpty selection.opens && OwnershipVerify.check def = Ok ())
+  | _ -> Expect.fail text
+
+let alternateReset _ =
+  // Each constructor uses the same owner ID. Only the first alternative
+  // transfers every slot, so the owner alone cannot justify compact stores.
+  noPath "type T = End | A Int T String T | B Int T String T\nlet f path tree =\n  match tree with\n  | End -> path\n  | A k l s r -> f (A k path s r) l\n  | B k l _ r -> f (B k path \"new\" r) l"
+
+let rawSibling _ =
+  noPath "type T = End | A Float T String T\nlet f path tree = match tree with | End -> path | A x l s r -> f (A x path s r) l"
+
+let rawOutput _ =
+  noPath "type T = End | A Int T String T\ntype P = Root | L Float P String T\nlet f path tree = match tree with | End -> path | A k l s r -> f (L (if k = 0 then 1.0 else 0.0) path s r) l"
+
+let widerPath _ =
+  noPath "type T = End | A Int T String T\ntype P = Root | L Int P String T T\nlet f path tree = match tree with | End -> path | A k l s r -> f (L k path s r End) l"
+
+let savedParent _ =
+  noPath "type T = End | A Int T String T\nlet f path tree = match tree with | End -> path | A k l s r -> f (A k (A k path s tree) s r) l"
+
 let offset n op =
   match op with
   | Machine.Load Machine.I64 _ value -> n = value
@@ -277,6 +320,12 @@ let limit n permitted =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "field transfers" [
+  Test.test "a path can transfer every field before choosing its next child" path,
+  Test.test "a partial reset on a different edge withdraws compact reuse" alternateReset,
+  Test.test "a raw Float in the source needs its descriptor" rawSibling,
+  Test.test "a raw Float in the result needs a new bitmap" rawOutput,
+  Test.test "a longer path cannot use the current node" widerPath,
+  Test.test "a path that keeps its complete parent needs fresh storage" savedParent,
   Test.test "distinct consecutive reads move before release" moved,
   Test.test "retain the complete parent for reconstruction" retained,
   Test.test "full-width integers convert after transfer" mixed,

@@ -9,11 +9,8 @@ module Set
 // are built and queried only through these operations. `Prelude` re-exports the
 // name `Set` so it stays usable unqualified.
 //
-// `insert`/`remove` rebuild the search path (immutable, so a shared set is
-// copied); on a uniquely-owned set reference counting recycles that path in place
-// — the matched node is reset before the recursive call, so a unique build
-// allocates O(n), not O(n log n). To enable that, `insert`'s equal branch rebuilds
-// the node rather than returning the matched value (which would share it).
+// `insert` and `remove` keep the search path in consumed nodes. A shared
+// set keeps its original contents and only changed paths need copies.
 public opaque type Set 'a =
   | SetEmpty
   | SetNode Int (Set 'a) 'a (Set 'a)
@@ -86,21 +83,50 @@ let isEmpty s =
 example: isEmpty empty
 example: isEmpty (singleton 1) = false
 
-/// Add an element, rebalancing as needed (O(log n)).
-public insert : 'a -> Set 'a -> Set 'a
-let insert x s =
+// The selected child becomes a parent link in the same four-slot layout.
+// The size change applies to every ancestor. Only the visited side can
+// become too heavy after insertion, and only its sibling after deletion.
+type Path 'a =
+  | Top
+  | FromLeft Int (Path 'a) 'a (Set 'a)
+  | FromRight Int (Set 'a) 'a (Path 'a)
+
+let rebuild change path subtree =
+  match path with
+  | Top -> subtree
+  | FromLeft n up y r ->
+    let heavy =
+      if change > 0 then
+        size subtree > delta * size r
+      else
+        change < 0 && size r > delta * size subtree
+    if heavy then
+      rebuild change up (balance subtree y r)
+    else
+      rebuild change up (SetNode (n + change) subtree y r)
+  | FromRight n l y up ->
+    let heavy =
+      if change > 0 then
+        size subtree > delta * size l
+      else
+        change < 0 && size l > delta * size subtree
+    if heavy then
+      rebuild change up (balance l y subtree)
+    else
+      rebuild change up (SetNode (n + change) l y subtree)
+
+let descend x path s =
   match s with
-  | SetEmpty -> singleton x
+  | SetEmpty -> rebuild 1 path (singleton x)
   | SetNode n l y r ->
     let c = compare x y
     if c < 0 then
-      let l2 = insert x l
-      if size l2 > delta * size r then balance l2 y r else bin l2 y r
-    else if c > 0 then
-      let r2 = insert x r
-      if size r2 > delta * size l then balance l y r2 else bin l y r2
-    else
-      SetNode n l y r
+      descend x (FromLeft n path y r) l
+    else if c > 0 then descend x (FromRight n l y path) r else rebuild 0 path (SetNode n l y r)
+
+/// Add an element, rebalancing as needed (O(log n)).
+public insert : 'a -> Set 'a -> Set 'a
+let insert x s = descend x Top s
 example: member 2 (insert 2 empty)
 example: size (insert 1 (insert 1 empty)) = 1
 
@@ -115,16 +141,39 @@ let member x s =
 example: member 2 (insert 2 (insert 1 empty))
 forall x: member x empty = false
 
-// Detach the smallest element of a non-empty set given its parts.
-takeMin : Set 'a -> 'a -> Set 'a -> (Set 'a * 'a)
-let takeMin l x r =
+// The minimum keeps the storage for its final node. An arbitrary-size
+// join descends the heavier tree, then balances from the inside out.
+type Pivot 'a =
+  | Pivot Int 'a Unit Unit
+
+let center l (Pivot _ x _ _) r = bin l x r
+
+let restore path subtree =
+  match path with
+  | Top -> subtree
+  | FromLeft _ up y r -> restore up (balance subtree y r)
+  | FromRight _ l y up -> restore up (balance l y subtree)
+
+let attach path l pivot r =
+  if delta * size l < size r then
+    match r with
+    | SetEmpty -> restore path (center l pivot r)
+    | SetNode n rl ry rr -> attach (FromLeft n path ry rr) l pivot rl
+  else if delta * size r < size l then
+    match l with
+    | SetEmpty -> restore path (center l pivot r)
+    | SetNode n ll ly lr -> attach (FromRight n ll ly path) lr pivot r
+  else
+    restore path (center l pivot r)
+
+let join l x r = attach Top l (Pivot 1 x () ()) r
+
+let takeMin left path l pivot r =
   match l with
-  | SetEmpty -> (r, x)
-  | SetNode _ ll ly lr ->
-    match takeMin ll ly lr with
-    | (l2, m) ->
-      let rest = if size r > delta * size l2 then balance l2 x r else bin l2 x r
-      (rest, m)
+  | SetEmpty -> attach Top left pivot (rebuild (-1) path r)
+  | SetNode n ll ly lr ->
+    let (Pivot m x _ _) = pivot
+    takeMin left (FromLeft m path x r) ll (Pivot n ly () ()) lr
 
 // Merge two sets whose elements are all-less / all-greater (no separating
 // element), promoting the right set's minimum. Bulk removals can leave arbitrary
@@ -136,58 +185,44 @@ let join2 l r =
   | SetNode _ _ _ _ ->
     match r with
     | SetEmpty -> l
-    | SetNode _ rl ry rr ->
-      match takeMin rl ry rr with
-      | (r2, m) -> join l m r2
+    | SetNode n rl ry rr -> takeMin l Top rl (Pivot n ry () ()) rr
 
-/// Remove an element if present, rebalancing as needed (O(log n)).
-public remove : 'a -> Set 'a -> Set 'a
-let remove x s =
+let erase x path s =
   match s with
-  | SetEmpty -> SetEmpty
+  | SetEmpty -> rebuild 0 path SetEmpty
   | SetNode n l y r ->
     let c = compare x y
     if c < 0 then
-      let l2 = remove x l
-      if size r > delta * size l2 then balance l2 y r else bin l2 y r
-    else if c > 0 then
-      let r2 = remove x r
-      if size l > delta * size r2 then balance l y r2 else bin l y r2
-    else
-      join2 l r
+      erase x (FromLeft n path y r) l
+    else if c > 0 then erase x (FromRight n l y path) r else rebuild (-1) path (join2 l r)
+
+/// Remove an element if present, rebalancing as needed (O(log n)).
+public remove : 'a -> Set 'a -> Set 'a
+let remove x s = erase x Top s
 example: member 2 (remove 2 (insert 2 (insert 1 empty))) = false
 example: size (remove 1 (insert 1 empty)) = 0
 
-/// Link `l`, the element `x`, and `r` (all of `l` below `x`, all of `r` above)
-/// into one balanced set, even when the two sides differ widely.
-join : Set 'a -> 'a -> Set 'a -> Set 'a
-let join l x r =
-  if delta * size l < size r then
-    match r with
-    | SetEmpty -> bin l x r
-    | SetNode _ rl ry rr -> balance (join l x rl) ry rr
-  else if delta * size r < size l then
-    match l with
-    | SetEmpty -> bin l x r
-    | SetNode _ ll ly lr -> balance ll ly (join lr x r)
-  else
-    bin l x r
+// Carry both sides separately. Each saved node joins exactly one side.
+let splitUp path lower present higher =
+  match path with
+  | Top -> (lower, present, higher)
+  | FromLeft _ up y r -> splitUp up lower present (join higher y r)
+  | FromRight _ l y up -> splitUp up (join l y lower) present higher
 
-// Split a set by `x` into (elements below, whether `x` was present, elements above).
+let splitDown x path s =
+  match s with
+  | SetEmpty -> splitUp path SetEmpty false SetEmpty
+  | SetNode n l y r ->
+    let c = compare x y
+    if c < 0 then
+      splitDown x (FromLeft n path y r) l
+    else if c > 0 then splitDown x (FromRight n l y path) r else splitUp path l true r
+
 splitMember : 'a -> Set 'a -> (Set 'a * Bool * Set 'a)
 let splitMember x s =
   match s with
   | SetEmpty -> (SetEmpty, false, SetEmpty)
-  | SetNode _ l y r ->
-    let c = compare x y
-    if c < 0 then
-      match splitMember x l with
-      | (ll, present, lr) -> (ll, present, join lr y r)
-    else if c > 0 then
-      match splitMember x r with
-      | (rl, present, rr) -> (join l y rl, present, rr)
-    else
-      (l, true, r)
+  | _ -> splitDown x Top s
 
 /// The union: every element of either set.
 public union : Set 'a -> Set 'a -> Set 'a

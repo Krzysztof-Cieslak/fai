@@ -1,0 +1,64 @@
+module OrderedUpdates
+
+let dictionary n d = if n < 1 then d else dictionary (n - 1) (Dict.insert n (10 * n) d)
+
+let elements n s = if n < 1 then s else elements (n - 1) (Set.insert n s)
+
+let dict n = dictionary n Dict.empty
+
+let set n = elements n Set.empty
+
+let interior n =
+  let d = Dict.remove (n / 2) (dict n)
+  if Dict.member (n / 2) d then -1 else Dict.foldl (fun k v a -> k + v + a) 0 d
+
+let between n =
+  let s = Set.remove (n / 2) (set n)
+  if Set.member (n / 2) s then -1 else Set.foldl (fun x a -> x + a) 0 s
+
+let overwrite n d =
+  if n < 1 then Dict.foldl (fun k v a -> a + v - k) 0 d else overwrite (n - 1) (Dict.insert n n d)
+
+let existing n s = if n < 1 then Set.size s else existing (n - 1) (Set.insert n s)
+
+// One side can be exhausted while its peer still has a large tree.
+let exhausted n =
+  let d = Dict.intersection (dict n) Dict.empty
+  let s = Set.intersection (set n) Set.empty
+  Dict.size d + Set.size s
+
+let alter n d s =
+  if n <= 0 then
+    Dict.size d + Set.size s
+  else
+    let k = 1 + Int.floorMod (n * 3899) 1022
+    let ds = Dict.remove k d
+    let ss = Set.remove k s
+    if Dict.member k ds || Set.member k ss then
+      -1
+    else
+      alter (n - 1) (Dict.insert k n ds) (Set.insert k ss)
+
+let snapshot n =
+  let d = dict n
+  let s = set n
+  let next = Dict.remove (n / 2) d
+  let changed = Set.remove (n / 2) s
+  if Dict.member (n / 2) next || Set.member (n / 2) changed then
+    -1
+  else if Dict.get (n / 2) d = Some (10 * (n / 2)) && Set.member (n / 2) s then
+    Dict.size next + Set.size changed
+  else
+    -1
+
+internal select : String -> Option (Int -> Int)
+let select name =
+  match name with
+  | "dictInterior" -> Some interior
+  | "setInterior" -> Some between
+  | "dictOverwrite" -> Some (fun n -> overwrite n (dict n))
+  | "setExisting" -> Some (fun n -> existing n (set n))
+  | "orderedCycle" -> Some (fun n -> alter n (dict 1022) (set 1022))
+  | "orderedSnapshot" -> Some snapshot
+  | "orderedExhausted" -> Some exhausted
+  | _ -> None

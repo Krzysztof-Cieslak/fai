@@ -127,6 +127,20 @@ let separate _ =
   | Some def ->
     Expect.isTrue "disable interprocedural forwarding" (def.entry.signature.reuse = None)
 
+let through =
+  "type T = | End | Node T Int T\nlet finish path changed = if path then changed else End\nlet f path tree =\n  match tree with\n  | End -> End\n  | Node l k r -> if k > 0 then finish path (Node r k l) else r"
+
+let argument _ =
+  match compile settings "f" through with
+  | Some def ->
+    let returned block =
+      match List.reverse block.steps with
+      | Owned.Eval { op = Anf.Direct target [_, input] | _ } None :: Owned.Eval { id, op = Anf.Make _ _ | _ } (Some (Owned.Recycled _)) :: _ ->
+        target.binding = "finish" && input = id
+      | _ -> false
+    Expect.isTrue "rebuild the argument in the old cell, or free it on the early exit" (List.any returned def.entry.blocks && List.any released def.entry.blocks)
+  | None -> Expect.fail through
+
 let alternatives _ =
   let body =
     "type Input = | Left Int | Right Int\ntype Output = | Output Int\nlet f input = match input with | Left x | Right x -> Output x"
@@ -200,6 +214,7 @@ let noCaller _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "reuse across control-flow edges" [
+  Test.test "a terminal consumer receives a recycled argument" argument,
   Test.test "alternative pattern resets meet in one constructor" alternatives,
   Test.test "a filtered cell can reach the selected construction" kept,
   Test.test "disabled reuse leaves ordinary drops" control,

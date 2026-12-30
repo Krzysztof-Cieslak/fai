@@ -130,18 +130,24 @@ type Storage = Option (Owned.Token * Int)
 
 type Needs = Dict Int (Set Int)
 
-// A terminal pack is a register transfer. A fresh construction supplying
-// one of the registers can accept the preceding reset.
-let returned id steps =
+// A terminal pack transfers its fields. A direct call that takes a freshly
+// made argument can likewise use the preceding reset for that argument.
+// Keep the callee's own storage request first when it has one.
+let returned calls id steps =
   match steps with
   | [Owned.Eval { id = result, op = Anf.Pack fields | _ } None] ->
     if id = result then fields else [id]
-  | _ :: rest -> returned id rest
+  | [Owned.Eval { id = item, op = Anf.Make _ _ | _ } None, Owned.Eval { id = result, op = (Anf.Direct _ _ as call) | _ } None] ->
+    if id = result && Option.isNone (Owned.tokenSize calls call) && List.member (item, CallFacts.Consume) (CallFacts.inputs calls call) then
+      [item]
+    else
+      [id]
+  | _ :: rest -> returned calls id rest
   | [] -> [id]
 
-let destinations block =
+let destinations calls block =
   match block.exit with
-  | Anf.Return result -> returned result block.steps
+  | Anf.Return result -> returned calls result block.steps
   | Anf.Recur args ->
     // A reconstructed argument consumes storage before the loop back-edge.
     // Only the new owner crosses it; a terminating path frees the token.
@@ -160,7 +166,7 @@ let sink calls nested results step =
 let needed calls nested block known =
   let successor widths label = Set.union widths (Dict.getOr Set.empty label known)
   let later = List.foldl successor Set.empty (Anf.targets block.exit)
-  let results = destinations block
+  let results = destinations calls block
   let add widths step =
     match sink calls nested results step with
     | Some width -> Set.insert width widths
@@ -236,7 +242,7 @@ let forward calls candidates nested needs state block =
   let path =
     match start with
     | Some _ ->
-      List.foldl (place calls nested (destinations block)) {
+      List.foldl (place calls nested (destinations calls block)) {
         reversed = [],
         storage = start
       } block.steps
