@@ -130,6 +130,10 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Non-blocking TCP connects on Windows now check `SO_CONNECT_TIME` instead of
+  trusting `peer_addr`, avoiding premature `WSAENOTCONN` (`os error 10057`)
+  failures on the first send. Reactor registration also publishes the socket
+  token before registering so an immediate readiness event is never dropped.
 - The compiler and bootstrap checks now reject a tree map that resumes
   through the wrong tag, miscounts pending visits or hands off its callback
   before the last invocation.
