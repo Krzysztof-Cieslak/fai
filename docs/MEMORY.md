@@ -158,6 +158,19 @@ retired; IDs are not reused).
   positions. If one visit fails the proof, the original lowering remains
   available, including any existing partial sum or tail loops.
 
+  A traversal can carry an invariant callback separately. The live set
+  at a call says whether the suspended continuation needs that callback.
+  A counter tracks exactly those pending uses. Returning from one child
+  and starting another can leave the count unchanged. A leaf or a final
+  group of applications transfers Unit to the return path when the count
+  reaches zero. This lets a partially applied callback release its captured
+  owners inside its final call. Escape analysis checks the arity of each
+  application, including those reached only on return.
+  Other unchanged arguments can keep a loan from the caller. Borrow
+  inference combines the read and forwarding requirements of every
+  corresponding header slot. A consuming use, even in one return block,
+  requires an owner. Both verification paths check the complete alias set.
+
 - A fold over a user tree can use the same context technique when it
   threads a uniform accumulator through two children in either order.
   The first child supplies the state for an optional callback, the second

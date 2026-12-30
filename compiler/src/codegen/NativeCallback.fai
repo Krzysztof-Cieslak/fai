@@ -18,7 +18,7 @@ let moved changed pair =
   let (parameter, arg) = pair
   if arg = parameter then changed else Set.insert parameter changed
 
-// A fold moves the callback between two private headers. Its last
+// A fold or postorder traversal moves the callback between headers. Its last
 // invocation can send Unit to the return path; that path cannot invoke
 // it again. The incoming parameter supplies the guarded entry address.
 internal matches : Anf.Function -> Target -> Int -> Bool
@@ -27,7 +27,7 @@ let matches fn target id =
     true
   else
     match fn.traversal with
-    | Some { down, kind = Anf.Folding, up | _ } ->
+    | Some { down, kind = (Anf.Folding | Anf.Returning { callback = true | _ }), up | _ } ->
       List.head down.params = Some id || List.head up.params = Some id
     | _ -> false
 
@@ -53,7 +53,11 @@ let invariant fn =
     let summary = List.foldl (block fn.arguments) initial fn.blocks
     let eligible id =
       Dict.get id fn.counts = Some ValueShape.CheckHeader && Dict.getOr 0 id summary.arities > 0 && not (Set.member id summary.changed)
-    if Option.map (fun loop -> loop.kind) fn.traversal = Some Anf.Folding then
+    let traversal =
+      match fn.traversal with
+      | Some { kind = (Anf.Folding | Anf.Returning { callback = true | _ }) | _ } -> true
+      | _ -> false
+    if traversal then
       match (fn.arguments, Set.toList (Set.fromList (Dict.values summary.arities))) with
       | (parameter :: _, [arity]) ->
         let target = { arity = arity, parameter = parameter }

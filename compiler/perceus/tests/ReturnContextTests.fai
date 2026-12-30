@@ -57,6 +57,17 @@ let rebuilt ctx =
     RuntimeStats.count "the result fits in the input" (40 * n + 16) stats.peakLiveBytes
   ])
 
+let callback captured ctx =
+  let n = 100001
+  let name = if captured then "returnCaptured" else "returnPartial"
+  let extra = n * n - triangular n
+  let value = if captured then n + extra else n - extra
+  RuntimeStats.measure ctx name n value (fun stats -> Expect.all [
+    RuntimeStats.count "only the input occupies the heap" (2 * n + 1) stats.allocations,
+    RuntimeStats.count "no heap closure" 0 stats.closureAllocations,
+    RuntimeStats.count "no heap partial" 0 stats.partialAllocations
+  ])
+
 type Tree =
   | Leaf Int
   | Minus Tree Tree
@@ -102,6 +113,80 @@ let floating x =
   let result = choose (Prefer (Number x) (Number 0.0))
   Expect.equal Int.toString (Float.toBits x) (Float.toBits result)
 
+type Reduction 'a =
+  | Item 'a
+  | Merge (Reduction 'a) (Reduction 'a)
+
+let reduce op input =
+  match input with
+  | Item x -> x
+  | Merge a b -> op (reduce op a) (reduce op b)
+
+let saved bias t = reduce (fun l r x -> l x - r x + bias) t
+
+let escaped _ =
+  let input = Merge (Item (fun n -> n * 4)) (Item (fun n -> n * 2))
+  let f = saved 17 input
+  Expect.all [Expect.equal Int.toString 19 (f 1), Expect.equal Int.toString 37 (f 10)]
+
+let reentrant _ =
+  let input = Merge (Item 5) (Merge (Item 3) (Item 8))
+  let combine a b = a - b + reduce (fun x y -> x + y) input
+  Expect.equal Int.toString 10 (reduce combine input)
+
+sharedCallbacks : Test.Context -> Test.Check / { Concurrency }
+let sharedCallbacks ctx =
+  let c = ctx.runtime.concurrency
+  let seen = c.channel 1
+  let resume = c.channel 1
+  let left x y =
+    let _ = c.send seen (x, y)
+    let _ = c.recv resume
+    x - y
+  let right x y =
+    let item = c.recv seen
+    let _ = c.send resume ()
+    if item = Some (x, y) then x - y else 999
+  let subtree = Merge (Merge (Item 11) (Item 5)) (Item 2)
+  let input = Merge (Merge subtree (Item 9)) subtree
+  let (a, b) = Async.parallel2 c (fun _ -> reduce left input) (fun _ -> reduce right input)
+  Expect.all [
+    Expect.equal Int.toString (-9) a,
+    Expect.equal Int.toString (-9) b,
+    Expect.equal Int.toString 45 (reduce (fun x y -> x + y) input)
+  ]
+
+type Trace =
+  | One Int
+  | Around Int Trace Int Trace Int
+
+let visit read t =
+  match t with
+  | One x -> read x
+  | Around first left middle right last ->
+    let a = read first
+    let b = visit read left
+    let c = read middle
+    let d = visit read right
+    let e = read last
+    a - b + c - d + e
+
+order : Test.Context -> Test.Check / { Concurrency }
+let order ctx =
+  let c = ctx.runtime.concurrency
+  let events = c.channel 9
+  let record n =
+    let _ = c.send events n
+    n
+  let inner = Around 2 (One 3) 4 (One 5) 6
+  let result = visit record (Around 1 inner 7 (One 8) 9)
+  let _ = c.close events
+  let observed = Async.collect c events
+  Expect.all [
+    Expect.equal Int.toString 5 result,
+    Expect.isTrue "all calls stay on their original side of each visit" (observed = List.range 1 10)
+  ]
+
 tests : Test.Suite Test.Context { Concurrency, Env, ProcessHost.Process }
 let tests = Test.describe "return context storage" [
   Test.test "left-deep subtraction uses the consumed forks" (deep true),
@@ -113,6 +198,12 @@ let tests = Test.describe "return context storage" [
   Test.test "repeated evaluation retains a bounded working set" repeated,
   Test.test "a helper can select an existing child after both recursive calls" simplified,
   Test.test "a conditional helper can spend the pending cell on its result" rebuilt,
+  Test.test "a captured combiner survives deep descent without heap closure storage" (callback true),
+  Test.test "a partial combiner survives deep descent without heap partial storage" (callback false),
+  Test.test "a returned partial application retains its combiner" escaped,
+  Test.test "a callback can reduce a retained subtree again" reentrant,
+  Test.test "two callbacks can suspend while sharing the same subtrees" sharedCallbacks,
+  Test.test "prefix, middle and suffix effects keep their order" order,
   Test.property "shared subtrees preserve operation order and wrapping" (Test.list Test.int) arithmetic,
   Test.property "a saved Float retains its exact bits" Test.floatAll floating
 ]

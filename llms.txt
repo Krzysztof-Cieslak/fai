@@ -3395,7 +3395,9 @@ Build/run it with `fai run Tasks.fai`; check the laws with `fai test Tasks.fai`.
   can use the caller's frame even when it captures a value.
   Postorder computations such as `eval left - eval right` can also use a
   loop. The compiler saves the pending operand, then the first result,
-  in consumed input cells. See `samples/Postorder.fai`. A `contextRejected`
+  in consumed input cells. A function passed unchanged can combine the
+  results or read each leaf. Its own costs are separate from the traversal
+  bound. See `samples/Postorder.fai`. A `contextRejected`
   finding explains why a candidate kept the recursive calls.
   A single recursive result added to an evaluated `Int` can also use a hidden
   accumulator, relying on exact wrapping integer addition. Float sums retain

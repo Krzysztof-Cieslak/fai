@@ -1442,7 +1442,7 @@ let traversal ctx fn final sum original =
     let candidate = if sum then original () else Ok (fn, final, false)
     match candidate with
     | Ok (body, built, _) ->
-      match ReturnContexts.optimize name body with
+      match ReturnContexts.optimize ctx.typed body with
       | Ok optimized -> (optimized, built)
       | Err why -> ({ selected with contextFailure = Some why }, final)
     | Err _ -> (selected, final)

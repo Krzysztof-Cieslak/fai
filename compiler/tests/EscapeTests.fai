@@ -64,6 +64,9 @@ let treeMap =
 let treeFold =
   "type T 'a = Leaf 'a | Fork (T 'a) 'a (T 'a)\nlet visit f s t = match t with | Leaf x -> f s x | Fork l x r -> visit f (f (visit f s l) x) r\n"
 
+let postorder =
+  "type T 'a = Leaf 'a | Fork (T 'a) (T 'a)\nlet visit f t = match t with | Leaf x -> x | Fork a b -> f (visit f a) (visit f b)\n"
+
 let pending =
   "type T 'a = End | Fork (T 'a) 'a (T 'a)\nlet visit f s t = match t with | End -> s | Fork l x r -> visit f (f x (visit f s r)) l\n"
 
@@ -206,6 +209,14 @@ let tests = Test.describe "callback storage and escape" [
     stackCase (treeMap ++ "let make n t = visit (fun i -> n + i) t") "FAI_STACK_CLOSURE_DESC"),
   Test.test "a tree fold can use the caller's partial application" (fun _ ->
     stackCase (treeFold ++ "let step k a b = k + a + b\nlet make n t = visit (step n) 0 t") "FAI_STACK_PAP_DESC"),
+  Test.test "a callback applied only after both children constrains arity" (fun _ -> profile postorder "visit" [
+    Escape.Applied 2,
+    Escape.Retained
+  ]),
+  Test.test "a postorder combiner stays in its caller's frame" (fun _ ->
+    stackCase (postorder ++ "let make n t = visit (fun a b -> n + a - b) t") "FAI_STACK_CLOSURE_DESC"),
+  Test.test "a partially applied combiner can be the traversal result" (fun _ ->
+    cells (postorder ++ "let make n t = visit (fun a b x -> n + a x - b x) t") heap),
   Test.test "an under-applied map callback can escape inside a leaf" (fun _ ->
     cells (treeMap ++ "let make n t = visit (fun i j -> i + j + n) t") heap),
   Test.test "a partial application only on resumption still retains the target" (fun _ ->

@@ -338,15 +338,15 @@ class TraversalTests(unittest.TestCase):
 class ReturnTraversalTests(unittest.TestCase):
     def setUp(self):
         self.points = [
-            {"push": 9, "resume": 5, "target": 1, "child": 17,
+            {"push": 9, "resume": 5, "target": 1, "child": 17, "needsCallback": False,
              "cells": [[1, 2]], "saved": [[18, 21]]},
-            {"push": 5, "resume": 6, "target": 1, "child": 21,
+            {"push": 5, "resume": 6, "target": 1, "child": 21, "needsCallback": False,
              "cells": [[4, 2]], "saved": [[3, 26]]},
         ]
         self.fn = {
             "parameters": [0], "loans": [], "signature": {"arguments": ["word"], "result": "int"},
             "compactFields": [[i, "uniform"] for i in (17, 18, 20, 21, 24)],
-            "traversal": ["return", 1, 2, {"entries": [1], "points": self.points}],
+            "traversal": ["return", 1, 2, {"callback": False, "entries": [1], "points": self.points}],
         }
         self.types = {i: "word" for i in range(28)}
         self.types.update({i: "int" for i in (3, 6, 7, 9, 11, 12, 14, 26, 27)})
@@ -455,6 +455,116 @@ class ReturnTraversalTests(unittest.TestCase):
     def test_repeated_register_cannot_forge_a_private_load(self):
         self.blocks[7]["steps"].append(["eval", 25, 0, ["field", 1, 2], [4], None])
         with self.assertRaisesRegex(ValueError, "repeated return register"):
+            self.verify()
+
+    def invariant(self, cursors):
+        self.fn.update(parameters=[40, 0], loans=list(cursors), cursors=list(cursors))
+        self.fn["signature"]["arguments"].insert(0, "word")
+        for label, reg in ((0, 40), (1, 41), (2, 42)):
+            self.types[reg] = "word"
+            self.blocks[label]["params"].insert(0, reg)
+        for label, reg in ((0, 40), (9, 41), (7, 41), (5, 42), (6, 42)):
+            self.blocks[label]["exit"][2].insert(0, reg)
+        self.verify()
+        return ownership.cursor_aliases(self.fn, self.types, self.blocks, {40})
+
+    def test_invariant_loan(self):
+        self.assertEqual(self.invariant([40, 41, 42]), {40, 41, 42})
+
+    def test_missing_resume_loan(self):
+        with self.assertRaisesRegex(ValueError, "invalid invariant return loans"):
+            self.invariant([40, 41])
+
+    def test_input_cannot_borrow_an_invariant_slot(self):
+        with self.assertRaisesRegex(ValueError, "invalid invariant return loans"):
+            self.invariant([0, 40, 41, 42])
+
+
+class ReturnCallbackTests(unittest.TestCase):
+    """The suspended unary call has one link and invokes its callback on return."""
+
+    def setUp(self):
+        self.point = {"push": 7, "resume": 4, "target": 1, "child": 16,
+                      "cells": [[4, 1]], "saved": [], "needsCallback": True}
+        self.fn = {
+            "parameters": [0, 1], "loans": [], "signature": {"arguments": ["word", "word"], "result": "word"},
+            "compactFields": [[16, "uniform"], [20, "uniform"]],
+            "traversal": ["return", 1, 2, {"callback": True, "entries": [1], "points": [self.point]}],
+        }
+        self.types = {i: "word" for i in range(36)}
+        self.types.update({i: "int" for i in (3, 7, 11, 12, 13, 18, 19, 21, 22, 23, 28)})
+
+        def block(exit, *steps, params=()):
+            return {"exit": exit, "params": list(params), "inherited": [],
+                    "steps": [["eval", reg, 0, op, operands, None] for reg, op, operands in steps]}
+
+        self.blocks = {
+            0: block(["jump", 1, [0, 11, 1, 10]], (10, ["immediate", 1], []),
+                     (11, ["literal", 0], []), params=[0, 1]),
+            2: block(["branch", 14, 3, 4], (12, ["tag", ["mixed"]], [9]),
+                     (13, ["literal", 0], []), (14, ["compare", "="], [13, 12]), params=[6, 7, 8, 9]),
+            3: block(["return", 8]),
+            1: block(["branch", 15, 7, 8], (15, ["immediate", 3], []), params=[2, 3, 4, 5]),
+            7: block(["jump", 1, [2, 19, 16, 17]], (16, ["field", 0, 1], [4]), (17, ["make", 1], [5]),
+                     (18, ["literal", 1], []), (19, ["arithmetic", "+"], [3, 18])),
+            4: block(["branch", 24, 11, 12], (20, ["field", 0, 1], [9]), (21, ["literal", -1], []),
+                     (22, ["arithmetic", "+"], [7, 21]), (23, ["literal", 0], []),
+                     (24, ["compare", "="], [23, 22])),
+            11: block(["jump", 13, [25]], (25, ["immediate", 1], [])),
+            12: block(["jump", 13, [6]]),
+            13: block(["jump", 2, [26, 22, 27, 20]], (27, ["apply"], [6, 8]), params=[26]),
+            8: block(["branch", 29, 14, 15], (28, ["literal", 0], []), (29, ["compare", "="], [28, 3])),
+            14: block(["jump", 16, [30]], (30, ["immediate", 1], [])),
+            15: block(["jump", 16, [2]]),
+            16: block(["jump", 2, [31, 3, 4, 5]], params=[31]),
+        }
+
+    def verify(self):
+        ownership.traversal(self.fn, self.types, self.blocks)
+
+    def test_verified_postorder_application(self):
+        self.verify()
+
+    def test_initial_demand(self):
+        self.blocks[0]["steps"][1][3][1] = 1
+        with self.assertRaisesRegex(ValueError, "invalid initial callback count"):
+            self.verify()
+
+    def test_changed_demand_bit(self):
+        self.point["needsCallback"] = False
+        self.blocks[7]["exit"][2][1] = 3
+        with self.assertRaisesRegex(ValueError, "wrong pending callback demand"):
+            self.verify()
+
+    def test_missing_first_owner(self):
+        self.blocks[7]["exit"][2][1] = 3
+        with self.assertRaisesRegex(ValueError, "wrong return callback count"):
+            self.verify()
+
+    def test_wrong_decrement(self):
+        self.blocks[4]["steps"][1][3][1] = -2
+        with self.assertRaisesRegex(ValueError, "wrong return callback count"):
+            self.verify()
+
+    def test_early_terminal_use(self):
+        self.blocks[4]["exit"][2:] = [12, 11]
+        with self.assertRaisesRegex(ValueError, "invalid return callback handoff"):
+            self.verify()
+
+    def test_callback_used_as_its_own_operand(self):
+        self.blocks[13]["steps"][0][4][1] = 6
+        with self.assertRaisesRegex(ValueError, "wrong return callee"):
+            self.verify()
+
+    def test_cannot_apply_the_optional_carry(self):
+        self.blocks[13]["steps"][0][4][0] = 26
+        with self.assertRaisesRegex(ValueError, "wrong return callee"):
+            self.verify()
+
+    def test_final_application_must_consume_its_owner(self):
+        self.blocks[13]["steps"][0][3][0] = "applyBorrowed"
+        self.blocks[13]["steps"].append(["drop", 6])
+        with self.assertRaisesRegex(ValueError, "last callback must consume"):
             self.verify()
 
 

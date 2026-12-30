@@ -44,6 +44,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Eligible postorder reductions now use a constant amount of native stack.
   The compiler saves pending work in consumed input nodes, copying when
   shared. Full-width integer results use unboxed private slots.
+  A callback can run between visits or combine completed results. The last
+  application can consume its captured owners at their original last use.
+  Read-only arguments passed unchanged can stay borrowed across all visits.
 - The compiler writes tokens directly into arrays and releases temporary
   layout data after parsing. Ordinary checks keep the standard library's
   syntax and referenced names without retaining its token buffers. Type

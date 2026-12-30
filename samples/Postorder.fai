@@ -32,3 +32,14 @@ let simplify expression =
   | _ -> expression
 example: simplify (Add (Add (Number 0) (Number 9)) (Number 0)) = Number 9
 forall e: eval (simplify e) = eval e
+
+/// Visit each number in evaluation order before using its value.
+public evalWith : (Int -> Int / 'e) -> Expr -> Int / 'e
+let evalWith read expression =
+  match expression with
+  | Number n -> read n
+  | Add a b -> evalWith read a + evalWith read b
+  | Sub a b -> evalWith read a - evalWith read b
+  | Mul a b -> evalWith read a * evalWith read b
+example: evalWith (fun n -> n + 1) (Mul (Number 2) (Number 3)) = 12
+forall e: evalWith identity e = eval e
