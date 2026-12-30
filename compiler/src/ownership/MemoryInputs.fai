@@ -420,11 +420,13 @@ let traversal fn params sizes =
     let slot i ids = Option.withDefault (-1) (List.head (List.drop i ids))
     let root = slot index source.arguments
     let cursor = slot index loop.down.params
-    let pending = slot (index + 1) loop.up.params
+    let folding = loop.kind = Anf.Folding
+    let pending = slot (if folding then index else index + 1) loop.up.params
     let forwarded table (i, id) =
       let value = MemoryCost.held (Dict.getOr MemoryCost.Other id params)
       Dict.insert (slot i loop.down.params) value (Dict.insert (slot i loop.up.params) value table)
-    let invariant = List.foldl forwarded params (indexed (List.take index source.arguments))
+    let constant = if folding then 1 else index
+    let invariant = List.foldl forwarded params (indexed (List.take constant source.arguments))
     let tree =
       match Dict.get root params with
       | Some (MemoryCost.Formal i) -> Dict.insert cursor (MemoryCost.Descendant i) invariant

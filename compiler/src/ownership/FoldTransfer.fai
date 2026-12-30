@@ -1,0 +1,297 @@
+module FoldTransfer
+
+// A fold packs the remaining arguments of one callback and the next
+// subtree beside a single parent link. Independently check the stack
+// discipline on the owned graph before assigning any frame storage.
+internal type Open = { fields : Dict Int Int, rest : List Owned.Step, width : Int }
+
+internal type Plan = {
+  builds : Set Int,
+  depth : Int,
+  frame : Int,
+  level : Int,
+  opens : Dict Int Open,
+  width : Int
+}
+
+type Proof = {
+  blocks : Dict Int Owned.Block,
+  fn : Owned.Function,
+  incoming : Dict Int (List Owned.Block),
+  loop : Anf.Traversal,
+  parent : Int,
+  root : Int
+}
+
+let at i slots = Option.withDefault (-1) (List.head (List.drop i slots))
+
+let definition id steps =
+  match steps with
+  | [] -> None
+  | Owned.Eval b _ :: tail -> if b.id = id then Some b.op else definition id tail
+  | _ :: tail -> definition id tail
+
+let increment steps id before delta =
+  match definition id steps with
+  | Some (Anf.Arithmetic "+" source change) ->
+    source = before && definition change steps = Some (Anf.Literal delta)
+  | _ -> false
+
+let separate id step =
+  match step with
+  | Owned.Dup v | Owned.Drop v | Owned.Reset v -> id <> v
+  | Owned.Eval b _ -> not (List.member id (Anf.inputs b.op))
+
+let unique id args steps =
+  List.length (List.filter (fun i -> i = id) args) = 1 && List.all (separate id) steps
+
+let owned fn id = Dict.get id fn.original.repr = Some Anf.Word && not (Set.member id fn.loans)
+
+let predecessors table block =
+  let add known label = Dict.insert label (block :: Dict.getOr [] label known) known
+  List.foldl add table (Anf.targets block.exit)
+
+let incoming proof label = Dict.getOr [] label proof.incoming
+
+let soleEdge proof source target =
+  match incoming proof target with
+  | [block] -> block.label.id = source
+  | _ -> false
+
+let application step =
+  match step with
+  | Owned.Eval { id, op = (Anf.Apply callee args | Anf.ApplyBorrowed callee args) | _ } None -> [
+    (id, callee, args)
+  ]
+  | _ -> []
+
+let read proof step =
+  match step with
+  | Owned.Eval { id, op = Anf.Field root _ _ | _ } None ->
+    root = proof.root && owned proof.fn id && Dict.member id proof.fn.original.compactFields
+  | _ -> false
+
+let push proof depth state path block =
+  match (block.exit, path.children) with
+  | (Anf.Jump target ([callback, acc, child, frame, next] as args), [a, b]) ->
+    if target <> proof.loop.down.id || [callback, acc] <> List.take 2 proof.loop.down.params then
+      []
+    else
+      let op id = definition id block.steps
+      match op frame with
+      | Some (Anf.Make tag fields) ->
+        let width = path.width
+        let index = List.range 0 width
+        let input i = if i = a then child else at i fields
+        let field i = op (input i) = Some (Anf.Field proof.root i width)
+        let valid i = field i || (i <> a && i <> b && op (input i) = Some (Anf.Immediate 1))
+        let saved = List.filter field index
+        let complete = List.length (List.filter (read proof) block.steps) = List.length saved
+        let moved =
+          owned proof.fn child && unique frame args block.steps && unique child args block.steps
+        if tag = state && List.length fields = width && at a fields = proof.parent && List.all valid index && List.all (owned proof.fn) fields && complete && moved && increment block.steps next depth 1 then
+          [(frame, saved)]
+        else
+          []
+      | _ -> []
+  | _ -> []
+
+// All occupied slots must be transferred once in order, with no
+// intervening calls. An omitted slot was verified as Unit on the push.
+let projections fn frame width previous fields steps =
+  match steps with
+  | Owned.Eval { id, op = Anf.Field base i n | _ } None :: rest ->
+    if base = frame && width = n && previous < i && i < width && owned fn id && Dict.get id fn.original.compactFields = Some ValueShape.Uniform then
+      projections fn frame width i (Dict.insert i id fields) rest
+    else
+      None
+  | Owned.Drop owner :: rest ->
+    if owner = frame then Some { fields = fields, rest = rest, width = width } else None
+  | _ -> None
+
+// The next accumulator is either the completed subtree's result or the
+// result of one invocation using that value and every saved payload.
+let resumed loop group parent child result =
+  let acc = at 1 loop.up.params
+  let payload = List.filter (fun id -> id <> parent && id <> child) (Dict.values group.fields)
+  match List.concatMap application group.rest with
+  | [] -> result = acc && List.isEmpty payload
+  | [(id, callee, args)] ->
+    result = id && callee = at 0 loop.up.params && List.sort args = List.sort (acc :: payload)
+  | _ -> false
+
+let pop proof plan path saved block =
+  match (block.exit, path.children, projections proof.fn plan.frame path.width (-1) Dict.empty block.steps) with
+  | (Anf.Jump target ([callback, result, child, parent, next] as args), [a, b], Some group) ->
+    let slot i = Dict.get i group.fields
+    let isolated id = unique id args group.rest
+    let links = slot a = Some parent && slot b = Some child && isolated parent && isolated child
+    let state =
+      resumed proof.loop group parent child result && increment group.rest next plan.level (-1)
+    if target = proof.loop.down.id && callback = at 0 proof.loop.up.params && Dict.keys group.fields = saved && links && state && List.all (separate plan.frame) group.rest then
+      Some group
+    else
+      None
+  | _ -> None
+
+let tested state tag block =
+  match block.exit with
+  | Anf.Branch flag yes no ->
+    match definition flag block.steps with
+    | Some (Anf.Compare "=" number observed) ->
+      if observed = tag && definition number block.steps = Some (Anf.Literal state) then
+        Some (yes, no)
+      else
+        None
+    | _ -> None
+  | _ -> None
+
+let valid path =
+  match path.children with
+  | [a, b] ->
+    path.width >= 2 && path.width <= 8 && a >= 0 && b >= 0 && a < path.width && b < path.width && a <> b && Option.isNone path.shell && path.tag >= 0 && path.tag <= 2047
+  | _ -> false
+
+// A correct tag test is useful only if it is the sole entrance to its
+// handler. In particular, no other edge can choose a different row width.
+let dispatch proof plan tag state previous label paths =
+  match paths with
+  | [] -> Some plan
+  | path :: more ->
+    let branch =
+      if List.isEmpty more then
+        Some (label, -1)
+      else
+        Option.andThen (tested state tag) (Dict.get label proof.blocks)
+    let constructors = List.concatMap (push proof plan.depth state path) proof.fn.blocks
+    match (branch, constructors) with
+    | (Some (here, other), [(id, saved)]) ->
+      let guarded = soleEdge proof previous label && (here = label || soleEdge proof label here)
+      let handler = if guarded then Dict.get here proof.blocks else None
+      match Option.andThen (pop proof plan path saved) handler with
+      | Some group ->
+        let next = { plan with
+          builds = Set.insert id plan.builds,
+          opens = Dict.insert here group plan.opens,
+          width = if path.width > plan.width then path.width else plan.width
+        }
+        dispatch proof next tag (state + 1) label other more
+      | _ -> None
+    | _ -> None
+
+// Only a leaf at depth zero can stop forwarding the callback. The
+// checked pair of predecessors is also what lets native emission hoist
+// the immutable closure test across both headers.
+let handoff proof depth block carry result =
+  let callback = at 0 proof.loop.down.params
+  let acc = at 1 proof.loop.down.params
+  let split last more =
+    match (last.exit, more.exit) with
+    | (Anf.Jump _ [unit], Anf.Jump _ [callee]) ->
+      if callee <> callback || definition unit last.steps <> Some (Anf.Immediate 1) then
+        false
+      else
+        match (incoming proof last.label.id, incoming proof more.label.id) with
+        | ([check], [other]) ->
+          check.label.id = other.label.id && tested 0 depth check = Some (last.label.id, more.label.id)
+        | _ -> false
+    | _ -> false
+  match List.concatMap application block.steps with
+  | [] -> carry = callback && result = acc
+  | [(id, callee, args)] ->
+    let unchanged = id = result && callee = callback && List.member acc args
+    if not unchanged || block.label.params <> [carry] then
+      false
+    else
+      match incoming proof block.label.id with
+      | [a, b] -> split a b || split b a
+      | _ -> false
+  | _ -> false
+
+let privateLinks proof plan done block =
+  let down = proof.loop.down.id
+  let up = proof.loop.up.id
+  let parent = proof.parent
+  let frame = plan.frame
+  let id = block.label.id
+  let opening = Dict.member id plan.opens
+  let privateSlot i = i = parent || i = frame
+  let safe step =
+    match step with
+    | Owned.Eval binding _ ->
+      match binding.op with
+      | Anf.Tag source TagLayout.Mixed -> source = frame && id = up || not (privateSlot source)
+      | Anf.Field source _ _ -> source = frame && opening || not (privateSlot source)
+      | Anf.Make _ fields -> Set.member binding.id plan.builds && not (List.member frame fields)
+      | op -> not (List.any privateSlot (Anf.inputs op))
+    | Owned.Drop owner -> (owner = frame && opening) || not (privateSlot owner)
+    | Owned.Reset owner | Owned.Dup owner -> not (privateSlot owner)
+  let edge dest drops =
+    let trap = Option.map (fun b -> b.exit) (Dict.get dest proof.blocks) = Some Anf.Trap
+    trap || List.all (fun i -> not (privateSlot i) || (i = frame && id = up && dest = done)) drops
+  let jump =
+    match block.exit with
+    | Anf.Jump target args ->
+      if id = 0 then
+        target = down && List.take 3 args = proof.fn.original.arguments && definition (at 3 args) block.steps = Some (Anf.Immediate 1) && definition (at 4 args) block.steps = Some (Anf.Literal 0)
+      else if target = down then
+        (opening || Set.member (at 3 args) plan.builds) && not (List.any privateSlot args)
+      else if target = up then
+        at 2 args = parent && at 3 args = plan.depth && not (List.any privateSlot (List.take 2 args)) && handoff proof plan.depth block (at 0 args) (at 1 args)
+      else
+        not (List.any privateSlot args)
+    | Anf.Branch flag yes no -> not (privateSlot flag) && edge yes block.yes && edge no block.no
+    | Anf.Return result -> id = done && result = at 1 proof.loop.up.params
+    | Anf.Trap -> true
+    | _ -> false
+  jump && List.all safe block.steps
+
+let verify proof plan block =
+  let tag step =
+    match step with
+    | Owned.Eval { id, op = Anf.Tag base TagLayout.Mixed | _ } None ->
+      if base = plan.frame then [id] else []
+    | _ -> []
+  match List.concatMap tag block.steps with
+  | [id] ->
+    match tested 0 id block with
+    | Some (done, pending) ->
+      match dispatch proof plan id 1 block.label.id pending proof.loop.paths with
+      | Some result ->
+        let final = Option.map (fun b -> b.exit) (Dict.get done proof.blocks)
+        let terminal =
+          soleEdge proof block.label.id done && final = Some (Anf.Return (at 1 proof.loop.up.params))
+        if terminal && Dict.size result.opens = List.length proof.loop.paths && List.all (privateLinks proof result done) proof.fn.blocks then
+          Some result
+        else
+          None
+      | _ -> None
+    | _ -> None
+  | _ -> None
+
+internal inspect : Owned.Function -> Anf.Traversal -> Option Plan
+let inspect fn loop =
+  let blocks = Dict.fromList (List.map (fun b -> (b.label.id, b)) fn.blocks)
+  let header n label =
+    let matching b = b.label = label && Set.isEmpty b.inherited
+    label.id <> 0 && List.length label.params = n + 1 && List.all (owned fn) (List.take n label.params) && Dict.get (at n label.params) fn.original.repr = Some Anf.Raw && List.any matching fn.blocks
+  if loop.kind <> Anf.Folding || List.length fn.original.arguments <> 3 || loop.up.id = loop.down.id || not (header 4 loop.down && header 3 loop.up) || List.isEmpty loop.paths || List.length loop.paths > 8 || not (List.all valid loop.paths) then
+    None
+  else
+    let proof = {
+      blocks = blocks,
+      fn = fn,
+      incoming = List.foldl predecessors Dict.empty fn.blocks,
+      loop = loop,
+      parent = at 3 loop.down.params,
+      root = at 2 loop.down.params
+    }
+    let plan = {
+      builds = Set.empty,
+      depth = at 4 loop.down.params,
+      frame = at 2 loop.up.params,
+      level = at 3 loop.up.params,
+      opens = Dict.empty,
+      width = 0
+    }
+    Option.andThen (verify proof plan) (Dict.get loop.up.id blocks)

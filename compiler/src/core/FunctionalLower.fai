@@ -1429,7 +1429,10 @@ let lower ctx index captures params root scan =
   let complete fn =
     let traversal =
       if ctx.self && ctx.options.loops && ctx.options.constructors && Dict.isEmpty ctx.routes then
-        ReusableContexts.optimize ctx.typed final fn
+        if List.length fn.arguments = 3 then
+          FoldContexts.optimize ctx.typed final fn
+        else
+          ReusableContexts.optimize ctx.typed final fn
       else
         fn
     let known = if index < 0 then parameterCounts ctx.typed traversal else traversal

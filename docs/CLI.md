@@ -1231,6 +1231,11 @@ reports a constant traversal stack. The `uniqueGraph` condition lets the
 compiler reuse the nodes throughout all descents, including a nested product
 when its fields supply a second reusable cell. A callback can have its own
 allocation and stack costs.
+For a fold that passes an accumulator through two subtrees, `contextLoop`
+can also keep the second child pending until the first has returned.
+The first 32 pending levels have bounded frame storage for shared nodes.
+Deeper shared paths can need temporary heap cells. The unconditional bound
+accounts for this possibility even when a particular input fits in the frame.
 
 The analyzer counts the base case once when at most one call into the same
 recursive group is possible along each path. Work before descent or after

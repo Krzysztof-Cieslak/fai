@@ -1,0 +1,160 @@
+module TreeFoldTests
+
+// A skewed input has one more leaf than fork. Retaining it can require
+// additional pending cells only beyond the fixed native slots.
+let branch n shared extra ctx =
+  let name = if shared then "treeFoldRetained" else "treeFold"
+  let total = (if shared then 2 else 1) * n + n * (n + 1) / 2
+  let count = 2 * n + 1 + extra
+  let bytes = 40 * n + 16 + 24 * extra
+  RuntimeStats.measure ctx name n total (fun stats -> Expect.all [
+    RuntimeStats.count "one pending slot per first child" count stats.allocations,
+    RuntimeStats.count "only two-field cells can spill" bytes stats.allocatedBytes,
+    RuntimeStats.count "maximum path storage" bytes stats.peakLiveBytes
+  ])
+
+let tail ctx =
+  let n = 100001
+  RuntimeStats.measure ctx "treeFoldTail" n (2 * n + n * (n + 1) / 2) (fun stats ->
+    RuntimeStats.count "there is only one pending sibling at a time" (2 * n + 1) stats.allocations)
+
+let balanced ctx =
+  RuntimeStats.measure ctx "treeFoldBalanced" 15 65536 (fun stats -> Expect.all [
+    RuntimeStats.count "one input shared between two folds" 65535 stats.allocations,
+    RuntimeStats.count "no heap scratch at any of the fifteen levels" (32767 * 24 + 32768 * 16) stats.peakLiveBytes
+  ])
+
+// The fixed Leaf 33 at the base is a permanent literal. The remaining
+// 33 leaves and forks are constructed inside the measurement window.
+let repeated =
+  RuntimeStats.bounded "treeFoldAgain" 257 65537 (fun n ->
+    594 * n + 33) (fun n stats -> Expect.all [
+    RuntimeStats.count "exactly one overflow per traversal" (66 + n) stats.allocations,
+    RuntimeStats.count "the previous overflow is dead" 67 stats.peakLiveObjects
+  ])
+
+let padding shared ctx =
+  let n = 100001
+  let odd = (n + 1) / 2
+  let bytes = 48 * odd + 24 * (n / 2)
+  let extra = if shared then n - 32 else 0
+  let copies = if shared then bytes - 16 * (24 + 48) else 0
+  let name = if shared then "treeFoldPaddedShared" else "treeFoldPadded"
+  RuntimeStats.measure ctx name n (odd * odd + (if shared then
+    odd
+  else
+    0)) (fun stats -> Expect.all [
+    RuntimeStats.count "each saved node keeps its own width" (n + extra) stats.allocations,
+    RuntimeStats.count "ignored slots hold no boxed padding" (bytes + copies) stats.allocatedBytes,
+    RuntimeStats.count "no second path during the final fold" (bytes + copies) stats.peakLiveBytes
+  ])
+
+type Tree 'a =
+  | Tip 'a
+  | Branch (Tree 'a) 'a (Tree 'a)
+  | Split (Tree 'a) (Tree 'a)
+
+let forward f state tree =
+  match tree with
+  | Tip x -> f state x
+  | Branch l x r -> forward f (f (forward f state l) x) r
+  | Split l r -> forward f (forward f state l) r
+
+let backward f state tree =
+  match tree with
+  | Tip x -> f x state
+  | Branch l x r -> backward f (f x (backward f state r)) l
+  | Split l r -> backward f (backward f state r) l
+
+let build xs =
+  let step (tree, items) x =
+    if x % 2 = 0 then
+      (Branch (Tip (x + 1)) x tree, (x + 1) :: x :: items)
+    else
+      (Split tree (Tip x), List.append items [x])
+  List.foldl step (Tip 0, [0]) xs
+
+let order xs =
+  let (tree, items) = build xs
+  let duplicate = Split tree tree
+  let expected = List.append items items
+  let a = forward (fun acc x -> x :: acc) [] duplicate
+  let b = backward (fun x acc -> x :: acc) [] duplicate
+  Expect.all [
+    Expect.isTrue "left-first threading" (a = List.reverse expected),
+    Expect.isTrue "right-first threading" (b = expected),
+    Expect.isTrue "the original is still usable" (backward (fun x acc -> x :: acc) [] tree = items)
+  ]
+
+let long i tree = if i = 0 then tree else long (i - 1) (Branch tree i (Tip (-i)))
+
+overlap : Test.Context -> Test.Check / { Concurrency }
+let overlap ctx =
+  let input = long 65 (Tip 0)
+  let c = ctx.runtime.concurrency
+  let sent = c.channel 1
+  let seen = c.channel 1
+  let producer count x =
+    let _ = c.send sent x
+    let _ = c.recv seen
+    count + 1
+  let consumer count x =
+    let expected = c.recv sent
+    let _ = c.send seen ()
+    if expected = Some x && count >= 0 then count + 1 else -1
+  let (a, b) =
+    Async.parallel2 c (fun _ -> forward producer 0 input) (fun _ -> forward consumer 0 input)
+  let values = backward (fun x rest -> x :: rest) [] input
+  let expected = 0 :: List.concatMap (fun x -> [x, -x]) (List.reverse (List.range 1 66))
+  Expect.all [
+    Expect.equal Int.toString 131 a,
+    Expect.equal Int.toString 131 b,
+    Expect.isTrue "the shared nodes retain their original fields" (values = expected)
+  ]
+
+let reentrant _ =
+  let input = long 53 (Tip 1)
+  let nested n x = n + forward (fun s y -> s + y) x input
+  let first = forward nested 0 input
+  let second = forward (fun total x -> total + x) 0 input
+  Expect.all [Expect.equal Int.toString 108 first, Expect.equal Int.toString 1 second]
+
+type RangeTree 'a =
+  | End
+  | Within 'a (RangeTree 'a) (RangeTree 'a) 'a
+
+let consume f state t =
+  match t with
+  | End -> state
+  | Within low l r high -> consume f (f high (consume f state l) low) r
+
+let arguments _ =
+  let nest t i = Within i t End (-i)
+  let input = List.foldl nest End (List.range 1 129)
+  let build hi acc lo = hi :: lo :: acc
+  let pairs = List.concatMap (fun i -> [-i, i]) (List.reverse (List.range 1 129))
+  let read tail = consume build tail input
+  Expect.all [
+    Expect.isTrue "saved endpoints straddle the accumulator" (read [] = pairs),
+    Expect.isTrue "a second traversal can consume the pending nodes" (read [
+      0
+    ] = List.append pairs [0])
+  ]
+
+tests : Test.Suite Test.Context { Concurrency, Env, ProcessHost.Process }
+let tests = Test.describe "tree fold storage" [
+  Test.test "an unshared left spine recycles every pending node" (branch 100001 false 0),
+  Test.test "a shared path just below the frame limit" (branch 31 true 0),
+  Test.test "a shared path at the frame limit" (branch 32 true 0),
+  Test.test "only the first overflow requires a copy" (branch 33 true 1),
+  Test.test "a deep shared path preserves the source and uses a bounded stack" (branch 100001 true 99969),
+  Test.test "the final child does not retain its parent" tail,
+  Test.test "two reads of a balanced tree have no per-node traffic" balanced,
+  Test.test "repeated overflow retains only one pending cell" repeated,
+  Test.test "different widths and unused fields share one traversal" (padding false),
+  Test.test "mixed shared frames recover the right slots" (padding true),
+  Test.property "shared branches visit each occurrence in either direction" (Test.list Test.int) order,
+  Test.test "two workers can suspend across both kinds of storage" overlap,
+  Test.test "two saved fields keep their order through a deep continuation" arguments,
+  Test.test "a callback can fold the same input again" reentrant
+]

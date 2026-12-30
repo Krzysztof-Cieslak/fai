@@ -229,6 +229,7 @@ let validLoop fn loop =
 internal valid : Owned.Function -> Bool
 let valid fn =
   match fn.original.traversal with
+  | Some ({ kind = Anf.Folding | _ } as loop) -> Option.isSome (FoldTransfer.inspect fn loop)
   | Some loop -> validLoop fn loop
   | None -> true
 

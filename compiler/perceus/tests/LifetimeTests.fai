@@ -948,6 +948,67 @@ type Boundary 'a =
   | Between 'a (Boundary 'a) (Boundary 'a) 'a
   | Several (Boundary 'a) (Boundary 'a) (Boundary 'a)
 
+let foldTree f state t =
+  match t with
+  | Tip x -> f state x
+  | Fork a b -> foldTree f (foldTree f state a) b
+
+stepWithFile : FileSystem -> Path -> Io.Temporary -> Test.Check -> Int -> Test.Check / { FileSystem }
+let stepWithFile fs path temp state n =
+  let read = fs.temporaryPath temp
+  Expect.all [
+    state,
+    Expect.isTrue "the fold received its saved file" (read = Ok path),
+    exists fs path (n <> 3)
+  ]
+
+foldCallback : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let foldCallback rt path temp =
+  let input = Fork (Fork (Tip 0) (Tip 1)) (Fork (Tip 2) (Tip 3))
+  foldTree (stepWithFile rt.fs path temp) Test.pass input
+
+type Tagged 'a =
+  | Site 'a
+  | Tagged (Tagged 'a) Io.Temporary (Tagged 'a)
+
+let skipTag f state tree =
+  match tree with
+  | Site x -> f state x
+  | Tagged l _ r -> skipTag f (skipTag f state l) r
+
+ignoredTag : Bool -> Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let ignoredTag shared rt path temp =
+  let input = Tagged (Site 1) temp (Site 2)
+  let step state _ = Expect.all [state, exists rt.fs path shared]
+  if shared then
+    let result = skipTag step Test.pass input
+    match input with
+    | Tagged _ owner _ -> Expect.all [
+      result,
+      Expect.isTrue "the tag survived" (rt.fs.temporaryPath owner = Ok path)
+    ]
+    | _ -> Expect.fail "lost the original branch"
+  else
+    skipTag step Test.pass input
+
+foldPayload : Bool -> Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let foldPayload shared rt path temp =
+  let input = Fork (Tip (Some temp)) (Tip None)
+  let step state item =
+    match item with
+    | Some owner ->
+      Expect.isTrue "the first leaf owns the file" (rt.fs.temporaryPath owner = Ok path)
+    | None -> Expect.all [state, exists rt.fs path shared]
+  if shared then
+    let result = foldTree step Test.pass input
+    let held =
+      match input with
+      | Fork (Tip (Some owner)) _ -> rt.fs.temporaryPath owner = Ok path
+      | _ -> false
+    Expect.all [result, Expect.isTrue "the retained input kept its file" held]
+  else
+    foldTree step Test.pass input
+
 let visitBoundary f t =
   match t with
   | Item x -> Item (f x)
@@ -1035,6 +1096,11 @@ let tests = Test.describe "last use of native resources" [
   Test.test "a direct hash fold keeps its partial callback through the final call" (withOwner hashCallback),
   Test.test "the final leaf takes the last owner of a partial callback" (withOwner treeCallback),
   Test.test "the callback after the final child consumes its last saved owner" (withOwner finalBoundary),
+  Test.test "the final fold leaf can release its partial callback's saved owner" (withOwner foldCallback),
+  Test.test "a fold releases an ignored branch tag before the first leaf" (withOwner (ignoredTag false)),
+  Test.test "a retained branch owns its ignored tag during the fold" (withOwner (ignoredTag true)),
+  Test.test "a pending fold releases the first child before the next call" (withOwner (foldPayload false)),
+  Test.test "a shared fold keeps the first payload across the next call" (withOwner (foldPayload true)),
   Test.test "a pending right subtree does not retain a consumed left handle" (withOwner (treeOwner false)),
   Test.test "a retained tree keeps the left handle through the right callback" (withOwner (treeOwner true)),
   Test.test "partition transfers each file to its selected list" (withOwner partitionOwner),

@@ -1,0 +1,259 @@
+module FoldContexts
+
+// A threaded fold needs its parent only until the first child returns.
+// The second child inherits that parent's continuation. Store the link
+// in the first child's slot, padding ignored fields with Unit (FP²,
+// Appendix D). The accumulator and the callback stay in loop parameters.
+type Input = { acc : Int, apply : Int, fn : Anf.Function, root : Int, typed : FunctionInfo.Typed }
+
+type Node = {
+  args : List Int,
+  block : Int,
+  fields : List Anf.Binding,
+  first : Int,
+  number : Int,
+  origin : Int,
+  path : Anf.Path,
+  retained : Dict Int Int
+}
+
+let at i ids = Option.withDefault (-1) (List.head (List.drop i ids))
+
+let word fn id = Dict.get id fn.repr = Some Anf.Word
+
+let projection binding =
+  match binding.op with
+  | Anf.Field _ _ _ -> true
+  | _ -> false
+
+let projected input width known field =
+  match field.op with
+  | Anf.Field source i n ->
+    if source = input.root && width = n && word input.fn field.id && Dict.member field.id input.fn.compactFields then
+      Dict.insert field.id i known
+    else
+      known
+  | _ -> known
+
+// The callback between visits can consume the accumulator at any
+// argument position. Each other argument must be an independent field.
+// No payload, child or intermediate accumulator may be duplicated.
+let between input first result slots work =
+  match work with
+  | [] -> if first.id = result then Some ([], first.origin) else None
+  | [{ id, op = Anf.Apply callee args, origin }] ->
+    let column arg = if arg = first.id then -1 else Dict.getOr (-2) arg slots
+    let indices = List.map column args
+    if callee = input.apply && result = id && word input.fn id && List.length (List.filter (fun i ->
+      i = -1) indices) = 1 && not (List.member (-2) indices) then
+      Some (indices, origin)
+    else
+      None
+  | _ -> None
+
+let schedule input number label fields tail result last ctor =
+  let width = ctor.head.count
+  let slots = List.foldl (projected input width) Dict.empty fields
+  let index id = Dict.getOr (-1) id slots
+  match tail with
+  | ({ op = Anf.Direct name [callee, acc, child] | _ } as first) :: work ->
+    let a = index child
+    let b = index last
+    if name <> input.typed.body.id || callee <> input.apply || acc <> input.acc || a < 0 || b < 0 || a = b || not (word input.fn first.id) || Dict.size slots <> List.length fields then
+      None
+    else
+      match between input first result slots work with
+      | None -> None
+      | Some (args, site) ->
+        let used = a :: b :: List.filter (fun slot -> slot >= 0) args
+        let distinct = Set.fromList used
+        if Set.size distinct <> List.length fields || List.length used <> List.length fields || List.length args > 8 then
+          None
+        else
+          Some {
+            args = args,
+            block = label,
+            fields = fields,
+            first = child,
+            number = number,
+            origin = site,
+            path = { children = [a, b], shell = None, tag = ctor.head.tag, width = width },
+            retained = Dict.foldl (fun id i table -> Dict.insert i id table) Dict.empty slots
+          }
+  | _ -> None
+
+let plan input number block args =
+  let fields = List.takeWhile projection block.bindings
+  let tail = List.drop (List.length fields) block.bindings
+  let site = ContextPlan.sourceSite fields input.root
+  match (args, ContextPlan.arm input.typed site) with
+  | ([callback, result, last], Some (Functional.Pattern _ (Functional.Case name parts))) ->
+    let plain pattern =
+      match pattern with
+      | Functional.Pattern _ (Functional.Bind _ | Functional.Any) -> true
+      | _ -> false
+    match Dict.get name input.typed.targets with
+    | Some (FunctionInfo.Variant ctor) ->
+      if number <= 8 && callback = input.apply && List.all plain parts && ctor.head.count <= 8 && ctor.head.tag <= 2047 && TagLayout.scalars ctor = 0 then
+        schedule input number block.label.id fields tail result last ctor
+      else
+        None
+    | _ -> None
+  | _ -> None
+
+let base input block result =
+  let reads = List.takeWhile projection block.bindings
+  let own binding =
+    match binding.op with
+    | Anf.Field source _ _ -> source = input.root
+    | _ -> false
+  if not (List.all own reads) then
+    false
+  else
+    match List.drop (List.length reads) block.bindings with
+    | [] -> result = input.acc
+    | [{ id, op = Anf.Apply callback args | _ }] ->
+      id = result && callback = input.apply && List.member input.acc args && not (List.member input.root args || List.member input.apply args)
+    | _ -> false
+
+let collect input reversed blocks =
+  match blocks with
+  | [] -> List.reverse reversed
+  | block :: rest ->
+    let test binding =
+      match binding.op with
+      | Anf.Tag source _ -> source = input.root
+      | Anf.Literal _ | Anf.Compare _ _ _ -> true
+      | _ -> false
+    match block.exit with
+    | Anf.Recur args ->
+      match plan input (List.length reversed + 1) block args with
+      | Some node -> collect input (node :: reversed) rest
+      | None -> []
+    | Anf.Return result -> if base input block result then collect input reversed rest else []
+    | Anf.Branch _ _ _ -> if List.all test block.bindings then collect input reversed rest else []
+    | Anf.Trap -> if List.isEmpty block.bindings then collect input reversed rest else []
+    | _ -> []
+
+let push input loop node link depth state =
+  let positions = List.range 0 node.path.width
+  let first = at 0 node.path.children
+  let start = { state with bindings = List.reverse node.fields }
+  let (unit, a) =
+    if Dict.size node.retained = node.path.width then
+      (-1, start)
+    else
+      Anf.add node.origin Anf.Word (Anf.Immediate 1) start
+  let saved i = if i = first then link else Dict.getOr unit i node.retained
+  let (next, b) = Anf.add node.origin Anf.Word (Anf.Make node.number (List.map saved positions)) a
+  let (later, c) = ReusableContexts.adjust node.origin 1 depth b
+  Anf.jump loop.down (input.apply :: input.acc :: node.first :: next :: later) c
+
+let pop loop node state =
+  let callback = at 0 loop.up.params
+  let acc = at 1 loop.up.params
+  let frame = at 2 loop.up.params
+  let depth = List.drop 3 loop.up.params
+  let load (slots, builder) i =
+    let (id, next) = Anf.add node.origin Anf.Word (Anf.Field frame i node.path.width) builder
+    (Dict.insert i id slots, { next with
+      compactFields = Dict.insert id ValueShape.Uniform next.compactFields
+    })
+  let (slots, a) = List.foldl load (Dict.empty, state) (Dict.keys node.retained)
+  let select i = if i = -1 then acc else Dict.getOr (-1) i slots
+  let (result, b) =
+    if List.isEmpty node.args then
+      (acc, a)
+    else
+      Anf.add node.origin Anf.Word (Anf.Apply callback (List.map select node.args)) a
+  let (later, c) = ReusableContexts.adjust node.origin (-1) depth b
+  let parent = select (at 0 node.path.children)
+  let child = select (at 1 node.path.children)
+  Anf.jump loop.down (callback :: result :: child :: parent :: later) c
+
+let dispatch loop tag nodes state =
+  match nodes with
+  | [] -> Anf.finish Anf.Trap state
+  | [node] -> pop loop node state
+  | node :: rest ->
+    let (here, a) = Anf.reserve [] state
+    let (more, b) = Anf.reserve [] a
+    let tested = ReusableContexts.test node.origin tag node.number here more b
+    let next = pop loop node (Anf.enter here tested)
+    dispatch loop tag rest (Anf.enter more next)
+
+let emit input nodes supply =
+  let fn = input.fn
+  let site = input.typed.body.root
+  let plans = Dict.fromList (List.map (fun node -> (node.block, node)) nodes)
+  let unused block =
+    match Dict.get block.label.id plans with
+    | Some node -> List.drop (List.length node.fields) block.bindings
+    | None -> []
+  let repr =
+    List.foldl (fun table b -> Dict.remove b.id table) fn.repr (List.concatMap unused fn.blocks)
+  let (start, a) = Anf.reserve (List.append (Anf.words 4) [
+    Anf.Raw
+  ]) { supply with closed = [], repr = repr }
+  let (up, b) = Anf.reserve (List.append (Anf.words 3) [Anf.Raw]) a
+  let args = List.take 3 start.params
+  let down = { start with params = List.append fn.arguments (List.drop 3 start.params) }
+  let loop = {
+    down = down,
+    kind = Anf.Folding,
+    paths = List.map (fun node -> node.path) nodes,
+    up = up
+  }
+  let link = at 3 down.params
+  let depth = List.drop 4 down.params
+  let (empty, c) = Anf.add site Anf.Word (Anf.Immediate 1) (Anf.enter { id = 0, params = args } b)
+  let (zero, d) = Anf.add site Anf.Raw (Anf.Literal 0) c
+  let startLoop = Anf.jump down (List.append args [empty, zero]) d
+  let visit builder block =
+    let label = if block.label.id = 0 then down else block.label
+    let opened = Anf.enter label builder
+    match Dict.get block.label.id plans with
+    | Some node -> push input loop node link depth opened
+    | None ->
+      match block.exit with
+      | Anf.Return result ->
+        let calls = List.any ContextPlan.applies block.bindings
+        let (carry, body) = ReusableContexts.handoff site [input.apply] depth calls opened
+        Anf.jump up (List.append carry (result :: link :: depth)) { body with
+          bindings = List.reverse block.bindings
+        }
+      | _ -> Anf.finish block.exit { opened with bindings = List.reverse block.bindings }
+  let main = List.foldl visit startLoop fn.blocks
+  let (done, e) = Anf.reserve [] main
+  let (pending, f) = Anf.reserve [] e
+  let (tag, g) = Anf.add site Anf.Raw (Anf.Tag (at 2 up.params) TagLayout.Mixed) (Anf.enter up f)
+  let h = ReusableContexts.test site tag 0 done pending g
+  let terminal = Anf.finish (Anf.Return (at 1 up.params)) (Anf.enter done h)
+  let result = dispatch loop tag nodes (Anf.enter pending terminal)
+  { fn with
+    arguments = args,
+    blocks = List.reverse result.closed,
+    compactFields = result.compactFields,
+    replacedCall = true,
+    repr = result.repr,
+    traversal = Some loop
+  }
+
+// The standard library's balanced readers retain their existing
+// unconditional traversal bounds, including fully shared inputs.
+internal optimize : FunctionInfo.Typed -> Anf.Builder -> Anf.Function -> Anf.Function
+let optimize typed supply fn =
+  let body = typed.body
+  if fn.id >= 0 || fn.shape.inputs <> Anf.words 3 || fn.shape.output <> Anf.Word || not (List.isEmpty fn.captures) || Dict.size body.nodes > 128 || not (List.member body.id body.globals) || Library.reserved (Global.file body.id.scope) then
+    fn
+  else
+    match (fn.arguments, Poly.split 3 typed.signature.scheme) with
+    | ([callback, acc, root], Some ([Poly.Apply "->" _, initial, Poly.Apply _ _], _, result)) ->
+      if initial <> result then
+        fn
+      else
+        let input = { acc = acc, apply = callback, fn = fn, root = root, typed = typed }
+        match collect input [] fn.blocks with
+        | [] -> fn
+        | nodes -> emit input nodes supply
+    | _ -> fn

@@ -18,6 +18,19 @@ let moved changed pair =
   let (parameter, arg) = pair
   if arg = parameter then changed else Set.insert parameter changed
 
+// A fold moves the callback between two private headers. Its last
+// invocation can send Unit to the return path; that path cannot invoke
+// it again. The incoming parameter supplies the guarded entry address.
+internal matches : Anf.Function -> Target -> Int -> Bool
+let matches fn target id =
+  if target.parameter = id then
+    true
+  else
+    match fn.traversal with
+    | Some { down, kind = Anf.Folding, up | _ } ->
+      List.head down.params = Some id || List.head up.params = Some id
+    | _ -> false
+
 block : List Int -> Summary -> Anf.Block -> Summary
 let block params summary source =
   let next = List.foldl application summary source.bindings
@@ -40,7 +53,16 @@ let invariant fn =
     let summary = List.foldl (block fn.arguments) initial fn.blocks
     let eligible id =
       Dict.get id fn.counts = Some ValueShape.CheckHeader && Dict.getOr 0 id summary.arities > 0 && not (Set.member id summary.changed)
-    if summary.seen then
+    if Option.map (fun loop -> loop.kind) fn.traversal = Some Anf.Folding then
+      match (fn.arguments, Set.toList (Set.fromList (Dict.values summary.arities))) with
+      | (parameter :: _, [arity]) ->
+        let target = { arity = arity, parameter = parameter }
+        if arity > 0 && Dict.get parameter fn.counts = Some ValueShape.CheckHeader && List.all (matches fn target) (Dict.keys summary.arities) then
+          Some target
+        else
+          None
+      | _ -> None
+    else if summary.seen then
       match List.find eligible fn.arguments with
       | Some id -> Some { arity = Dict.getOr 0 id summary.arities, parameter = id }
       | None -> None

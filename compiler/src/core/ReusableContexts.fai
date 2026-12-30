@@ -28,6 +28,7 @@ let change callback (fields, state) work =
 
 let changes node lo hi = List.filter (fun work -> lo < work.index && work.index < hi) node.changes
 
+internal test : Int -> Int -> Int -> Anf.Label -> Anf.Label -> Anf.Builder -> Anf.Builder
 let test site tag kind yes no state =
   let (literal, a) = Anf.add site Anf.Raw (Anf.Literal kind) state
   let (condition, b) = Anf.add site Anf.Word (Anf.Compare "=" literal tag) a
@@ -36,6 +37,7 @@ let test site tag kind yes no state =
 // Each future descent needs an owner of the callback. So does a group
 // of callback uses after the last child. The pending count is bounded
 // by the number of slots in the live contexts, even on shared input.
+internal adjust : Int -> Int -> List Int -> Anf.Builder -> List Int * Anf.Builder
 let adjust site delta pending state =
   match pending with
   | [current] ->
@@ -50,6 +52,7 @@ let adjust site delta pending state =
 // On the last invocation, pass Unit to the continuation so the call
 // itself consumes the last owner. A partial application can then release
 // its saved arguments inside its body at the original last use.
+internal handoff : Int -> List Int -> List Int -> Bool -> Anf.Builder -> List Int * Anf.Builder
 let handoff site callback pending needed state =
   match pending with
   | [count] ->
@@ -175,7 +178,12 @@ let emit input site nodes supply =
   let parent = at count start.params
   let outstanding = List.drop (count + 1) start.params
   let down = { start with params = List.append fn.arguments (parent :: outstanding) }
-  let loop = { down = down, paths = List.map (fun node -> node.path) nodes, up = up }
+  let loop = {
+    down = down,
+    kind = Anf.Mapping,
+    paths = List.map (fun node -> node.path) nodes,
+    up = up
+  }
   let entry = { id = 0, params = args }
   let (empty, c) = Anf.add site Anf.Word (Anf.Immediate 1) (Anf.enter entry b)
   let (zero, ready) =

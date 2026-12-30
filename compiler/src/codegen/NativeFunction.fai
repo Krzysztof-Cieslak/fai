@@ -11,6 +11,7 @@ type Context = {
   decimals : NativeDecimal.Storage,
   definition : Owned.Definition,
   fn : Owned.Function,
+  fold : Option NativeFold.Buffer,
   forwarded : Set Int,
   frame : NativeLayout.Frame,
   header : Flow.Label,
@@ -67,7 +68,8 @@ let supply ctx state target args =
 callback : Context -> Int -> Option Int
 let callback ctx id =
   match ctx.callback with
-  | Some (target, code) -> if target.parameter = id then Some code else None
+  | Some (target, code) ->
+    if NativeCallback.matches ctx.fn.original target id then Some code else None
   | None -> None
 
 again : Context -> List Int -> Flow.Builder -> Flow.Builder
@@ -111,6 +113,11 @@ let application ctx state id borrowed callee args =
           NativeCallback.invoke borrowed code target inputs next
         else
           NativeOps.apply borrowed target inputs builder
+
+let reconstruct ctx registers fallback token tag fields =
+  match ctx.fold with
+  | Some buffer -> NativeFold.push buffer (slot registers buffer.plan.depth) token tag fields
+  | None -> NativeFields.reconstruct fallback token tag fields
 
 operation : Context -> State -> Anf.Binding -> Option Int -> List Int * Flow.Builder
 let operation ctx state binding reuse =
@@ -215,10 +222,11 @@ let operation ctx state binding reuse =
     | None -> one (NativeUpdate.ordinary (reg base) index (reg replacement) builder)
   | Anf.Make tag fields ->
     let fallback = Dict.get binding.id ctx.literals.alternatives
-    let direct = Option.isSome fallback || Set.member binding.id ctx.paths.builds
+    let direct =
+      Option.isSome ctx.fold || Option.isSome fallback || Set.member binding.id ctx.paths.builds
     match (reuse, direct, Set.member binding.id ctx.cells.pairs, fields) with
     | (Some cell, true, _, _) ->
-      one (NativeFields.reconstruct fallback cell tag (List.map reg fields) builder)
+      one (reconstruct ctx state.registers fallback cell tag (List.map reg fields) builder)
     | (_, _, true, [x, y]) ->
       let base = if ctx.cells.carry then List.head ctx.prefix else None
       one (NativeCells.construct base tag (reg x) (reg y) reuse builder)
@@ -591,7 +599,14 @@ let exit ctx state block =
   match block.exit with
   | Anf.Return id -> returned ctx (lanes state.registers id) state.builder
   | Anf.Jump dest args ->
-    Flow.jump (label ctx.labels dest) (supply ctx state dest (arguments args)) state.builder
+    // A callback resolved at entry remains live across both traversal
+    // headers. Include those back-edges in the capture fixed point.
+    let emit =
+      match (ctx.callback, ctx.fn.original.traversal) with
+      | (Some _, Some loop) ->
+        if dest = loop.down.id || dest = loop.up.id then Flow.innerJump else Flow.jump
+      | _ -> Flow.jump
+    emit (label ctx.labels dest) (supply ctx state dest (arguments args)) state.builder
   | Anf.Branch condition yes no -> branch ctx state block condition yes no
   | Anf.Link holes args ->
     let wide = List.foldl (extended ctx.fn.original.repr) Set.empty block.steps
@@ -634,9 +649,15 @@ let emitBlock ctx state block =
       NativeFields.traversal ctx.fn block.steps
     else
       None
+  let resume buffer =
+    Option.map (fun group -> (buffer, group)) (Dict.get block.label.id buffer.plan.opens)
   let code =
-    match rebuilding with
-    | None ->
+    match (Option.andThen resume ctx.fold, rebuilding) with
+    | (Some (buffer, group), _) ->
+      let (loaded, ready) =
+        NativeFold.pop buffer group (slot table buffer.plan.frame) (slot table buffer.plan.level) table initial.builder
+      steps ctx { initial with builder = ready, registers = loaded } group.rest
+    | (None, None) ->
       match Dict.get block.label.id ctx.paths.opens with
       | None -> steps ctx initial block.steps
       | Some group ->
@@ -644,13 +665,13 @@ let emitBlock ctx state block =
           NativeFields.detach true group (slot table group.owner) table initial.builder
         let saved = Dict.insert (Owned.Recycled group.owner) token initial.tokens
         steps ctx { initial with builder = ready, registers = loaded, tokens = saved } group.rest
-    | Some plan ->
+    | (None, Some plan) ->
       let owner = slot table plan.group.owner
       let (loaded, token, started) =
         NativeFields.detach false plan.group owner table initial.builder
       let ready = steps ctx { initial with builder = started, registers = loaded } plan.work
       let fields = List.map (slot ready.registers) plan.fields
-      let rebuilt = NativeFields.reconstruct None token plan.tag fields ready.builder
+      let rebuilt = reconstruct ctx ready.registers None token plan.tag fields ready.builder
       steps ctx (computed ready plan.id rebuilt) plan.rest
   let cleaned =
     match block.exit with
@@ -762,6 +783,8 @@ let emit definition fn =
       NativeLayout.uniform (NativeLayout.lifted fn.original.id)
   let frame = NativeLayout.frame fn
   let decimals = NativeDecimal.analyze definition.stack frame fn
+  let slots = NativeDecimal.slots decimals frame.sizes
+  let fold = NativeFold.prepare (definition.stack && definition.native) fn (List.length slots)
   let all = List.concatMap (fun block -> block.bindings) fn.original.blocks
   let literals =
     if definition.staticData then
@@ -832,6 +855,7 @@ let emit definition fn =
     decimals = decimals,
     definition = definition,
     fn = fn,
+    fold = fold,
     forwarded = if definition.native then NativeFields.forwarded fn else Set.empty,
     frame = frame,
     header = header,
@@ -876,5 +900,5 @@ let emit definition fn =
       blocks = blocks,
       export = global,
       signature = signature,
-      slots = NativeDecimal.slots decimals frame.sizes
+      slots = NativeFold.slots fold slots
     }, literals.data)

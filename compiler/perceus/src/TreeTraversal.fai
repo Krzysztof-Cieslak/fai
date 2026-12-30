@@ -122,6 +122,56 @@ let snapshot mode n =
 
 let many times = inspect 1 times 64 1 (altered times (spine 1 64 (Value 64)))
 
+let fold op acc tree =
+  match tree with
+  | Leaf x -> op acc x
+  | Fork a b -> fold op (fold op acc a) b
+
+let plus total x = total + x
+
+let consume n = fold plus 0 (grow true n (Leaf n))
+
+let borrowed left n =
+  let tree = grow left n (Leaf n)
+  let first = fold plus 0 tree
+  first + check left n 0 1 tree
+
+let readAgain n total tree =
+  if n <= 0 then
+    total + check true 33 0 1 tree
+  else
+    readAgain (n - 1) (total + fold plus 0 tree) tree
+
+let counted _ x = x + 1
+
+let folded n =
+  let tree = build n
+  let count total _ = total + 1
+  let first = fold count 0 tree
+  first + fold count 0 tree
+
+type Steps 'a =
+  | Done
+  | Both (Steps 'a) (Steps 'a)
+  | Mid Unit (Steps 'a) 'a Unit (Steps 'a)
+
+let visit op acc tree =
+  match tree with
+  | Done -> acc
+  | Both a b -> visit op (visit op acc a) b
+  | Mid _ a x _ b -> visit op (op x (visit op acc a)) b
+
+let steps n tree =
+  if n < 1 then
+    tree
+  else if n % 2 = 0 then steps (n - 1) (Both tree Done) else steps (n - 1) (Mid () tree n () Done)
+
+let padded n = visit plus 0 (steps n Done)
+
+let paddedShared n =
+  let input = steps n Done
+  visit plus 0 input + visit counted 0 input
+
 internal select : String -> Option (Int -> Int)
 let select name =
   match name with
@@ -137,4 +187,11 @@ let select name =
   | "treeNestedRetained" -> Some (snapshot 1)
   | "treeAround" -> Some (changed 2)
   | "treeNestedRepeated" -> Some many
+  | "treeFold" -> Some consume
+  | "treeFoldRetained" -> Some (borrowed true)
+  | "treeFoldTail" -> Some (borrowed false)
+  | "treeFoldAgain" -> Some (fun n -> readAgain n 0 (grow true 33 (Leaf 33)))
+  | "treeFoldBalanced" -> Some folded
+  | "treeFoldPadded" -> Some padded
+  | "treeFoldPaddedShared" -> Some paddedShared
   | _ -> None
