@@ -115,8 +115,8 @@ CASES = {
     "OptionalTuples": ("-1\n-1\n43\n100020000\nkept:0kept\nλ!!:0λ!!\n"
                        "1\n2\n12\n12\n3\n4\n14\n14\n0\n0\n14\n", "no-constructors"),
     "RowCallbacks": ("42\n42\n42\n42\n42\n84\nonce\n82\n", "no-inline"),
-    "TreeReaders": ("9223372036854775807\n42\n-9223372036854775808\n-1\n-1\n3\n1\n-1\n-1\n"
-                    "2\n200000\n-1\n199998\n10\n20\n30\n", "no-borrow"),
+    "TreeReaders": ("9223372036854775807\n42\n-9223372036854775808\n-1\n-1\n3\n1\n-1\n-1\n-4611686018427387905\n"
+                    "4611686018427387946\n2\n200000\n-1\n199998\n10\n20\n30\n", "no-borrow"),
     "SequenceOrder": ("100\n0\n1\n2\n3\n13\n12\n11\n321\n21\n48\n123\n0\n"
                       "1\n2\n3\n101\n111\n103\n113\n428\n64\n1\n8256\n8256\n128\n0\n", "no-fusion"),
     "State": ("9223372036854775807:9223372036854775807\n"
@@ -554,6 +554,9 @@ def controls(name, enabled, disabled):
             escaping = result["native"]["TreeReaders.subtree"]
             check(dynamic.isdisjoint(escaping["imports"]) and escaping["dupCalls"] == 3,
                   "an escaping subtree must keep its own reference")
+        search = enabled["native"][find]
+        check(search["dropCalls"] == 0 and "fai_box_int" not in search["imports"],
+              "a successful search must transfer the original word without discarding it")
     elif name == "Ranges":
         materialized = {"List.range", "List.filter", "List.map"}
         check(any(n.startswith("Ranges.count$loop$") for n in enabled["native"])

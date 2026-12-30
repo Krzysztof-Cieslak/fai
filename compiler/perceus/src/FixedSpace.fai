@@ -164,6 +164,21 @@ let searchLoop n tree total =
 
 let searches n = searchLoop n (build 0 32) 0
 
+let repeatSearch n tree expected total =
+  if n <= 0 then
+    total
+  else
+    let found =
+      match search (n % 4) tree with
+      | None -> if n % 4 = 3 then 1 else 0
+      | Some value -> if n % 4 <> 3 && value = expected + n % 4 then 1 else 0
+    repeatSearch (n - 1) tree expected (total + found)
+
+let wideResults n =
+  let start = 4611686018427387904 + n
+  let tree = Node (Node Leaf 0 start Leaf) 1 (start + 1) (Node Leaf 2 (start + 2) Leaf)
+  repeatSearch n tree start 0
+
 let swapInput n xs = if n <= 0 then Array.unsafeGet 0 xs else swapInput (n - 1) (Array.singleton n)
 
 let changing n = swapInput n (Array.singleton 0)
@@ -285,6 +300,7 @@ let select name =
   | "sumDown" -> Some sumDown
   | "decimal" -> Some decimal
   | "searches" -> Some searches
+  | "wideResults" -> Some wideResults
   | "changing" -> Some changing
   | "callback" -> Some callback
   | "captured" -> Some captured

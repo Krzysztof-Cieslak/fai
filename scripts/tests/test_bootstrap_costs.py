@@ -296,7 +296,8 @@ class NativeControls(unittest.TestCase):
     def tree_readers(self):
         def sample(borrow):
             search = {"entry": {"name": "search_ib_n" if borrow else "search_iv_n"},
-                      "imports": ["fai_dup"], "dupCalls": 1 if borrow else 4}
+                      "imports": ["fai_dup"], "dupCalls": 1 if borrow else 4,
+                      "dropCalls": 0 if borrow else 9}
             escaping = {"entry": {"name": "escape_iv_v"}, "imports": ["fai_dup"], "dupCalls": 3}
             return {"native": {"TreeReaders.find": search, "TreeReaders.subtree": escaping},
                     "counters": {"allocations": 23}, "signatures": "t", "locals": "l"}
@@ -315,6 +316,18 @@ class NativeControls(unittest.TestCase):
         enabled, disabled = self.tree_readers()
         enabled["native"]["TreeReaders.find"]["dupCalls"] = 0
         with self.assertRaisesRegex(ValueError, "borrow its descendants"):
+            verify.controls("TreeReaders", enabled, disabled)
+
+    def test_a_miss_cannot_discard_an_unneeded_integer(self):
+        enabled, disabled = self.tree_readers()
+        enabled["native"]["TreeReaders.find"]["dropCalls"] = 1
+        with self.assertRaisesRegex(ValueError, "original word"):
+            verify.controls("TreeReaders", enabled, disabled)
+
+    def test_a_hit_cannot_allocate_a_replacement_box(self):
+        enabled, disabled = self.tree_readers()
+        enabled["native"]["TreeReaders.find"]["imports"].append("fai_box_int")
+        with self.assertRaisesRegex(ValueError, "original word"):
             verify.controls("TreeReaders", enabled, disabled)
 
     def test_the_control_requires_both_child_references(self):

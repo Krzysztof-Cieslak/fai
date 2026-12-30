@@ -70,6 +70,8 @@ the original array plus 16 records, including the odd final iteration.
 Repeated calls through a captured closure or a nested field keep their
 initial storage for a million iterations. Repeated comparisons over a
 mixed-width list keep just the four links and three original integer boxes.
+Searching a three-node tree with full-width values reuses the original
+boxes on hits and releases every returned reference.
 Each retained use of an array prefix requires a copy; its last application
 must update in place.
 [BufferSpaceTests](tests/BufferSpaceTests.fai) exercises defensive copies,

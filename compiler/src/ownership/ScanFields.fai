@@ -95,12 +95,60 @@ let scan info fields label aliases pending =
     scan info fields label next rest
   | _ :: rest -> scan info fields label aliases rest
 
-let rewrite aliases fn =
+// A terminal Some can take the projected word itself, including its
+// reference to a full-width box. Move the load and acquisition together.
+// The cursor already belongs to the caller, so neither descent needs to
+// acquire or discard a result, and the hit still transfers an owner.
+type Hit = { boxed : Int, field : Anf.Binding, raw : Int, result : Anf.Binding }
+
+hits : Facts -> (Int -> Int -> Bool) -> Anf.Function -> Dict Int Hit
+let hits info eligible fn =
+  if fn.shape.output <> Anf.Niche then
+    Dict.empty
+  else
+    let once id = Dict.get id info.uses = Some 1
+    let source label fields b =
+      match b.op with
+      | Anf.Field owner _ _ ->
+        if eligible owner b.id && once b.id then Dict.insert b.id (label, b) fields else fields
+      | _ -> fields
+    let visit fields b = List.foldl (source b.label.id) fields b.bindings
+    let fields = List.foldl visit Dict.empty fn.blocks
+    let select found b =
+      match (b.exit, b.bindings) with
+      | (Anf.Return out, [{ id = raw, op = Anf.Unbox field | _ }, { id = boxed, op = Anf.Box value | _ }, { op = Anf.Tagged 1 word | _ } as result]) ->
+        match Dict.get field fields with
+        | Some (start, projection) ->
+          let forward = out = result.id && word = boxed && value = raw && once raw && once boxed
+          if forward && Dict.get raw fn.repr = Some Anf.Raw && dominated info.prior start b.label.id 8 then
+            Dict.insert b.label.id {
+              boxed = boxed,
+              field = projection,
+              raw = raw,
+              result = result
+            } found
+          else
+            found
+        | None -> found
+      | _ -> found
+    List.foldl select Dict.empty fn.blocks
+
+let rewrite aliases returns fn =
+  let moved = Set.fromList (List.map (fun hit -> hit.field.id) (Dict.values returns))
   let keep b rest =
-    if Dict.member b.id aliases then rest else { b with op = Anf.substitute aliases b.op } :: rest
-  let block b = { b with bindings = List.foldr keep [] b.bindings }
+    if Dict.member b.id aliases || Set.member b.id moved then
+      rest
+    else
+      { b with op = Anf.substitute aliases b.op } :: rest
+  let block b =
+    match Dict.get b.label.id returns with
+    | Some hit ->
+      let result = { hit.result with op = Anf.Tagged 1 hit.field.id }
+      { b with bindings = [hit.field, result] }
+    | None -> { b with bindings = List.foldr keep [] b.bindings }
+  let retire _ hit table = Dict.remove hit.boxed (Dict.remove hit.raw table)
   let repr = Dict.foldl (fun id _ table -> Dict.remove id table) fn.repr aliases
-  { fn with blocks = List.map block fn.blocks, repr = repr }
+  { fn with blocks = List.map block fn.blocks, repr = Dict.foldl retire repr returns }
 
 internal optimize : Set Int -> Anf.Function -> Anf.Function
 let optimize cursors fn =
@@ -112,4 +160,5 @@ let optimize cursors fn =
       Set.member owner cursors && Dict.get id fn.compactFields = Some ValueShape.Integer
     let visit aliases block = scan info eligible block.label.id aliases block.bindings
     let aliases = List.foldl visit Dict.empty fn.blocks
-    if Dict.isEmpty aliases then fn else rewrite aliases fn
+    let returns = hits info eligible fn
+    if Dict.isEmpty aliases && Dict.isEmpty returns then fn else rewrite aliases returns fn

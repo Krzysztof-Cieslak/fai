@@ -94,6 +94,47 @@ let key _ =
 let conversionCount options text count =
   check options text (fun fn _ -> Expect.isTrue text (List.length (conversions fn) = count))
 
+let resultField b = b.op = Anf.Field 1 2 4
+
+let acquiredOnHit _ =
+  let verify fn code =
+    let hit block =
+      match (block.steps, block.exit) with
+      | ([Owned.Eval projection None, Owned.Eval { id, op = Anf.Tagged 1 field | _ } None], Anf.Return result) ->
+        resultField projection && projection.id = field && id = result && Set.member 1 block.inherited && not (Set.member field fn.loans)
+      | _ -> false
+    let ops = bindings fn
+    Expect.all [
+      Expect.isTrue "the hit takes its own word directly from the current node" (List.any hit fn.blocks && List.length (List.filter resultField ops) = 1),
+      Expect.isTrue "only the key is decoded" (List.length (conversions fn) = 1),
+      Expect.isTrue "one guarded acquisition, no release or reboxing on either descent" (ScalarCodeTests.calls code = [
+        "fai_dup"
+      ])
+    ]
+  check enabled (search "v") verify
+
+let earlier options text =
+  let original block =
+    match block.exit with
+    | Anf.Branch _ _ _ -> List.any resultField block.bindings
+    | _ -> false
+  check options text (fun fn _ ->
+    Expect.isTrue "the payload still belongs to the original match" (List.any original fn.original.blocks))
+
+let otherUse _ =
+  earlier enabled "type Tree = | End | Node Tree Int Int Tree\nlet f key t = match t with | End -> None | Node l k v r -> if key < k then f key l else if key > k then f key r else if v < 0 then None else Some v"
+
+let singleTest _ =
+  let text =
+    "type Chain = | End | Entry Int Int Chain\nlet f key xs = match xs with | End -> None | Entry k v tail -> if key = k then Some v else f key tail"
+  check enabled text (fun fn code ->
+    Expect.isTrue "the result has its own proof even with only one comparison" (List.length (conversions fn) = 1 && ScalarCodeTests.calls code = [
+      "fai_dup"
+    ]))
+
+let multipleHits _ =
+  earlier enabled "type Tree = | End | Node Tree Int Int Tree\nlet f key t = match t with | End -> None | Node l k v r -> if key < k then f key l else if key = k then Some v else if key > 100 then f key r else Some v"
+
 let depth count expected =
   let tests = List.map (fun _ -> "if q = c then false else ") (List.range 0 count)
   let text = list (String.join "" tests ++ "if q < d then true else " ++ advance)
@@ -168,6 +209,16 @@ tests : Test.Suite Test.Context { }
 let tests = Test.describe "integer comparisons under borrowed cursors" [
   Test.test "a list head supplies equality and both diagonal tests" head,
   Test.test "a tree key is decoded once across a short circuit" key,
+  Test.test "a wide integer is acquired only on the returning branch" acquiredOnHit,
+  Test.test "one equality can select a returned word" singleTest,
+  Test.test "two possible returns keep their common field" multipleHits,
+  Test.test "inspecting the result before returning it keeps the earlier load" otherUse,
+  Test.test "a computed result retains its own conversion" (fun _ ->
+    earlier enabled (search "(v + 1)")),
+  Test.test "a consumed tree cannot supply a later result" (fun _ ->
+    earlier { enabled with borrow = false } (search "v")),
+  Test.test "a wrapped option uses its ordinary constructor" (fun _ ->
+    earlier { enabled with niche = false } (search "v")),
   Test.test "both sides can reuse an earlier comparison" (fun _ ->
     conversionCount enabled (list ("if q = c then q < d else if q > d then false else " ++ advance)) 1),
   Test.test "the eighth branch edge retains the read" (fun _ -> depth 8 1),

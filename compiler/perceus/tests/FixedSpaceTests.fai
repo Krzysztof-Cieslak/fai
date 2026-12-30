@@ -124,6 +124,7 @@ let tests = Test.describe "space at fixed state size" [
   Test.test "piped optional parsing keeps both results in registers" (scalar "optionalTokens" (fun n ->
     (n + 2) / 3 * 42)),
   Test.test "searches through both children reuse one borrowed tree" (fixed "searches" searches 32 (32 * cell 4)),
+  Test.test "hits transfer the original wide words and misses acquire nothing" (fixed "wideResults" identity 6 (3 * cell 4 + 3 * 32)),
   Test.test "changing recursive inputs release their previous storage" changing,
   Test.test "the invariant unary callback needs no heap environment" (scalar "callback" identity),
   Test.test "a million calls reuse one captured environment" (callback "captured" 1 56),
