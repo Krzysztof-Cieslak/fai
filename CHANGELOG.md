@@ -41,22 +41,14 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- Eligible postorder reductions now use a constant amount of native stack.
-  The compiler saves pending work in consumed input nodes, copying when
-  shared. Full-width integer results use unboxed private slots.
-  A callback can run between visits or combine completed results. The last
-  application can consume its captured owners at their original last use.
-  Read-only arguments passed unchanged can stay borrowed across all visits.
-  Small mutually recursive traversals in one file, such as a rose tree and
-  its list of children, can share the same native frame.
-  Complete transfers from private pending cells can now move scalar and
-  reference fields together without separately acquiring the parent link.
-  Binary reductions can keep up to 32 pending cells for a retained input
-  in the same frame. `fai query memory` reports this as `stackContexts`.
-  Integer tree sums such as `1 + count left + count right` can pass the
-  running total into the second child without saving another result.
-  Short-circuit searches on eligible trees can likewise skip a sibling
-  without growing the native stack or running the skipped predicate.
+- Eligible postorder reductions and short-circuit tree searches now run
+  in one native frame, including small mutually recursive groups in one
+  file. Pending calls can reuse up to four consumed cells, preserving
+  shared inputs, full-width numbers and callback order. Integer tree sums
+  can pass a running total directly into the second child. For binary
+  reductions, up to 32 shared levels can fit in the frame. `fai query
+  memory` reports the traversal, this reservation (`stackContexts`) and
+  any remaining costs. See [Postorder](samples/Postorder.fai).
 - The compiler writes tokens directly into arrays and releases temporary
   layout data after parsing. Ordinary checks keep the standard library's
   syntax and referenced names without retaining its token buffers. Type
