@@ -73,6 +73,14 @@ retired; IDs are not reused).
 
 ## Decision log
 
+- Structural operations walk borrowed payloads iteratively. A comparison
+  resumes only after an equal child and saves a cursor only for an unfinished
+  suffix. This preserves short-circuiting, including the point at which
+  polymorphic comparisons reject functions. Hashing keeps the accumulated
+  hash of each parent so finalization order and hash-table iteration stay
+  identical. Both walks use fixed native stack space and spill deep pending
+  work to temporary native storage. Flat list comparison saves no cursors.
+
 - `Vector 'a` is a persistent 32-way radix tree built from ordinary Fai
   values. Each branch stores the element count, child shift, leading gap
   and child array. Complete inner children occupy regular powers of 32.

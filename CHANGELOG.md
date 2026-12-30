@@ -73,6 +73,12 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   in local variables, avoiding one temporary tuple per partition and
   repeated reads of the pivot. Comparator order is unchanged.
 
+### Fixed
+
+- Structural equality, ordering and hashing now handle long lists and deeply
+  nested values without overflowing the native stack. Comparisons keep their
+  short-circuit order and hash values are unchanged.
+
 ## [0.3.3] - 2026-12-29
 
 ### Highlights

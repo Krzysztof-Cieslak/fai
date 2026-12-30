@@ -786,6 +786,10 @@ depends on nesting depth rather than array width; shared arrays retain their
 contents until the last owner releases them, and raw Float arrays remain leaves.
 Structural equality, ordering and hashing likewise share one shape snapshot per
 data operand when walking its fields, including mixed raw/boxed Float layouts.
+They borrow both the roots and their descendants and use bounded native stack.
+Comparisons save only unfinished siblings, so a flat list needs constant
+scratch space. Hashing saves one accumulator per unfinished aggregate as well.
+Deep walks spill this temporary storage outside the Fai heap.
 Compact tag-zero pairs of immediate fields have guarded runtime equality and
 hash fast paths. Boxed fields, raw Float slots and other shapes retain the general
 traversal; hash values stay bit-identical across both paths and header forms.

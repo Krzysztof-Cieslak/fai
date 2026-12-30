@@ -193,8 +193,22 @@ let shared (n, text) =
     })
   ]
 
+let deepKeys _ =
+  let input = Array.range 0 100000
+  let a = Array.toList input
+  let b = Array.toList input
+  let changed = Array.toList (Array.unsafeSet 99999 100000 input)
+  let keys = HashSet.singleton a
+  Expect.all [
+    Expect.isTrue "independent lists agree" (a = b && compare a b = 0),
+    Expect.isTrue "last mismatch decides order" (a <> changed && compare a changed < 0),
+    Expect.isTrue "shared tails survive the lookup" (HashSet.member b keys && 1 :: a = 1 :: b),
+    Expect.isTrue "a different head stops the comparison" (1 :: a <> 2 :: a)
+  ]
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "native readers and value transfers" [
+  Test.test "long list keys preserve equality, ordering and hashing" deepKeys,
   Test.property "array partitions preserve full-width values, Float order and aliases" (Test.list integer) partitions,
   Test.property "array membership agrees with bitwise list membership" (Test.tuple2 (Test.list integer) integer) membership,
   Test.test "borrowed comparisons distinguish signed zeros and NaN payloads" special,
