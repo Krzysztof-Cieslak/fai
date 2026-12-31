@@ -1,0 +1,41 @@
+module History
+
+// Entry i (numbered from one) creates version i. Version zero is the
+// initial value. Only references to earlier versions are legal.
+internal type Shape =
+  | Chain
+  | RandomParent
+  | Split
+  | Fan
+
+let line root n = List.range root (root + n)
+
+// Grow half a path, then divide the remaining edges between two
+// descendants of its tip. Number the entire first subtree before the next.
+let split root start n =
+  if n <= 2 then
+    if n = 0 then [] else root :: line start (n - 1)
+  else
+    let stem = n / 2
+    let tip = start + stem - 1
+    let left = (n - stem) / 2
+    let a = split tip (tip + 1) left
+    let b = split tip (tip + 1 + left) (n - stem - left)
+    root :: List.append (line start (stem - 1)) (List.append a b)
+
+let random i n seed acc =
+  if i > n then
+    List.reverse acc
+  else
+    let (x, next) = Test.int.gen 1000000 seed
+    random (i + 1) n next (Int.floorMod x i :: acc)
+
+internal parents : Shape -> Int -> Int -> List Int
+let parents shape seed n =
+  match shape with
+  | Chain -> line 0 n
+  | RandomParent -> random 1 n seed []
+  | Split -> split 0 1 n
+  | Fan ->
+    let tip = n * 3 / 4
+    List.append (line 0 tip) (List.map (fun _ -> tip) (line tip (n - tip)))

@@ -23,9 +23,11 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   untouched subtrees, and `Test.vector` generates valid vectors. `Vector` is
   now a reserved module name; rename application modules with that name.
   Local types named `Vector` still shadow the Prelude alias.
-- `Deque 'a` provides a persistent double-ended queue with amortized
-  constant-time pushes and pops, constant-time reversal and a `Test.deque`
-  generator. Rename any application module named `Deque`, which is now reserved.
+- `Deque 'a` provides a persistent double-ended queue with constant-time
+  reversal and a `Test.deque` generator. Pushes and pops take amortized
+  constant time along one update path. Branches from the same snapshot
+  can each repeat a logarithmic carry. Rename any application module
+  named `Deque`, which is now reserved.
 - `PriorityQueue 'p 'a` is a persistent min-priority queue with logarithmic
   insert, merge and pop, constant-time peek and size, and a `Test.priorityQueue`
   generator. `PriorityQueue` is now a reserved standard module name; rename

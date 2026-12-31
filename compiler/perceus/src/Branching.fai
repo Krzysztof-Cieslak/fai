@@ -1,0 +1,134 @@
+module Branching
+
+// Linear hands off the only owner. Fork keeps one parent and releases
+// each child. Recover then edits that parent once on its last use.
+// Snapshots keeps all versions and reads them after the final edit.
+internal type Mode =
+  | Linear
+  | Fork
+  | Recover
+  | Snapshots (Array Int)
+
+internal type Work = Mode -> Int -> Int -> Int
+
+// Construct the parent schedule before the allocation window. For the
+// retained fan the entire stem is the workload's initial value.
+internal prepare : String -> Int -> Int -> Option Mode
+let prepare name width n =
+  let indexed shape = Some (Snapshots (Array.fromList (History.parents shape 42 n)))
+  if width < 1 || width > 65536 || n < 0 || n > 65536 then
+    None
+  else
+    match name with
+    | "linear" -> Some Linear
+    | "fork" -> Some Fork
+    | "recover" -> Some Recover
+    | _ ->
+      if n * (width + n) > 4194304 then
+        None
+      else
+        match name with
+        | "keep" -> Some (Snapshots (Array.repeat n 0))
+        | "chain" -> indexed History.Chain
+        | "split" -> indexed History.Split
+        | "random" -> indexed History.RandomParent
+        | _ -> None
+
+let linear edit read n i total current =
+  if i > n then
+    total
+  else
+    let child = edit i current
+    linear edit read n (i + 1) (total + read i child) child
+
+let forks edit read recover n i total root =
+  if i > n then
+    let score = total + read 0 root
+    if recover then score + read i (edit i root) else score
+  else
+    let value = read i (edit i root)
+    forks edit read recover n (i + 1) (total + value) root
+
+let store edit parents i versions =
+  if i >= Array.length parents then
+    versions
+  else
+    let p = Array.unsafeGet i parents
+    let child = edit (i + 1) (Array.unsafeGet p versions)
+    store edit parents (i + 1) (Array.push child versions)
+
+let inspect read i total versions =
+  if i >= Array.length versions then
+    total
+  else
+    let value = read i (Array.unsafeGet i versions)
+    inspect read (i + 1) (total + value) versions
+
+internal run : Mode -> Int -> (Int -> 'a -> 'a) -> (Int -> 'a -> Int) -> 'a -> Int
+let run mode n edit read initial =
+  match mode with
+  | Linear -> linear edit read n 1 (read 0 initial) initial
+  | Fork -> forks edit read false n 1 0 initial
+  | Recover -> forks edit read true n 1 0 initial
+  | Snapshots parents ->
+    let roots = Array.push initial (Array.withCapacity (n + 1))
+    inspect read 0 0 (store edit parents 0 roots)
+
+// Replace a bounded prefix and transfer the complete suffix intact.
+internal paint : Int -> Int -> List Int -> List Int
+let paint remaining x xs =
+  if remaining = 0 then
+    xs
+  else
+    match xs with
+    | [] -> []
+    | _ :: rest -> x :: paint (remaining - 1) x rest
+
+let list mode width n =
+  run mode n (fun i xs ->
+    paint 8 i xs) (fun _ xs -> Option.withDefault (-1) (List.head xs)) (List.range 0 width)
+
+let array mode width n =
+  run mode n (fun i xs ->
+    Array.unsafeSet 0 i xs) (fun _ xs -> Array.unsafeGet 0 xs) (Array.range 0 width)
+
+let fill left q = if left = 0 then q else fill (left - 1) (Deque.pushBack (1 - left) q)
+
+// The last value identifies the edit; the length distinguishes the
+// different parent histories even when every edit appends a fresh value.
+let back _ q = Deque.length q + Option.withDefault (-1) (Deque.peekBack q)
+
+let deque mode width n = run mode n Deque.pushBack back (fill width Deque.empty)
+
+let reversed mode width n =
+  run mode n Deque.pushFront (fun _ q ->
+    Deque.length q + Option.withDefault (-1) (Deque.peekFront q)) (Deque.reverse (fill width Deque.empty))
+
+let removed mode width n =
+  let pop _ q =
+    match Deque.popFront q with
+    | Some (_, rest) -> rest
+    | None -> Deque.empty
+  let remaining _ q =
+    let size = Deque.length q
+    match Deque.peekFront q with
+    | None -> if size = 0 then 0 else -1
+    | Some x -> if x = 1 - size then size else -1
+  run mode n pop remaining (fill width Deque.empty)
+
+// Same logical update and observation, deliberately traversing and
+// rebuilding the untouched part of every version.
+let rebuild mode width n =
+  let push i q = Deque.pushBack i (Deque.fromList (Deque.toList q))
+  run mode n push back (fill width Deque.empty)
+
+internal select : String -> Option Work
+let select name =
+  match name with
+  | "list" -> Some list
+  | "array" -> Some array
+  | "deque" -> Some deque
+  | "reversed" -> Some reversed
+  | "removed" -> Some removed
+  | "rebuild" -> Some rebuild
+  | _ -> None

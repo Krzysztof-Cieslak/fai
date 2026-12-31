@@ -1,0 +1,86 @@
+module SequenceHistoryTests
+
+// Model List edits on a contiguous array. The first eight links are
+// also the prefix replaced by the native workload.
+let listEdit k x (xs, a) =
+  match k % 5 with
+  | 0 -> (List.tail xs, Array.drop 1 a)
+  | 1 -> (List.reverse xs, Array.reverse a)
+  | 2 ->
+    let count = Int.floorMod x 9
+    let n = if count < Array.length a then count else Array.length a
+    (Branching.paint count x xs, Array.append (Array.repeat n x) (Array.drop n a))
+  | _ -> (x :: xs, Array.append (Array.singleton x) a)
+
+let lists trace =
+  let join (a, xs) (b, ys) = (List.append a b, Array.append xs ys)
+  let same (xs, a) = List.length xs = Array.length a && xs = Array.toList a
+  HistoryTests.check ([], Array.empty) listEdit join same trace.steps
+
+// Include both out-of-range neighbors. A rejected update creates a
+// version identical to its parent, which may itself have descendants.
+let replace i x xs =
+  match xs with
+  | [] -> []
+  | y :: ys -> if i = 0 then x :: ys else y :: replace (i - 1) x ys
+
+internal indexed : (Int -> 'a -> 'a) -> (Int -> Int -> 'a -> Option 'a) -> ('a -> 'a) -> Int -> Int -> ('a * List Int * Bool) -> ('a * List Int * Bool)
+let indexed push set reverse k x (a, xs, _) =
+  match k % 5 with
+  | 0 | 1 ->
+    let n = List.length xs
+    let i = Int.floorMod x (n + 2) - 1
+    match set i x a with
+    | None -> (a, xs, i < 0 || i >= n)
+    | Some b -> (b, replace i x xs, i >= 0 && i < n)
+  | 2 -> (reverse a, List.reverse xs, true)
+  | _ -> (push x a, List.append xs [x], true)
+
+let arrays trace =
+  let join (a, xs, _) (b, ys, _) = (Array.append a b, List.append xs ys, true)
+  let same (a, xs, ok) = ok && Array.length a = List.length xs && Array.toList a = xs
+  let edit = indexed Array.push Array.set Array.reverse
+  HistoryTests.check (Array.empty, [], true) edit join same trace.steps
+
+let pop front q items =
+  let xs = if front then items else List.reverse items
+  match (if front then Deque.popFront q else Deque.popBack q, xs) with
+  | (Some (x, next), y :: more) -> (next, (if front then more else List.reverse more), x = y)
+  | (None, []) -> (q, items, true)
+  | _ -> (q, items, false)
+
+let dequeEdit k x (q, xs, _) =
+  match k % 7 with
+  | 0 | 1 -> (Deque.pushFront x q, x :: xs, true)
+  | 2 | 3 -> (Deque.pushBack x q, List.append xs [x], true)
+  | 4 -> pop true q xs
+  | 5 -> pop false q xs
+  | _ -> (Deque.reverse q, List.reverse xs, true)
+
+let deques xs steps =
+  let join (a, left, _) (b, right, _) = (Deque.append a b, List.append left right, true)
+  let same (q, items, ok) =
+    ok && Deque.length q = List.length items && Deque.peekFront q = List.head items && Deque.peekBack q = List.head (List.reverse items) && Deque.toList q = items
+  HistoryTests.check (Deque.fromList xs, xs, true) dequeEdit join same steps
+
+let cascade _ =
+  let edit = HistoryTests.Edit
+  deques (List.range 0 4092) [
+    edit 0 2 9223372036854775807,
+    edit 0 6 0,
+    edit 2 0 (-9223372036854775808),
+    edit 0 4 0,
+    edit 1 0 7,
+    edit 3 5 0,
+    HistoryTests.Merge 4 5,
+    edit 7 4 0
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "sequence histories" [
+  Test.property "list siblings keep every unpainted suffix" HistoryTests.traces lists,
+  Test.property "array edits and rejected indices preserve old buffers" HistoryTests.traces arrays,
+  Test.property "deque pushes, pops, reversals and joins preserve every version" HistoryTests.traces (fun t ->
+    deques [] t.steps),
+  Test.test "both directions branch through ten full digits before alternating ends" cascade
+]
