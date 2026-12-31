@@ -75,7 +75,7 @@ let block calls fn live item =
       let owned id = tracked id && not (Set.member id fn.loans)
       storage target.storage (List.filter owned (Set.toList target.inherited))
   let params = storage item.storage initial
-  let uses = Owned.outgoing fn.cursors fn.signature.borrowed item.exit
+  let uses = Owned.outgoing fn.cursors fn.signature item.exit
   let owned = List.filter tracked (List.foldl consumed [] uses)
   let final = List.append owned retained
   let paths =

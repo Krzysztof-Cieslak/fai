@@ -1,0 +1,40 @@
+module BorrowedResults
+
+type Item = { label : String, value : Int }
+
+module Store =
+  read : Array Item -> Int -> Item
+  let read rows i = Array.unsafeGet i rows
+
+module Reader =
+  let matches rows i = (Store.read rows i).label = "old7"
+
+  let replace rows =
+    let old = Store.read rows 0
+    let next = Array.unsafeSet 0 { label = "new", value = -9223372036854775808 } rows
+    (old, next)
+
+  let repeat n rows total =
+    if n <= 0 then total else if matches rows 0 then repeat (n - 1) rows (total + 1) else -1
+
+  let invoke f rows = f rows 0
+
+let sample x = [| { label = "old" ++ Int.toString (x % 10), value = x } |]
+
+public main : Runtime -> Unit / { Concurrency, Console }
+let main rt =
+  let print x = rt.console.writeLine (Int.toString x)
+  let items = sample 9223372036854775807
+  let _ = print (if Reader.matches items 0 then 1 else 0)
+  let (a, b) =
+    Async.parallel2 rt.concurrency (fun _ ->
+      Reader.repeat 20000 items 0) (fun _ -> Reader.repeat 30000 items 0)
+  let _ = print (a + b)
+  let kept = Reader.invoke Store.read items
+  let (old, revised) = Reader.replace items
+  let _ = rt.console.writeLine kept.label
+  let _ = print old.value
+  let _ = print (if Reader.matches revised 0 then 1 else 0)
+  let _ = print (Store.read revised 0).value
+  let partial = Store.read (sample 17)
+  rt.console.writeLine (partial 0).label

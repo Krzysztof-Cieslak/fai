@@ -48,6 +48,8 @@ the original file during a retained call and its removal on the last call.
 The nested reader cases observe a file through a sibling path. They check
 the release point on a final projection, during a suspended or cancelled
 call, and when a closure takes an independent reference to the file.
+The array accessor cases check the same boundary across a direct call and
+send one selected field through a channel before releasing the array.
 [ForwardingLifetimeTests](tests/ForwardingLifetimeTests.fai) checks that a
 closure's incoming record stays live through a borrowing helper. A separate
 call during closure construction has its own lifetime. The byte reader tests
@@ -107,6 +109,11 @@ spare capacity across allocation boundaries; a spawned task updates a
 published array while the caller retains the original.
 The private HTTP request parser and allocator thread-exit behavior have
 separate native integration checks.
+`readExclusive` and `readSnapshot` in [FieldReaderTests](tests/FieldReaderTests.fai)
+read a full-width integer through a direct accessor before overwriting the
+slot. They require zero and one buffer copy respectively. `readTiny` keeps
+one character from a large array across a second reservation; its live peak
+must fit a single array and the small values.
 
 [RuntimeStats](tests/RuntimeStats.fai) requires a single complete
 `fai-object-storage-v1` report. It checks that live objects and bytes return

@@ -8,7 +8,7 @@ let sink = Global.name "Counts" "sink"
 
 let signature loans = {
   borrowed = loans,
-  retained = None,
+  mode = CallFacts.Ordinary,
   reuse = None,
   shape = { inputs = Anf.words (List.length loans), output = Anf.Word }
 }

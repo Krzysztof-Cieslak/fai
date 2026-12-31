@@ -44,6 +44,10 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Direct accessors can lend a field or array element to a caller that
+  keeps the source alive through the last read. This avoids temporary
+  reference counts during name resolution. Escaping results and first-class
+  calls keep their own references.
 - Native collection tests now measure branching updates and reuse after
   releasing snapshots. They distinguish repeated hash table growth from
   defensive copies and check that `HashDict.updateOr` avoids resizing on a hit.

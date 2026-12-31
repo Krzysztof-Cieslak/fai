@@ -55,6 +55,12 @@ let repeated x = [| (x, x, x, x, x, x, x, x) |]
 internal saveElement : Array 'a -> Array 'a
 let saveElement xs = [| Array.unsafeGet 0 xs |]
 
+internal type Entry = { label : String, value : Int }
+
+// A fixed index keeps this distinct from a re-export of the primitive.
+internal entry : Array Entry -> Entry
+let entry xs = Array.unsafeGet 0 xs
+
 internal same : Array 'a -> Array 'a
 let same xs = Array.map identity xs
 

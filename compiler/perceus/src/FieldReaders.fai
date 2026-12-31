@@ -1,5 +1,36 @@
 module FieldReaders
 
+// Reading the current record must not keep the array shared across the
+// overwrite. A retained initial snapshot forces just the first copy.
+let update n rows =
+  if n <= 0 then
+    (Cells.entry rows).value
+  else
+    let value = (Cells.entry rows).value
+    let next = Array.unsafeSet 0 { label = "next", value = value + 1 } rows
+    update (n - 1) next
+
+let overwrite saved n =
+  let start = -9223372036854775808 + n
+  let rows = Array.repeat 4096 { label = "first", value = start }
+  if saved then
+    let last = update n rows
+    last - (Cells.entry rows).value
+  else
+    update n rows - start
+
+// The one-character result survives a second large reservation. The two
+// buffers can only overlap if the first array has been kept too long.
+let tiny n total =
+  if n <= 0 then
+    total
+  else
+    let row = { label = Int.toString (n % 10), value = n }
+    let text = (Cells.entry (Array.repeat 16384 row)).label
+    let next = Array.range 0 16384
+    let amount = Array.unsafeGet 16383 next + String.length text
+    tiny (n - 1) (total + amount)
+
 let names n =
   match Month.fromInt n with
   | None -> -1
@@ -128,6 +159,9 @@ let binaryProbe n =
 internal select : String -> Option (Int -> Int)
 let select name =
   match name with
+  | "readExclusive" -> Some (overwrite false)
+  | "readSnapshot" -> Some (overwrite true)
+  | "readTiny" -> Some (fun n -> tiny n 0)
   | "calendarNames" -> Some names
   | "hourOffsets" -> Some hours
   | "civilFields" -> Some civil

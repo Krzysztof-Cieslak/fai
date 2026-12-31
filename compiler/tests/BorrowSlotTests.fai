@@ -52,14 +52,14 @@ let fixture plain steps exit =
     loans = Set.empty,
     original = fn,
     peeks = Dict.empty,
-    signature = { borrowed = [false], retained = None, reuse = None, shape = signature },
+    signature = { borrowed = [false], mode = CallFacts.Ordinary, reuse = None, shape = signature },
     tree = None
   }
 
 let check fn = OwnershipVerify.function Dict.empty fn
 
 let select original expected =
-  let changed = BorrowSlots.optimize true Dict.empty original
+  let changed = BorrowSlots.optimize true Dict.empty Dict.empty original
   Expect.isTrue "exact owner and verified release schedule" (check original = Ok () && Dict.toList changed.peeks = expected && check changed = Ok () && (not (List.isEmpty expected) || changed = original))
 
 let dropped plain = fixture plain [field 3 0, Owned.Drop 0, Owned.Drop 3, result] (Anf.Return 5)
@@ -107,8 +107,8 @@ let lendCallback _ =
   let call = eval 6 (Anf.Apply 3 [5])
   let original =
     fixture false [first, load, field 3 2, Owned.Drop 2, result, call, Owned.Drop 0] (Anf.Return 6)
-  let changed = BorrowSlots.optimize true Dict.empty original
-  let control = BorrowSlots.optimize false Dict.empty original
+  let changed = BorrowSlots.optimize true Dict.empty Dict.empty original
+  let control = BorrowSlots.optimize false Dict.empty Dict.empty original
   let steps = List.concatMap (fun b -> b.steps) changed.blocks
   Expect.isTrue "the array protects a projected callback through its final application" (check original = Ok () && check changed = Ok () && check control = Ok () && Dict.toList changed.peeks = [
     (2, 0),
@@ -133,6 +133,35 @@ let expireInCall _ =
 let transferSlot _ =
   let code = [field 3 0, eval 6 (Anf.ApplyBorrowed 3 [3]), Owned.Drop 0]
   Expect.isTrue "an owned argument cannot be a borrowed slot" (forged code (Anf.Return 6) (Dict.singleton 3 0) = Err "a borrowed slot cannot be transferred")
+
+let conflict firstLoan =
+  let source = Global.name "ArrayReader" "entry"
+  let sink = Global.name "Consumer" "use"
+  let signature = {
+    borrowed = [true, false],
+    mode = CallFacts.WithBorrowedResult 0,
+    reuse = None,
+    shape = { inputs = [Anf.Word, Anf.Raw], output = Anf.Word }
+  }
+  let other = {
+    borrowed = [firstLoan, not firstLoan],
+    mode = CallFacts.Ordinary,
+    reuse = None,
+    shape = { inputs = [Anf.Word, Anf.Word], output = Anf.Word }
+  }
+  let table = CallFacts.withPartners (Dict.fromList [(source, signature), (sink, other)])
+  let load name = eval 2 (Anf.Direct name [0, 1])
+  let use = eval 5 (Anf.Direct sink (if firstLoan then [2, 0] else [0, 2]))
+  let code = fixture false [first, load source, use, Owned.Drop 2] (Anf.Return 5)
+  let unsafe =
+    fixture false [first, load (CallFacts.alternateName source signature), use] (Anf.Return 5)
+  let broken = { unsafe with loans = Set.singleton 2, peeks = Dict.singleton 2 0 }
+  let invalid =
+    if firstLoan then "loan expired during call" else "read after release or before definition"
+  Expect.all [
+    Expect.isTrue "the owner must outlive every transfer" (OwnershipVerify.function table.calls code = Ok () && BorrowSlots.optimize true table.calls (Dict.singleton 2 0) code = code),
+    Expect.isTrue "a forged result loan cannot rely on argument order" (OwnershipVerify.function table.calls broken = Err invalid)
+  ]
 
 let evaluated source count =
   let options = { FunctionalOptimize.enabled with inline = false }
@@ -181,6 +210,10 @@ let wrapper _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "array and field borrowing" [
+  Test.test "consuming the source after a borrowing operand blocks a result loan" (fun _ ->
+    conflict true),
+  Test.test "consuming the source before a borrowing operand blocks a result loan" (fun _ ->
+    conflict false),
   Test.test "a resource-free field can finish with its owner" (fun _ -> select (dropped true) [
     (3, 0)
   ]),

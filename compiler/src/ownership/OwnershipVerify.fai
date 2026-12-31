@@ -124,6 +124,21 @@ let projected state op =
 
 let reps table ids = List.map (fun id -> Dict.get id table) ids
 
+let lender sig i =
+  i >= 0 && Option.isNone sig.reuse && sig.shape.output = Anf.Word && List.head (List.drop i sig.borrowed) = Some true && List.head (List.drop i sig.shape.inputs) = Some Anf.Word
+
+// Check both directions: using the private symbol as an owning call
+// would manufacture a reference, while peeking an ordinary return would
+// leak one. The ordinary declaration must promise this exact origin.
+let callResult ctx target args id sig =
+  match sig.mode with
+  | CallFacts.BorrowedResult source i ->
+    match (Dict.get source ctx.ownership.calls, List.head (List.drop i args), Dict.get id ctx.fn.peeks) with
+    | (Some original, Some base, Some root) ->
+      lender sig i && original.mode = CallFacts.WithBorrowedResult i && original.shape = sig.shape && original.borrowed = sig.borrowed && original.reuse = None && target = CallFacts.alternateName source original && Dict.getOr base base ctx.fn.peeks = root
+    | _ -> false
+  | _ -> not (Dict.member id ctx.fn.peeks)
+
 validCall : Context -> Anf.Binding -> Bool
 let validCall ctx binding =
   let table = ctx.fn.original.repr
@@ -218,11 +233,15 @@ let validCall ctx binding =
     List.length args = List.length (DataOp.borrowed code) && reps table args = List.map Some sig.inputs && Dict.get binding.id table = Some sig.output
   | Anf.Apply callee args | Anf.ApplyBorrowed callee args ->
     word callee && List.all word args && word binding.id
+  | Anf.GlobalValue target ->
+    match Dict.get target ctx.ownership.calls with
+    | Some { mode = CallFacts.BorrowedResult _ _ | _ } -> false
+    | _ -> true
   | Anf.Direct target args ->
     match Dict.get target ctx.ownership.calls with
     | None -> false
     | Some sig ->
-      List.length args = List.length sig.borrowed && reps table args = List.map Some sig.shape.inputs && Dict.get binding.id table = Some sig.shape.output
+      List.length args = List.length sig.borrowed && reps table args = List.map Some sig.shape.inputs && Dict.get binding.id table = Some sig.shape.output && callResult ctx target args binding.id sig
   | Anf.Bundle ids ->
     let width = List.length ids
     width > 0 && width <= 8 && Dict.get binding.id table = Some (Anf.Spread width) && List.all (fun id ->
@@ -239,7 +258,8 @@ let validCall ctx binding =
     (result = Some Anf.Raw || result = Some Anf.Real) && reps table [left, right] = [result, result]
   | Anf.Negate id -> (result = Some Anf.Raw || result = Some Anf.Real) && Dict.get id table = result
   | Anf.Box id -> not (Anf.tracked table id) && word binding.id
-  | Anf.Unbox id -> word id && not (Anf.tracked table binding.id)
+  | Anf.Unbox id ->
+    word id && not (Anf.tracked table binding.id) && not (Dict.member id ctx.fn.peeks)
   | _ -> List.all (fun id -> Dict.get id table = Some Anf.Word) (Anf.inputs binding.op)
 
 validPeek : Context -> State -> Anf.Binding -> Bool
@@ -252,6 +272,7 @@ let validPeek ctx state binding =
     match binding.op with
     | Anf.Native (DataOp.Get DataOp.Uniform _) [base, _] -> derives base
     | Anf.Field base _ _ -> Dict.member binding.id fn.original.projections && derives base
+    | Anf.Direct _ _ -> alive ctx state owner
     | _ -> false
 
 // The field load only belongs to the successful edge of the low-bit
@@ -449,8 +470,7 @@ let block ctx previous source =
     let incoming = List.append source.label.params (Set.toList source.inherited)
     let start = List.foldl (define ctx) initial incoming
     let result = List.foldl (execute ctx source) start source.steps
-    let moved =
-      access ctx result (Owned.outgoing ctx.fn.cursors ctx.fn.signature.borrowed source.exit)
+    let moved = access ctx result (Owned.outgoing ctx.fn.cursors ctx.fn.signature source.exit)
     let next = discard moved source.freeYes
     match source.exit with
     | Anf.Branch _ yes no ->
@@ -469,10 +489,17 @@ let block ctx previous source =
       else
         Some "invalid loop argument transfer"
     | Anf.Return id ->
-      if Dict.get id ctx.fn.original.repr = Some ctx.fn.signature.shape.output then
-        finish ctx next Set.empty []
-      else
+      let sig = ctx.fn.signature
+      if Dict.get id ctx.fn.original.repr <> Some sig.shape.output then
         Some "invalid return representation"
+      else
+        match sig.mode with
+        | CallFacts.BorrowedResult _ i ->
+          if lender sig i && Dict.get id ctx.fn.peeks = List.head (List.drop i ctx.fn.original.arguments) then
+            finish ctx next Set.empty []
+          else
+            Some "returned loan does not come from the declared parameter"
+        | _ -> finish ctx next Set.empty []
     | Anf.Trap -> finish ctx next Set.empty []
 
 let validCounts fn =
@@ -606,22 +633,45 @@ let verify calls result fn =
   | Err e -> Err e
 
 let validRetained sig =
-  match sig.retained with
-  | None -> true
-  | Some i ->
+  match sig.mode with
+  | CallFacts.Ordinary -> true
+  | CallFacts.BorrowedResult _ _ -> false
+  | CallFacts.WithBorrowedResult i -> lender sig i
+  | CallFacts.RetainedInput i ->
     i >= 0 && Option.isNone sig.reuse && List.head (List.drop i sig.borrowed) = Some false && List.head (List.drop i sig.shape.inputs) = Some Anf.Word
+
+// A loan changes only how the final word is read. Keep the computation,
+// checked index and every intervening release identical to the owning entry.
+let sameBody entry fn =
+  match fn.signature.mode with
+  | CallFacts.BorrowedResult _ _ ->
+    let terminal =
+      match fn.blocks with
+      | [{ exit = Anf.Return result | _ }] -> Some result
+      | [{ exit = Anf.Jump dest [_] | _ }, { exit = Anf.Return result, label = { id, params = [index] } | _ }] ->
+        if dest = id && Dict.get index fn.original.repr = Some Anf.Raw then Some result else None
+      | _ -> None
+    match terminal with
+    | Some result ->
+      let unchanged key owner ok = ok && Dict.get key fn.peeks = Some owner
+      fn.blocks = entry.blocks && Dict.size fn.peeks = Dict.size entry.peeks + 1 && not (Dict.member result entry.peeks) && Dict.foldl unchanged true entry.peeks
+    | None -> false
+  | _ -> true
 
 internal check : Owned.Definition -> Result Unit String
 let check definition =
-  let all = definition.entry :: Dict.values definition.lambdas
-  let ordinary = List.foldl (verify definition.calls) (Ok ()) all
-  if not (validRetained definition.entry.signature) then
+  let lifted = Dict.values definition.lambdas
+  let ordinary = List.foldl (verify definition.calls) (Ok ()) (definition.entry :: lifted)
+  let primary = definition.entry.signature
+  if not (validRetained primary) || List.any (fun fn ->
+    fn.signature.mode <> CallFacts.Ordinary) lifted then
     Err "invalid retained parameter"
   else
-    match (CallFacts.partner definition.entry.signature, definition.alternate) with
+    match (CallFacts.partner definition.id primary, definition.alternate) with
     | (None, None) -> ordinary
     | (Some sig, Some fn) ->
-      if fn.original = definition.entry.original && sig = fn.signature && Dict.get (RetainedCall.name definition.id) definition.calls = Some sig then
+      let name = CallFacts.alternateName definition.id primary
+      if fn.original = definition.entry.original && sig = fn.signature && Dict.get definition.id definition.calls = Some primary && Dict.get name definition.calls = Some sig && sameBody definition.entry fn then
         verify definition.calls ordinary fn
       else
         Err "inconsistent retained entry"

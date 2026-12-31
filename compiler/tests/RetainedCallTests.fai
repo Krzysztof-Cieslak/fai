@@ -45,7 +45,7 @@ let twoEntries _ =
       let actual = List.map (fun f -> f.signature.name) exported
       def.entry.signature.borrowed = [
         false
-      ] && def.entry.signature.retained = Some 0 && other.signature.borrowed = [
+      ] && def.entry.signature.mode = CallFacts.RetainedInput 0 && other.signature.borrowed = [
         true
       ] && Dict.toList other.peeks = [
         (1, 0),
@@ -203,7 +203,7 @@ let forged _ =
 
 let invalidIndex _ =
   let check def _ =
-    let altered = { def.entry.signature with retained = Some 1 }
+    let altered = { def.entry.signature with mode = CallFacts.RetainedInput 1 }
     let bad = { def with entry = { def.entry with signature = altered } }
     OwnershipVerify.check bad = Err "invalid retained parameter" && NativeBatch.emit bad = Err "invalid retained parameter"
   examine settings reader "read" check

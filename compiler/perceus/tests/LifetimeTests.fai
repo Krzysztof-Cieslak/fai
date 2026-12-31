@@ -601,6 +601,30 @@ let delayedOwner skip rt path temp =
 container : Path -> Io.Temporary -> RetainedView.Container
 let container path temp = { nested = { file = temp, path = path }, setting = "default" }
 
+arrayLifetime : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let arrayLifetime rt path temp =
+  let items = [| container path temp |]
+  let first = ObservedPath.present rt.fs (RetainedView.first items).nested.path
+  let last = ObservedPath.present rt.fs (RetainedView.first items).nested.path
+  Expect.isTrue "the second projection releases its sibling before the observation" (first && not last)
+
+arrayPublication : Runtime -> Path -> Io.Temporary -> Test.Check / { Concurrency, FileSystem }
+let arrayPublication rt path temp =
+  let items = [| container path temp |]
+  let c = rt.concurrency
+  let messages = c.channel 1
+  let _ = c.send messages (RetainedView.first items).nested.file
+  let _ = c.close messages
+  let label = (RetainedView.first items).setting
+  let live = exists rt.fs path true
+  let value = Option.map rt.fs.temporaryPath (c.recv messages)
+  let done = exists rt.fs path false
+  Expect.all [
+    Expect.isTrue "the field was owned through the channel" (value = Some (Ok path) && label = "default"),
+    live,
+    done
+  ]
+
 observations : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
 let observations rt path temp =
   let box = container path temp
@@ -1473,6 +1497,8 @@ let tests = Test.describe "last use of native resources" [
   Test.test "the replacement and another field can refer to the same native owner" (withOwner repeatedOwner),
   Test.test "a successful dictionary lookup returns an owner after the table dies" (withOwner lookupShared),
   Test.test "a retained and a final record projection have distinct release points" (withOwner observations),
+  Test.test "an array accessor releases a sibling file at the final read" (withOwner arrayLifetime),
+  Test.test "a channel acquires its own reference from an array accessor" (withOwner arrayPublication),
   Test.test "a nested field can escape in a closure" (withOwner throughClosure),
   Test.test "a partially applied reader releases the last record" (withOwner throughPartial),
   Test.test "a retained record survives a suspended field reader" (withOwner pausedView),

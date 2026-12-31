@@ -24,7 +24,7 @@ let stack sample =
     let (id, size) = allocation
     construct id size None
   let input = List.append (List.concatMap release drops) (List.map fresh builds)
-  let sizes = Reset.candidates Dict.empty Set.empty Set.empty input
+  let sizes = Reset.candidates Dict.empty Dict.empty Set.empty Set.empty input
   let actual = Reset.insert Dict.empty sizes input
   let push stacks source =
     let (id, size) = source
@@ -55,7 +55,7 @@ let chain count survivor kind =
   let live = if kind = 1 then held else Set.empty
   let later = if kind = 2 then [Owned.Drop survivor] else []
   let steps = project 0 2 :: Owned.Drop 0 :: later
-  let candidates = Reset.candidates links loans live steps
+  let candidates = Reset.candidates links Dict.empty loans live steps
   let blocked = survivor <= count || count >= 32
   let expected = if blocked then Dict.empty else Dict.singleton 0 2
   Expect.isTrue "the first surviving ancestor keeps its descendant shared" (candidates = expected)
@@ -70,14 +70,14 @@ let subject = Global.name "Cells" "choose"
 
 let child width = {
   borrowed = [false],
-  retained = None,
+  mode = CallFacts.Ordinary,
   reuse = Some width,
   shape = { inputs = [Anf.Word], output = Anf.Word }
 }
 
 let parent loan = {
   borrowed = [true, loan],
-  retained = None,
+  mode = CallFacts.Ordinary,
   reuse = None,
   shape = { inputs = Anf.words 2, output = Anf.Word }
 }

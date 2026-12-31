@@ -76,7 +76,7 @@ let function index captures args blocks =
     peeks = Dict.empty,
     signature = {
       borrowed = List.map (fun _ -> false) args,
-      retained = None,
+      mode = CallFacts.Ordinary,
       reuse = None,
       shape = shape
     },

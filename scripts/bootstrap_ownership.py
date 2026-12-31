@@ -377,6 +377,27 @@ def cursor_aliases(fn, types, blocks, loans):
     return cursors
 
 
+def result_source(sig):
+    """A borrowed return always comes from one borrowed word in the input."""
+    i = sig["borrowedFrom"]
+    check(type(i) is int and 0 <= i < len(sig["arguments"]) == len(sig["borrowed"])
+          and sig["arguments"][i] == "word" and sig["borrowed"][i] is True
+          and sig["result"] == "word" and sig["reuse"] is None and "offersLoan" not in sig,
+          "invalid borrowed result source")
+    return i
+
+
+def check_result_entry(key, sig, calls):
+    scope, name = key
+    index = result_source(sig)
+    suffix = f"$borrowed{index}"
+    ordinary = dict(sig, offersLoan=index)
+    del ordinary["borrowedFrom"]
+    check(name.endswith(suffix) and calls.get((scope, name.removesuffix(suffix))) == ordinary,
+          "borrowed result entry disagrees with the ordinary call")
+    return index
+
+
 def slot_aliases(fn, types, blocks, loans, calls):
     """Follow actual slot loads and check the ultimate owner at each inspection.
 
@@ -384,12 +405,13 @@ def slot_aliases(fn, types, blocks, loans, calls):
     those counts alone whether a borrowed word still refers to live storage.
     """
     peeks = dict(fn.get("peeks", []))
-    if not peeks:
+    if not peeks and "borrowedFrom" not in fn["signature"] and not any(
+            "borrowedFrom" in sig for sig in calls.values()):
         return set()
-    fields = dict(fn["projections"])
-    check(len(fields) == len(fn["projections"]) and all(type(b) is bool for b in fields.values()),
+    fields = dict(fn.get("projections", []))
+    check(len(fields) == len(fn.get("projections", [])) and all(type(b) is bool for b in fields.values()),
           "invalid field evidence")
-    check(len(peeks) == len(fn["peeks"]) and not fn["cursors"]
+    check(len(peeks) == len(fn.get("peeks", [])) and not (peeks and fn["cursors"])
           and all(slot not in loans and root not in peeks and types[slot] == types[root] == "word"
                   for slot, root in peeks.items()), "invalid borrowed slot map")
     found = set()
@@ -413,6 +435,17 @@ def slot_aliases(fn, types, blocks, loans, calls):
                 counts[reg] += 1 if kind == "dup" else -1
                 continue
             op, args = step[3:5]
+            source = None
+            if op[0] in {"call", "global"}:
+                key = tuple(op[1])
+                sig = calls.get(key, {})
+                if "borrowedFrom" in sig:
+                    index = check_result_entry(key, sig, calls)
+                    check(op[0] == "call" and index < len(args) and reg in peeks,
+                          "borrowed call requires a tracked loan")
+                    source = args[index]
+            if op[0] == "unbox":
+                check(peeks.keys().isdisjoint(args), "a borrowed slot cannot be unboxed")
             for operand, read in zip(args, access(op, args, calls), strict=True):
                 verify(operand)
                 if not read:
@@ -423,7 +456,9 @@ def slot_aliases(fn, types, blocks, loans, calls):
             if reg in peeks:
                 array = op[0] == "native" and op[1][:2] == ["get", "uniform"] and len(args) == 2
                 field = op[0] == "field" and reg in fields and len(args) == 1
-                check(reg not in found and (array or field) and peeks[reg] == peeks.get(args[0], args[0]),
+                if array or field:
+                    source = args[0]
+                check(reg not in found and source is not None and peeks[reg] == peeks.get(source, source),
                       "missing uniform slot or incorrect ultimate owner")
                 verify(reg)
                 found.add(reg)
@@ -441,6 +476,10 @@ def slot_aliases(fn, types, blocks, loans, calls):
                     verify(arg)
                     check(lent and param in loans and peeks[arg] == param and direct.get(arg) == param,
                           "loop slot must descend from its own borrowed parameter")
+        elif exit[0] == "return" and "borrowedFrom" in fn["signature"]:
+            owner = fn["parameters"][result_source(fn["signature"])]
+            check(peeks.get(exit[1]) == owner, "returned loan has the wrong owner")
+            verify(exit[1])
         elif exit[0] != "trap":
             outgoing = exit[1:] if exit[0] == "return" else exit[-1]
             check(peeks.keys().isdisjoint(outgoing), "borrowed slot escaped its lifetime")
@@ -1319,7 +1358,8 @@ def project(fn, calls):
                     consumed.append(arg)
         elif exit[0] == "return":
             check(types[exit[1]] == sig["result"], "wrong return layout")
-            consumed = exit[1:]
+            if "borrowedFrom" not in sig:
+                consumed = exit[1:]
         else:
             check(exit == ["trap"], "unknown control-flow exit")
         outgoing = [i for i in reversed(consumed) if i in tracked] + retained

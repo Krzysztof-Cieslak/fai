@@ -135,6 +135,15 @@ let borrow _ =
   } source (fun on off ->
     on.owned.signature.borrowed = [true] && off.owned.signature.borrowed = [false])
 
+let borrowedResults _ =
+  let source = "f : Array String -> String\nlet f a = Array.unsafeGet $ a"
+  history "no-borrowed-results" { enabled with
+    borrowedResults = false
+  } source (fun on off ->
+    on.owned.signature.mode = CallFacts.WithBorrowedResult 0 && off.owned.signature.mode = CallFacts.Ordinary && on.owned.signature.borrowed = [
+      true
+    ] && on.owned.blocks = off.owned.blocks && on.code = off.code && List.length on.batch.functions = 1 + List.length off.batch.functions)
+
 let boundsSource = "let f i xs = Array.unsafeGet i xs + Array.unsafeGet i xs + $"
 
 let guards code =
@@ -341,6 +350,7 @@ tests : Test.Suite Test.Context { }
 let tests = Test.describe "incremental optimization controls" [
   Test.test "a large Float helper inlines without changing its result registers" aggregate,
   Test.test "an inspect-only list argument can remain with its caller" borrow,
+  Test.test "disabling result loans preserves the ordinary borrowed argument and body" borrowedResults,
   Test.test "only the second read may use an established array bound" bounds,
   Test.test "a range element can skip its tag check independently of bounds" elements,
   Test.test "disabling integer buffer release preserves the range and both readers" intArrayDrop,

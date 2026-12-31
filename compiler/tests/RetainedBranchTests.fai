@@ -61,7 +61,7 @@ let ordinaryAndRetained _ =
         match List.find (fun f -> f.signature.name = key) batch.functions with
         | Some f -> ScalarCodeTests.calls f
         | None -> []
-      def.entry.signature.retained = Some 1 && not (Set.member 1 def.entry.loans) && Set.member 1 other.loans && applications def.entry = [
+      def.entry.signature.mode = CallFacts.RetainedInput 1 && not (Set.member 1 def.entry.loans) && Set.member 1 other.loans && applications def.entry = [
         false
       ] && applications other = [
         true
@@ -105,7 +105,7 @@ let advances _ =
         match block.exit with
         | Anf.Recur [next, _] -> Dict.get next alt.peeks = Some 0 && Set.member next alt.loans
         | _ -> false
-      def.entry.signature.retained = Some 0 && not (Set.member 0 def.entry.loans) && Set.member 0 alt.loans && List.any valid alt.blocks && applications alt = [
+      def.entry.signature.mode = CallFacts.RetainedInput 0 && not (Set.member 0 def.entry.loans) && Set.member 0 alt.loans && List.any valid alt.blocks && applications alt = [
         true
       ] && not (List.member (Owned.Drop 0) (steps alt))
   inspect settings (chain ++ capture) "run" check
