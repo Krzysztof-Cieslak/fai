@@ -121,8 +121,9 @@ class NativeControls(unittest.TestCase):
             verify.controls("Unclassified", result, result)
 
     def ordered_difference(self):
-        direct = {"native": {"Set.differenceList": {}}, "signatures": "t", "locals": "l",
-                  "counters": {"allocations": 8194}}
+        native = {"Set.differenceList": {"imports": ["onto", "exclude"]},
+                  "Set.toListOnto": {"entry": {"name": "onto"}}}
+        direct = {"native": native, "signatures": "t", "locals": "l", "counters": {"allocations": 8194}}
         ordinary = deepcopy(direct)
         ordinary["native"] = {"Set.difference": {}, "Set.toList": {}}
         ordinary["counters"]["allocations"] += 8 * 4097
@@ -135,6 +136,12 @@ class NativeControls(unittest.TestCase):
         direct, ordinary = self.ordered_difference()
         direct["native"]["Set.difference"] = {}
         with self.assertRaisesRegex(ValueError, "ordered difference worker"):
+            verify.controls("OrderedDifference", direct, ordinary)
+
+    def test_an_empty_exclusion_must_bypass_the_split_worker(self):
+        direct, ordinary = self.ordered_difference()
+        direct["native"]["Set.differenceList"]["imports"].remove("onto")
+        with self.assertRaisesRegex(ValueError, "empty exclusion"):
             verify.controls("OrderedDifference", direct, ordinary)
 
     def test_missing_split_savings_fail_the_ordered_difference_control(self):
