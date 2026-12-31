@@ -917,6 +917,33 @@ class ReleaseEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "wrong release"):
             ownership.check_parameters(self.view, self.fn)
 
+    def test_an_integer_array_drop_has_its_own_proof(self):
+        self.fn["arrayDrops"] = [[4, "proven"]]
+        block = {"steps": [["eval", 4, 0, ["call", ["M", "build"]], [0], None], ["drop", 4]]}
+        ownership.array_drops(self.fn, dict(self.fn["registers"]), {0: block})
+
+    def test_a_raw_value_cannot_supply_a_buffer(self):
+        self.fn["arrayDrops"] = [[4, "shadow"]]
+        with self.assertRaisesRegex(ValueError, "array release evidence"):
+            ownership.array_drops(self.fn, {4: "int"}, {})
+
+    def test_a_checked_operation_is_not_a_release_proof(self):
+        self.fn["arrayDrops"] = [[4, "checked"]]
+        with self.assertRaisesRegex(ValueError, "array release evidence"):
+            ownership.array_drops(self.fn, dict(self.fn["registers"]), {})
+
+    def test_a_boxed_number_cannot_supply_an_array(self):
+        self.fn["arrayDrops"] = [[4, "proven"]]
+        block = {"steps": [["eval", 4, 0, ["box"], [0], None]]}
+        with self.assertRaisesRegex(ValueError, "array producer"):
+            ownership.array_drops(self.fn, dict(self.fn["registers"]), {0: block})
+
+    def test_a_float_append_cannot_supply_integer_evidence(self):
+        self.fn["arrayDrops"] = [[4, "shadow"]]
+        block = {"steps": [["eval", 4, 0, ["native", ["push", "float"]], [0, 1], None]]}
+        with self.assertRaisesRegex(ValueError, "integer array slot"):
+            ownership.array_drops(self.fn, dict(self.fn["registers"]), {0: block})
+
     def test_slot_classes_use_canonical_label_order(self):
         record = app("#=a,b,c", app("Int"), app("Bool"), var(4))
         self.assertEqual(ownership.parameter_class(record, []), ["fixed", "int", "immediate", "dynamic"])

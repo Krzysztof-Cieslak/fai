@@ -124,6 +124,7 @@ let settings key input =
       fusion = opts.fusion,
       hashListFold = opts.hashListFold,
       inline = opts.inline,
+      intArrayDrop = opts.intArrayDrop,
       intState = opts.intState,
       loops = opts.loops,
       mapReuse = opts.mapReuse,
@@ -742,8 +743,7 @@ let rangeBodies ids left contracts known =
   | [] ->
     Query.Demand Lowering (fun control ->
       match control with
-      | Options opts ->
-        Query.Done (BoundsTable (ArrayBounds.solve (opts.bounds && opts.elementRanges) known contracts))
+      | Options opts -> Query.Done (BoundsTable (ArrayBounds.solve opts known contracts))
       | _ -> noBounds)
   | id :: rest ->
     Query.Demand (Lower id) (fun body ->
@@ -793,8 +793,8 @@ let specializeAccess def options result =
 let access id result options =
   match (result, options) with
   | (Body def, Options settings) ->
-    let elements =
-      settings.elementRanges && (ArrayElements.needed def.entry || List.any ArrayElements.needed (Dict.values def.lambdas))
+    let drops = settings.native && settings.intArrayDrop
+    let elements = settings.elementRanges && ArrayElements.requested drops def
     let needed = ArrayBounds.needed def.entry || elements
     if settings.bounds && needed && Option.isNone (Global.harness id) then
       Query.Demand (BoundsOf id) (specializeAccess def settings)

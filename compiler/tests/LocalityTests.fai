@@ -47,6 +47,7 @@ let function index captures args blocks =
   let shape = { inputs = inputs, output = Anf.Word }
   let frame = {
     arguments = args,
+    arrayDrops = Dict.empty,
     blocks = [],
     captures = captures,
     compactFields = Dict.empty,

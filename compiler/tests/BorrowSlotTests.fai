@@ -21,6 +21,7 @@ let fixture plain steps exit =
   let types = List.map (fun n -> (n, if n = 1 || n = 4 then Anf.Raw else Anf.Word)) (List.range 0 7)
   let fn = {
     arguments = [0],
+    arrayDrops = Dict.empty,
     blocks = [body],
     captures = [],
     compactFields = Dict.empty,

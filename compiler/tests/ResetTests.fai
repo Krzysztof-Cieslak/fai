@@ -126,6 +126,7 @@ let array _ =
   let shape = { inputs = [Anf.Word, Anf.Raw], output = Anf.Word }
   let fn = {
     arguments = [0, 1],
+    arrayDrops = Dict.empty,
     blocks = [{ bindings = [inspect], exit = Anf.Return 2, label = { id = 0, params = [0, 1] } }],
     captures = [],
     compactFields = Dict.empty,

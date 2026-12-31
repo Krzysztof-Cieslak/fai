@@ -121,6 +121,7 @@ internal type Traversal = { down : Label, kind : TraversalKind, paths : List Pat
 
 internal type Function = {
   arguments : List Int,
+  arrayDrops : Dict Int DataOp.Bounds,
   blocks : List Block,
   captures : List Int,
   compactFields : Dict Int ValueShape.Field,
@@ -770,6 +771,7 @@ let function id shape captures arguments builder =
     else
       Ok {
         arguments = arguments,
+        arrayDrops = Dict.empty,
         blocks = live,
         captures = captures,
         compactFields = builder.compactFields,

@@ -189,6 +189,29 @@ let function options calls analysis profiles scan descendants signature fn =
   let result = if options.borrow then BorrowSlots.optimize options.callbacks calls owned else owned
   BooleanFlow.optimize result
 
+// A builder transfers its intermediate buffers and a scan usually borrows
+// its input. Retain content evidence only for the releases left by liveness
+// and borrowing. This projection never changes an ownership action.
+scheduled : Owned.Function -> Owned.Function
+let scheduled fn =
+  let proofs = fn.original.arrayDrops
+  if Dict.isEmpty proofs then
+    fn
+  else
+    let keep used id =
+      match Dict.get id proofs with
+      | Some proof -> Dict.insert id proof used
+      | None -> used
+    let step used action =
+      match action with
+      | Owned.Drop id -> keep used id
+      | _ -> used
+    let block used b =
+      let inside = List.foldl step used b.steps
+      List.foldl keep (List.foldl keep inside b.yes) b.no
+    let selected = List.foldl block Dict.empty fn.blocks
+    { fn with original = { fn.original with arrayDrops = selected } }
+
 lifted : FunctionalOptimize.Options -> CallFacts.Table -> ClosureUse.Analysis -> Escape.Profiles -> Int -> Anf.Function -> Owned.Function
 let lifted options calls analysis profiles _ fn =
   let sig = {
@@ -197,7 +220,7 @@ let lifted options calls analysis profiles _ fn =
     reuse = None,
     shape = fn.shape
   }
-  function options calls analysis profiles None Dict.empty sig fn
+  scheduled (function options calls analysis profiles None Dict.empty sig fn)
 
 internal insertWith : FunctionalOptimize.Options -> CallFacts.Table -> ClosureUse.Analysis -> Escape.Profiles -> Anf.Definition -> Result Owned.Definition String
 let insertWith options ordinary analysis profiles definition =
@@ -209,13 +232,17 @@ let insertWith options ordinary analysis profiles definition =
       Err "map loop requires a private source array"
     else
       let entry =
-        function options calls analysis profiles definition.scan Dict.empty signature definition.entry
+        scheduled (function options calls analysis profiles definition.scan Dict.empty signature definition.entry)
       let retained sig =
         let extra =
           match signature.retained with
           | Some i -> RetainedCall.descent definition.entry i
           | None -> Dict.empty
-        function options calls analysis profiles None extra sig definition.entry
+        let source =
+          // Both entries use the same proven registers. The additional
+          // loan can remove a release but cannot grant a new proof.
+          { definition.entry with arrayDrops = entry.original.arrayDrops }
+        function options calls analysis profiles None extra sig source
       let alternate = Option.map retained (CallFacts.partner signature)
       let lambdas = Dict.map (lifted options calls analysis profiles) definition.lambdas
       Ok {
