@@ -38,6 +38,8 @@ foreign "fai_ffi_bytes_frame" bytesFrame : Bytes -> Bytes / { Console }
 
 foreign "fai_ffi_bytes_tag" bytesTag : Bytes -> String / { Console }
 
+foreign "fai_ffi_bytes_suffix_text" bytesSuffixText : Bytes -> Int -> String / { Console }
+
 type Unary = Int -> Int / { Console }
 
 foreign "fai_ffi_increment" aliased : Unary
@@ -83,6 +85,7 @@ let main r =
   let _ = line (showBytes (negativeLength raw))
   let _ = line (showBytes (unwrittenLength raw))
   let _ = line (bytesTag binary)
+  let _ = line (Helper.apply (bytesSuffixText (Bytes.fromList [255, 104, 105])) 1)
   let large =
     doubleBytes 10 (Bytes.fromList [
       0,

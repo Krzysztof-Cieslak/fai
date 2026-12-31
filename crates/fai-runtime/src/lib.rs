@@ -5935,11 +5935,13 @@ pub extern "C" fn fai_marshal_bool_result(n: i64) -> Value {
 }
 
 /// Builds a fresh Fai `String` by **copying** `len` bytes from a native `ptr` (a
-/// foreign String result). The foreign function owns its buffer; the runtime only
-/// reads it, so the caller is responsible for freeing the native memory.
+/// foreign String result). Fai copies the result and never frees the returned
+/// pointer; any native allocation remains the library's responsibility and must
+/// stay readable through the copy.
 ///
 /// # Safety
-/// `ptr` must point to at least `len` readable bytes for the duration of the call.
+/// When `ptr` is nonzero and `len` is positive, `ptr` must point to at least
+/// `len` readable bytes for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fai_marshal_string_result(ptr: i64, len: i64) -> Value {
     if ptr == 0 || len <= 0 {
@@ -5951,9 +5953,10 @@ pub unsafe extern "C" fn fai_marshal_string_result(ptr: i64, len: i64) -> Value 
 }
 
 /// Builds a fresh Fai `Bytes` by **copying** `len` bytes from a native `ptr` (a
-/// foreign Bytes result). The foreign function owns its buffer; the runtime only
-/// reads it, so the caller is responsible for freeing the native memory. A null
-/// pointer or a nonpositive length yields the empty `Bytes` value.
+/// foreign Bytes result). Fai copies the result and never frees the returned
+/// pointer; any native allocation remains the library's responsibility and must
+/// stay readable through the copy. A null pointer or a nonpositive length yields
+/// the empty `Bytes` value.
 ///
 /// # Safety
 /// When `ptr` is nonzero and `len` is positive, `ptr` must point to at least

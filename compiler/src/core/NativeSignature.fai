@@ -19,6 +19,23 @@ let portable ty =
   | Poly.Apply name [] -> List.member name ["Int", "Float", "Bool", "String", "Bytes", "Unit"]
   | _ -> false
 
+let inputWidth ty =
+  match ty with
+  | Poly.Apply "Unit" [] -> 0
+  | Poly.Apply "String" [] | Poly.Apply "Bytes" [] -> 2
+  | _ -> 1
+
+let outputWidth ty =
+  match ty with
+  | Poly.Apply "String" [] | Poly.Apply "Bytes" [] -> 1
+  | _ -> 0
+
+let nativeParameters target inputs result =
+  if target.trusted then
+    List.length inputs
+  else
+    List.foldl (fun total ty -> total + inputWidth ty) (outputWidth result) inputs
+
 let capability effect =
   match effect with
   | Poly.Apply name _ -> EffectRow.isRow name && name <> "!"
@@ -59,7 +76,12 @@ let problems name visibility target inputs effect result =
       prefix ++ "uses the type `" ++ TypeDisplay.show ty ++ "`, which cannot cross the FFI boundary (use `Int`, `Float`, `Bool`, `String`, `Bytes`, or `Unit`)"
     Global.problem "FAI5003" message :: checked
   | None ->
-    if target.symbol = "" || String.contains target.symbol "\0" then
-      Global.problem "FAI7001" "invalid native symbol" :: checked
+    let symbol =
+      if target.symbol = "" || String.contains target.symbol "\0" then
+        Global.problem "FAI7001" "invalid native symbol" :: checked
+      else
+        checked
+    if List.length inputs > 256 || nativeParameters target inputs result > 256 then
+      Global.problem "FAI7001" (prefix ++ "exceeds the 256 native parameter limit") :: symbol
     else
-      checked
+      symbol
