@@ -91,6 +91,18 @@ let direct = dict ++ add ++ "(HashDict.toList d)"
 
 let bound = set ++ "\n  let items = HashSet.toList s\n  " ++ sum ++ "items"
 
+let floats =
+  "f : HashDict.HashDict (Int * Int) Float -> Float\nlet f d = List.foldl (fun a ((x, y), v) -> if x > y then a + v else a - v) 0.0 (HashDict.toList d)"
+
+let memory text _ =
+  let result = run text initial
+  let (_, cost) = Query.get (FunctionalBackend.MemoryOf name) result.db
+  match cost.result with
+  | Ok (FunctionalBackend.Memory report) ->
+    let usage = report.cost.total.always
+    Expect.isTrue "verified fields cannot require fresh boxes or data cells" (List.isEmpty result.output.diagnostics && usage.allocation = MemoryCost.AtMost 0 && usage.cells = MemoryCost.AtMost 0 && usage.stack = MemoryCost.Constant)
+  | _ -> Expect.fail "missing memory bounds for a hash fold"
+
 let scalar rep calls loops =
   let dynamic op =
     match op with
@@ -202,7 +214,10 @@ let tests = Test.describe "folding hash enumerations" [
   Test.test "reading the retained set size in the seed does not require a list" (fun _ ->
     check (set ++ "\n  let xs = HashSet.toList s\n  List.foldl (fun a k -> a+k) (HashSet.size s) xs") (fused false)),
   Test.test "tuple keys and Float payloads keep a raw accumulator" (fun _ ->
-    check "f : HashDict.HashDict (Int * Int) Float -> Float\nlet f d = List.foldl (fun a ((x, y), v) -> if x > y then a + v else a - v) 0.0 (HashDict.toList d)" (scalar Anf.Real)),
+    check floats (scalar Anf.Real)),
+  Test.test "the memory query sees the uniform dictionary buckets" (memory direct),
+  Test.test "the memory query sees the uniform bound set buckets" (memory bound),
+  Test.test "a Float in a generic entry needs no projection box" (memory floats),
   Test.test "the loop retains a Float set accumulator" (fun _ ->
     check "f : HashSet.HashSet Float -> Float\nlet f s =\n  let xs = HashSet.toList s\n  List.foldl (fun a x -> a - x) 0.0 xs" (scalar Anf.Real)),
   Test.test "a possibly trapping callback remains inside the occupied branch" (fun _ ->

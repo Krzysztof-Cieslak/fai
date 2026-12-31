@@ -14,7 +14,7 @@ internal type Stage =
 
 internal type HashItem =
   | Key Poly.Ty
-  | Entry
+  | Entry Poly.Ty Poly.Ty
 
 internal type Source =
   | Buffer Int DataOp.Element
@@ -486,7 +486,7 @@ let hashSlots typed callback seed source scope table =
         k,
         v
       ] && Anf.plainSlot k && Anf.plainSlot v && reusable typed callback pair then
-        Some (HashSlots table Entry)
+        Some (HashSlots table (Entry k v))
       else
         None
     | ("HashSet", Some (Poly.Apply "HashSet.HashSet" [k]), Some (Poly.Apply "List" [a])) ->
