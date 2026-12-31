@@ -161,6 +161,8 @@ let tests = Test.describe "direct collection reads" [
     empty HashDict.empty HashSet.empty),
   Test.test "a seed update preserves the enumerated snapshot and its own reuse" replaceBeforeFold,
   Test.test "the table itself can be updated as the accumulator" (reuse "replaceDuringFold" 4),
+  Test.test "an aliased table stays exclusive as the accumulator" (reuse "replaceAlias" 4),
+  Test.test "a seed can update an alias after enumeration" (reuse "replaceAliasBeforeFold" (123 + 4 * sum 257)),
   Test.test "a fold can update each value array in place" (reuse "replaceValues" (sum 257 + 257)),
   Test.test "fold sparse and emptied tables with retained capacity" sparse,
   Test.test "ordered keys avoid entry pairs" (ordered "orderedKeys" 1),

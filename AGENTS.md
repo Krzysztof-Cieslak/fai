@@ -152,9 +152,9 @@ over proven resource-free entries can read the occupied slots backwards in
 `List.foldl` can consume the same enumeration directly or through a single-use
 binding. The table expression stays at its original evaluation point. The
 compiler checks the private layout before generating a loop that passes the
-accumulator first and preserves escaping dictionary pairs. The list remains
-when one local supplies both table and seed or when a callback may update
-a stored buffer.
+accumulator first and preserves escaping dictionary pairs. A seed that can
+hold the table, a possible intervening update through an alias or a callback
+that may update a stored buffer can keep the list materialized.
 
 `PriorityQueue` uses a leftist heap. Each node caches size and the distance
 to its nearest empty subtree. Merge follows right spines, recycling unique

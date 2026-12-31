@@ -469,15 +469,25 @@ let reusable typed callback item =
     | Some (Functional.Lambda [_, _] body) -> readsOnly typed 128 [body]
     | _ -> false
 
-// The buckets survive every visit. Preserve per-item releases and keep
-// the accumulator's buckets exclusive when the table itself is the seed.
+// Different binders, projections and computed values can share one bucket
+// array. A seed of the same type, even inside a product, may need that
+// storage for its first update. The standard empty value has no buckets.
+let containsTable table ty =
+  match ty with
+  | Poly.Apply _ fields -> ty = table || List.any (containsTable table) fields
+  | _ -> false
+
+let competing typed scope table seed =
+  match (Dict.get table typed.types, Dict.get seed typed.types) with
+  | (Some input, Some state) ->
+    containsTable input state && FunctionalOptimize.direct typed.body seed <> Some (Global.name scope "empty")
+  | _ -> true
+
+// The buckets survive every visit. Only entries without observable
+// finalizers can postpone their individual releases.
 hashSlots : FunctionInfo.Typed -> Int -> Int -> Int -> String -> Int -> Option Source
 let hashSlots typed callback seed source scope table =
-  let same =
-    match (node typed.body table, node typed.body seed) with
-    | (Some (Functional.Local x), Some (Functional.Local y)) -> x = y
-    | _ -> false
-  if same || not (List.member scope typed.layouts.hashTables) then
+  if not (List.member scope typed.layouts.hashTables) || competing typed scope table seed then
     None
   else
     match (scope, Dict.get table typed.types, Dict.get source typed.types) with

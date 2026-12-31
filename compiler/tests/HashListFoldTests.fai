@@ -79,6 +79,13 @@ let kept scope calls loops = List.isEmpty loops && List.member (Global.name scop
 
 let check text = inspect (run text initial)
 
+let emptySeed _ =
+  let source = elements ++ "\npublic empty : HashSet 'a\nlet empty = HS 0 [| |]"
+  let db = FunctionalBackend.put (Library.key "HashSet") (Bytes.fromString source) initial
+  let code =
+    "f : HashSet.HashSet Int -> HashSet.HashSet Int\nlet f s =\n  let xs = HashSet.toList s\n  List.foldl (fun a _ -> a) HashSet.empty xs"
+  inspect (run code db) (fused false)
+
 let dict = "f : HashDict.HashDict Int Int -> Int\nlet f d = "
 
 let set = "f : HashSet.HashSet Int -> Int\nlet f s = "
@@ -247,6 +254,13 @@ let tests = Test.describe "folding hash enumerations" [
     check "f : HashSet.HashSet Int -> HashSet.HashSet Int\nlet f s =\n  let xs = HashSet.toList s\n  List.foldl (fun a _ -> a) s xs" (kept "HashSet")),
   Test.test "a direct enumeration cannot share the accumulator's buckets" (fun _ ->
     check "f : HashDict.HashDict Int Int -> HashDict.HashDict Int Int\nlet f d = List.foldl (fun a _ -> a) d (HashDict.toList d)" (kept "HashDict")),
+  Test.test "an alias can pass the original table to the accumulator" (fun _ ->
+    check "f : HashSet.HashSet Int -> HashSet.HashSet Int\nlet f s =\n  let saved = s\n  List.foldl (fun a _ -> a) saved (HashSet.toList s)" (kept "HashSet")),
+  Test.test "a component of the accumulator can own the original table" (fun _ ->
+    check "f : HashSet.HashSet Int -> HashSet.HashSet Int * Int\nlet f s = List.foldl (fun a _ -> a) (s, 0) (HashSet.toList s)" (kept "HashSet")),
+  Test.test "an alias can be consumed between enumeration and the fold" (fun _ ->
+    check ("let consume t = HashSet.size t\n" ++ set ++ "\n  let alias = s\n  let xs = HashSet.toList s\n  let n = consume alias\n  List.foldl (fun a k -> a + k) n xs") (kept "HashSet")),
+  Test.test "a fresh empty accumulator can use the same table type" emptySeed,
   Test.test "a first-class callback can consume arrays in place" (fun _ ->
     check "f : (Int -> (Int * Array Int) -> Int) -> HashDict.HashDict Int (Array Int) -> Int\nlet f step d = List.foldl step 0 (HashDict.toList d)" (kept "HashDict")),
   Test.test "a bound string can supply unique storage for concatenation" (fun _ ->
