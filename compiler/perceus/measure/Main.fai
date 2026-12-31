@@ -353,7 +353,8 @@ let select key =
     ReturnContexts.select,
     ReturnForest.select,
     Rebuild.select,
-    TextSpace.select
+    TextSpace.select,
+    ByteBuffers.select
   ]
 
 let further name groups =

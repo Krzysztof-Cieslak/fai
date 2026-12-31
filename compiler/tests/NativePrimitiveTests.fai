@@ -136,6 +136,109 @@ let control _ =
     subject
   ])) disabled.trace.runs))
 
+let bytesPath = Library.key "Bytes"
+
+let bytesDeclarations =
+  "module Bytes\npublic withCapacity : Int -> Bytes\nlet withCapacity capacity = Prim.bytesWithCapacity capacity\npublic pushU32Le : Int -> Bytes -> Bytes\nlet pushU32Le value buffer = Prim.bytesPushU32Le buffer value\npublic pushF32Le : Float -> Bytes -> Bytes\nlet pushF32Le value buffer = Prim.bytesPushF32Le buffer value\npublic pushString : String -> Bytes -> Bytes\nlet pushString text buffer = Prim.bytesPushString buffer text\npublic unsafeGetF64Be : Int -> Bytes -> Float\nlet unsafeGetF64Be offset b = Prim.bytesGetF64Be b offset"
+
+let bytesBase =
+  FunctionalBackend.put bytesPath (Bytes.fromString bytesDeclarations) (FunctionalBackend.empty 4096)
+
+let compileBytes text =
+  let db = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) bytesBase
+  FunctionalWorkspace.run ScalarWorkspace.Objects ["M", bytesPath] db
+
+let nativeOps fn =
+  List.concatMap (fun block ->
+    List.concatMap (fun step ->
+      match step with
+      | Owned.Eval { op = Anf.Native code _ | _ } _ -> [code]
+      | _ -> []) block.steps) fn.blocks
+
+let callSignature name params returns fn =
+  List.any (fun op ->
+    match op with
+    | Machine.Call signature _ ->
+      signature.name = name && signature.params = params && signature.returns = returns
+    | _ -> false) (ScalarCodeTests.operations fn)
+
+let ownerCheck result owner check =
+  let (_, answer) = Query.get (FunctionalBackend.OwnershipOf owner) result.db
+  match (answer.result, Dict.get (Global.text owner) result.output.objects) with
+  | (Ok (FunctionalBackend.Function def), Some { functions = fn :: _ | _ }) ->
+    OwnershipVerify.check def = Ok () && check def.entry fn
+  | _ -> false
+
+let inspectBoth text wrapper check =
+  let result = compileBytes text
+  let message = String.join "; " (List.map (fun d -> d.issue.message) result.output.diagnostics)
+  Expect.all [
+    Expect.isTrue ("M.f " ++ text ++ " " ++ message) (List.isEmpty result.output.diagnostics && ownerCheck result (Global.name "M" "f") check),
+    Expect.isTrue ("Bytes." ++ wrapper ++ " " ++ message) (ownerCheck result (Global.name "Bytes" wrapper) check)
+  ]
+
+let withCapacity _ =
+  inspectBoth "let f capacity = Bytes.withCapacity capacity" "withCapacity" (fun entry fn ->
+    nativeOps entry = [
+      DataOp.BytesReserve
+    ] && entry.signature.shape = {
+      inputs = [Anf.Raw],
+      output = Anf.Word
+    } && entry.signature.borrowed = [
+      false
+    ] && callSignature "fai_bytes_with_capacity_raw" [Machine.I64] [Machine.I64] fn)
+
+let pushU32Le _ =
+  inspectBoth "let f value buffer = Bytes.pushU32Le value buffer" "pushU32Le" (fun entry fn ->
+    nativeOps entry = [
+      DataOp.BytesPush (DataOp.WriteU32 false)
+    ] && entry.signature.shape = {
+      inputs = [Anf.Raw, Anf.Word],
+      output = Anf.Word
+    } && entry.signature.borrowed = [
+      false,
+      false
+    ] && callSignature "fai_bytes_push_u32_le_raw" [Machine.I64, Machine.I64] [Machine.I64] fn)
+
+let pushF32Le _ =
+  inspectBoth "let f value buffer = Bytes.pushF32Le value buffer" "pushF32Le" (fun entry fn ->
+    nativeOps entry = [
+      DataOp.BytesPush (DataOp.WriteF32 false)
+    ] && entry.signature.shape = {
+      inputs = [Anf.Real, Anf.Word],
+      output = Anf.Word
+    } && entry.signature.borrowed = [
+      false,
+      false
+    ] && callSignature "fai_bytes_push_f32_le_raw" [Machine.I64, Machine.F64] [Machine.I64] fn)
+
+let pushString _ =
+  inspectBoth "let f text buffer = Bytes.pushString text buffer" "pushString" (fun entry fn ->
+    nativeOps entry = [
+      DataOp.BytesPushString
+    ] && entry.signature.shape = {
+      inputs = [Anf.Word, Anf.Word],
+      output = Anf.Word
+    } && entry.signature.borrowed = [
+      true,
+      false
+    ] && callSignature "fai_bytes_push_string_borrowed" [Machine.I64, Machine.I64] [Machine.I64] fn)
+
+let unsafeGetF64Be _ =
+  inspectBoth "let f offset buffer = Bytes.unsafeGetF64Be offset buffer" "unsafeGetF64Be" (fun entry fn ->
+    nativeOps entry = [
+      DataOp.BytesRead (DataOp.ReadF64 true)
+    ] && entry.signature.shape = {
+      inputs = [Anf.Raw, Anf.Word],
+      output = Anf.Real
+    } && entry.signature.borrowed = [
+      false,
+      true
+    ] && callSignature "fai_bytes_read_f64_be_raw_borrowed" [
+      Machine.I64,
+      Machine.I64
+    ] [Machine.F64] fn)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "trusted scalar and byte readers" [
   Test.test "hash an untagged Int with two wrapping multiplications" (fun _ -> raw "Int" Anf.Raw),
@@ -176,5 +279,10 @@ let tests = Test.describe "trusted scalar and byte readers" [
     false,
     false,
     false
-  ])
+  ]),
+  Test.test "a byte reservation passes a raw capacity" withCapacity,
+  Test.test "a little-endian word append consumes its buffer" pushU32Le,
+  Test.test "a binary32 append passes the value in a floating-point register" pushF32Le,
+  Test.test "a text append borrows its String argument" pushString,
+  Test.test "a big-endian binary64 read returns a raw Float" unsafeGetF64Be
 ]

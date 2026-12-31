@@ -105,6 +105,9 @@ let native code =
     cells = MemoryCost.AtMost 1
   }
   | DataOp.Reserve | DataOp.ReserveForFill | DataOp.ShowInt -> effect MemoryCost.Buffer (objects 1)
+  | DataOp.BytesReserve -> effect MemoryCost.Buffer (objects 1)
+  | DataOp.BytesPush _ | DataOp.BytesPushString -> buffer 1
+  | DataOp.BytesRead _ -> []
   | DataOp.Repeat | DataOp.RepeatLeaf -> buffer 2
   | DataOp.AppendInt | DataOp.Substring | DataOp.Take | DataOp.Drop | DataOp.Slice | DataOp.SliceOwned | DataOp.TextSlice | DataOp.TextSliceOwned ->
     buffer 1
@@ -166,9 +169,9 @@ let primitive op =
     | "fai_array_set" | "fai_array_push" | "fai_array_unique" | "fai_array_reverse" -> copy 1
     | "fai_string_byte_at_borrowed" | "fai_string_bytes_all_borrowed" | "fai_bytes_get_borrowed" | "fai_is_valid_char_code" ->
       release
-    | "fai_int_to_float" | "fai_float_from_bits" | "fai_sqrt" ->
+    | "fai_int_to_float" | "fai_float_from_bits" | "fai_sqrt" | "fai_bytes_read_f32_le_borrowed" | "fai_bytes_read_f32_be_borrowed" | "fai_bytes_read_f64_le_borrowed" | "fai_bytes_read_f64_be_borrowed" ->
       effect MemoryCost.FloatBox (consuming 1)
-    | "fai_float_to_int" | "fai_float_to_bits" | "fai_int_and" | "fai_int_or" | "fai_int_xor" | "fai_int_complement" | "fai_int_shl" | "fai_int_shr" | "fai_int_shr_logical" | "fai_string_byte_end_borrowed" | "fai_bytes_find_borrowed" | "fai_bytes_find_utf8_borrowed" | "fai_bytes_span_borrowed" ->
+    | "fai_float_to_int" | "fai_float_to_bits" | "fai_int_and" | "fai_int_or" | "fai_int_xor" | "fai_int_complement" | "fai_int_shl" | "fai_int_shr" | "fai_int_shr_logical" | "fai_string_byte_end_borrowed" | "fai_bytes_find_borrowed" | "fai_bytes_find_utf8_borrowed" | "fai_bytes_span_borrowed" | "fai_bytes_read_u16_le_borrowed" | "fai_bytes_read_u16_be_borrowed" | "fai_bytes_read_u32_le_borrowed" | "fai_bytes_read_u32_be_borrowed" | "fai_bytes_read_i64_le_borrowed" | "fai_bytes_read_i64_be_borrowed" ->
       effect MemoryCost.IntegerBox (consuming 1)
     | "fai_string_find_borrowed" | "fai_bytes_length_borrowed" ->
       effect MemoryCost.IntegerBox (objects 1)
@@ -184,6 +187,6 @@ let primitive op =
       allocation = MemoryCost.MayRepeat,
       cells = MemoryCost.MayRepeat
     }
-    | "fai_array_with_capacity" | "fai_array_repeat" | "fai_bytes_slice" | "fai_bytes_concat_many" | "fai_bytes_from_list" | "fai_string_append_between" | "fai_to_upper" | "fai_to_lower" | "fai_trim" | "fai_string_take" | "fai_string_drop" | "fai_string_substring" | "fai_char_to_string" | "fai_float_to_string" | "fai_string_concat" | "fai_bytes_concat" | "fai_bytes_from_string" | "fai_bytes_to_string" | "fai_int_to_string" ->
+    | "fai_array_with_capacity" | "fai_array_repeat" | "fai_bytes_slice" | "fai_bytes_concat_many" | "fai_bytes_from_list" | "fai_string_append_between" | "fai_to_upper" | "fai_to_lower" | "fai_trim" | "fai_string_take" | "fai_string_drop" | "fai_string_substring" | "fai_char_to_string" | "fai_float_to_string" | "fai_string_concat" | "fai_bytes_concat" | "fai_bytes_from_string" | "fai_bytes_to_string" | "fai_int_to_string" | "fai_bytes_with_capacity" | "fai_bytes_push_byte" | "fai_bytes_push_u16_le" | "fai_bytes_push_u16_be" | "fai_bytes_push_u32_le" | "fai_bytes_push_u32_be" | "fai_bytes_push_i64_le" | "fai_bytes_push_i64_be" | "fai_bytes_push_f32_le" | "fai_bytes_push_f32_be" | "fai_bytes_push_f64_le" | "fai_bytes_push_f64_be" | "fai_bytes_push_string_borrowed" ->
       buffer 1
     | _ -> nativeOutput spec.symbol

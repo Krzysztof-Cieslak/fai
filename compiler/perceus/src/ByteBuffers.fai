@@ -1,0 +1,58 @@
+module ByteBuffers
+
+// Append 28 bytes per item: a byte, a little-endian word, a signed word, a
+// binary32, a binary64 and three literal bytes.
+let fill i count buffer =
+  if i >= count then
+    buffer
+  else
+    let next = Bytes.pushByte i buffer
+    let next = Bytes.pushU32Le (i * 0x01020304) next
+    let next = Bytes.pushI64Le (i * 0x0102030405060708) next
+    let next = Bytes.pushF32Le (Int.toFloat i + 0.5) next
+    let next = Bytes.pushF64Le (Int.toFloat i + 0.25) next
+    fill (i + 1) count (Bytes.pushString "fai" next)
+
+let builder n =
+  let reserved = Bytes.withCapacity (n * 28)
+  Bytes.length (fill 0 n reserved)
+
+// Retain one snapshot while a second append copies it into a fresh buffer.
+let snapshot n =
+  let base = Bytes.pushU32Le 0x11223344 (Bytes.withCapacity 8)
+  let kept = base
+  let changed = Bytes.pushU32Le (0x1000 + n) base
+  let same = Bytes.unsafeGetU32Le 0 kept = 0x11223344
+  let grown =
+    Bytes.unsafeGetU32Le 0 changed = 0x11223344 && Bytes.unsafeGetU32Le 4 changed = 0x1000 + n
+  if same && grown then Bytes.length kept + Bytes.length changed else -1
+
+// One prepared buffer: U32LE, U32BE, I64LE, F32LE, F64BE and "fai".
+let prepare () =
+  let buffer = Bytes.withCapacity 32
+  let buffer = Bytes.pushU32Le 0x11223344 buffer
+  let buffer = Bytes.pushU32Be 0x55667788 buffer
+  let buffer = Bytes.pushI64Le 0x0102030405060708 buffer
+  let buffer = Bytes.pushF32Le 3.5 buffer
+  let buffer = Bytes.pushF64Be 7.5 buffer
+  Bytes.pushString "fai" buffer
+
+let readLoop i count source total =
+  if i >= count then
+    total
+  else
+    let step =
+      (Bytes.unsafeGetU32Le 0 source - 0x11223344) + (Bytes.unsafeGetU32Be 4 source - 0x55667788) + (Bytes.unsafeGetU32Le 4 source - 0x88776655) + (Bytes.unsafeGetI64Le 8 source - 0x0102030405060708) + (Bytes.unsafeGetI64Be 8 source - 0x0807060504030201) + Float.toInt (Bytes.unsafeGetF32Le 16 source) + Float.toInt (Bytes.unsafeGetF64Be 20 source) + (Bytes.unsafeGetU16Le 28 source - 0x6166) + (Bytes.unsafeGetU16Be 28 source - 0x6661) + (Bytes.unsafeGet 30 source - 105)
+    readLoop (i + 1) count source (total + step)
+
+// Build the 31-byte fixture once inside the measurement window so the loop
+// proves constant 1-buffer allocation across arbitrary read counts.
+let reads n = readLoop 0 n (prepare ()) 0
+
+internal select : String -> Option (Int -> Int)
+let select key =
+  match key with
+  | "byteBuilder" -> Some builder
+  | "byteSnapshot" -> Some snapshot
+  | "byteReads" -> Some reads
+  | _ -> None

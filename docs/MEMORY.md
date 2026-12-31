@@ -3185,7 +3185,11 @@ server:
   `Int`/`Bool`/`Bytes`/`List`/`String`); the `Option` results (`get`, `toString`) are
   built in Fai, so the niche `Option` representation is unaffected. Conversions copy:
   `fromString` always succeeds; `toString` is guarded by a UTF-8 check (so invalid
-  bytes can never masquerade as a `String`).
+  bytes can never masquerade as a `String`). Binary builders (`withCapacity`,
+  `pushByte`, `pushU16*`, `pushU32*`, `pushI64*`, `pushF32*`, `pushF64*`,
+  `pushString`) and fixed-width readers (`get*`/`unsafeGet*` for `U16`, `U32`,
+  `I64`, `F32` and `F64` in both byte orders) compile to raw-register
+  `Prim.bytes*` intrinsics that borrow the buffer for reads.
 
 - **D142 A readiness-based network reactor and the `Net` (TCP/UDP) capability.** The
   host network surface uses **readiness** I/O through a `mio` registry
@@ -3689,6 +3693,9 @@ server:
     acquiring earlier owners' release decrements. It stays atomically counted
     and contains no boxed children requiring publication. Immortal and aliased
     values never enter this path.
+    A unique buffer with a positive capacity now keeps its reservation for an
+    empty left operand, so `Bytes.withCapacity` is not discarded by the first
+    `concat`.
     This bounds repeated-prefix copying during HTTP body collection.
     Allocating paths check the complete output size and copy both inputs directly
     into the final buffer, without an intermediate native vector.
@@ -3705,6 +3712,18 @@ server:
     through both validation and this append. A byte conversion still acquires
     an owner on its own path. A function call or a computed delimiter between
     the appends keeps the original sequence.
+  - Binary byte builders reserve one buffer with `Bytes.withCapacity`; a
+    nonpositive capacity returns the immortal empty buffer. A unique reserved
+    buffer keeps its reservation through the first append, including `concat`,
+    and an empty String append leaves it untouched. Appends use an inline
+    static copy for stack windows and borrow the visible bytes of a String or
+    its substring view. A shared or full buffer copies into a fresh allocation
+    with geometric unique growth. Typed pushes and fixed-width reads use raw
+    integer or Float registers; binary32 conversion rounds ties to even and
+    binary64 preserves all bits, including NaN payloads. Readers accept any
+    byte alignment, return zero-extended unsigned widths and signed 64-bit
+    values, and abort on truncated or negative windows. Checked readers perform
+    the overflow-safe span check in Fai.
   - Text HTTP responses construct their Content-Type field directly rather than
     creating an empty collection and replacing that field. Their body, status,
     reason and public header behavior are unchanged.

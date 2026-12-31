@@ -4660,13 +4660,6 @@ pub extern "C" fn fai_bytes_concat(a: Value, b: Value) -> Value {
             fai_drop(b);
             return a;
         }
-        if la == 0 {
-            fai_drop(a);
-            return b;
-        }
-        let length = la.checked_add(lb).unwrap_or_else(|| fai_allocation_size_panic());
-        let tight_size = checked_buffer_size(STRING_BYTES_OFFSET, length, 1)
-            .unwrap_or_else(|| fai_allocation_size_panic());
         let unique = match rc_load(pa) {
             1 => true,
             state if state == MT_FLAG | 1 => {
@@ -4679,6 +4672,13 @@ pub extern "C" fn fai_bytes_concat(a: Value, b: Value) -> Value {
             _ => false,
         };
         let capacity = read_u64(pa, SIZE_OFFSET) as usize - STRING_BYTES_OFFSET;
+        if la == 0 && (!unique || capacity == 0) {
+            fai_drop(a);
+            return b;
+        }
+        let length = la.checked_add(lb).unwrap_or_else(|| fai_allocation_size_panic());
+        let tight_size = checked_buffer_size(STRING_BYTES_OFFSET, length, 1)
+            .unwrap_or_else(|| fai_allocation_size_panic());
         if unique && length <= capacity {
             std::ptr::copy_nonoverlapping(
                 pb.add(STRING_BYTES_OFFSET),
@@ -4947,6 +4947,414 @@ pub extern "C" fn fai_bytes_is_utf8_borrowed(b: Value) -> Value {
     // SAFETY: `b` is a boxed `Bytes`.
     let valid = unsafe { std::str::from_utf8(bytes_bytes(b)).is_ok() };
     from_bool(valid)
+}
+
+/// Appends `src` to `buf`, reusing a uniquely owned buffer's spare capacity.
+/// An empty `src` leaves `buf` untouched, retaining any reservation. A shared
+/// or full buffer copies into a fresh allocation, leaving aliases immutable.
+fn append_bytes(buf: Value, src: &[u8]) -> Value {
+    if src.is_empty() {
+        return buf;
+    }
+    // SAFETY: Bytes are inline buffers. A unique buffer cannot alias `src`:
+    // strings and bytes have distinct kinds, and stack windows are local.
+    unsafe {
+        let p = as_obj(buf);
+        let la = read_u64(p, STRING_LEN_OFFSET) as usize;
+        let length = la.checked_add(src.len()).unwrap_or_else(|| fai_allocation_size_panic());
+        let unique = match rc_load(p) {
+            1 => true,
+            state if state == MT_FLAG | 1 => {
+                // A Bytes buffer is a leaf. Acquiring the other owners' release
+                // decrements makes their reads complete before mutation.
+                fence(Ordering::Acquire);
+                true
+            }
+            _ => false,
+        };
+        let capacity = read_u64(p, SIZE_OFFSET) as usize - STRING_BYTES_OFFSET;
+        if unique && length <= capacity {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), p.add(STRING_BYTES_OFFSET + la), src.len());
+            write_u64(p, STRING_LEN_OFFSET, length as u64);
+            return buf;
+        }
+        let cap = if unique { grow_byte_capacity(capacity, length) } else { length };
+        let size = checked_buffer_size(STRING_BYTES_OFFSET, cap, 1)
+            .unwrap_or_else(|| fai_allocation_size_panic());
+        let output = alloc_obj(size, &FAI_BYTES_DESC);
+        write_u64(output, STRING_LEN_OFFSET, length as u64);
+        std::ptr::copy_nonoverlapping(
+            p.add(STRING_BYTES_OFFSET),
+            output.add(STRING_BYTES_OFFSET),
+            la,
+        );
+        std::ptr::copy_nonoverlapping(
+            src.as_ptr(),
+            output.add(STRING_BYTES_OFFSET + la),
+            src.len(),
+        );
+        fai_drop(buf);
+        from_obj(output)
+    }
+}
+
+/// `Bytes.withCapacity`: uniform-ABI entry (consumes boxed/immediate `cap`).
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_with_capacity(cap: Value) -> Value {
+    let count = unbox_int(cap);
+    fai_drop(cap);
+    fai_bytes_with_capacity_raw(count)
+}
+
+/// `Bytes.withCapacity`: an empty buffer reserving `cap` bytes for its first
+/// appends. A nonpositive capacity returns the shared empty buffer.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_with_capacity_raw(cap: i64) -> Value {
+    if cap <= 0 {
+        return make_bytes(&[]);
+    }
+    let cap = usize::try_from(cap).unwrap_or_else(|_| fai_allocation_size_panic());
+    let size = checked_buffer_size(STRING_BYTES_OFFSET, cap, 1)
+        .unwrap_or_else(|| fai_allocation_size_panic());
+    let p = alloc_obj(size, &FAI_BYTES_DESC);
+    // SAFETY: the fresh buffer has room for the length field and `cap` bytes.
+    unsafe { write_u64(p, STRING_LEN_OFFSET, 0) };
+    from_obj(p)
+}
+
+fn push_boxed_int(b: Value, v: Value, f: extern "C" fn(Value, i64) -> Value) -> Value {
+    let n = unbox_int(v);
+    fai_drop(v);
+    f(b, n)
+}
+
+fn push_boxed_float(b: Value, v: Value, f: extern "C" fn(Value, f64) -> Value) -> Value {
+    let x = unbox_float(v);
+    fai_drop(v);
+    f(b, x)
+}
+
+fn read_boxed_int(b: Value, offset: Value, f: extern "C" fn(Value, i64) -> i64) -> Value {
+    let off = unbox_int(offset);
+    fai_drop(offset);
+    fai_box_int(f(b, off))
+}
+
+fn read_boxed_float(b: Value, offset: Value, f: extern "C" fn(Value, i64) -> f64) -> Value {
+    let off = unbox_int(offset);
+    fai_drop(offset);
+    fai_box_float(f(b, off).to_bits() as i64)
+}
+
+/// `Bytes.pushByte`: uniform-ABI entry.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_push_byte(b: Value, v: Value) -> Value {
+    push_boxed_int(b, v, fai_bytes_push_byte_raw)
+}
+
+/// `Bytes.pushU16Le`: uniform-ABI entry.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_push_u16_le(b: Value, v: Value) -> Value {
+    push_boxed_int(b, v, fai_bytes_push_u16_le_raw)
+}
+
+/// `Bytes.pushU16Be`: uniform-ABI entry.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_push_u16_be(b: Value, v: Value) -> Value {
+    push_boxed_int(b, v, fai_bytes_push_u16_be_raw)
+}
+
+/// `Bytes.pushU32Le`: uniform-ABI entry.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_push_u32_le(b: Value, v: Value) -> Value {
+    push_boxed_int(b, v, fai_bytes_push_u32_le_raw)
+}
+
+/// `Bytes.pushU32Be`: uniform-ABI entry.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_push_u32_be(b: Value, v: Value) -> Value {
+    push_boxed_int(b, v, fai_bytes_push_u32_be_raw)
+}
+
+/// `Bytes.pushI64Le`: uniform-ABI entry.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_push_i64_le(b: Value, v: Value) -> Value {
+    push_boxed_int(b, v, fai_bytes_push_i64_le_raw)
+}
+
+/// `Bytes.pushI64Be`: uniform-ABI entry.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_push_i64_be(b: Value, v: Value) -> Value {
+    push_boxed_int(b, v, fai_bytes_push_i64_be_raw)
+}
+
+/// `Bytes.pushF32Le`: uniform-ABI entry.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_push_f32_le(b: Value, v: Value) -> Value {
+    push_boxed_float(b, v, fai_bytes_push_f32_le_raw)
+}
+
+/// `Bytes.pushF32Be`: uniform-ABI entry.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_push_f32_be(b: Value, v: Value) -> Value {
+    push_boxed_float(b, v, fai_bytes_push_f32_be_raw)
+}
+
+/// `Bytes.pushF64Le`: uniform-ABI entry.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_push_f64_le(b: Value, v: Value) -> Value {
+    push_boxed_float(b, v, fai_bytes_push_f64_le_raw)
+}
+
+/// `Bytes.pushF64Be`: uniform-ABI entry.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_push_f64_be(b: Value, v: Value) -> Value {
+    push_boxed_float(b, v, fai_bytes_push_f64_be_raw)
+}
+
+/// `Bytes.unsafeGetU16Le`: uniform-ABI entry borrowing `b`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_read_u16_le_borrowed(b: Value, offset: Value) -> Value {
+    read_boxed_int(b, offset, fai_bytes_read_u16_le_raw_borrowed)
+}
+
+/// `Bytes.unsafeGetU16Be`: uniform-ABI entry borrowing `b`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_read_u16_be_borrowed(b: Value, offset: Value) -> Value {
+    read_boxed_int(b, offset, fai_bytes_read_u16_be_raw_borrowed)
+}
+
+/// `Bytes.unsafeGetU32Le`: uniform-ABI entry borrowing `b`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_read_u32_le_borrowed(b: Value, offset: Value) -> Value {
+    read_boxed_int(b, offset, fai_bytes_read_u32_le_raw_borrowed)
+}
+
+/// `Bytes.unsafeGetU32Be`: uniform-ABI entry borrowing `b`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_read_u32_be_borrowed(b: Value, offset: Value) -> Value {
+    read_boxed_int(b, offset, fai_bytes_read_u32_be_raw_borrowed)
+}
+
+/// `Bytes.unsafeGetI64Le`: uniform-ABI entry borrowing `b`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_read_i64_le_borrowed(b: Value, offset: Value) -> Value {
+    read_boxed_int(b, offset, fai_bytes_read_i64_le_raw_borrowed)
+}
+
+/// `Bytes.unsafeGetI64Be`: uniform-ABI entry borrowing `b`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_read_i64_be_borrowed(b: Value, offset: Value) -> Value {
+    read_boxed_int(b, offset, fai_bytes_read_i64_be_raw_borrowed)
+}
+
+/// `Bytes.unsafeGetF32Le`: uniform-ABI entry borrowing `b`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_read_f32_le_borrowed(b: Value, offset: Value) -> Value {
+    read_boxed_float(b, offset, fai_bytes_read_f32_le_raw_borrowed)
+}
+
+/// `Bytes.unsafeGetF32Be`: uniform-ABI entry borrowing `b`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_read_f32_be_borrowed(b: Value, offset: Value) -> Value {
+    read_boxed_float(b, offset, fai_bytes_read_f32_be_raw_borrowed)
+}
+
+/// `Bytes.unsafeGetF64Le`: uniform-ABI entry borrowing `b`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_read_f64_le_borrowed(b: Value, offset: Value) -> Value {
+    read_boxed_float(b, offset, fai_bytes_read_f64_le_raw_borrowed)
+}
+
+/// `Bytes.unsafeGetF64Be`: uniform-ABI entry borrowing `b`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_read_f64_be_borrowed(b: Value, offset: Value) -> Value {
+    read_boxed_float(b, offset, fai_bytes_read_f64_be_raw_borrowed)
+}
+
+/// `Bytes.pushByte`: append the low eight bits of `v`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_push_byte_raw(b: Value, v: i64) -> Value {
+    append_bytes(b, &[(v & 0xff) as u8])
+}
+
+/// `Bytes.pushU16Le`: append the low sixteen bits of `v`, little-endian.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_push_u16_le_raw(b: Value, v: i64) -> Value {
+    let bytes = (v as u16).to_le_bytes();
+    append_bytes(b, &bytes)
+}
+
+/// `Bytes.pushU16Be`: append the low sixteen bits of `v`, big-endian.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_push_u16_be_raw(b: Value, v: i64) -> Value {
+    let bytes = (v as u16).to_be_bytes();
+    append_bytes(b, &bytes)
+}
+
+/// `Bytes.pushU32Le`: append the low thirty-two bits of `v`, little-endian.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_push_u32_le_raw(b: Value, v: i64) -> Value {
+    let bytes = (v as u32).to_le_bytes();
+    append_bytes(b, &bytes)
+}
+
+/// `Bytes.pushU32Be`: append the low thirty-two bits of `v`, big-endian.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_push_u32_be_raw(b: Value, v: i64) -> Value {
+    let bytes = (v as u32).to_be_bytes();
+    append_bytes(b, &bytes)
+}
+
+/// `Bytes.pushI64Le`: append all sixty-four bits of `v`, little-endian.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_push_i64_le_raw(b: Value, v: i64) -> Value {
+    let bytes = v.to_le_bytes();
+    append_bytes(b, &bytes)
+}
+
+/// `Bytes.pushI64Be`: append all sixty-four bits of `v`, big-endian.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_push_i64_be_raw(b: Value, v: i64) -> Value {
+    let bytes = v.to_be_bytes();
+    append_bytes(b, &bytes)
+}
+
+/// `Bytes.pushF32Le`: append `v` as IEEE-754 binary32, little-endian.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_push_f32_le_raw(b: Value, v: f64) -> Value {
+    let bytes = (v as f32).to_le_bytes();
+    append_bytes(b, &bytes)
+}
+
+/// `Bytes.pushF32Be`: append `v` as IEEE-754 binary32, big-endian.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_push_f32_be_raw(b: Value, v: f64) -> Value {
+    let bytes = (v as f32).to_be_bytes();
+    append_bytes(b, &bytes)
+}
+
+/// `Bytes.pushF64Le`: append every bit of `v` as binary64, little-endian.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_push_f64_le_raw(b: Value, v: f64) -> Value {
+    let bytes = v.to_bits().to_le_bytes();
+    append_bytes(b, &bytes)
+}
+
+/// `Bytes.pushF64Be`: append every bit of `v` as binary64, big-endian.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_push_f64_be_raw(b: Value, v: f64) -> Value {
+    let bytes = v.to_bits().to_be_bytes();
+    append_bytes(b, &bytes)
+}
+
+/// `Bytes.pushString`: append the raw UTF-8 bytes of a borrowed `String`,
+/// including a borrowing substring view. There is no prefix or terminator.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_push_string_borrowed(b: Value, s: Value) -> Value {
+    // SAFETY: `s` is a live String (inline or view), borrowed for this call.
+    // A live String buffer and a live Bytes buffer never alias.
+    let src = unsafe { string_bytes(s) };
+    append_bytes(b, src)
+}
+
+/// Copies `N` bytes at `offset` out of a borrowed buffer, aborting on a
+/// negative or truncated window. The copy is valid at any byte alignment.
+///
+/// # Safety
+/// `b` is a live boxed `Bytes` value.
+unsafe fn read_bytes_window<const N: usize>(b: Value, offset: i64) -> [u8; N] {
+    // SAFETY: `b` is a boxed Bytes; every byte read is checked to lie inside
+    // its initialized prefix.
+    unsafe {
+        let bytes = bytes_bytes(b);
+        if offset < 0 || bytes.len() < N || (offset as usize) > bytes.len() - N {
+            fai_bytes_index_panic();
+        }
+        let mut window = [0u8; N];
+        std::ptr::copy_nonoverlapping(bytes.as_ptr().add(offset as usize), window.as_mut_ptr(), N);
+        window
+    }
+}
+
+/// `Bytes.unsafeGetU16Le`, reading at any byte offset.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_read_u16_le_raw_borrowed(b: Value, offset: i64) -> i64 {
+    // SAFETY: `b` is a borrowed live Bytes buffer.
+    let bytes = unsafe { read_bytes_window::<2>(b, offset) };
+    i64::from(u16::from_le_bytes(bytes))
+}
+
+/// `Bytes.unsafeGetU16Be`, reading at any byte offset.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_read_u16_be_raw_borrowed(b: Value, offset: i64) -> i64 {
+    // SAFETY: `b` is a borrowed live Bytes buffer.
+    let bytes = unsafe { read_bytes_window::<2>(b, offset) };
+    i64::from(u16::from_be_bytes(bytes))
+}
+
+/// `Bytes.unsafeGetU32Le`, reading at any byte offset.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_read_u32_le_raw_borrowed(b: Value, offset: i64) -> i64 {
+    // SAFETY: `b` is a borrowed live Bytes buffer.
+    let bytes = unsafe { read_bytes_window::<4>(b, offset) };
+    i64::from(u32::from_le_bytes(bytes))
+}
+
+/// `Bytes.unsafeGetU32Be`, reading at any byte offset.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_read_u32_be_raw_borrowed(b: Value, offset: i64) -> i64 {
+    // SAFETY: `b` is a borrowed live Bytes buffer.
+    let bytes = unsafe { read_bytes_window::<4>(b, offset) };
+    i64::from(u32::from_be_bytes(bytes))
+}
+
+/// `Bytes.unsafeGetI64Le`, reading at any byte offset.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_read_i64_le_raw_borrowed(b: Value, offset: i64) -> i64 {
+    // SAFETY: `b` is a borrowed live Bytes buffer.
+    let bytes = unsafe { read_bytes_window::<8>(b, offset) };
+    i64::from_le_bytes(bytes)
+}
+
+/// `Bytes.unsafeGetI64Be`, reading at any byte offset.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_read_i64_be_raw_borrowed(b: Value, offset: i64) -> i64 {
+    // SAFETY: `b` is a borrowed live Bytes buffer.
+    let bytes = unsafe { read_bytes_window::<8>(b, offset) };
+    i64::from_be_bytes(bytes)
+}
+
+/// `Bytes.unsafeGetF32Le`, reading IEEE-754 binary32 and widening exactly.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_read_f32_le_raw_borrowed(b: Value, offset: i64) -> f64 {
+    // SAFETY: `b` is a borrowed live Bytes buffer.
+    let bytes = unsafe { read_bytes_window::<4>(b, offset) };
+    f64::from(f32::from_le_bytes(bytes))
+}
+
+/// `Bytes.unsafeGetF32Be`, reading IEEE-754 binary32 and widening exactly.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_read_f32_be_raw_borrowed(b: Value, offset: i64) -> f64 {
+    // SAFETY: `b` is a borrowed live Bytes buffer.
+    let bytes = unsafe { read_bytes_window::<4>(b, offset) };
+    f64::from(f32::from_be_bytes(bytes))
+}
+
+/// `Bytes.unsafeGetF64Le`, reading every bit of an IEEE-754 binary64 value.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_read_f64_le_raw_borrowed(b: Value, offset: i64) -> f64 {
+    // SAFETY: `b` is a borrowed live Bytes buffer.
+    let bytes = unsafe { read_bytes_window::<8>(b, offset) };
+    f64::from_bits(u64::from_le_bytes(bytes))
+}
+
+/// `Bytes.unsafeGetF64Be`, reading every bit of an IEEE-754 binary64 value.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_read_f64_be_raw_borrowed(b: Value, offset: i64) -> f64 {
+    // SAFETY: `b` is a borrowed live Bytes buffer.
+    let bytes = unsafe { read_bytes_window::<8>(b, offset) };
+    f64::from_bits(u64::from_be_bytes(bytes))
 }
 
 // ---------------------------------------------------------------------------
@@ -6270,6 +6678,8 @@ mod array_tests;
 mod ascii_strings;
 #[cfg(test)]
 mod buffer_noop_tests;
+#[cfg(test)]
+mod bytes_binary_tests;
 #[cfg(test)]
 mod bytes_concat_many_tests;
 #[cfg(test)]
