@@ -68,6 +68,20 @@ let replaceDuringFold n =
   let changed = List.foldl (fun acc (k, v) -> HashDict.insert k (v + 1) acc) d (HashDict.toList d)
   HashDict.getOr 0 1 changed
 
+let replaceAlias n =
+  let d = hashed n HashDict.empty
+  let saved = d
+  let changed =
+    List.foldl (fun acc (k, v) -> HashDict.insert k (v + 1) acc) saved (HashDict.toList d)
+  HashDict.getOr 0 1 changed
+
+let replaceAliasBeforeFold n =
+  let d = hashed n HashDict.empty
+  let saved = d
+  let entries = HashDict.toList d
+  let seed = HashDict.getOr 0 1 (HashDict.insert 1 123 saved)
+  List.foldl sumEntry seed entries
+
 let buffers n d = if n <= 0 then d else buffers (n - 1) (HashDict.insert n (Array.repeat 128 n) d)
 
 let replaceValues n =
@@ -110,6 +124,8 @@ let select name =
   | "sharedItems" -> Some sharedItems
   | "replaceBeforeFold" -> Some replaceBeforeFold
   | "replaceDuringFold" -> Some replaceDuringFold
+  | "replaceAlias" -> Some replaceAlias
+  | "replaceAliasBeforeFold" -> Some replaceAliasBeforeFold
   | "replaceValues" -> Some replaceValues
   | "repeatedHashReads" -> Some repeated
   | _ -> None

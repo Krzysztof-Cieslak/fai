@@ -105,8 +105,11 @@ retired; IDs are not reused).
   The memory query uses this evidence to rule out projection boxes.
   A whole-value use receives a normal tuple with independent ownership.
   Shared lists retain their original construction.
-  When the same local supplies the table and the seed, the accumulator
-  may need exclusive ownership of the buckets. Retaining an entry can also
+  The accumulator may need exclusive ownership of the buckets. A seed
+  containing the table type can alias the source, even via a different
+  binding or a record field. The standard empty seed is independent.
+  Between a binding and its fold, another use of the same table type can
+  require the original buckets for an update. Retaining an entry can also
   force a copy of an entire list, array, string or byte buffer when a callback
   consumes it. Those entries require a separate check for read-only use.
 

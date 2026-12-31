@@ -60,7 +60,7 @@ let chunks options typed =
 // belong to this definition.
 type Fold = { callback : Int, input : Int, seed : Int }
 
-type Reads = { actions : Dict Int Fold, inputs : Dict Int Fold, strict : Dict Int (List Int) }
+type Reads = { actions : Dict Int Fold, inputs : Dict Int Fold, strict : Dict Poly.Ty (List Int) }
 
 let consumer body action seed source reads =
   let input = FunctionalOptimize.bare body source
@@ -76,40 +76,46 @@ let consumer body action seed source reads =
     | _ -> reads.actions
   { reads with actions = actions, inputs = inputs }
 
+// Two locals of the same concrete table type may be aliases. This also
+// covers a table returned by an accessor or projected from a record.
+let remember typed site reads =
+  match Dict.get site typed.types with
+  | Some (Poly.Apply ("HashDict.HashDict" | "HashSet.HashSet") _ as ty) ->
+    let uses = site :: Dict.getOr [] ty reads.strict
+    { reads with strict = Dict.insert ty uses reads.strict }
+  | _ -> reads
+
 consumers : FunctionInfo.Typed -> List Int -> Reads -> Reads
 let consumers typed pending reads =
   match pending with
   | [] -> reads
   | site :: rest ->
     let body = typed.body
+    let current = remember typed site reads
     match Dict.get site body.nodes with
-    | None | Some (Functional.Lambda _ _) -> consumers typed rest reads
-    | Some (Functional.Local slot) ->
-      let uses = site :: Dict.getOr [] slot reads.strict
-      consumers typed rest { reads with strict = Dict.insert slot uses reads.strict }
+    | None | Some (Functional.Lambda _ _ | Functional.Reference _) -> consumers typed rest reads
     | Some (Functional.Application _ [table] as op) ->
       // These reads cannot update a local's bucket array. A computed
       // argument may still consume the original table before the read.
       match (Pipeline.application typed site, node body table) with
       | (Some (("HashDict" | "HashSet"), ("size" | "isEmpty" | "toList"), _), Some (Functional.Local _)) ->
         consumers typed rest reads
-      | _ -> consumers typed (List.append (Functional.children op) rest) reads
+      | _ -> consumers typed (List.append (Functional.children op) rest) current
     | Some (Functional.Application _ [_, _, _] as op) ->
       let next =
         match Pipeline.application typed site with
-        | Some ("List", "foldl", [action, seed, input]) -> consumer body action seed input reads
-        | _ -> reads
+        | Some ("List", "foldl", [action, seed, input]) -> consumer body action seed input current
+        | _ -> current
       consumers typed (List.append (Functional.children op) rest) next
-    | Some op -> consumers typed (List.append (Functional.children op) rest) reads
+    | Some op -> consumers typed (List.append (Functional.children op) rest) current
 
 // A seed or intervening binding may consume the table itself, for instance
 // by updating it in place. Holding its buckets through that use would force
 // a copy. A read after the fold or inside its callback is harmless.
-let intervening body strict table init read =
-  match node body table with
-  | Some (Functional.Local slot) ->
-    List.any (fun site -> init < site && site < read) (Dict.getOr [] slot strict)
-  | _ -> false
+let intervening typed strict table init read =
+  match Dict.get table typed.types with
+  | Some ty -> List.any (fun site -> init < site && site < read) (Dict.getOr [] ty strict)
+  | None -> true
 
 let hold typed uses reads (reversed, result) arm =
   let unchanged = (arm :: reversed, result)
@@ -121,7 +127,7 @@ let hold typed uses reads (reversed, result) arm =
       match node typed.body init with
       | Some (Functional.Application head [table]) ->
         let same = Dict.get init typed.types = Dict.get read typed.types
-        if same && Pipeline.hashInput typed callback seed init && not (intervening typed.body reads.strict table init read) then
+        if same && Pipeline.hashInput typed callback seed init && not (intervening typed reads.strict table init read) then
           ({ arm with body = table } :: reversed, move init slot head table read result)
         else
           unchanged
