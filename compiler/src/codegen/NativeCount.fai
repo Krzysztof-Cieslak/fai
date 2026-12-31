@@ -76,20 +76,29 @@ let releaseFields value offset fields builder =
         NativeOps.drop child a
     releaseFields value (offset - 8) rest next
 
-let dispose expected fields value builder =
+let dispose expected fields shadow value builder =
   let (fast, a) = Flow.reserve [] builder
   let (slow, b) = Flow.reserve [] a
   let (done, c) = Flow.reserve [] b
   let (header, d) = Flow.emit Machine.I64 (Machine.AtomicLoad value) c
   let (unique, e) = Flow.emit Machine.I8 (Machine.Imm Machine.Equal header expected) d
   let start = Flow.enter fast (Flow.branch unique fast slow e)
-  let (dead, f) = NativeOps.constant (expected - 1) start
+  let ready = if shadow then NativeData.checkIntegerArray value start else start
+  let (dead, f) = NativeOps.constant (expected - 1) ready
   let cleared = NativeOps.store dead value 0 f
   let freed = releaseFields value (8 * List.length fields) (List.reverse fields) cleared
   let release = Machine.signature "fai_free" [Machine.I64] []
   let (_, g) = Flow.apply [] (Machine.Call release [value]) freed
   let fallback = NativeOps.drop value (Flow.enter slow (Flow.jump done [] g))
   Flow.enter done (Flow.jump done [] fallback)
+
+// This proof applies to one array version only. Unlike LeafBuffer it
+// cannot be inherited by the result of an arbitrary update.
+internal dropIntegers : DataOp.Bounds -> Int -> Flow.Builder -> Flow.Builder
+let dropIntegers proof value builder =
+  match proof with
+  | DataOp.Checked -> NativeOps.drop value builder
+  | _ -> dispose 1 [] (proof = DataOp.Shadow) value builder
 
 internal type Local =
   | Decimal
@@ -138,10 +147,10 @@ let local targets repr known binding =
 internal discard : Set Int -> Local -> Int -> Flow.Builder -> Flow.Builder
 let discard permanent kind value builder =
   match kind with
-  | Decimal | LeafBuffer -> dispose 1 [] value builder
+  | Decimal | LeafBuffer -> dispose 1 [] false value builder
   | Product tag slots ->
     let field id = if Set.member id permanent then ValueShape.Immediate else ValueShape.Uniform
-    dispose (NativeLayout.header tag (List.length slots)) (List.map field slots) value builder
+    dispose (NativeLayout.header tag (List.length slots)) (List.map field slots) false value builder
 
 internal account : Bool -> ValueShape.Count -> Int -> Flow.Builder -> Flow.Builder
 let account duplicate shape value builder =
@@ -151,11 +160,12 @@ let account duplicate shape value builder =
   | ValueShape.CheckTag -> guarded true false action value builder
   | ValueShape.CheckHeader -> guarded false true action value builder
   | ValueShape.CheckBoth -> guarded true true action value builder
-  | ValueShape.LeafArray -> if duplicate then action value builder else dispose 1 [] value builder
+  | ValueShape.LeafArray ->
+    if duplicate then action value builder else dispose 1 [] false value builder
   | ValueShape.Fixed fields ->
     let width = List.length fields
     if duplicate || width > 15 || List.member ValueShape.Dynamic fields then
       action value builder
     else
-      dispose (NativeLayout.header 0 width) fields value builder
+      dispose (NativeLayout.header 0 width) fields false value builder
   | ValueShape.Boxed -> action value builder

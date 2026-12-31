@@ -177,6 +177,58 @@ let elementEdit _ =
     | _ -> false
   Expect.isTrue "the same word ABI needs different slot ownership" (valid first false && valid changed true && valid restored false && changed.output = (run "String" initial).output && restored.output = first.output)
 
+// Keep the producer recursive so its body cannot be copied into f. The
+// result type and length are fixed, including when the last value is boxed.
+let releaseEdit _ =
+  let source value =
+    "make : Int -> Array Int\nlet make n = if n <= 0 then [| 0, " ++ value ++ " |] else make (n-1)\nlet f n = Array.length (make n)\nlet independent n = n * 2"
+  let id = Global.name "M" "f"
+  let key = FunctionalBackend.WorkerUnit target id
+  let compile text db =
+    let run = ArrayElementTests.run text db
+    if List.isEmpty run.output.diagnostics then
+      let (ready, _) = FunctionalWorkspace.demand key run
+      ready
+    else
+      run
+  let clean text = compile text ArrayElementTests.base
+  let literal = source "1"
+  let negative = source "-1"
+  let boxed = source "4611686018427387904"
+  let bad = source "unbound"
+  let first = clean literal
+  let same = compile negative first.db
+  let wide = compile boxed same.db
+  let broken = compile bad wide.db
+  let repaired = compile boxed broken.db
+  let reverted = compile literal repaired.db
+  let moved = compile ("// λ\n" ++ literal) reverted.db
+  let warm = compile literal first.db
+  let changed run = List.member (FunctionalBackend.Object id) run.trace.runs
+  let equal a b = a.output = b.output && worker a id = worker b id
+  let releases run n =
+    match (worker run id, Dict.get "M.f" run.output.objects) with
+    | (Some bytes, Some { functions = entry :: _ | _ }) ->
+      ArrayElementTests.releases entry = n && String.contains bytes "\"fai_free\"" = (n = 1)
+    | _ -> false
+  Expect.all [
+    Expect.isTrue "another immediate keeps the caller and its worker warm" (releases first 1 && not (changed same || List.member key same.trace.runs) && worker first id = worker same id && equal same (clean negative)),
+    Expect.isTrue "one boxed slot revokes the unchanged caller's cleanup" (changed wide && List.member key wide.trace.runs && releases wide 0 && worker first id <> worker wide id && wide.output.signatures = first.output.signatures && equal wide (clean boxed)),
+    Expect.isTrue "an independent object survives the producer edit" (not (List.member (FunctionalBackend.Object (Global.name "M" "independent")) wide.trace.runs)),
+    Expect.isTrue "an invalid producer and its repair match fresh snapshots" (not (List.isEmpty broken.output.diagnostics) && broken.output = (clean bad).output && equal repaired wide),
+    Expect.isTrue "reverting restores the same worker and source movement keeps it" (equal reverted first && equal moved first && not (changed moved)),
+    Expect.isTrue "the retained original snapshot needs no recomputation" (equal warm first && List.isEmpty warm.trace.runs)
+  ]
+
+let forwardedArray _ =
+  let source =
+    "make : Int -> Array Int\nlet make n = if n <= 0 then [| 1 |] else make (n-1)\nlet relay n = make n\nlet saved () = make"
+  let built = ArrayElementTests.run source ArrayElementTests.base
+  let local name =
+    let id = Global.name "M" name
+    Dict.member (Global.text id) built.output.objects && not (List.member (FunctionalBackend.BoundsOf id) built.trace.runs)
+  Expect.isTrue "neither forwarding the result nor storing the function needs release evidence" (List.isEmpty built.output.diagnostics && local "relay" && local "saved")
+
 let lookup source =
   let run = PipelineTests.range FunctionalOptimize.enabled source
   let calls item =
@@ -275,6 +327,8 @@ let tests = Test.describe "ownership across worker units" [
   Test.test "a comment edit reuses the generated bounds query" shifted,
   Test.test "changing and restoring the first range element matches clean workers" revised,
   Test.test "changing an immediate array to a boxed array invalidates both emitters" elementEdit,
+  Test.test "a same-signature array edit invalidates just the affected releases" releaseEdit,
+  Test.test "only a potential owner needs the array result query" forwardedArray,
   Test.test "a generated callback cannot index an unrelated array unchecked" independent,
   Test.test "an invariant array carries its own proof into the worker" derived,
   Test.property "worker checks cover the captured array's actual index domain" (Test.tuple2 Test.int Test.int) windows,

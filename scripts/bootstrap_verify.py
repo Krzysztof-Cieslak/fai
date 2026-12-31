@@ -480,6 +480,11 @@ def controls(name, enabled, disabled):
                   and "fai_bce_unsound_panic" in shadow, f"{symbol}: missing shadow check")
         loops = [key for key in enabled["native"] if key.startswith("CheckedIndices.twice$loop$")]
         check(len(loops) == 3, "expected a materialized range and two traversals")
+        owner = set(enabled["native"]["CheckedIndices.twice"]["imports"])
+        shadow = set(disabled["native"]["CheckedIndices.twice"]["imports"])
+        check({"fai_free", "fai_drop"} <= owner and "fai_bce_unsound_panic" not in owner
+              and {"fai_free", "fai_drop", "fai_bce_unsound_panic"} <= shadow,
+              "expected guarded release and a separate shadow check in the range owner")
         for key in loops:
             check(not enabled["native"][key]["imports"]
                   and "fai_bce_unsound_panic" in disabled["native"][key]["imports"],

@@ -89,20 +89,77 @@ let observed options kind count boxed =
     scan
   ])
 
+// Growth can also call fai_free. Identify the actual release by its
+// header test, the zero store and the fallback for the very same owner.
+internal releases : Machine.Function -> Int
+let releases entry =
+  let at i = List.head (List.drop i entry.blocks)
+  let guarded block =
+    match (List.reverse block.ops, block.exit) with
+    | (Machine.Imm Machine.Equal header 1 :: Machine.AtomicLoad array :: _, Machine.Branch flag (yes, fast) (no, slow)) ->
+      match (at yes, at no) with
+      | (Some { ops = [Machine.Const Machine.I64 0, Machine.Store zero ptr 0, Machine.Call { name = "fai_free" | _ } [freed]], params | _ }, Some { ops = [Machine.Call { name = "fai_drop" | _ } [dropped]] | _ }) ->
+        let same args index = List.head (List.drop index args) = Some array
+        header + 1 = flag && flag + 1 = List.length block.params + List.sum (List.map Machine.width block.ops) && zero = List.length params && ptr = freed && same fast freed && same slow dropped
+      | _ -> false
+    | _ -> false
+  List.length (List.filter guarded entry.blocks)
+
+let sharedRelease _ =
+  let built = run shared base
+  let control = run shared (FunctionalBackend.configure { enabled with intArrayDrop = false } base)
+  let workers result =
+    Dict.filter (fun name _ -> String.contains name "M.f$loop$") result.output.objects
+  let owners result name =
+    let (_, answer) = Query.get (FunctionalBackend.OwnershipOf (Global.qualified "" name)) result.db
+    match answer.result with
+    | Ok (FunctionalBackend.Function def) -> Some def.entry
+    | _ -> None
+  let transferred name =
+    match owners built name with
+    | Some fn -> Dict.isEmpty fn.original.arrayDrops
+    | None -> false
+  match (inspect built "M.f", inspect control "M.f", owners built "M.f", owners control "M.f") with
+  | (Some (ops, entry), Some (original, ordinary), Some on, Some off) ->
+    let last steps =
+      match List.reverse steps with
+      | Owned.Eval _ _ :: Owned.Drop id :: Owned.Eval { op = Anf.Direct _ args | _ } _ :: _ ->
+        List.member id args && on.original.arrayDrops = Dict.singleton id DataOp.Proven
+      | _ -> false
+    Expect.all [
+      Expect.isTrue "only the caller changes" (ops = original && reads ops = [] && Dict.size (workers built) = 3 && workers built = workers control),
+      Expect.isTrue "borrowers and the builder retain no release metadata" (List.all transferred (Dict.keys (workers built))),
+      Expect.isTrue "the same drop follows the last borrowing scan" (on.blocks = off.blocks && Dict.isEmpty off.original.arrayDrops && List.any (fun b ->
+        last b.steps) on.blocks),
+      Expect.isTrue "only the proven owner gains the guarded free" (releases entry = 1 && releases ordinary = 0 && List.member "fai_drop" (ScalarCodeTests.calls ordinary))
+    ]
+  | _ -> Expect.fail shared
+
+let fallback options =
+  let result = run shared (FunctionalBackend.configure options base)
+  match inspect result "M.f" with
+  | Some (_, code) ->
+    Expect.isTrue "a disabled analysis cannot authorize direct buffer release" (releases code = 0 && List.member "fai_drop" (ScalarCodeTests.calls code))
+  | _ -> Expect.fail shared
+
 let checked _ =
   let source = "let f i = Array.unsafeGet i [| 7, -3 |]"
   let select options = inspect (run source (FunctionalBackend.configure options base)) "M.f"
-  match (select enabled, select { enabled with shadow = true }) with
-  | (Some (ops, native), Some (shadow, verified)) ->
+  let shadowed = { enabled with shadow = true }
+  match (select enabled, select { shadowed with intArrayDrop = false }, select shadowed) with
+  | (Some (ops, native), Some (shadow, verified), Some (both, released)) ->
     let calls = ScalarCodeTests.calls
     let count fn = List.length (List.filter tagTest (ScalarCodeTests.operations fn))
+    let faults fn =
+      List.length (List.filter (fun name -> name = "fai_bce_unsound_panic") (calls fn))
     Expect.all [
       Expect.isTrue "an unknown index is checked before the direct shift" (reads ops = [
         tagged
       ] && count native = 0 && List.member "fai_array_index_panic" (calls native)),
       Expect.isTrue "only the tag is speculative" (reads shadow = [
         DataOp.TaggedInt DataOp.Shadow
-      ] && count verified = 1 && List.member "fai_array_index_panic" (calls verified) && List.member "fai_bce_unsound_panic" (calls verified))
+      ] && count verified = 1 && List.member "fai_array_index_panic" (calls verified) && List.member "fai_bce_unsound_panic" (calls verified)),
+      Expect.isTrue "release separately checks the descriptor and initialized tags" (both = shadow && count released = 2 && faults released = faults verified + 2 && List.member "fai_array_index_panic" (calls released))
     ]
   | _ -> Expect.fail source
 
@@ -156,7 +213,13 @@ let budget _ =
   match result.result with
   | Ok (FunctionalBackend.Body def) ->
     let ops = List.concatMap (fun b -> List.map (fun step -> step.op) b.bindings) def.entry.blocks
-    Expect.isTrue "the complete file is required" (reads ops = [wide])
+    let (_, caller) = Query.get (FunctionalBackend.CheckedAccess (Global.name "M" "f")) db
+    match caller.result with
+    | Ok (FunctionalBackend.Body outer) ->
+      Expect.isTrue "the complete file is required" (reads ops = [
+        wide
+      ] && Dict.isEmpty outer.entry.arrayDrops)
+    | _ -> Expect.fail "missing caller"
   | _ -> Expect.fail "missing reader"
 
 let disabled _ =
@@ -191,6 +254,13 @@ tests : Test.Suite Test.Context { }
 let tests = Test.describe "integer array element evidence" [
   Test.test "the range fill and both scans use only immediates" (fun _ ->
     observed enabled tagged 0 false),
+  Test.test "the owning caller can release a generated range without reading its slots" sharedRelease,
+  Test.test "disabling element analysis keeps the range's final scan" (fun _ -> fallback { enabled with
+    elementRanges = false
+  }),
+  Test.test "disabling bounds keeps the range's final scan" (fun _ -> fallback { enabled with
+    bounds = false
+  }),
   Test.test "disabling element facts leaves existing index proofs intact" (fun _ ->
     observed { enabled with elementRanges = false } wide 1 true),
   Test.test "shadow mode checks each loaded tag and encoded value" (fun _ ->

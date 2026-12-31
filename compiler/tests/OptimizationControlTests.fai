@@ -156,6 +156,14 @@ let elements _ =
     elementRanges = false
   } source (fun on off -> guards on = 1 && guards off = 1 && not (tests on) && tests off)
 
+let intArrayDrop _ =
+  let source =
+    "let f n =\n  let xs = Array.range 0 n\n  Array.sum (Array.map (fun x -> x + $) xs) + Array.sum xs"
+  history "no-int-array-drop" { enabled with
+    intArrayDrop = false
+  } source (fun on off ->
+    loops on = 3 && on.owned.blocks = off.owned.blocks && imports "fai_drop" on && imports "fai_drop" off && imports "fai_free" on && not (imports "fai_free" off))
+
 let shadow _ =
   let marked = imports "fai_bce_unsound_panic"
   history "shadow-bounds" { enabled with
@@ -316,6 +324,7 @@ let tests = Test.describe "incremental optimization controls" [
   Test.test "an inspect-only list argument can remain with its caller" borrow,
   Test.test "only the second read may use an established array bound" bounds,
   Test.test "a range element can skip its tag check independently of bounds" elements,
+  Test.test "disabling integer buffer release preserves the range and both readers" intArrayDrop,
   Test.test "a callback loop retains its ordinary fallback beside the guarded entry" callbacks,
   Test.test "a callee loan changes the calls but preserves the entry signature" retained,
   Test.test "turning off collection lowering retains the three library calls" collections,
