@@ -1,6 +1,6 @@
 module NativeForeign
 
-// String arguments remain borrowed until the return bytes have been copied.
+// String and Bytes arguments remain borrowed until the return bytes have been copied.
 // The caller's ownership steps release them only after this operation.
 let marshal types args native values builder =
   match (types, args) with

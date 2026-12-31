@@ -57,6 +57,41 @@ let bytesChecks _ =
   let text = "public foreign \"bytes\" copy : Bytes -> Bytes"
   diagnose text [foreignVisibility text "public" "copy", missingCapability text "copy"]
 
+let wideBufferAliases kind = String.join "\n" [
+  "type B1 'r = " ++ kind ++ " -> 'r",
+  "type B2 'r = B1 (B1 'r)",
+  "type B4 'r = B2 (B2 'r)",
+  "type B8 'r = B4 (B4 'r)",
+  "type B16 'r = B8 (B8 'r)",
+  "type B32 'r = B16 (B16 'r)",
+  "type B64 'r = B32 (B32 'r)",
+  "type B127 'r = B64 (B32 (B16 (B8 (B4 (B2 (B1 'r))))))"
+]
+
+let foreignWideBytesBoundary _ =
+  let aliases = wideBufferAliases "Bytes"
+  let okDecl = "foreign \"wide_ok\" wideOk : B127 (Bytes -> Int / { Console })"
+  let okResult = DataTests.compile (aliases ++ "\n" ++ okDecl)
+  let badDecl = "foreign \"wide_bytes\" wideBytes : B127 (Bytes -> Bytes / { Console })"
+  let badSource = aliases ++ "\n" ++ badDecl
+  let badResult = DataTests.compile badSource
+  let badDetails = List.map (observed badSource) badResult.output.diagnostics
+  Expect.isTrue "128 Bytes inputs fit with Int result but exceed 256 with Bytes result" (List.isEmpty okResult.output.diagnostics && Dict.member "M.wideOk" okResult.output.objects && badDetails = [
+    ("FAI7001", badDecl, "the foreign declaration `wideBytes` exceeds the 256 native parameter limit", None)
+  ] && Dict.isEmpty badResult.output.objects)
+
+let foreignWideStringBoundary _ =
+  let aliases = wideBufferAliases "String"
+  let okDecl = "foreign \"wide_text_ok\" wideTextOk : B127 (String -> Int / { Console })"
+  let okResult = DataTests.compile (aliases ++ "\n" ++ okDecl)
+  let badDecl = "foreign \"wide_text\" wideText : B127 (String -> String / { Console })"
+  let badSource = aliases ++ "\n" ++ badDecl
+  let badResult = DataTests.compile badSource
+  let badDetails = List.map (observed badSource) badResult.output.diagnostics
+  Expect.isTrue "128 String inputs fit with Int result but exceed 256 with String result" (List.isEmpty okResult.output.diagnostics && Dict.member "M.wideTextOk" okResult.output.objects && badDetails = [
+    ("FAI7001", badDecl, "the foreign declaration `wideText` exceeds the 256 native parameter limit", None)
+  ] && Dict.isEmpty badResult.output.objects)
+
 let opaqueForeign _ =
   let text = "public foreign \"host\" read : Int -> Int / { Console }"
   let first =
@@ -119,6 +154,8 @@ let tests = Test.describe "declaration diagnostics" [
   Test.test "a native return alias expands before boundary validation" badAlias,
   Test.test "Bytes inputs and outputs cross the user foreign boundary" bytesForeign,
   Test.test "Bytes foreign declarations keep visibility and capability checks" bytesChecks,
+  Test.test "128 aliased Bytes inputs fit with Int return and reject Bytes return at 257 native parameters" foreignWideBytesBoundary,
+  Test.test "128 aliased String inputs fit with Int return and reject String return at 257 native parameters" foreignWideStringBoundary,
   Test.test "a rejected foreign export remains private to its file" opaqueForeign,
   Test.test "a repaired native signature emits code and a revert restores both diagnostics" foreignEdit,
   Test.test "an orphan signature identifies its missing binding" orphan,

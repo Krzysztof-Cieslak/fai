@@ -99,3 +99,12 @@ API const char *fai_ffi_bytes_tag(const uint8_t *p, int64_t len, int64_t *out_le
   *out_len = n > 0 ? (int64_t)n : 0;
   return tag_buf;
 }
+
+API const char *fai_ffi_bytes_suffix_text(const uint8_t *p, int64_t len, int64_t skip, int64_t *out_len) {
+  if (skip < 0 || skip > len) {
+    *out_len = 0;
+    return 0;
+  }
+  *out_len = len - skip;
+  return (const char *)(p + skip);
+}

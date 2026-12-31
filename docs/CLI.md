@@ -200,11 +200,14 @@ images.
 
 Foreign functions can be passed to higher-order helpers or partially applied;
 their expanded declared signatures determine marshalling on each call path.
-`String` and `Bytes` arguments stay alive until any returned buffer has been
-copied, so a native result may refer to an input buffer. Other returned buffers
-remain owned by the native library. A `Bytes` result's out-length slot is zeroed
-before the call, so a null pointer, a nonpositive length, or an unwritten length
-yields `Bytes.empty`.
+Native code may read borrowed `String` and `Bytes` inputs during the call, but
+must never modify them or retain their pointers for later use. Inputs stay alive
+until any returned buffer has been copied, so a native result may refer to an
+input buffer. Fai copies the result and never frees the returned pointer; any
+native allocation remains the library's responsibility and must stay readable
+through the copy. A `Bytes` result's out-length slot is zeroed before the call,
+so a null pointer, a nonpositive length, or an unwritten length yields
+`Bytes.empty`.
 
 ### Daemon, briefly
 
