@@ -329,8 +329,8 @@ let none = { elements = Dict.empty, indices = IndexProof.none }
 
 // Use the same closed set of callers for both analyses. Project only the
 // decisions needed by this definition into its individual query result.
-internal solve : Bool -> Bodies -> Set Global.Name -> Dict Global.Name (RangeRelation.Signature * Proof)
-let solve elements bodies contracts =
+internal solve : FunctionalOptimize.Options -> Bodies -> Set Global.Name -> Dict Global.Name (RangeRelation.Signature * Proof)
+let solve options bodies contracts =
   let forbidden = Dict.foldl exclude contracts bodies
   let local name body = body.private && not (Set.member name forbidden)
   let eligible = Set.fromList (Dict.keys (Dict.filter local bodies))
@@ -340,11 +340,13 @@ let solve elements bodies contracts =
   let prepare name b =
     let extra = List.map (fun f -> (f.fn, f.evidence)) b.extra
     ArrayElements.body (local name b) (at name) b.entry.fn b.entry.evidence extra
+  let drops = options.native && options.intArrayDrop
   let needed b =
-    ArrayElements.needed b.entry.fn || List.any (fun f -> ArrayElements.needed f.fn) b.extra
+    ArrayElements.needed drops b.entry.fn || List.any (fun f ->
+      ArrayElements.needed drops f.fn) b.extra
   let sites =
-    if elements && not (Dict.isEmpty table) && List.any needed (Dict.values bodies) then
-      ArrayElements.solve (Dict.map prepare bodies)
+    if options.bounds && options.elementRanges && not (Dict.isEmpty table) && List.any needed (Dict.values bodies) then
+      ArrayElements.solve drops (Dict.map prepare bodies)
     else
       Dict.empty
   let project name shape =

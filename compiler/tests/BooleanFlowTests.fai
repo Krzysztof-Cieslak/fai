@@ -62,6 +62,7 @@ let synthetic steps =
   let shape = { inputs = [Anf.Raw, Anf.Word], output = Anf.Word }
   let original = {
     arguments = [0, 1],
+    arrayDrops = Dict.empty,
     blocks = [
       { bindings = [binding], exit = first.exit, label = first.label },
       { bindings = [], exit = join.exit, label = join.label }

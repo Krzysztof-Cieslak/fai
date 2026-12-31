@@ -276,15 +276,28 @@ let environment body frames fn =
       Dict.empty
   | _ -> Dict.empty
 
-internal type Sites = Dict Int (Set Int)
+// A reserved append can tag its new item even if an earlier item was
+// boxed. Keep decisions about instructions and entire buffers separate.
+internal type Decisions = { arrays : Set Int, instructions : Set Int }
+
+internal type Sites = Dict Int Decisions
 
 type Round = { sites : Dict Global.Name Sites, table : Table }
 
-let decisions frame sites found =
-  if Set.isEmpty sites then found else Dict.insert frame.fn.id sites found
+let decisions drops frame state found =
+  let keep id fact arrays =
+    match fact with
+    | Indexed | Integers ->
+      if Dict.get id frame.fn.repr = Some Anf.Word then Set.insert id arrays else arrays
+    | _ -> arrays
+  let arrays = if drops then Dict.foldl keep Set.empty state.known else Set.empty
+  if Set.isEmpty state.sites && Set.isEmpty arrays then
+    found
+  else
+    Dict.insert frame.fn.id { arrays = arrays, instructions = state.sites } found
 
-observe : Table -> Global.Name -> Body -> Round -> Round
-let observe table owner body round =
+observe : Bool -> Table -> Global.Name -> Body -> Round -> Round
+let observe drops table owner body round =
   let scan current known frame =
     let start = { known = known, sites = Set.empty, table = current }
     List.foldl (block table owner frame) start frame.fn.blocks
@@ -294,8 +307,8 @@ let observe table owner body round =
   let nested (current, frames, sites) frame =
     let args = environment body frames frame.fn
     let next = scan current args frame
-    (next.table, Dict.insert frame.fn.id next.known frames, decisions frame next.sites sites)
-  let initial = decisions body.entry state.sites Dict.empty
+    (next.table, Dict.insert frame.fn.id next.known frames, decisions drops frame next sites)
+  let initial = decisions drops body.entry state Dict.empty
   let frames = Dict.singleton body.entry.fn.id state.known
   let (updated, _, sites) = List.foldl nested (state.table, frames, initial) body.extra
   { sites = Dict.insert owner sites round.sites, table = updated }
@@ -311,35 +324,65 @@ let complete _ sig =
 // Start with no observations, add every caller, return and back edge,
 // then recheck with all remaining unknowns made explicit. Only publish
 // instruction choices from a complete, stable round.
-let solveWith bodies table fuel =
+let solveWith drops bodies table fuel =
   if fuel <= 0 then
     Dict.empty
   else
-    let observed = Dict.foldl (observe table) { sites = Dict.empty, table = table } bodies
+    let observed = Dict.foldl (observe drops table) { sites = Dict.empty, table = table } bodies
     if observed.table <> table then
-      solveWith bodies observed.table (fuel - 1)
+      solveWith drops bodies observed.table (fuel - 1)
     else
       let closed = Dict.map complete table
-      if closed = table then observed.sites else solveWith bodies closed (fuel - 1)
+      if closed = table then observed.sites else solveWith drops bodies closed (fuel - 1)
 
-internal solve : Dict Global.Name Body -> Dict Global.Name Sites
-let solve bodies = solveWith bodies (Dict.map start bodies) 16
+internal solve : Bool -> Dict Global.Name Body -> Dict Global.Name Sites
+let solve drops bodies = solveWith drops bodies (Dict.map start bodies) 16
 
-internal needed : Anf.Function -> Bool
-let needed fn =
-  let candidate b =
+let candidate drops b =
+  match b.op with
+  | Anf.Native (DataOp.Get DataOp.Integer _ | DataOp.SetAt DataOp.Integer _ | DataOp.PushReserved DataOp.Integer _ | DataOp.EqualAt _ _) _ ->
+    true
+  | Anf.Native (DataOp.Repeat | DataOp.Push DataOp.Integer | DataOp.PushImmediate _) _ -> drops
+  | _ -> false
+
+internal needed : Bool -> Anf.Function -> Bool
+let needed drops fn = List.any (fun b -> List.any (candidate drops) b.bindings) fn.blocks
+
+// The owner of a builder result can lend it to every reader without a
+// single element operation of its own. Generated entries have no type
+// signature, but a counted integer builder has a typed append.
+let builder def name =
+  let append b =
     match b.op with
-    | Anf.Native (DataOp.Get DataOp.Integer _ | DataOp.SetAt DataOp.Integer _ | DataOp.PushReserved DataOp.Integer _ | DataOp.EqualAt _ _) _ ->
-      true
+    | Anf.Native (DataOp.PushReserved DataOp.Integer _) _ -> true
     | _ -> false
-  List.any (fun b -> List.any candidate b.bindings) fn.blocks
+  match Dict.get name def.generated with
+  | Some fn -> List.any (fun b -> List.any append b.bindings) fn.blocks
+  | None ->
+    match Dict.get name def.targets with
+    | Some (FunctionInfo.Function sig) ->
+      match Poly.split sig.arity sig.scheme with
+      | Some (_, _, Poly.Apply "Array" [Poly.Apply "Int" []]) ->
+        Global.sameFile def.id.scope name.scope
+      | _ -> false
+    | _ -> false
+
+internal requested : Bool -> Anf.Definition -> Bool
+let requested drops def =
+  let frame fn =
+    let check exit b =
+      match b.op with
+      | Anf.Direct name _ ->
+        drops && exit <> Anf.Return b.id && Dict.get b.id fn.repr = Some Anf.Word && builder def name
+      | _ -> candidate drops b
+    List.any (fun b -> List.any (check b.exit) b.bindings) fn.blocks
+  frame def.entry || List.any frame (Dict.values def.lambdas)
 
 applyFrame : Bool -> Sites -> Anf.Function -> Anf.Function
 let applyFrame shadow all fn =
-  let sites = Dict.getOr Set.empty fn.id all
   let proof = DataOp.checked true shadow
   let kind = DataOp.TaggedInt proof
-  let update b =
+  let update sites b =
     if not (Set.member b.id sites) then
       b
     else
@@ -357,8 +400,15 @@ let applyFrame shadow all fn =
         op = Anf.Native (DataOp.PushReserved kind reservation) args
       }
       | _ -> b
-  let visit b = { b with bindings = List.map update b.bindings }
-  if Set.isEmpty sites then fn else { fn with blocks = List.map visit fn.blocks }
+  match Dict.get fn.id all with
+  | None -> fn
+  | Some { arrays, instructions } ->
+    let visit b = { b with bindings = List.map (update instructions) b.bindings }
+    let mark id acc = Dict.insert id proof acc
+    { fn with
+      arrayDrops = Set.foldl mark Dict.empty arrays,
+      blocks = if Set.isEmpty instructions then fn.blocks else List.map visit fn.blocks
+    }
 
 internal apply : Bool -> Sites -> Anf.Definition -> Anf.Definition
 let apply shadow sites def =

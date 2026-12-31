@@ -481,6 +481,28 @@ let validCounts fn =
     valid && slot && shape
   Dict.foldl verify true fn.original.counts
 
+// Element evidence cannot turn a raw register or a scalar box into an
+// array. Replay ownership as usual, including drops on branch edges.
+let validArrayDrops fn =
+  let proofs = fn.original.arrayDrops
+  let valid id policy ok =
+    ok && policy <> DataOp.Checked && Dict.get id fn.original.repr = Some Anf.Word
+  let buffer op =
+    match op with
+    | Anf.Direct _ _ | Anf.Native (DataOp.Repeat | DataOp.Unique | DataOp.PushImmediate _ | DataOp.Get DataOp.Uniform _) _ ->
+      true
+    | Anf.Native (DataOp.Push kind | DataOp.PushReserved kind _ | DataOp.SetAt kind _) _ ->
+      match kind with
+      | DataOp.Integer | DataOp.TaggedInt _ | DataOp.Uniform -> true
+      | _ -> false
+    | _ -> false
+  let source step =
+    match step with
+    | Owned.Eval b _ -> not (Dict.member b.id proofs) || buffer b.op
+    | _ -> true
+  Dict.isEmpty proofs || (Dict.foldl valid true proofs && List.all (fun b ->
+    List.all source b.steps) fn.blocks)
+
 validPeeks : Owned.Function -> Set Int -> Bool
 let validPeeks fn external =
   let word id = Dict.get id fn.original.repr = Some Anf.Word
@@ -561,6 +583,8 @@ let function calls fn =
       Err "invalid borrow signature"
     else if not (validCounts fn) then
       Err "invalid parameter ownership class"
+    else if not (validArrayDrops fn) then
+      Err "invalid integer array release evidence"
     else if not (validLoans fn) then
       Err "invalid cursor or parameter loans"
     else if not (SlotTransfer.valid fn) then

@@ -1232,6 +1232,31 @@ def traversal(fn, types, blocks):
     map_flow(blocks, definitions, down, up, n, stages, returns)
 
 
+def array_drops(fn, types, blocks):
+    """Content proofs are local to one word, independent of parameter classes."""
+    evidence = fn.get("arrayDrops", [])
+    if not evidence:
+        return
+    proofs = dict(evidence)
+    check(len(evidence) == len(proofs) and all(
+        type(slot) is int and types.get(slot) == "word" and proof in ("proven", "shadow")
+        for slot, proof in evidence), "invalid integer array release evidence")
+    for block in blocks.values():
+        for step in block["steps"]:
+            if step[0] == "eval" and step[1] in proofs:
+                op = step[3]
+                if op[0] == "call":
+                    continue
+                check(op[0] == "native", "invalid integer array producer")
+                code = op[1]
+                if code[0] in ("push", "pushReserved", "set"):
+                    check(code[1] in ("int", "uniform", ["taggedInt", "proven"], ["taggedInt", "shadow"]),
+                          "invalid integer array slot")
+                else:
+                    check(code[0] in ("repeat", "unique", "pushImmediate") or code[:2] == ["get", "uniform"],
+                          "invalid integer array producer")
+
+
 def project(fn, calls):
     types = dict(fn["registers"])
     blocks = {b["label"]: b for b in fn["blocks"]}
@@ -1244,6 +1269,7 @@ def project(fn, calls):
     check(len(counts) == len(dict(counts)) and all(slot in fn["parameters"] and types[slot] == "word"
                                                    for slot, _ in counts),
           "invalid release classification target")
+    array_drops(fn, types, blocks)
     compact_fields(fn, types, blocks)
     traversal(fn, types, blocks)
     sig = fn["signature"]
