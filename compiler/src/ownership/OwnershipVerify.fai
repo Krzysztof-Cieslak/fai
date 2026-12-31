@@ -317,14 +317,18 @@ let discard state keys = List.foldl discardOne state keys
 
 finish : Context -> State -> Set Int -> List (Owned.Token * Int) -> Option String
 let finish ctx state inherited storage =
-  let expected = List.filter (Owned.owned ctx.ownership) (Set.toList inherited)
+  // Availability requires at least one reference for each inherited
+  // owner. Check the converse on the actual counts, including extra
+  // references to an otherwise valid successor input.
+  let supplied id ok = ok && available ctx state id
+  let required id n ok = ok && n = 1 && Set.member id inherited && Owned.owned ctx.ownership id
   if Option.isSome state.error then
     state.error
   else if Dict.size state.tokens <> List.length storage || not (List.all (matchesToken state.tokens) storage) then
     Some "unconsumed reuse token"
-  else if not (List.all (available ctx state) (Set.toList inherited)) then
+  else if not (Set.foldl supplied true inherited) then
     Some "missing successor value"
-  else if Dict.toList state.owners <> List.map (fun id -> (id, 1)) expected then
+  else if not (Dict.foldl required true state.owners) then
     Some "ownership imbalance at block exit"
   else
     None
@@ -527,7 +531,7 @@ let validLoans fn =
   let cursors = fn.cursors
   let matched = Set.intersection cursors (Set.fromList fn.original.arguments)
   let word id = Dict.get id fn.original.repr = Some Anf.Word
-  let single = Set.size matched = 1 && Set.isEmpty (Set.difference matched external)
+  let single = Set.size matched = 1 && Set.isSubset matched external
   let proved =
     match fn.tree with
     | Some root -> Set.member root matched
@@ -536,14 +540,14 @@ let validLoans fn =
     match fn.original.traversal with
     | Some { kind = Anf.Returning _ | _ } ->
       let required = Owned.invariantLoans fn.original external
-      Option.isNone fn.tree && Set.size required = Set.size cursors && Set.isEmpty (Set.difference required cursors)
+      Option.isNone fn.tree && Set.size required = Set.size cursors && Set.isSubset required cursors
     | _ ->
       Set.isEmpty cursors || (single && List.isEmpty fn.original.captures && List.all word (Set.toList cursors))
   let expected =
     // The same members can be inserted in different orders when following
     // the original declarations and when gathering derived loans.
     Set.union (Set.fromList (Dict.keys fn.peeks)) (Set.union cursors external)
-  proved && valid && validPeeks fn external && Set.size expected = Set.size fn.loans && Set.isEmpty (Set.difference expected fn.loans)
+  proved && valid && validPeeks fn external && Set.size expected = Set.size fn.loans && Set.isSubset expected fn.loans
 
 // A balanced block can still spend the wrong owner if its incoming
 // registers differ from the slots supplied by the caller or environment.

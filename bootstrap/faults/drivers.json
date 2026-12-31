@@ -1,5 +1,16 @@
 [
   {
+    "module": "NativeBatch",
+    "fault": "Import the address of an already imported call as external data",
+    "before": "Set.member name provided || Dict.member name calls",
+    "after": "Set.member name provided",
+    "tests": {
+      "NativeImportTests": [
+        "calls, addresses and relocations share a symbol domain"
+      ]
+    }
+  },
+  {
     "module": "FunctionalWorkspace",
     "fault": "Attach a missing entry diagnostic to a fabricated source location",
     "before": "diagnose \"\" (Syntax.span 0 0) \"FAI0004\"",

@@ -691,6 +691,10 @@ the order must be independent of the table's construction history.
 order with `f acc (key, value)`. Binding the enumeration first evaluates
 the table before `f` and `seed`, even when the compiler removes the list.
 
+`Set.toList (Set.difference a b)` evaluates `a` and then `b` once and
+returns the keys unique to `a` in ascending order. An enclosing `List.filter`
+still evaluates its predicate expression first and visits survivors in order.
+
 Compression needs no capability: `Gzip`, `Zlib`, and `Deflate` transform `Bytes`
 purely, and incremental states are immutable snapshots. `CompressionStream`
 forwards its source and callback effects; file and network access remain explicit.
@@ -1945,6 +1949,10 @@ foldr       : ('k -> 'v -> 'acc -> 'acc) -> 'acc -> Dict 'k 'v -> 'acc
 
 `Set.isSubset` and `HashSet.isSubset` check membership directly without
 materializing either set as a list.
+Use `Set.isSubset a b` to test whether the difference is empty. For `Int`,
+`Float`, `Char`, `Bool` and `Unit` keys, an immediately enumerated difference
+can produce its list directly. Binding and retaining the difference itself
+preserves the set for subsequent uses.
 
 ```
 empty       : Set 'a

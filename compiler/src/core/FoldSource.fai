@@ -6,6 +6,9 @@ let count _ op uses =
   | Functional.Local slot -> Dict.insert slot (1 + Dict.getOr 0 slot uses) uses
   | _ -> uses
 
+internal references : Functional.Body -> Dict Int Int
+let references body = Dict.foldl count Dict.empty body.nodes
+
 let node body id = Dict.get (FunctionalOptimize.bare body id) body.nodes
 
 // Evaluate the original operand at the binding, before the fold's callback
@@ -50,7 +53,7 @@ let chunks options typed =
   let body = typed.body
   let target name = Dict.member (Global.name "List" name) typed.targets
   if options.collections && options.loops && options.fusion && target "concat" && target "foldl" && Dict.size body.nodes <= 1024 && not (Library.reserved body.id.scope) then
-    let uses = Dict.foldl count Dict.empty body.nodes
+    let uses = references body
     Dict.foldl (exposeOne typed uses) typed body.nodes
   else
     typed
@@ -183,7 +186,7 @@ let hashes options source =
     if Dict.isEmpty reads.inputs && Dict.isEmpty reads.actions then
       typed
     else
-      let uses = Dict.foldl count Dict.empty body.nodes
+      let uses = references body
       let held = if Dict.isEmpty reads.inputs then typed else bindings (hold typed uses reads) typed
       if options.callbacks && not (Dict.isEmpty reads.actions) then
         bindings (action held uses reads) held

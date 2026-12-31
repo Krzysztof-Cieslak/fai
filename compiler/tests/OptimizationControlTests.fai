@@ -208,6 +208,15 @@ let hashListFold _ =
     hashListFold = false
   } source (fun on off -> loops on = 1 && loops off = 1 && not (enumerates on) && enumerates off)
 
+let setDifferenceList _ =
+  let source =
+    "f : Set.Set Int -> Set.Set Int -> Int\nlet f a b = match Set.toList (Set.difference a b) with | [] -> $ | x :: _ -> x"
+  let contains key code = List.member (Global.name "Set" key) (CallFacts.calls code.lowered)
+  historyIn SetDifferenceTests.paths SetDifferenceTests.initial "no-set-difference-list" { enabled with
+    setDifferenceList = false
+  } source (fun on off ->
+    contains "differenceList" on && not (contains "differenceList" off) && contains "difference" off && contains "toList" off && loops on = 0 && loops off = 0)
+
 let orderedListFold _ =
   let source =
     "let f xs = List.foldl (fun a x -> a + $ / x) 0 xs + List.foldl (fun a x -> a + x) 0 xs"
@@ -342,6 +351,7 @@ let tests = Test.describe "incremental optimization controls" [
   Test.test "a known method avoids indirect application" dictionaries,
   Test.test "cross-stage fusion removes both intermediate buffers" fusion,
   Test.test "hash enumeration removal leaves ordinary list fold lowering enabled" hashListFold,
+  Test.test "ordered set enumeration selects one shared worker" setDifferenceList,
   Test.test "the ordered fold control keeps the total callback loop" orderedListFold,
   Test.test "a direct helper expands at its call" inline,
   Test.test "an Int cursor and owned list have a separate return control" intState,

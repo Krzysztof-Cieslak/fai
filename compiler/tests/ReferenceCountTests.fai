@@ -137,6 +137,75 @@ let edge sample =
     | (Err why, _) -> Expect.fail why
     | _ -> Expect.fail "missing diamond or join"
 
+// Each arm returns its own selection of registers. The condition may
+// occur in either selection, even when just one other register expires.
+let choices loans flag yes no =
+  let arm label fields builder =
+    let op = if List.isEmpty fields then Anf.Immediate 1 else Anf.Make 0 fields
+    let (id, next) = Anf.add 1 Anf.Word op (Anf.enter label builder)
+    Anf.finish (Anf.Return id) next
+  let start = Anf.begin (Anf.words (List.length loans))
+  let (left, a) = Anf.reserve [] start
+  let (right, b) = Anf.reserve [] a
+  let first = arm left yes (Anf.branch flag left right b)
+  insert loans Dict.empty (arm right no first)
+
+let orderedDrops (position, first, more) =
+  // The low bits select the left arm, right arm and incoming loans.
+  let masks = first :: List.take 31 more
+  let slots = List.range 0 (List.length masks)
+  let flag = Int.floorMod position (List.length masks)
+  let selected bit =
+    let choose (id, mask) = if Int.and mask bit <> 0 then [id] else []
+    List.concatMap choose (List.zip slots masks)
+  let yes = selected 1
+  let no = selected 2
+  let loans = selected 4
+  let owned = List.filter (fun id -> not (List.member id loans)) slots
+  let used id = id = flag || List.member id yes || List.member id no
+  let drops keep = List.filter (fun id -> used id && not (List.member id keep)) owned
+  let dead = List.map Owned.Drop (List.filter (fun id -> not (used id)) owned)
+  match choices (List.map (fun id -> List.member id loans) slots) flag (List.reverse yes) no with
+  | Err why -> Expect.fail why
+  | Ok def ->
+    match def.entry.blocks with
+    | [start, left, right] ->
+      let show = (Test.list Test.int).show
+      Expect.all [
+        Expect.equal describe dead start.steps,
+        Expect.equal show (drops yes) start.yes,
+        Expect.equal show (drops no) start.no,
+        Expect.equal show yes (Set.toList left.inherited),
+        Expect.equal show no (Set.toList right.inherited),
+        Expect.isTrue "the independent verifier accepts both edges" (OwnershipVerify.check def = Ok ())
+      ]
+    | _ -> Expect.fail "expected two return branches"
+
+let rejectEdge change reason =
+  match choices [false, false, true] 0 [1, 2] [0, 1, 2] with
+  | Err why -> Expect.fail why
+  | Ok def ->
+    let fn = def.entry
+    match fn.blocks with
+    | start :: rest ->
+      let broken = { def with entry = { fn with blocks = change start :: rest } }
+      Expect.isTrue reason (OwnershipVerify.check def = Ok () && OwnershipVerify.check broken = Err reason && NativeBatch.emit broken = Err reason)
+    | _ -> Expect.fail "missing entry block"
+
+let loanKeys _ =
+  match choices [false, true, true, true, true, true] 0 [1, 2] [3, 4, 5] with
+  | Err why -> Expect.fail why
+  | Ok def ->
+    let check keys = OwnershipVerify.check { def with
+      entry = { def.entry with loans = Set.fromList keys }
+    }
+    let invalid = Err "invalid cursor or parameter loans"
+    Expect.all [
+      Expect.isTrue "insertion order can change the tree shape" (check [5, 4, 3, 2, 1] = Ok ()),
+      Expect.isTrue "equal counts can hide a wrong loan" (check [5, 4, 3, 2, 0] = invalid),
+      Expect.isTrue "reject a surplus loan" (check [5, 4, 3, 2, 1, 0] = invalid)
+    ]
+
 let reject loan keep mask change reason =
   match call loan keep mask with
   | Err why -> Expect.fail why
@@ -211,6 +280,21 @@ let tests = Test.describe "reference counts at calls and joins" [
   Test.property "repeated operands acquire the minimum owners in call order" (Test.tuple3 Test.bool Test.bool (Test.list Test.bool)) alias,
   Test.property "borrowing the callee preserves every aliased argument owner" (Test.tuple3 Test.bool Test.bool Test.int) application,
   Test.property "each branch supplies exactly the owners consumed at the join" (Test.tuple4 Test.int Test.int (Test.list Test.int) Test.bool) edge,
+  Test.property "branch releases and unused parameters follow ascending register order" (Test.tuple3 Test.int Test.int (Test.list Test.int)) orderedDrops,
+  Test.test "one arm retains the flag and releases a different owner" (fun _ ->
+    orderedDrops (0, 1, [2])),
+  Test.test "the owned flag alone expires on both arms" (fun _ -> orderedDrops (1, 3, [0, 3])),
+  Test.test "neither arm releases a borrowed flag" (fun _ -> orderedDrops (1, 3, [4, 3])),
+  Test.test "both successors can retain every input" (fun _ -> orderedDrops (0, 3, [7, 3])),
+  Test.test "unreferenced owners die before two empty successors" (fun _ ->
+    orderedDrops (2, 0, [4, 0, 0, 0])),
+  Test.test "the verifier compares loan membership independently of shape" loanKeys,
+  Test.test "an inherited owner cannot arrive twice" (fun _ ->
+    rejectEdge (fun b -> { b with steps = [Owned.Dup 1] }) "ownership imbalance at block exit"),
+  Test.test "an inherited loan cannot carry a spare owner" (fun _ ->
+    rejectEdge (fun b -> { b with steps = [Owned.Dup 2] }) "ownership imbalance at block exit"),
+  Test.test "a missing successor takes precedence over a spare owner" (fun _ ->
+    rejectEdge (fun b -> { b with yes = [1] }) "missing successor value"),
   Test.test "a loan can be consumed twice and returned only with three acquisitions" (fun _ ->
     alias (true, true, [false, false])),
   Test.test "one reference protects every read while the other two transfer" (fun _ ->

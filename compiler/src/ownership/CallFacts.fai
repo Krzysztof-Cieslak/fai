@@ -297,7 +297,7 @@ let parent parameters known binding =
 let fresh parents fields =
   let width = List.length fields
   let matched = Dict.getOr Set.empty width parents
-  if width > 0 && not (Set.isEmpty matched) && Set.isEmpty (Set.difference matched (Set.fromList fields)) then
+  if width > 0 && not (Set.isEmpty matched) && Set.isSubset matched (Set.fromList fields) then
     [width]
   else
     []

@@ -27,6 +27,27 @@ let exhausted n =
   let s = Set.intersection (set n) Set.empty
   Dict.size d + Set.size s
 
+let equalInputs n =
+  let a = set n
+  let b = set n
+  let missing = Set.toList (Set.difference a b)
+  List.length missing + Set.size a + Set.size b
+
+remaining : Set Int -> Set Int -> List Int
+let remaining a b =
+  let diff = Set.difference a b
+  Set.toList diff
+
+// A repeated read has one surviving key. An insert of an existing
+// element after the last read should still recycle its whole path.
+let reads n a b total =
+  if n <= 0 then
+    total + Set.size (Set.insert 1 a) + Set.size (Set.insert 1 b)
+  else
+    reads (n - 1) a b (total + List.sum (remaining a b))
+
+let differenceReads n = reads n (set 16) (set 15) 0
+
 let alter n d s =
   if n <= 0 then
     Dict.size d + Set.size s
@@ -61,4 +82,6 @@ let select name =
   | "orderedCycle" -> Some (fun n -> alter n (dict 1022) (set 1022))
   | "orderedSnapshot" -> Some snapshot
   | "orderedExhausted" -> Some exhausted
+  | "orderedEqual" -> Some equalInputs
+  | "orderedDifference" -> Some differenceReads
   | _ -> None

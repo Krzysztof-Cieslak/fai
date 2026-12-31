@@ -1,0 +1,172 @@
+module SetDifferenceTests
+
+let set = Library.key "Set"
+
+let prelude = Library.key "Prelude"
+
+let pipe = "module Prelude\npublic (|>) : 'a -> ('a -> 'b / 'e) -> 'b / 'e\nlet (|>) x f = f x"
+
+// The worker is a separately compiled function. Its caller must depend
+// only on the declaration and keep the tree representation private.
+let library =
+  "module Set\npublic opaque type Set 'a = Empty | One 'a\npublic difference : Set 'a -> Set 'a -> Set 'a\nlet difference a b = a\npublic toList : Set 'a -> List 'a\nlet toList a = match a with | Empty -> [] | One x -> [x]\ninternal differenceList : Set 'a -> Set 'a -> List 'a\nlet differenceList a b = toList (difference a b)"
+
+internal paths : List String
+let paths = [prelude, set, "M"]
+
+internal initial : FunctionalBackend.Database
+let initial =
+  let base = FunctionalBackend.put prelude (Bytes.fromString pipe) (FunctionalBackend.empty 4096)
+  FunctionalBackend.put set (Bytes.fromString library) base
+
+let enabled = FunctionalOptimize.enabled
+
+let name = Global.name "M" "f"
+
+let worker = Global.name "Set" "differenceList"
+
+let compile source db =
+  let text = "module M\n" ++ source ++ "\nlet unrelated n = n + 1"
+  FunctionalWorkspace.run ScalarWorkspace.Objects paths (FunctionalBackend.put "M" (Bytes.fromString text) db)
+
+let inspect result expected =
+  let (run, first) = FunctionalWorkspace.demand (FunctionalBackend.OwnershipOf name) result
+  let target = NativeTarget.LinuxX64
+  let (_, second) = FunctionalWorkspace.demand (FunctionalBackend.WorkerUnit target name) run
+  match (first, second, Dict.get "M.f" result.output.objects) with
+  | (FunctionalBackend.Function fn, FunctionalBackend.Encoded text, Some batch) ->
+    let call key = Dict.member (Global.name "Set" key) fn.calls
+    Expect.all [
+      Expect.isTrue "the function verifies" (OwnershipVerify.check fn = Ok () && List.isEmpty result.output.diagnostics),
+      Expect.isTrue "the worker and AOT use the same calls" (text = MachineJson.jitUnit target batch),
+      Expect.isTrue "only eligible calls select the worker" (expected = Dict.member worker fn.calls),
+      Expect.isTrue "a fused use has no intermediate tree call" (not expected || not (call "difference" || call "toList"))
+    ]
+  | _ ->
+    Expect.fail (String.join "; " (List.map (fun d -> d.issue.message) result.output.diagnostics))
+
+let check source expected = inspect (compile source initial) expected
+
+let header = "f : Set.Set Int -> Set.Set Int -> List Int\nlet f a b = "
+
+let direct = header ++ "Set.toList (Set.difference a b)"
+
+let bound = header ++ "\n  let d = Set.difference a b\n  Set.toList d"
+
+let shared =
+  "f : Set.Set Int -> Set.Set Int -> List Int * Set.Set Int\nlet f a b =\n  let d = Set.difference a b\n  (Set.toList d, d)"
+
+let edits _ =
+  let first = compile bound initial
+  let shifted = compile ("// λ\n" ++ bound) first.db
+  let after = compile shared shifted.db
+  let broken = header ++ "Set.toList (Set.difference absent b)"
+  let failed = compile broken after.db
+  let repaired = compile bound failed.db
+  let same = compile bound repaired.db
+  let retained = compile bound first.db
+  let changed key run = List.member key run.trace.runs
+  Expect.all [
+    inspect first true,
+    inspect after false,
+    inspect repaired true,
+    Expect.isTrue "source positions do not invalidate lowering" (not (changed (FunctionalBackend.Lower name) shifted) && shifted.output = first.output),
+    Expect.isTrue "sharing restores the materialized set" (after.output = (compile shared initial).output && after.output.objects <> first.output.objects),
+    Expect.isTrue "unrelated code stays warm" (not (changed (FunctionalBackend.Object (Global.name "M" "unrelated")) after)),
+    Expect.isTrue "a failed edit cannot publish a stale worker" (not (List.isEmpty failed.output.diagnostics) && failed.output = (compile broken initial).output),
+    Expect.isTrue "the repaired caller matches the original" (repaired.output = first.output),
+    Expect.isTrue "retained and current reads stay warm" (same.trace.runs = [] && retained.trace.runs = [] && retained.output = same.output)
+  ]
+
+let inlined _ =
+  let helper x =
+    "read : Set.Set Int -> Set.Set Int -> List Int\nlet read a b = " ++ x ++ "\n" ++ header ++ "read a b"
+  let a = helper "Set.toList (Set.difference a b)"
+  let aliases = helper "\n  let minus = Set.difference\n  let keys = Set.toList\n  keys (minus a b)"
+  let b = helper "Set.toList a"
+  let start = compile a initial
+  let aliased = compile aliases start.db
+  let after = compile b aliased.db
+  let back = compile a after.db
+  Expect.all [
+    inspect start true,
+    inspect aliased true,
+    inspect after false,
+    Expect.isTrue "alias resolution agrees with a fresh helper" (aliased.output = (compile aliases initial).output),
+    Expect.isTrue "the helper change reaches the caller and reverts" (after.output = (compile b initial).output && back.output = start.output)
+  ]
+
+let remote _ =
+  let start = compile direct initial
+  let changed = String.join "toList b" (String.split "toList (difference a b)" library)
+  let edit = FunctionalBackend.put set (Bytes.fromString changed)
+  let after = compile direct (edit start.db)
+  let before = Dict.get "Set.differenceList" start.output.objects
+  let fresh = compile direct (edit initial)
+  Expect.all [
+    inspect after true,
+    Expect.isTrue "the worker changed without re-lowering its caller" (before <> Dict.get "Set.differenceList" after.output.objects && not (List.member (FunctionalBackend.Lower name) after.trace.runs)),
+    Expect.isTrue "the incrementally linked worker agrees with a clean build" (after.output = fresh.output)
+  ]
+
+let budget _ =
+  let padded count =
+    let values = String.join ", " (List.map Int.toString (List.range 0 count))
+    compile (header ++ "\n  let _ = [" ++ values ++ "]\n  Set.toList (Set.difference a b)") initial
+  let size run =
+    let key = FunctionalBackend.Frontend (FunctionalQueries.Represented name)
+    match FunctionalWorkspace.demand key run with
+    | (_, FunctionalBackend.Semantic (FunctionalQueries.Checked typed)) ->
+      Dict.size typed.body.nodes
+    | _ -> 0
+  let space = 512 - size (padded 0)
+  let last = padded space
+  let next = padded (space + 1)
+  Expect.all [
+    Expect.equal Int.toString 512 (size last),
+    Expect.equal Int.toString 513 (size next),
+    inspect last true,
+    inspect next false
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "ordered difference consumers" [
+  Test.test "a direct enumeration uses the library worker" (fun _ -> check direct true),
+  Test.test "an adjacent single-use binding qualifies" (fun _ -> check bound true),
+  Test.test "a piped result can be enumerated" (fun _ ->
+    check (header ++ "Set.difference a b |> Set.toList") true),
+  Test.test "resolved function aliases keep the same ordered operation" (fun _ ->
+    check (header ++ "\n  let minus = Set.difference\n  let list = Set.toList\n  list (minus a b)") true),
+  Test.test "a match can immediately inspect the result" (fun _ ->
+    check (header ++ "\n  let d = Set.difference a b\n  match Set.toList d with | [] -> [] | x :: _ -> [x]") true),
+  Test.test "a polymorphic key has no comparison proof" (fun _ ->
+    check "let f a b = Set.toList (Set.difference a b)" false),
+  Test.test "a Float key uses its scalar total order" (fun _ ->
+    check "f : Set.Set Float -> List Float\nlet f a = Set.toList (Set.difference a a)" true),
+  Test.test "a String key retains the original comparison schedule" (fun _ ->
+    check "f : Set.Set String -> List String\nlet f a = Set.toList (Set.difference a a)" false),
+  Test.test "a callback key can hold native resources" (fun _ ->
+    check "f : Set.Set (Unit -> Int) -> List (Unit -> Int)\nlet f a = Set.toList (Set.difference a a)" false),
+  Test.test "a captured producer remains available on repeated calls" (fun _ ->
+    check "f : Set.Set Int -> Unit -> List Int\nlet f a =\n  let d = Set.difference a a\n  fun _ -> Set.toList d" false),
+  Test.test "an intervening trap keeps both calls" (fun _ ->
+    check (header ++ "\n  let d = Set.difference a b\n  let _ = 7 / 0\n  Set.toList d") false),
+  Test.test "a first-class subtractor keeps its own call" (fun _ ->
+    check "f : (Set.Set Int -> Set.Set Int -> Set.Set Int) -> Set.Set Int -> List Int\nlet f g a = Set.toList (g a a)" false),
+  Test.test "a partial application is not a direct producer" (fun _ ->
+    check (header ++ "\n  let subtract = Set.difference a\n  Set.toList (subtract b)") false),
+  Test.test "a user module with the same names retains its own semantics" (fun _ ->
+    check "module Set =\n  let difference a b = a + b\n  let toList x = [x]\nlet f a b = Set.toList (Set.difference a b)" false),
+  Test.test "the collection budget bounds the search" budget,
+  Test.test "disabling fusion restores both calls" (fun _ ->
+    inspect (compile direct (FunctionalBackend.configure { enabled with
+      fusion = false
+    } initial)) false),
+  Test.test "disabling collections restores both calls" (fun _ ->
+    inspect (compile direct (FunctionalBackend.configure { enabled with
+      collections = false
+    } initial)) false),
+  Test.test "a helper keeps its decision when inlined" inlined,
+  Test.test "a library implementation edit stops at the calling convention" remote,
+  Test.test "new aliases, invalid input and repairs agree with clean builds" edits
+]

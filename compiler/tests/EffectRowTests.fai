@@ -18,6 +18,13 @@ let related actual expected =
     | Err _ -> false
     | Ok (right, b) -> Result.isOk (Subsumption.check left right b)
 
+let closedRows (xs, ys) =
+  let labels values = List.map (fun n -> "Capability" ++ Int.toString (Int.floorMod n 13)) values
+  let used = labels xs
+  let allowed = labels ys
+  let expected = List.all (fun name -> List.member name allowed) used
+  Expect.isTrue "each used label occurs in the allowed row" (related (action (row used)) (action (row allowed)) = expected)
+
 let variance _ =
   let (unit, a) = Unify.atom "Unit" Unify.empty
   let (silent, b) = Unify.atom "!" a
@@ -438,6 +445,7 @@ let tests = Test.describe "effect rows" [
   Test.test "a local callback cannot erase an effect" retainedEffects,
   Test.test "display one variable numbering across local types" localSharing,
   Test.test "an applied local shares the callback result and its open effect" localEffect,
+  Test.property "closed effect rows compare by membership" (Test.tuple2 (Test.list Test.int) (Test.list Test.int)) closedRows,
   Test.test "union all arguments sharing a row" shared,
   Test.test "nested covariance" (fun _ ->
     Expect.isTrue "admit fewer effects" (related (nested Poly.pure) (nested both))),

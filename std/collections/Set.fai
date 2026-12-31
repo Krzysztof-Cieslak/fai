@@ -309,6 +309,41 @@ let toListOnto s acc =
   | SetNode _ l x r -> toListOnto l (x :: toListOnto r acc)
 example: toList (fromList [2, 1, 3]) = [1, 2, 3]
 
+// Prepend the surviving keys in descending traversal order. For a
+// bounded left subtree, membership probes avoid further splits.
+let probeOnto a b acc =
+  match a with
+  | SetEmpty -> acc
+  | SetNode _ l x r ->
+    let rest = probeOnto r b acc
+    probeOnto l b (if member x b then rest else x :: rest)
+
+let differenceOnto a b acc =
+  match a with
+  | SetEmpty -> acc
+  | SetNode n l x r ->
+    match b with
+    | SetEmpty -> toListOnto a acc
+    | SetNode m smaller y larger ->
+      let order = compare x y
+      if order = 0 then
+        differenceOnto l smaller (differenceOnto r larger acc)
+      else if m = 1 then
+        // Only one search path can contain y. Copy the other side
+        // straight onto the result without rebuilding its tree.
+        if order < 0 then
+          toListOnto l (x :: differenceOnto r b acc)
+        else
+          differenceOnto l b (x :: toListOnto r acc)
+      else if n <= 16 then
+        probeOnto a b acc
+      else
+        match splitMember y a with
+        | (low, _, high) -> differenceOnto low smaller (differenceOnto high larger acc)
+
+internal differenceList : Set 'a -> Set 'a -> List 'a
+let differenceList a b = differenceOnto a b []
+
 /// Map a function over the elements (rebuilding, since it may reorder or merge).
 public map : ('a -> 'b) -> Set 'a -> Set 'b
 let map f s = fromList (List.map f (toList s))

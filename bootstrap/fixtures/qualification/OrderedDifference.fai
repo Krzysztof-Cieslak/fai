@@ -1,0 +1,31 @@
+module OrderedDifference
+
+let fill n s = if n = 0 then s else fill (n - 1) (Set.insert n s)
+
+let mark text value =
+  let _ = stdConsole.writeLine text
+  value
+
+let keep x = mark (Int.toString x) (x > 4)
+
+let scan n a b total =
+  if n = 0 then
+    total + Set.size a + Set.size b
+  else
+    let missing = Set.toList (Set.difference a b)
+    scan (n - 1) a b (total + List.sum missing)
+
+remaining : Set Int -> Set Int -> List Int
+let remaining a b =
+  let difference = Set.difference a b
+  Set.toList difference
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let left = Set.fromList [9, 7, 4, 5, 6, 4]
+  let right = Set.fromList [7, 4]
+  let selected =
+    List.filter (mark "predicate" keep) (Set.toList (Set.difference (mark "left" left) (mark "right" right)))
+  let _ = rt.console.writeLine (Int.toString (List.sum selected))
+  let _ = rt.console.writeLine (Int.toString (List.sum (remaining left right)))
+  rt.console.writeLine (Int.toString (scan 8 (fill 4097 Set.empty) (fill 4097 Set.empty) 0))

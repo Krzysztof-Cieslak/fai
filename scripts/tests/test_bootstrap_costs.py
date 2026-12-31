@@ -120,6 +120,29 @@ class NativeControls(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing native control"):
             verify.controls("Unclassified", result, result)
 
+    def ordered_difference(self):
+        direct = {"native": {"Set.differenceList": {}}, "signatures": "t", "locals": "l",
+                  "counters": {"allocations": 8194}}
+        ordinary = deepcopy(direct)
+        ordinary["native"] = {"Set.difference": {}, "Set.toList": {}}
+        ordinary["counters"]["allocations"] += 8 * 4097
+        return direct, ordinary
+
+    def test_ordered_difference_requires_one_library_worker(self):
+        verify.controls("OrderedDifference", *self.ordered_difference())
+
+    def test_a_materialized_difference_cannot_pass_as_direct(self):
+        direct, ordinary = self.ordered_difference()
+        direct["native"]["Set.difference"] = {}
+        with self.assertRaisesRegex(ValueError, "ordered difference worker"):
+            verify.controls("OrderedDifference", direct, ordinary)
+
+    def test_missing_split_savings_fail_the_ordered_difference_control(self):
+        direct, ordinary = self.ordered_difference()
+        direct["counters"]["allocations"] += 1
+        with self.assertRaisesRegex(ValueError, "temporary split results"):
+            verify.controls("OrderedDifference", direct, ordinary)
+
     def list_folds(self):
         native = {"List.foldl": {"entry": {"name": "fold"}}, "List.map": {"entry": {"name": "map"}},
                   "OrderedList.ordered": {"imports": ["map", "fold"]},

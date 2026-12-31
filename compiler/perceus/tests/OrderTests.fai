@@ -248,6 +248,12 @@ let hashSetOrder ctx =
     HashSet.foldl step 0 s
   observe run 210 (HashSet.toList s) ctx
 
+let differenceOrder xs log =
+  let keep k = mark log k (k > 4)
+  let a = Set.fromList xs
+  let b = Set.fromList [4, 7]
+  List.sum (List.filter (mark log 1 keep) (Set.toList (Set.difference (mark log 2 a) (mark log 3 b))))
+
 let listedDict bound d log =
   let step acc (k, v) = mark log (k + v) (acc + v)
   if bound then
@@ -347,6 +353,19 @@ let vectorEdge log =
 
 tests : Test.Suite Test.Context { Concurrency }
 let tests = Test.describe "observable evaluation order" [
+  Test.test "a difference evaluates the predicate and both sets before visiting survivors" (observe (differenceOrder [
+    9,
+    4,
+    6,
+    7,
+    4,
+    5
+  ]) 20 [1, 2, 3, 5, 6, 9]),
+  Test.test "an empty left side still evaluates the right operand once" (observe (differenceOrder []) 0 [
+    1,
+    2,
+    3
+  ]),
   Test.test "hash dictionary folds evaluate operands first and follow slot order" hashDictOrder,
   Test.test "hash set folds visit occupied slots in enumeration order" hashSetOrder,
   Test.test "direct hash enumerations evaluate callback, seed, table, then entries" (listedOrder false),

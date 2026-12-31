@@ -70,6 +70,10 @@ still pay for their list links and dictionary pairs. Updates to the table
 used as a seed and to array-valued entries must keep their original buffers.
 [RebuildTests](tests/RebuildTests.fai) also checks that a descending
 insertion order needs exactly one fresh `Dict` or `Set` node per entry.
+[OrderedUpdateTests](tests/OrderedUpdateTests.fai) checks that enumerating
+the difference of equal, identically built sets needs only the input nodes.
+Repeated reads with one surviving key allocate one result link per pass,
+keep peak storage bounded and leave both inputs available for reuse.
 [MapOwnerTests](tests/MapOwnerTests.fai) exercises arbitrary 64-bit words
 and Float bit patterns, independently shared elements, in-place layout
 changes and partial applications. [TextSpaceTests](tests/TextSpaceTests.fai)

@@ -37,6 +37,7 @@ CONTROLS = {
     "no-ordered-list-fold": ("FixedSpaceTests", "a materialized list fold keeps its Float accumulator"),
     "no-results": ("PerceusTests", "an immediately matched pair"),
     "no-reuse": ("PerceusTests", "mapping fifty unique cells"),
+    "no-set-difference-list": ("OrderedUpdateTests", "enumerating equal sets needs no intermediate cells"),
     "no-spread": ("PerceusTests", "a loop carries and returns both Float components"),
     "no-stack": ("PerceusTests", "a confined capturing callback"),
     "no-static": ("PerceusTests", "a closed constructor returns its permanent cell"),

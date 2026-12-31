@@ -131,6 +131,7 @@ let reversedPrefix ctx site =
 // Reordering two stages is legal only if the inner one cannot observe
 // another call, fail, or diverge. Keep arbitrary calls, partial division,
 // higher-order values and data with resource lifetimes as barriers.
+internal scalar : Poly.Ty -> Bool
 let scalar ty =
   match ty with
   | Poly.Apply name [] -> List.member name ["Int", "Float", "Char", "Bool", "Unit"]

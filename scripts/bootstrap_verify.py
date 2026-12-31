@@ -34,6 +34,7 @@ def scalar_answers():
 
 
 CASES = {
+    "OrderedDifference": ("predicate\nleft\nright\n5\n6\n9\n20\n20\n8194\n", "no-set-difference-list"),
     "OrderedList": ("seed\nsource\n2\n3\n4\n12\n13\n14\n1344\nseed\nsource\n0\n"
                     "callback\nseed\nsource\n0\ncallback\nseed\nsource\n12\n13\n14\n1344\n"
                     "-9223372036854775679\n-9223372036854775808\n131\n131\n42\n43\n"
@@ -185,7 +186,13 @@ def controls(name, enabled, disabled):
     check(enabled["signatures"] == disabled["signatures"] and enabled["locals"] == disabled["locals"],
           f"{name}: control changed inference")
     savings = disabled["counters"]["allocations"] - enabled["counters"]["allocations"]
-    if name == "OrderedList":
+    if name == "OrderedDifference":
+        ordinary = {"Set.difference", "Set.toList"}
+        check(ordinary.isdisjoint(enabled["native"]) and ordinary <= disabled["native"].keys()
+              and "Set.differenceList" in enabled["native"] and "Set.differenceList" not in disabled["native"],
+              "only the enabled program should use the ordered difference worker")
+        check(savings >= 8 * 4097, "equal trees should require no temporary split results")
+    elif name == "OrderedList":
         for direct, run in ((True, enabled), (False, disabled)):
             native = run["native"]
             fold = native["List.foldl"]["entry"]["name"]

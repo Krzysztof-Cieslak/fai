@@ -163,7 +163,7 @@ let dataRefs names item = List.foldl relocation names item.relocations
 
 internal batch : List Machine.Function -> List Machine.Data -> Machine.Batch
 let batch functions data =
-  let provided = Set.fromList (List.map (fun fn -> fn.signature.name) functions)
+  let provided = List.foldl (fun names fn -> Set.insert fn.signature.name names) Set.empty functions
   let initial = { addresses = List.foldl dataRefs Set.empty data, functions = Dict.empty }
   let used = List.foldl functionRefs initial functions
   let literal =
@@ -172,14 +172,22 @@ let batch functions data =
       NativeLayout.emptyPair :: data
     else
       data
-  let local = Set.fromList (List.map (fun item -> item.name) literal)
-  let imports = Dict.filter (fun name _ -> not (Set.member name provided)) used.functions
-  let symbols = Set.union local (Set.union provided (Set.fromList (Dict.keys imports)))
+  let local = List.foldl (fun names item -> Set.insert item.name names) Set.empty literal
+  let calls = used.functions
+  let externalData name names =
+    // An address can name a function even if it is also called. Check the
+    // full call table before excluding local functions from the imports.
+    if Set.member name local || Set.member name provided || Dict.member name calls then
+      names
+    else
+      name :: names
+  let externalCall name signature imports =
+    if Set.member name provided then imports else signature :: imports
   {
     data = literal,
-    dataImports = Set.toList (Set.difference used.addresses symbols),
+    dataImports = Set.foldr externalData [] used.addresses,
     functions = functions,
-    imports = Dict.values imports
+    imports = Dict.foldr externalCall [] calls
   }
 
 let instructions fn = List.concatMap (fun block -> block.bindings) fn.original.blocks

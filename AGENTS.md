@@ -198,6 +198,13 @@ without building a transient level. Where ordinary growth would leave a
 new slot, the result gains the same padding: the first live item in a leaf,
 or `Empty` in a branch. Direct and piped calls retain operand order.
 
+`Set.toList (Set.difference a b)` can build the ascending list directly for
+scalar keys. A final single-use binding also qualifies. Each operand runs
+once in source order. The worker skips matching roots, follows one path
+for a singleton exclusion and probes small left subtrees. Larger mismatched
+trees split around the right root. Shared intermediate sets, generic keys
+and keys with structural comparisons keep ordinary materialization.
+
 Subset checks visit the existing tree or table directly. `List.drop` and
 `List.dropWhile` transfer a suffix without rebuilding its first link, including
 on shared input. `List.sum` and `Array.sum` keep a raw wrapping accumulator;
