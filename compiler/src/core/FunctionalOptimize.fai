@@ -3,6 +3,7 @@ module FunctionalOptimize
 internal type Options = {
   aggregateHelpers : Bool,
   borrow : Bool,
+  borrowedResults : Bool,
   bounds : Bool,
   callbacks : Bool,
   collections : Bool,
@@ -34,6 +35,7 @@ internal enabled : Options
 let enabled = {
   aggregateHelpers = true,
   borrow = true,
+  borrowedResults = true,
   bounds = true,
   callbacks = true,
   collections = true,

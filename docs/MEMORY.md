@@ -1774,6 +1774,16 @@ server:
   part of the calling convention. The ordinary entry remains responsible for
   last uses: projecting a field can release a native resource in a sibling
   before a subsequent effect. First-class calls keep that same entry.
+  A pure accessor can offer a private entry returning a uniform word
+  borrowed from one input. A path of up to four field or array loads
+  establishes the origin. A wrapped integer index can be unpacked before
+  a single jump. The parameter index determines the private symbol; the
+  path remains local to the callee. The caller checks the original release
+  schedule through every dependent use, including transfers by other
+  operands of a call. Live ancestors can exclude impossible resets, but a
+  call does not establish a structural recursion edge. The verifier checks
+  the returned word against the promised parameter and the caller's loan
+  against its actual argument. Partial and first-class calls return owners.
   For conditional callbacks and tail traversals, require a lowered same-file
   closure that retains the input before emitting a second entry. A captured
   array can own a uniform element and its projected fields. A changing

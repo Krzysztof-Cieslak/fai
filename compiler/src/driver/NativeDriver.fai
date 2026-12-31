@@ -68,6 +68,7 @@ let control language mode =
     ]) || List.member mode [
       "default",
       "no-borrow",
+      "no-borrowed-results",
       "no-loops",
       "no-inline",
       "no-constructors",
@@ -200,6 +201,7 @@ internal optimizations : Language -> String -> FunctionalOptimize.Options
 let optimizations language selection = {
   aggregateHelpers = language = Program && selection <> "no-aggregate-helpers",
   borrow = selection <> "no-borrow",
+  borrowedResults = selection <> "no-borrowed-results",
   bounds = selection <> "no-bounds",
   callbacks = selection <> "no-callbacks",
   collections = selection <> "no-collections",

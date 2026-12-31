@@ -14,13 +14,20 @@ internal parents : Anf.Function -> Dict Int Int
 let parents fn =
   List.foldl (fun acc block -> List.foldl parent acc block.bindings) Dict.empty fn.blocks
 
-let retained links live id fuel =
+// Both accessor entries return the same descendant. A surviving ancestor
+// rules out reuse at this drop. At the depth limit preserve the original
+// decision: a long projection chain already skipped reuse, a call ended
+// the search. Result origins never serve as structural traversal links.
+let retained links results live id fuel projections =
   if fuel <= 0 then
-    true
+    projections
   else
     match Dict.get id links with
-    | Some root -> Set.member root live || retained links live root (fuel - 1)
-    | None -> false
+    | Some root -> Set.member root live || retained links results live root (fuel - 1) projections
+    | None ->
+      match Dict.get id results with
+      | Some root -> Set.member root live || retained links results live root (fuel - 1) false
+      | None -> false
 
 // A successful field projection proves the parent is a data cell of
 // this arity. Only the final release of such a parent can supply storage.
@@ -34,25 +41,26 @@ let inspect sizes step =
     | _ -> sizes
   | _ -> sizes
 
-let later links step state =
+let later links results step state =
   let (live, sizes) = state
   match step with
   | Owned.Drop id ->
-    let skip = Dict.member id sizes && retained links live id 32
+    let skip = Dict.member id sizes && retained links results live id 32 true
     (Set.insert id live, if skip then Dict.remove id sizes else sizes)
   | Owned.Dup id | Owned.Reset id -> (Set.insert id live, sizes)
   | Owned.Eval binding _ ->
     (List.foldl (fun seen id -> Set.insert id seen) live (Anf.inputs binding.op), sizes)
 
-internal candidates : Dict Int Int -> Set Int -> Set Int -> List Owned.Step -> Dict Int Int
-let candidates links loans live steps =
+internal candidates : Dict Int Int -> Dict Int Int -> Set Int -> Set Int -> List Owned.Step -> Dict Int Int
+let candidates links results loans live steps =
   let widths = List.foldl inspect Dict.empty steps
   let valid id width = width > 0 && not (Set.member id loans)
   let sizes = Dict.filter valid widths
-  if not (List.any (fun id -> Dict.member id links) (Dict.keys sizes)) then
+  let hasParent id = Dict.member id links || Dict.member id results
+  if not (List.any hasParent (Dict.keys sizes)) then
     sizes
   else
-    let (_, kept) = List.foldr (later links) (Set.union loans live, sizes) steps
+    let (_, kept) = List.foldr (later links results) (Set.union loans live, sizes) steps
     kept
 
 type Demand = { reset : Set Int, targets : Dict Int Int }

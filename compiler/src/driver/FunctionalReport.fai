@@ -95,7 +95,9 @@ let ownership names db reversed =
       let more =
         match OwnershipReport.alternate def with
         | None -> fields :: reversed
-        | Some extra -> (Global.text (RetainedCall.name id), extra) :: fields :: reversed
+        | Some extra ->
+          let name = CallFacts.alternateName id def.entry.signature
+          (Global.text name, extra) :: fields :: reversed
       ownership rest next more
     | Ok (FunctionalBackend.Rejected problem) -> SourceDriver.failure (rejection problem)
     | Ok (FunctionalBackend.Failed why) -> SourceDriver.failure (Global.text id ++ ": " ++ why)

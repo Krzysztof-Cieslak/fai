@@ -2,6 +2,9 @@ module RetainedView
 
 internal type Container = { nested : { file : Io.Temporary, path : Path }, setting : String }
 
+internal first : Array Container -> Container
+let first items = Array.unsafeGet 0 items
+
 internal present : FileSystem -> Container -> Bool / { FileSystem }
 let present fs box = ObservedPath.present fs box.nested.path
 

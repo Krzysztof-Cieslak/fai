@@ -738,6 +738,12 @@ record or union parameter. The caller must retain the actual argument or a
 proven ancestor through the call. Both entries run through ownership insertion
 and verification. Escaping fields acquire references, and final uses, partial
 applications and first-class calls keep the original entry.
+Direct accessors may also lend a uniform result from one borrowed parameter.
+The convention records its argument position. The caller must already keep
+the source or its ancestor through the last dependent read. A retained ancestor
+rules out a reuse token at that drop. Returning a projected field still acquires
+its own reference. The private `no-borrowed-results` control preserves input
+borrowing and ordinary field and array loans.
 Conditional callbacks and tail traversals can use the same mechanism when
 a same-file closure already retains the argument. Every changing loan must
 advance to a direct uniform field of that same parameter. The original owner

@@ -111,6 +111,37 @@ class CostControls(unittest.TestCase):
 
 
 class NativeControls(unittest.TestCase):
+    def result_reader(self):
+        native = {"BorrowedResults.Store.read": {"entry": {"name": "get"}},
+                  "BorrowedResults.Reader.matches": {"imports": ["loan"], "dupCalls": 0, "dropCalls": 0},
+                  "BorrowedResults.Reader.replace": {"imports": ["get"]}}
+        enabled = {"native": native, "signatures": "t", "locals": "l",
+                   "counters": {"allocations": 10, "arrayCopies": 1}}
+        disabled = deepcopy(enabled)
+        disabled["native"]["BorrowedResults.Reader.matches"].update(imports=["get"], dupCalls=1, dropCalls=2)
+        return enabled, disabled
+
+    def test_accessor_loan_removes_counts_but_keeps_ordinary_callers(self):
+        verify.controls("BorrowedResults", *self.result_reader())
+
+    def test_an_unowned_escaping_result_fails_the_accessor_control(self):
+        enabled, disabled = self.result_reader()
+        enabled["native"]["BorrowedResults.Reader.replace"]["imports"] = ["loan"]
+        with self.assertRaisesRegex(ValueError, "ordinary entry"):
+            verify.controls("BorrowedResults", enabled, disabled)
+
+    def test_a_leftover_release_fails_the_accessor_control(self):
+        enabled, disabled = self.result_reader()
+        enabled["native"]["BorrowedResults.Reader.matches"]["dropCalls"] = 1
+        with self.assertRaisesRegex(ValueError, "both the result and its field"):
+            verify.controls("BorrowedResults", enabled, disabled)
+
+    def test_an_extra_copy_fails_the_accessor_control(self):
+        enabled, disabled = self.result_reader()
+        enabled["counters"]["arrayCopies"] += 1
+        with self.assertRaisesRegex(ValueError, "update behavior"):
+            verify.controls("BorrowedResults", enabled, disabled)
+
     def test_every_qualification_fixture_has_an_answer_and_a_control(self):
         fixtures = Path(__file__).resolve().parents[2] / "bootstrap/fixtures/qualification"
         self.assertEqual({path.stem for path in fixtures.glob("*.fai")}, verify.CASES.keys())

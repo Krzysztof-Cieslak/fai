@@ -1,0 +1,113 @@
+module BorrowResultEditTests
+
+let target = Global.name "A" "at"
+
+let caller = Global.name "B" "inspect"
+
+let unrelated = Global.name "B" "other"
+
+let paths = ["A", "B", Library.key "Array"]
+
+let worker name = FunctionalBackend.WorkerUnit NativeTarget.LinuxX64 name
+
+let start = PipelineTests.initial FunctionalOptimize.enabled |> FunctionalBackend.members paths
+
+let api = "module A\npublic at : Array String -> Array String -> String\nlet at left right = "
+
+let client = "module B\nlet inspect a b = A.at a b = \"needle\"\nlet other x = x + 1\n"
+
+let change file src db = FunctionalBackend.put file (Bytes.fromString src) db
+
+let build body consumer db =
+  let loaded = db |> change "A" (api ++ body) |> change "B" consumer
+  let run = FunctionalWorkspace.run ScalarWorkspace.Objects paths loaded
+  if List.isEmpty run.output.diagnostics then
+    let (a, _) = FunctionalWorkspace.demand (worker target) run
+    let (b, _) = FunctionalWorkspace.demand (worker caller) a
+    let (c, _) = FunctionalWorkspace.demand (worker unrelated) b
+    c
+  else
+    run
+
+let unit run id =
+  let (_, answer) = Query.get (worker id) run.db
+  match (answer.result, Dict.get (Global.text id) run.output.objects) with
+  | (Ok (FunctionalBackend.Encoded text), Some batch) ->
+    if text = MachineJson.jitUnit NativeTarget.LinuxX64 batch then Some text else None
+  | _ -> None
+
+let agrees body consumer run =
+  let fresh = build body consumer start
+  let same name = Option.isSome (unit run name) && unit run name = unit fresh name
+  run.output = fresh.output && List.all same [target, caller, unrelated]
+
+let ran run key = List.member key run.trace.runs
+
+let reused id run =
+  not (ran run (FunctionalBackend.OwnershipOf id) || ran run (FunctionalBackend.Object id) || ran run (worker id))
+
+let origin run =
+  let (_, answer) = Query.get (FunctionalBackend.Convention target) run.db
+  match answer.result with
+  | Ok (FunctionalBackend.Abi sig) -> Some sig.mode
+  | _ -> None
+
+let left = "Array.unsafeGet 0 left"
+
+let right = "Array.unsafeGet 0 right"
+
+let stable _ =
+  let first = build left client start
+  let body = "Array.unsafeGet 1 left"
+  let second = build body client first.db
+  let moved = build ("\n  // λ\n  " ++ body) client second.db
+  let warm = build left client first.db
+  Expect.all [
+    Expect.isTrue "the private index changes the callee alone" (origin first = Some (CallFacts.WithBorrowedResult 0) && origin second = origin first && unit second target <> unit first target && reused caller second && unit second caller = unit first caller),
+    Expect.isTrue "the index edit agrees with clean code" (agrees body client second),
+    Expect.isTrue "source movement preserves the semantic decision" (reused caller moved && not (ran moved (FunctionalBackend.Convention target)) && moved.output.objects = second.output.objects),
+    Expect.isTrue "the retained snapshot stays warm" (warm.output = first.output && warm.trace.runs = [] && warm.trace.edges = 0)
+  ]
+
+let changed _ =
+  let first = build left client start
+  let next = build right client first.db
+  let lost = "if left = right then " ++ left ++ " else " ++ right
+  let branch = build lost client next.db
+  let back = build left client branch.db
+  Expect.all [
+    Expect.isTrue "changing the lending argument changes the imported symbol" (origin next = Some (CallFacts.WithBorrowedResult 1) && ran next (FunctionalBackend.OwnershipOf caller) && ran next (worker caller) && unit next caller <> unit first caller && agrees right client next),
+    Expect.isTrue "an ambiguous result restores the owning call" (origin branch = Some CallFacts.Ordinary && unit branch caller <> unit next caller && agrees lost client branch),
+    Expect.isTrue "unrelated ownership and objects stay warm" (List.all (reused unrelated) [
+      next,
+      branch,
+      back
+    ]),
+    Expect.isTrue "reverting restores the original worker and objects" (back.output = first.output && unit back caller = unit first caller)
+  ]
+
+let owning _ =
+  let first = build left client start
+  let added = client ++ "let keep a b = A.at a b\n"
+  let next = build left added first.db
+  Expect.isTrue "a new owning caller leaves the reader and implementation untouched" (agrees left added next && reused caller next && reused target next && not (ran next (FunctionalBackend.Convention target)) && unit first caller = unit next caller)
+
+let repair _ =
+  let first = build right client start
+  let invalid = "Array.unsafeGet missing left"
+  let broken = build invalid client first.db
+  let fixed = build left client broken.db
+  let back = build right client fixed.db
+  Expect.all [
+    Expect.isTrue "the error matches a fresh compilation" (not (List.isEmpty broken.output.diagnostics) && broken.output = (build invalid client start).output),
+    Expect.isTrue "repair observes the new origin" (origin fixed = Some (CallFacts.WithBorrowedResult 0) && agrees left client fixed),
+    Expect.isTrue "revert restores every instruction" (back.output = first.output && unit first caller = unit back caller)
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "borrowed result convention edits" [
+  Test.test "private index and position edits stop at the existing convention" stable,
+  Test.test "a different source or missing proof updates the caller" changed,
+  Test.test "adding an owning reader leaves borrowing callers warm" owning,
+  Test.test "malformed accessor repair and revert match clean builds" repair
+]

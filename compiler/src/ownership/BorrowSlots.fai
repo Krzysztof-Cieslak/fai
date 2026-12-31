@@ -6,7 +6,12 @@ module BorrowSlots
 // releases are removed, never an owner's release.
 type Loan = { owner : Int, plain : Bool, slot : Int }
 
-type Context = { callbacks : Bool, calls : CallFacts.Table, fn : Owned.Function }
+type Context = {
+  callbacks : Bool,
+  calls : CallFacts.Table,
+  fn : Owned.Function,
+  results : Dict Int Int
+}
 
 let transfer loan pair =
   match pair with
@@ -68,17 +73,18 @@ let inherited ctx loan block =
   else
     true
 
-let candidate projections op id =
+let candidate results projections op id =
   match op with
   | Anf.Native (DataOp.Get DataOp.Uniform _) [base, _] -> Some (base, false)
   | Anf.Field base _ _ -> Option.map (fun plain -> (base, plain)) (Dict.get id projections)
+  | Anf.Direct _ _ -> Option.map (fun base -> (base, false)) (Dict.get id results)
   | _ -> None
 
 type Selection = { budget : Int, peeks : Dict Int Int }
 
 select : Context -> Owned.Block -> Selection -> Anf.Binding -> List Owned.Step -> Selection
 let select ctx block state binding rest =
-  match candidate ctx.fn.original.projections binding.op binding.id with
+  match candidate ctx.results ctx.fn.original.projections binding.op binding.id with
   | None -> state
   | Some (base, plain) ->
     let owner = Dict.getOr base base state.peeks
@@ -129,7 +135,7 @@ let reset keys step =
   | Owned.Reset id -> Set.insert id keys
   | _ -> keys
 
-let rewrite peeks state block =
+let rewrite calls peeks state block =
   let (reversed, removed) = state
   let resets = List.foldl reset Set.empty block.steps
   let (steps, dead) = discard peeks resets [] removed block.steps
@@ -137,6 +143,15 @@ let rewrite peeks state block =
   let keep step rest =
     match step with
     | Owned.Drop id -> if owned id then step :: rest else rest
+    | Owned.Eval ({ op = Anf.Direct target args | _ } as binding) None ->
+      if owned binding.id then
+        step :: rest
+      else
+        match Dict.get target calls with
+        | Some sig ->
+          let name = CallFacts.alternateName target sig
+          Owned.Eval { binding with op = Anf.Direct name args } None :: rest
+        | None -> step :: rest
     | Owned.Eval ({ op = Anf.Apply callee args | _ } as binding) None ->
       if owned callee then
         step :: rest
@@ -150,21 +165,35 @@ let rewrite peeks state block =
   }
   (next :: reversed, dead)
 
-internal optimize : Bool -> CallFacts.Table -> Owned.Function -> Owned.Function
-let optimize callbacks calls fn =
+internal optimize : Bool -> CallFacts.Table -> Dict Int Int -> Owned.Function -> Owned.Function
+let optimize callbacks calls results fn =
   if not (Set.isEmpty fn.cursors) || List.foldl cost 0 fn.blocks > 1024 then
     fn
   else
-    let ctx = { callbacks = callbacks, calls = calls, fn = fn }
+    let ctx = { callbacks = callbacks, calls = calls, fn = fn, results = results }
     let visit state block = scan ctx block state block.steps
     let result = List.foldl visit { budget = 64, peeks = fn.peeks } fn.blocks
     if Dict.isEmpty result.peeks && Dict.isEmpty fn.original.projections then
       fn
     else
-      let (blocks, removed) = List.foldl (rewrite result.peeks) ([], Set.empty) fn.blocks
+      let (blocks, removed) = List.foldl (rewrite calls result.peeks) ([], Set.empty) fn.blocks
       let peeks = Set.foldl Dict.remove result.peeks removed
       { fn with
         blocks = List.reverse blocks,
         loans = Set.union fn.loans (Set.fromList (Dict.keys peeks)),
         peeks = peeks
       }
+
+// The ordinary entry transfers this word on return. Its partner executes
+// exactly the same operations, including bounds checks, with just the last
+// projection lending its word instead of acquiring it.
+internal lend : Owned.Function -> CallFacts.Signature -> Int -> Owned.Function
+let lend entry sig index =
+  let parameter = List.head (List.drop index entry.original.arguments)
+  match (parameter, List.head (List.reverse entry.blocks)) with
+  | (Some owner, Some { exit = Anf.Return result | _ }) -> { entry with
+    loans = Set.insert result entry.loans,
+    peeks = Dict.insert result owner entry.peeks,
+    signature = sig
+  }
+  | _ -> entry

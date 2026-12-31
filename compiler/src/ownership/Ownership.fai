@@ -54,7 +54,7 @@ let binding callbacks parents ctx instruction future =
     match instruction.op with
     | Anf.Direct target args ->
       match Dict.get target ctx.calls with
-      | Some { retained = Some index | _ } ->
+      | Some { mode = CallFacts.RetainedInput index | _ } ->
         match List.head (List.drop index args) with
         | Some root ->
           if RetainedCall.held ctx.fn.projections parents ctx.loans after root 4 || (callbacks && RetainedCall.fromCapture ctx.fn root) then
@@ -114,7 +114,7 @@ let exit ctx known ending =
       match ending with
       | Anf.Jump target _ -> carried known target
       | _ -> Set.empty
-    let cost = actions ctx later (Owned.outgoing ctx.cursors ctx.signature.borrowed ending)
+    let cost = actions ctx later (Owned.outgoing ctx.cursors ctx.signature ending)
     ({ live = cost.live, steps = List.append cost.before cost.after }, [], [])
 
 type Backwards = {
@@ -138,15 +138,15 @@ let enter ctx params start =
         List.append (List.map Owned.Drop (discard ctx slots start.live)) start.steps
     { live = inherited, steps = steps }
 
-block : FunctionalOptimize.Options -> Dict Int Int -> Owned.Context -> Anf.Block -> Backwards -> Backwards
-let block options parents ctx source acc =
+block : FunctionalOptimize.Options -> Dict Int Int -> Dict Int Int -> Owned.Context -> Anf.Block -> Backwards -> Backwards
+let block options parents origins ctx source acc =
   let (ending, yes, no) = exit ctx acc.inherited source.exit
   let start =
     List.foldr (binding (options.borrow && options.callbacks) parents ctx) ending source.bindings
   let incoming = enter ctx source.label.params start
   let sizes =
     if options.reuse then
-      Reset.candidates parents ctx.loans ending.live incoming.steps
+      Reset.candidates parents origins ctx.loans ending.live incoming.steps
     else
       Dict.empty
   let steps = Reset.insert ctx.calls sizes incoming.steps
@@ -175,8 +175,9 @@ let loan acc pair =
   | (id, true) -> Set.insert id acc
   | _ -> acc
 
-function : FunctionalOptimize.Options -> CallFacts.Table -> ClosureUse.Analysis -> Escape.Profiles -> Option Anf.Scan -> Dict Int Int -> CallFacts.Signature -> Anf.Function -> Owned.Function
-let function options calls analysis profiles scan descendants signature fn =
+function : FunctionalOptimize.Options -> CallFacts.Entries -> ClosureUse.Analysis -> Escape.Profiles -> Option Anf.Scan -> Dict Int Int -> CallFacts.Signature -> Anf.Function -> Owned.Function
+let function options entries analysis profiles scan descendants signature fn =
+  let calls = entries.calls
   let pairs = List.zip fn.arguments signature.borrowed
   let parameters = List.foldl loan (Set.fromList fn.captures) pairs
   let cursors =
@@ -193,7 +194,8 @@ let function options calls analysis profiles scan descendants signature fn =
       Reset.parents fn
     else
       Dict.empty
-  let result = List.foldr (block options parents ctx) empty fn.blocks
+  let origins = BorrowResult.origins entries.lenders fn
+  let result = List.foldr (block options parents origins ctx) empty fn.blocks
   let blocks =
     if options.reuse then
       let routed = Reset.route calls result.candidates signature.reuse fn result.blocks
@@ -212,7 +214,8 @@ let function options calls analysis profiles scan descendants signature fn =
     | Some { root, tree = true | _ } -> if Set.member root cursors then Some root else None
     | _ -> None
   }
-  let result = if options.borrow then BorrowSlots.optimize options.callbacks calls owned else owned
+  let result =
+    if options.borrow then BorrowSlots.optimize options.callbacks calls origins owned else owned
   BooleanFlow.optimize result
 
 // A builder transfers its intermediate buffers and a scan usually borrows
@@ -238,19 +241,20 @@ let scheduled fn =
     let selected = List.foldl block Dict.empty fn.blocks
     { fn with original = { fn.original with arrayDrops = selected } }
 
-lifted : FunctionalOptimize.Options -> CallFacts.Table -> ClosureUse.Analysis -> Escape.Profiles -> Int -> Anf.Function -> Owned.Function
-let lifted options calls analysis profiles _ fn =
+lifted : FunctionalOptimize.Options -> CallFacts.Entries -> ClosureUse.Analysis -> Escape.Profiles -> Int -> Anf.Function -> Owned.Function
+let lifted options entries analysis profiles _ fn =
   let sig = {
     borrowed = List.map (fun _ -> false) fn.arguments,
-    retained = None,
+    mode = CallFacts.Ordinary,
     reuse = None,
     shape = fn.shape
   }
-  scheduled (function options calls analysis profiles None Dict.empty sig fn)
+  scheduled (function options entries analysis profiles None Dict.empty sig fn)
 
 internal insertWith : FunctionalOptimize.Options -> CallFacts.Table -> ClosureUse.Analysis -> Escape.Profiles -> Anf.Definition -> Result Owned.Definition String
 let insertWith options ordinary analysis profiles definition =
-  let calls = CallFacts.withPartners ordinary
+  let entries = CallFacts.withPartners ordinary
+  let calls = entries.calls
   match Dict.get definition.id calls with
   | None -> Err "missing ownership signature"
   | Some signature ->
@@ -258,19 +262,20 @@ let insertWith options ordinary analysis profiles definition =
       Err "map loop requires a private source array"
     else
       let entry =
-        scheduled (function options calls analysis profiles definition.scan Dict.empty signature definition.entry)
-      let retained sig =
-        let extra =
-          match signature.retained with
-          | Some i -> RetainedCall.descent definition.entry i
-          | None -> Dict.empty
-        let source =
-          // Both entries use the same proven registers. The additional
-          // loan can remove a release but cannot grant a new proof.
-          { definition.entry with arrayDrops = entry.original.arrayDrops }
-        function options calls analysis profiles None extra sig source
-      let alternate = Option.map retained (CallFacts.partner signature)
-      let lambdas = Dict.map (lifted options calls analysis profiles) definition.lambdas
+        scheduled (function options entries analysis profiles definition.scan Dict.empty signature definition.entry)
+      let second sig =
+        match signature.mode with
+        | CallFacts.RetainedInput i ->
+          let extra = RetainedCall.descent definition.entry i
+          let source =
+            // Both entries use the same proven registers. The additional
+            // loan can remove a release but cannot grant a new proof.
+            { definition.entry with arrayDrops = entry.original.arrayDrops }
+          function options entries analysis profiles None extra sig source
+        | CallFacts.WithBorrowedResult i -> BorrowSlots.lend entry sig i
+        | _ -> entry
+      let alternate = Option.map second (CallFacts.partner definition.id signature)
+      let lambdas = Dict.map (lifted options entries analysis profiles) definition.lambdas
       Ok {
         alternate = alternate,
         callbacks = options.callbacks,

@@ -12,6 +12,8 @@ BooleanFlowTests	test	a value reused by one branch stays materialized
 BooleanFlowTests	test	an immediate test keeps its three raw predicates
 BooleanFlowTests	test	an incomplete use scan cannot prove uniqueness
 BooleanFlowTests	test	an intervening binding keeps the test in place
+BorrowResultTests	test	a retained source cannot supply a reuse token
+BorrowResultTests	test	forged origins and missing ownership evidence are rejected
 BorrowSlotTests	test	a boxed option preserves parent-before-field release order
 BorrowSlotTests	test	a function field keeps its release position
 BorrowSlotTests	test	a late read keeps a resource-free field owned

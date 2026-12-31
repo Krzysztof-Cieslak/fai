@@ -92,7 +92,7 @@ let pass _ =
   | Ok def ->
     let receiver = {
       borrowed = [false, false],
-      retained = None,
+      mode = CallFacts.Ordinary,
       reuse = Some 2,
       shape = { inputs = [Anf.Raw, Anf.Raw], output = Anf.Word }
     }

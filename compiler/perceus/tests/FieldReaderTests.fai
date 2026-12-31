@@ -1,5 +1,28 @@
 module FieldReaderTests
 
+let overwrite name copies ctx =
+  let check _ stats =
+    RuntimeStats.count "only the retained input forces a copy" copies stats.arrayCopies
+  RuntimeStats.bounded name 5 4097 identity check ctx
+
+let tiny ctx =
+  let check _ stats =
+    Expect.isTrue "one large buffer plus the entry and its text" (stats.peakLiveBytes <= 16384 * 8 + 256)
+  RuntimeStats.bounded "readTiny" 2 128 (fun n -> n * 16384) check ctx
+
+let aliases (text, value) =
+  let row = { label = text, value = value }
+  let source = [| row |]
+  let direct = Cells.entry source
+  let indirect = Cells.unary Cells.entry source
+  let old = (Cells.entry source).label
+  let replaced = Array.unsafeSet 0 { label = text ++ "!", value = value + 1 } source
+  Expect.all [
+    Expect.isTrue "direct and uniform returns own the original" (direct = row && indirect = row && old = text),
+    Expect.equal Int.toString (value + 1) (Cells.entry replaced).value,
+    Expect.equal identity (text ++ "!") (Cells.entry replaced).label
+  ]
+
 let cost cells bytes stats = Expect.all [
   RuntimeStats.count "fresh objects" cells stats.allocations,
   RuntimeStats.count "fresh bytes" bytes stats.allocatedBytes
@@ -134,6 +157,10 @@ let byteReads _ =
 
 tests : Test.Suite Test.Context { Env, ProcessHost.Process }
 let tests = Test.describe "standard scalar readers" [
+  Test.test "reading a boxed integer leaves every exclusive update in place" (overwrite "readExclusive" 0),
+  Test.test "reading a boxed integer preserves the initial snapshot" (overwrite "readSnapshot" 1),
+  Test.test "an escaping field releases the large source at last use" tiny,
+  Test.property "direct and indirect accessor results survive replacement" (Test.tuple2 Test.string Test.int) aliases,
   Test.test "a successful regex presence test returns an immediate answer" (reads "regexHit" 1),
   Test.test "a binary regex miss avoids constructing a match result" (reads "regexMiss" 1),
   Test.test "a split UTF-8 offset returns a permanent regex error" (reads "regexInvalid" 7),

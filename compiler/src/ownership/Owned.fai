@@ -77,13 +77,17 @@ let invariantLoans fn loans =
     if Set.member id loans then Set.union known (Set.fromList (id :: aliases)) else known
   List.foldl group Set.empty (Anf.invariants fn)
 
-internal outgoing : Set Int -> List Bool -> Anf.Exit -> CallFacts.Uses
-let outgoing cursors borrowed exit =
+internal outgoing : Set Int -> CallFacts.Signature -> Anf.Exit -> CallFacts.Uses
+let outgoing cursors signature exit =
   match exit with
   | Anf.Jump _ args ->
     let mode id = if Set.member id cursors then CallFacts.Read else CallFacts.Consume
     List.map (fun id -> (id, mode id)) args
-  | _ -> CallFacts.outgoing borrowed exit
+  | Anf.Return id ->
+    match signature.mode with
+    | CallFacts.BorrowedResult _ _ -> [(id, CallFacts.Read)]
+    | _ -> [(id, CallFacts.Consume)]
+  | _ -> CallFacts.outgoing signature.borrowed exit
 
 internal tokenSize : CallFacts.Table -> Anf.Operator -> Option Int
 let tokenSize calls op =

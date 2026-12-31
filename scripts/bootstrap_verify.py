@@ -34,6 +34,8 @@ def scalar_answers():
 
 
 CASES = {
+    "BorrowedResults": ("1\n50000\nold7\n9223372036854775807\n0\n-9223372036854775808\nold7\n",
+                        "no-borrowed-results"),
     "OrderedDifference": ("predicate\nleft\nright\n5\n6\n9\n20\n20\n8194\n", "no-set-difference-list"),
     "OrderedList": ("seed\nsource\n2\n3\n4\n12\n13\n14\n1344\nseed\nsource\n0\n"
                     "callback\nseed\nsource\n0\ncallback\nseed\nsource\n12\n13\n14\n1344\n"
@@ -186,7 +188,22 @@ def controls(name, enabled, disabled):
     check(enabled["signatures"] == disabled["signatures"] and enabled["locals"] == disabled["locals"],
           f"{name}: control changed inference")
     savings = disabled["counters"]["allocations"] - enabled["counters"]["allocations"]
-    if name == "OrderedDifference":
+    if name == "BorrowedResults":
+        getter = "BorrowedResults.Store.read"
+        probe = "BorrowedResults.Reader.matches"
+        keep = "BorrowedResults.Reader.replace"
+        normal = disabled["native"][getter]["entry"]["name"]
+        for case, lent in ((enabled, True), (disabled, False)):
+            code = case["native"]
+            check(code[getter]["entry"]["name"] == normal and normal in code[keep]["imports"],
+                  "a result used after replacement must use the ordinary entry")
+            check((normal not in code[probe]["imports"]) == lent
+                  and code[probe]["dupCalls"] == (0 if lent else 1)
+                  and code[probe]["dropCalls"] == (0 if lent else 2),
+                  "the reader must borrow both the result and its field only when enabled")
+        check(savings == 0 and enabled["counters"]["arrayCopies"] == disabled["counters"]["arrayCopies"],
+              "borrowing an accessor result changed allocation or update behavior")
+    elif name == "OrderedDifference":
         ordinary = {"Set.difference", "Set.toList"}
         check(ordinary.isdisjoint(enabled["native"]) and ordinary <= disabled["native"].keys()
               and "Set.differenceList" in enabled["native"] and "Set.differenceList" not in disabled["native"],
