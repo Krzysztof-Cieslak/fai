@@ -280,7 +280,14 @@ pairs per key per round, a difference of 393,312 allocations.
 `GraphBFS` uses linked three-edge adjacency and linked frontiers everywhere:
 look up one node, visit its neighbors in order, test membership before insertion,
 and prepend each new frontier node. It does not stage every adjacency lookup
-before visitation. `OptionPath` always has 100 keys and fuel 100; its size axis
+before visitation. The private `no-ordered-list-fold` control isolates the
+known `visit` step over each adjacency list. Both settings keep the partially
+applied `expand g` step over each frontier. At 30,000 nodes this gives 90,000
+calls to `visit` and 30,000 to `expand`. The
+[ordered fold fixture](../bootstrap/fixtures/qualification/OrderedList.fai)
+also checks strict evaluation and a Float accumulator over a retained list.
+
+`OptionPath` always has 100 keys and fuel 100; its size axis
 counts queries rather than live data. The cardinality fixtures grow the number
 of distinct keys and complement the fixed-key application loops.
 

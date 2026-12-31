@@ -32,6 +32,11 @@ has already been released. With a retained input the same payload must
 remain live. [OrderTests](tests/OrderTests.fai) records the order of
 effects through a FIFO channel, including construction of a callback
 before its source and execution of strict producers before a fold.
+Ordered list folds check an item's release inside a callback, a borrowed
+reader's sibling file, a replaced seed and a suspended final callback.
+The `floatingFold` workload repeatedly sums one 32-element integer list
+into a Float. Only the original links allocate. `replacingFold` and
+`retainedFold` check zero and one array copy respectively across all passes.
 Callback tests observe an owner across a channel wait, through an escaping
 partial, and inside the suffix of an over-application. That suffix must see
 the original file during a retained call and its removal on the last call.

@@ -120,6 +120,41 @@ let ordered _ =
   let fresh = load "1 / x" initial
   Expect.isTrue (reason changed) (direct first && direct changed && valid changed && not (List.member proof first.trace.runs) && cached changed && changed.output = fresh.output)
 
+let orderedFold _ =
+  let load body =
+    compile enabled ("public step : Int -> Int -> Int\nlet step a b = " ++ body) "List.foldl Helper.step 0 xs"
+  let first = load "a + b + 1" initial
+  let changed = load "a + a / b" first.db
+  let fresh = load "a + a / b" initial
+  let back = load "a + b + 1" changed.db
+  Expect.all [
+    Expect.isTrue (reason changed) (List.all valid [
+      first,
+      changed,
+      fresh,
+      back
+    ] && direct first && direct changed),
+    Expect.isTrue "an ordered fold needs no proof of callback totality" (not (List.member proof first.trace.runs)),
+    Expect.isTrue "the caller and loop stay cached when the callback can trap" (cached changed && onlyCaller first = onlyCaller changed && changed.output = fresh.output),
+    Expect.isTrue "restoring totality preserves the generated loop" (cached back && back.output = first.output)
+  ]
+
+let initializer _ =
+  let load body =
+    compile enabled ("public step : Int -> Int -> Int\nlet step " ++ body) "List.foldl Helper.step 60 xs"
+  let before = "a b = a + a / b"
+  let after = "= fun a b -> a + a / b"
+  let first = load before initial
+  let changed = load after first.db
+  let back = load before changed.db
+  let scheme run = Option.map (fun sig -> sig.scheme) (Dict.get step run.output.signatures)
+  Expect.all [
+    Expect.isTrue "the binary definition is called directly" (direct first),
+    Expect.isTrue "a function-valued initializer requires the shared fold" (valid changed && contains changed step && contains changed (Global.name "List" "foldl") && not (direct changed)),
+    Expect.isTrue "the type is unchanged but the calling convention changed" (scheme first = scheme changed && List.member (FunctionalBackend.Lower target) changed.trace.runs),
+    Expect.isTrue "the edit and reversion match fresh outputs" (changed.output = (load after initial).output && back.output = first.output)
+  ]
+
 let wrapper _ =
   let source = "public step : Int -> Int -> Int\nlet step a b = a + b"
   let run = compile enabled source "List.foldl Helper.step 0 xs" initial
@@ -132,7 +167,7 @@ let wrapper _ =
   | Ok (FunctionalBackend.Body body) ->
     match Dict.values body.generated with
     | [loop] ->
-      Expect.isTrue "the arithmetic wrapper still reduces inside the fold" (valid run && List.member proof run.trace.runs && List.isEmpty (calls loop) && List.any (fun b ->
+      Expect.isTrue "the arithmetic wrapper still reduces inside the fold" (valid run && not (List.member proof run.trace.runs) && List.isEmpty (calls loop) && List.any (fun b ->
         List.any addition b.bindings) loop.blocks)
     | _ -> Expect.fail "expected one fold loop"
   | _ -> Expect.fail (reason run)
@@ -168,8 +203,8 @@ let tests = Test.describe "cross-module pipeline dependencies" [
     stage (helper "x - 1") "Array.sum (Array.init xs Helper.step)"),
   Test.test "a predicate can filter directly into a sum" (fun _ ->
     stage "public step : Int -> Bool\nlet step x = x < 4" "List.sum (List.filter Helper.step xs)"),
-  Test.test "a scalar fold has the same callback dependency" (fun _ ->
-    stage "public step : Int -> Int -> Int\nlet step a b = a + b + 1" "List.foldl Helper.step 0 xs"),
+  Test.test "a scalar fold ignores changes to a remote callback's totality" orderedFold,
+  Test.test "an arity edit restores the callback's forcing point" initializer,
   Test.test "a recognized wrapper still reduces after fusion" wrapper,
   Test.test "a recursive callback is not proven total" (fun _ ->
     barrier (helper "if x <= 0 then x else step (x - 1)")),

@@ -208,6 +208,16 @@ let hashListFold _ =
     hashListFold = false
   } source (fun on off -> loops on = 1 && loops off = 1 && not (enumerates on) && enumerates off)
 
+let orderedListFold _ =
+  let source =
+    "let f xs = List.foldl (fun a x -> a + $ / x) 0 xs + List.foldl (fun a x -> a + x) 0 xs"
+  let generic code = List.member (Global.name "List" "foldl") (CallFacts.calls code.lowered)
+  historyIn ListFoldTests.paths ListFoldTests.initial "no-ordered-list-fold" { enabled with
+    orderedListFold = false
+  } source (fun on off ->
+    loops on = 2 && loops off = 1 && not (generic on) && generic off && List.all (fun id ->
+      Dict.get id off.lowered.generated = Dict.get id on.lowered.generated) (Dict.keys off.lowered.generated))
+
 let constructors _ =
   let boxed op =
     match op with
@@ -332,6 +342,7 @@ let tests = Test.describe "incremental optimization controls" [
   Test.test "a known method avoids indirect application" dictionaries,
   Test.test "cross-stage fusion removes both intermediate buffers" fusion,
   Test.test "hash enumeration removal leaves ordinary list fold lowering enabled" hashListFold,
+  Test.test "the ordered fold control keeps the total callback loop" orderedListFold,
   Test.test "a direct helper expands at its call" inline,
   Test.test "an Int cursor and owned list have a separate return control" intState,
   Test.test "a recursive map links its output spine instead of calling itself" recursive,

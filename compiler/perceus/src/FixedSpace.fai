@@ -265,6 +265,27 @@ let foldLoop n total =
 
 let literals n = foldLoop n 0
 
+let addFloat acc x = acc + Int.toFloat x
+
+let floatingLoop n xs total =
+  if n <= 0 then Float.toInt total else floatingLoop (n - 1) xs (List.foldl addFloat total xs)
+
+let floatingFold n = floatingLoop n (List.range 0 32) 0.0
+
+let writeIndex values i = Array.unsafeSet i (Array.unsafeGet i values + 1) values
+
+let replaceLoop n xs values =
+  if n <= 0 then Array.sum values else replaceLoop (n - 1) xs (List.foldl writeIndex values xs)
+
+let replacingFold shared n =
+  let values = Array.repeat 32 0
+  let xs = List.range 0 32
+  if shared then
+    let answer = replaceLoop n xs values
+    answer + Array.sum values
+  else
+    replaceLoop n xs values
+
 let increment n = n + 1
 
 // Combine an absent token, a successfully parsed integer and a rejected
@@ -314,4 +335,7 @@ let select name =
   | "affine" -> Some affine
   | "wideHeads" -> Some wideHeads
   | "literals" -> Some literals
+  | "floatingFold" -> Some floatingFold
+  | "replacingFold" -> Some (replacingFold false)
+  | "retainedFold" -> Some (replacingFold true)
   | _ -> None

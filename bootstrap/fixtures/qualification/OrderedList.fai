@@ -1,0 +1,58 @@
+module OrderedList
+
+let log label value =
+  let _ = stdConsole.writeLine label
+  value
+
+let emit n = log (Int.toString n) n
+
+let step acc x = 10 * acc + emit (x + 10)
+
+let ordered xs = List.foldl step (log "seed" 0) (List.map emit (log "source" xs))
+
+let computed xs = List.foldl (log "callback" step) (log "seed" 0) (log "source" xs)
+
+let add acc x = acc + Int.toFloat x
+
+let floats n xs a = if n = 0 then Float.toInt a else floats (n - 1) xs (List.foldl add a xs)
+
+let divide acc x = acc + 120 / x
+
+let wide start xs = List.foldl divide start xs
+
+let firstClass action xs = List.foldl action 1 xs
+
+let shift k acc x = acc + k / x
+
+let partial k xs = List.foldl (shift k) 1 xs
+
+let count acc row = acc + row.value
+
+let fields xs = List.foldl count 0 xs
+
+let last seed xs = List.foldl (fun a x -> if Float.toBits x = 0 then a else x) seed xs
+
+let generic seed xs = List.foldl (fun a x -> if a = x then a else x) seed xs
+
+public main : Runtime -> Unit / { Concurrency, Console }
+let main rt =
+  let show x = rt.console.writeLine (Int.toString x)
+  let xs = [2, 3, 4]
+  let _ = show (ordered xs)
+  let _ = show (ordered [])
+  let _ = show (computed [])
+  let _ = show (computed xs)
+  let _ = show (wide 9223372036854775807 xs)
+  let _ = show (wide (-9223372036854775808) [])
+  let _ = show (firstClass divide xs)
+  let _ = show (partial 120 xs)
+  let _ = show (fields [{ a = 0, value = 41 }, { a = 1, value = 1 }])
+  let _ = show (fields [{ value = 43, z = true }])
+  let nan = Float.fromBits 0x7ff8000000000042
+  let _ = show (Float.toBits (last nan [0.0, -0.0]))
+  let _ = show (Float.toBits (last 1.0 [nan, 0.0]))
+  let _ = show (generic 0 [1, 9223372036854775807])
+  let _ = rt.console.writeLine (generic "" ["a", "λ"])
+  let _ = show (floats 1024 (List.range 0 32) 0.0)
+  let (a, b) = Async.parallel2 rt.concurrency (fun _ -> wide 0 xs) (fun _ -> wide 1 xs)
+  show (a + b + List.sum xs)

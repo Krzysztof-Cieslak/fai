@@ -19,6 +19,7 @@ internal type HashItem =
 internal type Source =
   | Buffer Int DataOp.Element
   | Spine Int
+  | OrderedSpine Int Poly.Ty
   | Chunks Int
   | MappedChunks Int Int Callback
   | HashSlots Int HashItem
@@ -39,11 +40,18 @@ internal type Consumer =
 
 internal type Loop = { consumer : Consumer, source : Source, stages : List Stage }
 
+// Reserve sites in expression order, before asking about any remote bodies.
+// An ordered consumer does not need a proof about its callback.
+internal type Plan = { ordered : Set Int, totals : Set Global.Name }
+
+internal empty : Plan
+let empty = { ordered = Set.empty, totals = Set.empty }
+
 internal type Context = {
   helpers : FunctionalOptimize.Helpers,
   lambdas : Dict Int FreeVariables.Lambda,
   options : FunctionalOptimize.Options,
-  totals : Set Global.Name,
+  plan : Plan,
   typed : FunctionInfo.Typed
 }
 
@@ -160,9 +168,7 @@ let tree typed strict fuel pending =
       else
         tree typed strict (fuel - 1) (List.append (Functional.children op) rest)
 
-// A remote function stays a direct call. Only this bounded proof can cross
-// the module boundary when deciding to interleave two traversals.
-scalarSignature : FunctionInfo.Signature -> Bool
+internal scalarSignature : FunctionInfo.Signature -> Bool
 let scalarSignature sig =
   if sig.forcing <> Poly.pure || (sig.arity <> 1 && sig.arity <> 2) then
     false
@@ -172,6 +178,8 @@ let scalarSignature sig =
       effects = Poly.pure && List.all scalar inputs && scalar result
     | None -> false
 
+// A remote function stays a direct call. Only this bounded proof can cross
+// the module boundary when deciding to interleave two traversals.
 internal totalFunction : FunctionInfo.Typed -> Bool
 let totalFunction typed = scalarSignature typed.signature && tree typed true 64 [typed.body.root]
 
@@ -211,7 +219,7 @@ let hashInput typed callback seed source =
       Option.isSome (hashSlots typed callback seed source scope table)
     | _ -> false
 
-let requested options typed site op known =
+let requested options typed ordered site op known =
   match op with
   | Functional.Application _ _ ->
     match application typed site with
@@ -223,7 +231,7 @@ let requested options typed site op known =
         | ("sum", [source]) | ("length", [source]) -> producer typed scope source known
         | ("foldl", [callback, seed, source]) ->
           let stages = producer typed scope source known
-          if scope = "List" && not (options.hashListFold && hashInput typed callback seed source) then
+          if scope = "List" && not (Set.member site ordered || (options.hashListFold && hashInput typed callback seed source)) then
             candidate typed 2 callback stages
           else
             stages
@@ -242,13 +250,53 @@ let requested options typed site op known =
     | None -> known
   | _ -> known
 
-internal requests : FunctionalOptimize.Options -> FunctionInfo.Typed -> Set Global.Name
-let requests options typed =
-  if not (options.collections && options.loops && options.fusion) || Library.reserved (Global.file typed.body.id.scope) || not (List.any (fun id ->
-    id.scope = "List" || id.scope = "Array") (Dict.keys typed.targets)) then
-    Set.empty
+let orderedCallback typed action =
+  match node typed.body action with
+  | Some (Functional.Lambda [_, _] body) -> tree typed false 16 [body]
+  | Some (Functional.Reference name) ->
+    match Dict.get name typed.targets with
+    | Some (FunctionInfo.Function sig) ->
+      sig.arity = 2 && sig.forcing = Poly.pure && List.length (OffsetEvidence.keys sig.scheme) <= 8
+    | _ -> false
+  | _ -> false
+
+// The budget covers the entire definition, including sites in different
+// branches. Let literal lists keep their own expansion rules.
+let reserve typed site op sites =
+  match op with
+  | Functional.Application _ [_, _, _] ->
+    if Set.size sites >= 8 then
+      sites
+    else
+      match application typed site with
+      | Some ("List", "foldl", [action, _, source]) ->
+        match node typed.body source with
+        | Some (Functional.ListValue _) -> sites
+        | _ -> if orderedCallback typed action then Set.insert site sites else sites
+      | _ -> sites
+  | _ -> sites
+
+internal orderedSites : FunctionalOptimize.Options -> FunctionInfo.Typed -> Set Int
+let orderedSites options typed =
+  let enabled = options.orderedListFold && options.callbacks && options.collections && options.loops
+  if enabled && Dict.member (Global.name "List" "foldl") typed.targets && Dict.size typed.body.nodes <= 1024 && List.length (OffsetEvidence.keys typed.signature.scheme) <= 8 then
+    Dict.foldl (reserve typed) Set.empty typed.body.nodes
   else
-    Dict.foldl (requested options typed) Set.empty typed.body.nodes
+    Set.empty
+
+internal requests : FunctionalOptimize.Options -> FunctionInfo.Typed -> Plan
+let requests options typed =
+  if not (options.collections && options.loops) || Library.reserved (Global.file typed.body.id.scope) || not (List.any (fun id ->
+    id.scope = "List" || id.scope = "Array") (Dict.keys typed.targets)) then
+    empty
+  else
+    let ordered = orderedSites options typed
+    let totals =
+      if options.fusion then
+        Dict.foldl (requested options typed ordered) Set.empty typed.body.nodes
+      else
+        Set.empty
+    { ordered = ordered, totals = totals }
 
 let total ctx f =
   match f with
@@ -258,7 +306,7 @@ let total ctx f =
   | Named _ name ->
     match Dict.get name ctx.helpers with
     | Some helper -> tree helper true 64 [helper.body.root]
-    | None -> Set.member name ctx.totals
+    | None -> Set.member name ctx.plan.totals
 
 resolve : Context -> Int -> Int -> Option Callback
 let resolve ctx arity id =
@@ -524,10 +572,8 @@ let foldSource ctx action seed source =
       if ctx.options.hashListFold then hashSlots ctx.typed action seed source scope table else None
     | _ -> None
 
-// On a materialized list there is no intermediate spine to remove. Avoid
-// cloning a partial or unknown callback into a separate traversal. A small
-// complete literal can still inline its strict left-to-right fold, and a
-// larger ordered literal can use the separate bounded expansion.
+// Keep the existing range, stage and small literal rules separate from
+// ordered traversal of a materialized input.
 let listFold ctx consumer callback source =
   let (input, stages) = chain ctx "List" source 8 []
   let loop = Some { consumer = consumer, source = input, stages = stages }
@@ -541,24 +587,44 @@ let listFold ctx consumer callback source =
     if direct || total ctx callback then loop else None
   | _ -> loop
 
-let fold ctx scope callback initial source =
-  let grouped = if scope = "List" then foldSource ctx callback initial source else None
-  if scope = "Array" || (scope = "List" && (Option.isSome grouped || pure ctx 2 callback)) then
-    let resolved = resolve ctx 2 callback
-    let action =
-      match (grouped, resolved) with
-      | (Some (HashSlots _ _), None) ->
-        let saved = if ctx.options.callbacks then partial ctx 3 savedInput callback else None
-        Some (Option.withDefault (Indirect callback) saved)
-      | _ -> resolved
-    match action with
-    | Some f ->
-      let consumer = Fold f initial
-      match grouped with
-      | Some lists -> Some { consumer = consumer, source = lists, stages = [] }
-      | None ->
-        if scope = "List" then listFold ctx consumer f source else consume ctx scope consumer source
-    | None -> None
+// This path never crosses a producer. Even a total map must finish
+// before an effectful consumer starts. Only the construction of the
+// callback must be trivial; its invocation can fail, suspend or diverge.
+let orderedFold ctx site f initial source =
+  let supported =
+    match f with
+    | Literal _ fn -> List.length fn.captures <= 8
+    | Named _ _ -> true
+    | _ -> false
+  if supported && Set.member site ctx.plan.ordered then
+    Some {
+      consumer = Fold f initial,
+      source = OrderedSpine source (element ctx source),
+      stages = []
+    }
+  else
+    None
+
+let fold ctx site scope callback initial source =
+  if scope = "Array" then
+    Option.andThen (fun f -> consume ctx scope (Fold f initial) source) (resolve ctx 2 callback)
+  else if scope = "List" then
+    let grouped = foldSource ctx callback initial source
+    match (grouped, resolve ctx 2 callback) with
+    | (Some (HashSlots _ _ as slots), None) ->
+      let saved = if ctx.options.callbacks then partial ctx 3 savedInput callback else None
+      Some {
+        consumer = Fold (Option.withDefault (Indirect callback) saved) initial,
+        source = slots,
+        stages = []
+      }
+    | (Some lists, Some f) -> Some { consumer = Fold f initial, source = lists, stages = [] }
+    | (None, Some f) ->
+      let fused = if pure ctx 2 callback then listFold ctx (Fold f initial) f source else None
+      match fused with
+      | None -> orderedFold ctx site f initial source
+      | Some _ -> fused
+    | _ -> None
   else
     None
 
@@ -609,7 +675,8 @@ let identify ctx site =
           | None -> indirectMap ctx site name callback source
       else
         search ctx "Array" name callback source
-    | Some (scope, "foldl", [callback, initial, source]) -> fold ctx scope callback initial source
+    | Some (scope, "foldl", [callback, initial, source]) ->
+      fold ctx site scope callback initial source
     | Some (scope, "sum", [source]) ->
       if scope = "Array" || scope = "List" then consume ctx scope Sum source else None
     | Some ("List", "map", [callback, source]) -> mapList ctx site callback source
@@ -671,7 +738,7 @@ let generates options typed =
       helpers = Dict.empty,
       lambdas = Dict.empty,
       options = options,
-      totals = requests options typed,
+      plan = requests options typed,
       typed = typed
     }
     List.any (fun site -> Option.isSome (identify ctx site)) (Dict.keys typed.body.nodes)

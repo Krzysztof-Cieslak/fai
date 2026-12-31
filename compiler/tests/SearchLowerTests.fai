@@ -99,9 +99,24 @@ let tests = Test.describe "strict collection consumers" [
     "M.spin"
   ]),
   Test.test "a total map can stop with the search" (fun _ -> loops (barrier "(fun n -> n + 1)") 1 []),
-  Test.test "an open effect keeps both standard stages" (fun _ -> loops "public f : (Int -> Int / 'e) -> List Int -> Int / 'e\nlet f g xs = List.foldl (fun a x -> a + g x) 0 (List.map g xs)" 0 [
-    "List.foldl",
+  Test.test "an open effect keeps the complete map before the ordered fold loop" (fun _ -> loops "public f : (Int -> Int / 'e) -> List Int -> Int / 'e\nlet f g xs = List.foldl (fun a x -> a + g x) 0 (List.map g xs)" 1 [
     "List.map"
+  ]),
+  Test.test "a trapping map finishes before the first dividing fold step" (fun _ -> loops "let f xs = List.foldl (fun a x -> a / x) 60 (List.map (fun x -> 10 / x) xs)" 1 [
+    "List.map"
+  ]),
+  Test.test "a known binary function walks a materialized list" (fun _ -> loops "let div a b = a / b\nlet f xs = List.foldl div 60 xs" 1 []),
+  Test.test "a partial callback on a materialized list keeps its application" (fun _ -> loops "let step k a x = a + k / x\nlet f k xs = List.foldl (step k) 0 xs" 0 [
+    "List.foldl",
+    "M.step"
+  ]),
+  Test.test "an unknown callback uses the shared fold" (fun _ -> loops "let f g xs = List.foldl g 0 xs" 0 [
+    "List.foldl"
+  ]),
+  Test.test "a nested lambda keeps its enclosing callback entry" (fun _ -> loops "let f xs = List.foldl (fun a x -> a + List.sum (List.map (fun y -> y / x) xs)) 0 xs" 0 [
+    "List.foldl",
+    "List.map",
+    "List.sum"
   ]),
   Test.test "a shared source keeps its list" (fun _ -> loops "let f () =\n  let xs = [1, 2, 3]\n  List.sum xs + List.length xs" 2 []),
   Test.test "a literal beyond the size bound stays materialized" (fun _ -> loops "let f () = List.sum [1,2,3,4,5,6,7,8,9]" 1 []),

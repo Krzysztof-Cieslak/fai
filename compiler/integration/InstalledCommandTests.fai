@@ -44,6 +44,8 @@ let tests = Test.describe "InstalledCommand" [
   ]),
   Test.describe "commands/run" (List.map (fun name ->
     Test.test name (CommandReplay.run "commands/run" name)) [
+    "a list fold traps after the entire producer in native code",
+    "a list fold traps after the entire producer in the worker",
     "a negative range index traps after construction in native code",
     "a negative range index traps after construction in the worker",
     "a shorter nested array traps after the first product in native code",

@@ -113,6 +113,21 @@ retired; IDs are not reused).
   force a copy of an entire list, array, string or byte buffer when a callback
   consumes it. Those entries require a separate check for read-only use.
 
+- An ordered `List.foldl` loop can specialize a known two-argument callback
+  without a totality proof when the complete list is already available.
+  The producer keeps its own evaluation and fusion rules. The loop owns
+  the cursor, reads the two uniform cons fields, releases the link and
+  passes the accumulator and head to the step. A Float head is boxed;
+  scalar Int and Float accumulators travel in registers. Other states
+  keep their uniform owner so that a step can reuse it.
+  A named reader can borrow an item across an effect that observes a
+  sibling resource. Keep its direct call unless the signature is pure
+  and scalar. A literal replaces its lifted entry and retains that entry's
+  helper budget, including the release point of an inlined projection.
+  Limit new sites per definition before requesting remote callback facts.
+  A remote step can change from total to trapping without invalidating
+  this traversal when its convention and primitive wrapper stay the same.
+
 - In a recursive group with at most one group call on each path, invocations
   form a chain. Only its terminal invocation can execute regions that neither
   reach a group call nor follow one. The cost and evidence passes use both

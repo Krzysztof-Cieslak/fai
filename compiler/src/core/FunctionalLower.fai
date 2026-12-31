@@ -10,11 +10,11 @@ type Context = {
   methods : StaticMethods.Index,
   options : FunctionalOptimize.Options,
   peel : ScalarPeel.Policy,
+  plan : Pipeline.Plan,
   producers : FunctionalOptimize.Helpers,
   routes : Dict Int TailCells.Route,
   self : Bool,
   shape : Anf.Shape,
-  totals : Set Global.Name,
   typed : FunctionInfo.Typed,
   wrappers : NativeRule.Wrappers
 }
@@ -396,7 +396,7 @@ let application ctx names site head args builder =
     helpers = ctx.helpers,
     lambdas = ctx.lambdas,
     options = ctx.options,
-    totals = ctx.totals,
+    plan = ctx.plan,
     typed = ctx.typed
   }
   let prefix = if ctx.self then Pipeline.reversedPrefix environment site else None
@@ -420,13 +420,29 @@ let ordinaryApplication environment ctx names site head args builder =
     | Some recipe -> ordered ctx names site recipe builder
     | None -> applicationBody loop ctx names site head args builder
 
+// A named entry may borrow its input through a call after a projection.
+// Inlining that read here could finalize an unselected sibling too soon.
+// Only copy a pure scalar helper. Other named steps keep their direct entry.
+let stepContext ctx recipe =
+  match (recipe.source, recipe.consumer) with
+  | (Pipeline.OrderedSpine _ _, Pipeline.Fold (Pipeline.Named _ name) _) ->
+    let scalar =
+      match Dict.get name ctx.typed.targets with
+      | Some (FunctionInfo.Function sig) -> Pipeline.scalarSignature sig
+      | _ -> false
+    if scalar then
+      ctx
+    else
+      { ctx with helpers = Dict.empty, peel = ScalarPeel.none, wrappers = Dict.empty }
+  | _ -> ctx
+
 applicationBody : Option Pipeline.Loop -> Context -> EnvMap -> Int -> Int -> List Int -> Build -> Int * Build
 let applicationBody loop ctx names site head args builder =
   match loop with
   | Some recipe ->
     let hooks = {
       hidden = OffsetEvidence.slots ctx.keys,
-      invoke = invoke ctx,
+      invoke = invoke (stepContext ctx recipe),
       read = value ctx names
     }
     CollectionLower.lower ctx.typed.body.id site ctx.options (representation ctx site) hooks names recipe builder
@@ -1539,7 +1555,9 @@ let relocate ctx used index method previous =
 
 internal definition : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Result Anf.Definition String
 let definition options helpers typed =
-  specialize options helpers Dict.empty Dict.empty Dict.empty Set.empty None None (FoldSource.hashes options typed)
+  let body = FoldSource.hashes options typed
+  let plan = { Pipeline.empty with ordered = Pipeline.orderedSites options body }
+  specialize options helpers Dict.empty Dict.empty Dict.empty plan None None body
 
 // A scalar entry may call another generated level, or inline a leaf. Emit
 // only members still reachable from actual calls, including a call in
@@ -1556,7 +1574,7 @@ let members options family pending def =
       if Dict.member id def.generated then
         members options family rest def
       else
-        match specialize options family.leaves Dict.empty Dict.empty Dict.empty Set.empty None None typed with
+        match specialize options family.leaves Dict.empty Dict.empty Dict.empty Pipeline.empty None None typed with
         | Err reason -> Err reason
         | Ok variant ->
           let next = { def with
@@ -1568,10 +1586,10 @@ let members options family pending def =
 // Extra dependencies are visible only in the designated lifted function.
 internal type Adapter = Option (Int * FunctionalOptimize.Helpers)
 
-internal family : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> NativeRule.Wrappers -> Set Global.Name -> TextCheck -> Adapter -> ScalarVariants.Family -> Result Anf.Definition String
-let family options helpers factories producers wrappers totals scan adapter variants =
+internal family : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> NativeRule.Wrappers -> Pipeline.Plan -> TextCheck -> Adapter -> ScalarVariants.Family -> Result Anf.Definition String
+let family options helpers factories producers wrappers plan scan adapter variants =
   let available = Dict.union variants.leaves helpers
-  match specialize options available factories producers wrappers totals scan adapter variants.caller with
+  match specialize options available factories producers wrappers plan scan adapter variants.caller with
   | Err reason -> Err reason
   | Ok def ->
     if Dict.isEmpty variants.members then
@@ -1583,8 +1601,8 @@ let family options helpers factories producers wrappers totals scan adapter vari
       let targets = Dict.foldl nested (CallFacts.calls def) def.generated
       members options variants targets def
 
-context : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> NativeRule.Wrappers -> Set Global.Name -> FunctionInfo.Typed -> Context
-let context options helpers factories producers wrappers totals typed =
+context : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> NativeRule.Wrappers -> Pipeline.Plan -> FunctionInfo.Typed -> Context
+let context options helpers factories producers wrappers plan typed =
   let local = LocalEvidence.analyze typed
   let lambdas = Dict.map (capture local) (FreeVariables.collect typed.body)
   let shape = Anf.shapeFor typed.layouts options typed.signature
@@ -1600,11 +1618,11 @@ let context options helpers factories producers wrappers totals typed =
     methods = StaticMethods.collect lambdas helpers,
     options = options,
     peel = ScalarPeel.policy options shape typed.body,
+    plan = plan,
     producers = producers,
     routes = routes,
     self = true,
     shape = shape,
-    totals = totals,
     typed = typed,
     wrappers = wrappers
   }
@@ -1613,7 +1631,7 @@ let context options helpers factories producers wrappers totals typed =
 // generated-worker identities cannot be copied into a sibling's object.
 internal memberBody : FunctionalOptimize.Options -> FunctionInfo.Typed -> Option Anf.Function
 let memberBody options typed =
-  let ctx = context options Dict.empty Dict.empty Dict.empty Dict.empty Set.empty typed
+  let ctx = context options Dict.empty Dict.empty Dict.empty Dict.empty Pipeline.empty typed
   if not (Dict.isEmpty ctx.routes && Dict.isEmpty ctx.lambdas && Dict.isEmpty typed.selections) then
     None
   else
@@ -1633,7 +1651,7 @@ let memberEntry options typed targets fn = {
 
 internal repeated : FunctionalOptimize.Options -> FunctionInfo.Typed -> MapIterations.Loop -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Result Anf.Definition String
 let repeated options typed loop helpers step =
-  let ctx = context options helpers Dict.empty Dict.empty Dict.empty Set.empty typed
+  let ctx = context options helpers Dict.empty Dict.empty Dict.empty Pipeline.empty typed
   let transition failure item builder =
     inlineBody { ctx with failure = failure } typed.body.root step [item] builder
   let definition pair =
@@ -1648,11 +1666,11 @@ let repeated options typed loop helpers step =
     }
   Result.map definition (RepeatedMap.lower options typed loop transition)
 
-specialize : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> NativeRule.Wrappers -> Set Global.Name -> TextCheck -> Adapter -> FunctionInfo.Typed -> Result Anf.Definition String
-let specialize options helpers factories producers wrappers totals scan adapter source =
+specialize : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> NativeRule.Wrappers -> Pipeline.Plan -> TextCheck -> Adapter -> FunctionInfo.Typed -> Result Anf.Definition String
+let specialize options helpers factories producers wrappers plan scan adapter source =
   let aliases = FunctionAliases.expose (FoldSource.chunks options source)
   let typed = CollectionTransfer.expose options aliases
-  let ctx = context options helpers factories producers wrappers totals typed
+  let ctx = context options helpers factories producers wrappers plan typed
   let lambdas = ctx.lambdas
   match lower ctx (-1) [] typed.body.parameters typed.body.root scan with
   | Err message -> Err message

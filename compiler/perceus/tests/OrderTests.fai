@@ -147,6 +147,15 @@ let foldLeft log =
   let add acc x = mark log (10 + x) (10 * acc + x)
   List.foldl (mark log 0 add) (mark log 1 0) [mark log 2 2, mark log 3 3, mark log 4 4]
 
+let materialized xs log =
+  List.foldl (fun a x ->
+    mark log (10 + x) (10 * a + x)) (mark log 1 0) (List.map (fun x ->
+    mark log x x) (mark log 2 xs))
+
+let computedFold xs log =
+  let step a x = mark log (10 + x) (10 * a + x)
+  List.foldl (mark log 0 step) (mark log 1 0) (mark log 2 xs)
+
 let foldRight log =
   let add x acc = mark log (10 + x) (10 * acc + x)
   List.foldr (mark log 0 add) (mark log 1 0) [mark log 2 2, mark log 3 3, mark log 4 4]
@@ -465,6 +474,20 @@ let tests = Test.describe "observable evaluation order" [
     13,
     14
   ]),
+  Test.test "a materialized map finishes before the first fold effect" (observe (materialized [
+    3,
+    4,
+    5
+  ]) 345 [1, 2, 3, 4, 5, 13, 14, 15]),
+  Test.test "a generated empty fold evaluates seed and source only" (observe (materialized []) 0 [
+    1,
+    2
+  ]),
+  Test.test "a computed step runs before the seed and source" (observe (computedFold [
+    3,
+    4
+  ]) 34 [0, 1, 2, 13, 14]),
+  Test.test "an empty fold still evaluates a computed step" (observe (computedFold []) 0 [0, 1, 2]),
   Test.test "a right fold reverses only the callback order" (observe foldRight 432 [
     0,
     1,

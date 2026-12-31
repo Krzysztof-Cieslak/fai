@@ -130,6 +130,7 @@ let settings key input =
       mapReuse = opts.mapReuse,
       native = opts.native,
       niche = opts.niche,
+      orderedListFold = opts.orderedListFold,
       results = opts.results,
       returnContexts = opts.returnContexts,
       shadow = opts.shadow,
@@ -285,8 +286,11 @@ let emitBody controls helpers typed factories literals scalar =
   // The callback proof requests and lowering must see the same enumeration,
   // including a table held at an earlier binding.
   let family = ScalarVariants.prepare (FoldSource.hashes controls typed) scalar
+  let plan = Pipeline.requests controls family.caller
   let compile totals known scan adapter =
-    match FunctionalLower.family controls helpers factories literals known totals scan adapter family with
+    match FunctionalLower.family controls helpers factories literals known { plan with
+      totals = totals
+    } scan adapter family with
     | Ok definition -> Query.Done (Body definition)
     | Err why -> rejected typed.body.id why
   let emit totals known scan =
@@ -312,7 +316,7 @@ let emitBody controls helpers typed factories literals scalar =
         | _ -> emit totals known None)
   let finish totals =
     wrappers (NativeRule.requests controls family.caller) Dict.empty (predicate totals)
-  elementFacts (Set.toList (Pipeline.requests controls family.caller)) Set.empty finish
+  elementFacts (Set.toList plan.totals) Set.empty finish
 
 wrappers : List Global.Name -> NativeRule.Wrappers -> (NativeRule.Wrappers -> Step) -> Step
 let wrappers pending known emit =

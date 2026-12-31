@@ -34,6 +34,11 @@ def scalar_answers():
 
 
 CASES = {
+    "OrderedList": ("seed\nsource\n2\n3\n4\n12\n13\n14\n1344\nseed\nsource\n0\n"
+                    "callback\nseed\nsource\n0\ncallback\nseed\nsource\n12\n13\n14\n1344\n"
+                    "-9223372036854775679\n-9223372036854775808\n131\n131\n42\n43\n"
+                    "-9223372036854775808\n9221120237041090626\n9223372036854775807\nλ\n507904\n270\n",
+                    "no-ordered-list-fold"),
     "HashEnumerations": ("1343160480\n", "no-hash-list-fold"),
     "MutualReturns": ("4196352\n6294531\n9223372036854775807\n-9223372036854775807\n", "no-return-contexts"),
     "ReturnVisits": ("4097\n9223372036846385152\n9223372036846385151\n-8390656\n4097\n1\n524800\n39\n9\n2\n3\n4\n",
@@ -180,7 +185,23 @@ def controls(name, enabled, disabled):
     check(enabled["signatures"] == disabled["signatures"] and enabled["locals"] == disabled["locals"],
           f"{name}: control changed inference")
     savings = disabled["counters"]["allocations"] - enabled["counters"]["allocations"]
-    if name == "HashEnumerations":
+    if name == "OrderedList":
+        for direct, run in ((True, enabled), (False, disabled)):
+            native = run["native"]
+            fold = native["List.foldl"]["entry"]["name"]
+            mapped = native["List.map"]["entry"]["name"]
+            calls = native["OrderedList.ordered"]["imports"]
+            check(mapped in calls and (fold in calls) != direct
+                  and fold in native["OrderedList.computed"]["imports"],
+                  "the computed callback and effectful producer require separate library calls")
+            loops = [unit for key, unit in native.items() if key.startswith("OrderedList.floats$loop$")]
+            check(len(loops) == int(direct) and (fold in native["OrderedList.floats"]["imports"]) != direct,
+                  "only the enabled build should specialize the materialized Float fold")
+            if direct:
+                check((APPLICATIONS | {"fai_data_field", "fai_box_float"}).isdisjoint(loops[0]["imports"]),
+                      "the generated fold must read compact links and keep the Float accumulator unboxed")
+        check(savings >= 32 * 1024, "the fold must avoid a Float result box per step")
+    elif name == "HashEnumerations":
         def scans(run):
             return {key for key in run["native"] if key.startswith("HashEnumerations.scan$loop$")}
 
