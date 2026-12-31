@@ -312,5 +312,60 @@
         "six independent binding choices share one result"
       ]
     }
+  },
+  {
+    "module": "CollectionLower",
+    "fault": "Read a boxed Float list element as a native scalar slot",
+    "before": "let stored = if ty = Poly.atom \"Float\" then Poly.Parameter 0 else ty",
+    "after": "let stored = ty",
+    "tests": {
+      "ListFoldTests": [
+        "Float elements stay boxed in the cons cell"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalLower",
+    "fault": "Inline a borrowing reader into the list loop",
+    "before": "if Pipeline.scalarSignature sig then",
+    "after": "if sig.arity = 2 then",
+    "tests": {
+      "ListFoldTests": [
+        "a borrowing reader retains its direct entry"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalLower",
+    "fault": "Choose the accumulator representation from the caller's concrete type",
+    "before": "Some ([acc, _], _, _) -> Anf.rep acc",
+    "after": "Some ([_, _], _, _) -> output",
+    "tests": {
+      "ListFoldTests": [
+        "a generic step keeps even a concrete Float seed boxed"
+      ]
+    }
+  },
+  {
+    "module": "CollectionLower",
+    "fault": "Join reconstructed accumulator pairs before the loop back-edge",
+    "before": "if branchingBuilder fn then None else emit (Some fn)",
+    "after": "emit (Some fn)",
+    "tests": {
+      "ListFoldTests": [
+        "branching pair reconstruction keeps its callback boundary"
+      ]
+    }
+  },
+  {
+    "module": "IntegerBoxes",
+    "fault": "Look for shared integer boxes only at ordinary returns in a list loop",
+    "before": "let orderedStep fn = share true fn",
+    "after": "let orderedStep fn = share false fn",
+    "tests": {
+      "ListFoldTests": [
+        "the back-edge carries a triple with one shared Int word"
+      ]
+    }
   }
 ]

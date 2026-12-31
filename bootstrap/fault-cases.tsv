@@ -125,6 +125,11 @@ InferenceEditTests	test	reordered record fields preserve the use site's type
 InferenceEditTests	test	unchanged forcing effects stop at the inferred interface
 InlineTests	test	const still evaluates the discarded operand
 LeafBufferTests	test	a wide write leaves only the original snapshot eligible
+ListFoldTests	test	Float elements stay boxed in the cons cell
+ListFoldTests	test	a borrowing reader retains its direct entry
+ListFoldTests	test	a generic step keeps even a concrete Float seed boxed
+ListFoldTests	test	branching pair reconstruction keeps its callback boundary
+ListFoldTests	test	the back-edge carries a triple with one shared Int word
 LiteralLawTests	property	Unicode escapes reconstruct the original text
 LiteralLawTests	property	arbitrary literal spellings return text or a decoding error
 LiteralLawTests	property	binary literals preserve every bit

@@ -272,7 +272,83 @@ let floatingLoop n xs total =
 
 let floatingFold n = floatingLoop n (List.range 0 32) 0.0
 
+let forward value i = if i = 0 then forward value 1 else value
+
+let forwardLoop n xs wide real =
+  if n <= 0 then
+    if wide = 9223372036854775807 then Float.toInt real else 0
+  else
+    let number = List.foldl forward wide xs
+    let decimal = List.foldl forward real xs
+    forwardLoop (n - 1) xs number decimal
+
+let forwardFold n = forwardLoop n (List.range 0 32) 9223372036854775807 42.0
+
+let seedPair n = ([n], [n + 1])
+
+let sumPair (a, b) = List.sum a + List.sum b
+
+seedResult : Int -> Result (List Int * List Int) String
+let seedResult n = Ok (seedPair n)
+
+let sumResult result =
+  match result with
+  | Ok pair -> sumPair pair
+  | Err _ -> 0
+
+let captureLoop n xs total =
+  if n <= 0 then
+    total
+  else
+    let pair = seedPair n
+    let result = seedResult n
+    let next = List.foldl (fun s x -> s + x + sumPair pair + sumResult result) total xs
+    captureLoop (n - 1) xs next
+
+let captureFold n = captureLoop n (List.range 0 32) 0
+
+let localStep a x =
+  let item = { left = x, middle = 1, right = a }
+  item.left + item.right
+
+let localLoop n xs total =
+  if n <= 0 then total else localLoop (n - 1) xs (List.foldl localStep total xs)
+
+let localFold n = localLoop n (List.range 0 32) 0
+
+let wordLoop n xs state =
+  if n <= 0 then
+    let (x, y, z) = state
+    if x = y && y = z then Int.and x 65535 else -1
+  else
+    let next =
+      List.foldl (fun _ i ->
+        match 4611686018427387904 + i with
+        | v -> (v, v, v)) state xs
+    wordLoop (n - 1) xs next
+
+let wordFold n = wordLoop n (List.range 0 32) (0, 0, 0)
+
 let writeIndex values i = Array.unsafeSet i (Array.unsafeGet i values + 1) values
+
+let pairLoop n xs state =
+  if n <= 0 then
+    let (text, values) = state
+    String.length text + Array.sum values
+  else
+    let next = List.foldl (fun (s, a) i -> if i = 0 then (s, a) else (s, writeIndex a i)) state xs
+    pairLoop (n - 1) xs next
+
+let pairFold n = pairLoop n (List.range 0 32) ("x", Array.repeat 32 0)
+
+let linearLoop n xs state =
+  if n <= 0 then
+    let (text, values) = state
+    String.length text + Array.sum values
+  else
+    linearLoop (n - 1) xs (List.foldl (fun (s, a) i -> (s, writeIndex a i)) state xs)
+
+let linearFold n = linearLoop n (List.range 0 32) ("x", Array.repeat 32 0)
 
 let replaceLoop n xs values =
   if n <= 0 then Array.sum values else replaceLoop (n - 1) xs (List.foldl writeIndex values xs)
@@ -336,6 +412,12 @@ let select name =
   | "wideHeads" -> Some wideHeads
   | "literals" -> Some literals
   | "floatingFold" -> Some floatingFold
+  | "forwardFold" -> Some forwardFold
+  | "captureFold" -> Some captureFold
+  | "localFold" -> Some localFold
+  | "wordFold" -> Some wordFold
+  | "pairFold" -> Some pairFold
+  | "linearFold" -> Some linearFold
   | "replacingFold" -> Some (replacingFold false)
   | "retainedFold" -> Some (replacingFold true)
   | _ -> None

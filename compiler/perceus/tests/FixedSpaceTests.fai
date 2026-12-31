@@ -25,6 +25,23 @@ let fixed name expected objects bytes =
 
 let list name expected = fixed name expected 32 (32 * cell 2)
 
+let forwardFold =
+  let inspect n stats = Expect.all [
+    Expect.isTrue "at most one box per seed" (stats.allocations <= 32 + 2 * n),
+    count "no callback cells" 0 stats.closureAllocations
+  ]
+  RuntimeStats.bounded "forwardFold" 8 4097 (const 42) inspect
+
+let captureFold =
+  let inspect n stats =
+    Expect.isTrue "at most one pair and one Result with their data per fold" (stats.allocations <= 32 + 7 * n)
+  RuntimeStats.bounded "captureFold" 8 4097 (fun n -> 128 * triangle n + 560 * n) inspect
+
+let wordFold =
+  let inspect n stats =
+    Expect.isTrue "one full-width box and one triple per element" (stats.allocations <= 33 + 64 * n)
+  RuntimeStats.bounded "wordFold" 8 4097 (const 31) inspect
+
 let retainedFold =
   let inspect _ stats = Expect.all [
     count "the retained seed requires one copy" 1 stats.arrayCopies,
@@ -122,6 +139,15 @@ let tests = Test.describe "space at fixed state size" [
     496 * n)),
   Test.test "a materialized list fold keeps its Float accumulator in a register" (list "floatingFold" (fun n ->
     496 * n)),
+  Test.test "a generic named step forwards Float and wide Int seed boxes" forwardFold,
+  Test.test "a list callback materializes captured pairs and Results once" captureFold,
+  Test.test "a list step shares one full-width Int across three fields" wordFold,
+  Test.test "an inlined list step can eliminate a private record" (list "localFold" (fun n ->
+    496 * n)),
+  Test.test "a direct list step recycles the accumulator pair" (fixed "linearFold" (fun n ->
+    32 * n + 1) 34 (33 * cell 2 + array 32)),
+  Test.test "both branches of a list step reuse the accumulator pair" (fixed "pairFold" (fun n ->
+    31 * n + 1) 34 (33 * cell 2 + array 32)),
   Test.test "a list fold updates its array seed in place" (fixed "replacingFold" (fun n ->
     32 * n) 33 (32 * cell 2 + array 32)),
   Test.test "a list fold copies a retained seed only on its first update" retainedFold,

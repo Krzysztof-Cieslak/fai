@@ -122,6 +122,32 @@ let borrowed _ =
   inspect (compile code initial) 1 false (fun fn ->
     convention Anf.Raw fn && List.any call (operations fn))
 
+let capturedOffsets _ =
+  let source = "let f left xs = List.foldl (fun a x -> a / (left.key + x.key)) 60 xs"
+  inspect (compile source initial) 1 false (fun fn ->
+    convention Anf.Raw fn && List.drop 4 fn.shape.inputs = [Anf.Raw, Anf.Raw, Anf.Word])
+
+let pairStep action =
+  "f : List Int -> String * List Int\nlet f xs = List.foldl (fun (s, ys) i -> " ++ action ++ ") (\"\", []) xs"
+
+let rebuild _ =
+  let makesPair op =
+    match op with
+    | Anf.Make 0 [_, _] -> true
+    | _ -> false
+  inspect (compile (pairStep "(s, i :: ys)") initial) 1 false (fun fn ->
+    convention Anf.Word fn && List.any makesPair (operations fn))
+
+let sharedBox _ =
+  let code =
+    "let f xs = List.foldl (fun _ i -> match 4611686018427387904 + i with | v -> (v, v, v)) (0, 0, 0) xs"
+  let repeated op =
+    match op with
+    | Anf.Make 0 [a, b, c] -> a = b && b = c
+    | _ -> false
+  inspect (compile code initial) 1 false (fun fn ->
+    convention Anf.Word fn && List.any repeated (operations fn))
+
 let budget n =
   let expression = String.join " + " ("a / x" :: List.map (const "1") (List.range 0 n))
   "let f xs = List.foldl (fun a x -> " ++ expression ++ ") 60 xs"
@@ -130,6 +156,24 @@ let sites _ =
   let source =
     "let f xs = " ++ String.join " + " (List.map (const "List.foldl (fun a x -> a / x) 60 xs") (List.range 0 9))
   inspect (compile source initial) 8 true (convention Anf.Raw)
+
+let definitionSize _ =
+  let plan n =
+    let items = String.join "," (List.map (const "1") (List.range 0 n))
+    let source =
+      "module M\nlet f xs =\n  let _ = [" ++ items ++ "]\n  List.foldl (fun a x -> a / x) 60 xs"
+    let db =
+      FunctionalBackend.put "M" (Bytes.fromString source) (FunctionalBackend.members paths initial)
+    let key = FunctionalBackend.Frontend (FunctionalQueries.Represented name)
+    let (_, reply) = Query.get key db
+    match reply.result with
+    | Ok (FunctionalBackend.Semantic (FunctionalQueries.Checked typed)) ->
+      (Dict.size typed.body.nodes, Set.size (Pipeline.orderedSites FunctionalOptimize.enabled typed))
+    | _ -> (0, 0)
+  Expect.all [
+    Expect.isTrue "the definition fits exactly" (plan 1013 = (1024, 1)),
+    Expect.isTrue "a larger definition retains the shared entry" (plan 1014 = (1025, 0))
+  ]
 
 let captureCount n =
   let names = List.map (fun i -> "v" ++ Int.toString i) (List.range 0 n)
@@ -178,6 +222,13 @@ let tests = Test.describe "ordered folds over existing lists" [
   Test.test "recursive steps keep a direct call" recursiveStep,
   Test.test "a borrowing reader retains its direct entry" borrowed,
   Test.test "a named callback forwards its caller's row evidence" offsets,
+  Test.test "a literal carries both row offsets and the captured record once" capturedOffsets,
+  Test.test "a straight-line step can recycle the original pair" rebuild,
+  Test.test "the back-edge carries a triple with one shared Int word" sharedBox,
+  Test.test "branching pair reconstruction keeps its callback boundary" (fun _ ->
+    retained (pairStep "if i = 0 then (s, ys) else (s, i :: ys)")),
+  Test.test "a branch exposed inside a helper also keeps the callback boundary" (fun _ ->
+    retained ("let add i ys = if i = 0 then ys else i :: ys\n" ++ pairStep "(s, add i ys)")),
   Test.test "a wide row keeps the existing callback convention" wideRow,
   Test.test "a small helper keeps its loop in its own definition" helper,
   Test.test "eight captures fit in the ordered loop" (fun _ ->
@@ -185,6 +236,8 @@ let tests = Test.describe "ordered folds over existing lists" [
   Test.test "a ninth capture preserves the original callback" (fun _ -> retained (captureCount 9)),
   Test.test "a generic accumulator keeps its word convention" (fun _ ->
     specialized "let f seed xs = List.foldl (fun a x -> if a = x then a else x) seed xs" Anf.Word),
+  Test.test "a generic step keeps even a concrete Float seed boxed" (fun _ ->
+    specialized "let step a i = if i = 0 then step a 1 else a\nlet f xs = List.foldl step 42.0 xs" Anf.Word),
   Test.test "a shared list can also supply the accumulator" (fun _ ->
     specialized "let f xs = List.foldl (fun a x -> x :: a) xs xs" Anf.Word),
   Test.test "a function-valued initializer is forced before entering the shared fold" (fun _ ->
@@ -200,5 +253,6 @@ let tests = Test.describe "ordered folds over existing lists" [
       callbacks = false
     } initial)) 0 true (const false)),
   Test.test "each definition has a fixed number of additional loops" sites,
+  Test.test "the source size limit includes expressions outside the callback" definitionSize,
   Test.test "editing across the callback budget matches fresh compilation" edit
 ]

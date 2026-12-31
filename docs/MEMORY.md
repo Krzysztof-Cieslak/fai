@@ -117,13 +117,21 @@ retired; IDs are not reused).
   without a totality proof when the complete list is already available.
   The producer keeps its own evaluation and fusion rules. The loop owns
   the cursor, reads the two uniform cons fields, releases the link and
-  passes the accumulator and head to the step. A Float head is boxed;
-  scalar Int and Float accumulators travel in registers. Other states
-  keep their uniform owner so that a step can reuse it.
+  passes the accumulator and head to the step. A Float head is boxed.
+  A named step's declared accumulator type determines whether a number
+  travels in a scalar register. A generic parameter keeps the existing
+  owner, even at a concrete Float or full-width Int call.
   A named reader can borrow an item across an effect that observes a
   sibling resource. Keep its direct call unless the signature is pure
   and scalar. A literal replaces its lifted entry and retains that entry's
   helper budget, including the release point of an inlined projection.
+  Split captures are materialized once before the seed. Private cells
+  and repeated integer boxes have the same elimination opportunities
+  at a loop back-edge as at an ordinary callback return.
+  A straight-line pair construction can recycle the incoming cell.
+  A branch that returns a constructed value can instead need a reset
+  before the branch and a reconstruction in each return arm. Keep the
+  shared fold when the lowered callback might lose this reuse.
   Limit new sites per definition before requesting remote callback facts.
   A remote step can change from total to trapping without invalidating
   this traversal when its convention and primitive wrapper stay the same.

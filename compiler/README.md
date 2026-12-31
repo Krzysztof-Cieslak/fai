@@ -477,9 +477,13 @@ For `List.foldl` on a materialized input, `Pipeline` reserves up to eight
 sites per definition. A known binary step can be called directly and a
 literal with up to 16 expression nodes can run in the loop. A preceding
 effectful map still finishes first. The loop forwards captures and row
-offsets, with the same release points as the original step. The private
-`no-ordered-list-fold` control retains the earlier pure and total list
-loops, literal expansions, range fusion, chunk folds and hash scans.
+offsets, with the same release points as the original step. A generic
+step can pass a numeric box through the entire loop. The loop materializes
+a captured pair or `Result` before evaluating the seed.
+A branching literal that might lose a reuse opportunity keeps its lifted
+callback. The private `no-ordered-list-fold` control retains the earlier
+pure and total list loops, literal expansions, range fusion, chunk folds
+and hash scans.
 
 `ArrayElements` proves integer contents for each array value across a
 bounded set of callers. `no-int-array-drop` retains the final slot scan
