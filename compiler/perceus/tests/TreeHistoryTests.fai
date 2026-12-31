@@ -1,0 +1,159 @@
+module TreeHistoryTests
+
+let vectors xs steps =
+  let add = SequenceHistoryTests.indexed Vector.push Vector.set Vector.reverse
+  let edit k x (v, items, ok) =
+    if k = 14 then
+      match (Vector.pop v, List.reverse items) with
+      | (Some (actual, rest), expected :: more) -> (rest, List.reverse more, actual = expected)
+      | (None, []) -> (v, [], true)
+      | _ -> (v, items, false)
+    else
+      add k x (v, items, ok)
+  let join (a, left, _) (b, right, _) = (Vector.append a b, List.append left right, true)
+  let same (v, items, ok) =
+    ok && Vector.length v = List.length items && Vector.toList v = items && Vector.last v = List.head (List.reverse items)
+  HistoryTests.check (Vector.fromList xs, xs, true) edit join same steps
+
+let boundary _ =
+  let edit = HistoryTests.Edit
+  vectors (List.range 0 1024) [
+    edit 0 3 42,
+    edit 0 1 1024,
+    edit 1 0 1025,
+    edit 1 14 0,
+    edit 4 3 (-1),
+    edit 0 2 0,
+    HistoryTests.Merge 6 1
+  ]
+
+// Do not impose any order on tied priorities. Remove just the one pair
+// chosen by pop, after checking that it is present and has minimum priority.
+let without item entries =
+  match entries with
+  | [] -> []
+  | x :: rest -> if x = item then rest else x :: without item rest
+
+let heapEdit k x (q, entries, _) =
+  if k % 4 = 0 then
+    match PriorityQueue.pop q with
+    | None -> (q, entries, List.isEmpty entries)
+    | Some (p, value, rest) ->
+      let pair = (p, value)
+      let ok = List.member pair entries && List.all (fun (other, _) -> p <= other) entries
+      (rest, without pair entries, ok)
+  else
+    let priority = x % 3
+    (PriorityQueue.insert priority x q, (priority, x) :: entries, true)
+
+let heaps steps =
+  let join (a, left, _) (b, right, _) = (PriorityQueue.merge a b, List.append left right, true)
+  let same (q, entries, ok) =
+    let drained = PriorityQueue.toList q
+    let keys xs = List.map (fun (p, _) -> p) xs
+    ok && PriorityQueue.size q = List.length entries && keys drained = List.sort (keys entries) && List.sort drained = List.sort entries
+  HistoryTests.check (PriorityQueue.empty, [], true) heapEdit join same steps
+
+let sharedHeap _ =
+  let edit = HistoryTests.Edit
+  let merge = HistoryTests.Merge
+  heaps [edit 0 1 2, edit 1 1 5, edit 1 1 8, merge 2 3, merge 4 4, edit 5 0 0, merge 6 1]
+
+// Both table families share the same association-list model. A union is
+// left-biased; duplicate values must not hide a lost or duplicated key.
+internal type MapOps 'a = {
+  empty : 'a,
+  entries : 'a -> List (Int * Int),
+  insert : Int -> Int -> 'a -> 'a,
+  remove : Int -> 'a -> 'a,
+  size : 'a -> Int,
+  union : 'a -> 'a -> 'a
+}
+
+internal type SetOps 'a = {
+  empty : 'a,
+  entries : 'a -> List Int,
+  insert : Int -> 'a -> 'a,
+  remove : Int -> 'a -> 'a,
+  size : 'a -> Int,
+  union : 'a -> 'a -> 'a
+}
+
+let key x = if x < -1000 || x > 1000 then x else x % 11
+
+internal maps : MapOps 'a -> List HistoryTests.Step -> Test.Check
+let maps ops steps =
+  let edit k x (m, items) =
+    let id = key x
+    let other = List.filter (fun (j, _) -> j <> id) items
+    if k % 4 = 0 then (ops.remove id m, other) else (ops.insert id x m, (id, x) :: other)
+  let join (a, xs) (b, ys) =
+    let missing (k, _) = not (List.any (fun (j, _) -> j = k) xs)
+    (ops.union a b, List.append xs (List.filter missing ys))
+  let same (m, items) = ops.size m = List.length items && ops.entries m = List.sort items
+  HistoryTests.check (ops.empty, []) edit join same steps
+
+internal sets : SetOps 'a -> List HistoryTests.Step -> Test.Check
+let sets ops steps =
+  let edit k x (s, items) =
+    let id = key x
+    if k % 4 = 0 then
+      (ops.remove id s, List.filter (fun j -> j <> id) items)
+    else
+      (ops.insert id s, (if List.member id items then items else id :: items))
+  let join (a, xs) (b, ys) =
+    (ops.union a b, List.append xs (List.filter (fun y -> not (List.member y xs)) ys))
+  let same (s, items) = ops.size s = List.length items && ops.entries s = List.sort items
+  HistoryTests.check (ops.empty, []) edit join same steps
+
+let dictionary steps =
+  maps {
+    empty = Dict.empty,
+    entries = Dict.toList,
+    insert = Dict.insert,
+    remove = Dict.remove,
+    size = Dict.size,
+    union = Dict.union
+  } steps
+
+let elements steps =
+  sets {
+    empty = Set.empty,
+    entries = Set.toList,
+    insert = Set.insert,
+    remove = Set.remove,
+    size = Set.size,
+    union = Set.union
+  } steps
+
+internal overlap : List HistoryTests.Step
+let overlap =
+  let change = HistoryTests.Edit
+  let merge = HistoryTests.Merge
+  [
+    change 0 1 1,
+    change 1 1 12,
+    change 1 1 2,
+    change 3 0 1,
+    merge 2 3,
+    merge 3 2,
+    merge 4 5,
+    merge 7 7
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "tree histories" [
+  Test.property "vector edits preserve every old leaf and intermediate push" HistoryTests.traces (fun t ->
+    vectors (List.range 0 33) t.steps),
+  Test.test "fork before and after growing a full vector root" boundary,
+  Test.property "heap merges and pops preserve the multiset of each ancestor" HistoryTests.traces (fun t ->
+    heaps t.steps),
+  Test.test "siblings with equal minima merge with each other and themselves" sharedHeap,
+  Test.property "ordered dictionaries retain both operands of a union" HistoryTests.traces (fun t ->
+    dictionary t.steps),
+  Test.property "ordered sets retain members across related unions and removals" HistoryTests.traces (fun t ->
+    elements t.steps),
+  Test.test "reversing related dictionary operands changes the winning value" (fun _ ->
+    dictionary overlap),
+  Test.test "related sets keep their own copies of a removed key" (fun _ -> elements overlap)
+]

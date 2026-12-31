@@ -1,0 +1,110 @@
+module TreeBranchTests
+
+let count = RuntimeStats.count
+
+let key = BranchingTests.key
+
+let sum = BranchingTests.sum
+
+// Vector.init fills each level tightly. Count the arrays and nodes by
+// rounding up once per level. The last path visits only the final block
+// of each level, whose occupied slots need not fill the array.
+let layers items header blocks bytes levels path =
+  let groups = (items + 31) / 32
+  let full = bytes + header * groups + items * 8
+  let last = path + header + 8 * (1 + (items - 1) % 32)
+  if groups = 1 then
+    { bytes = full, height = levels + 1, objects = 2 * (blocks + 1), right = last }
+  else
+    layers groups (32 + 40) (blocks + groups) full (levels + 1) last
+
+let storage size = layers size (32 + 24) 0 0 0 0
+
+let vector size ctx =
+  let input = storage size
+  let check n stats = Expect.all [
+    count "one slot array per shared level" (input.height * n) stats.arrayCopies,
+    count "the final write reuses every level" (input.objects + 2 * input.height * n) stats.allocations,
+    count "copy only occupied slots" (input.bytes + n * input.right) stats.allocatedBytes,
+    count "one extra right path at peak" (input.bytes + input.right) stats.peakLiveBytes
+  ]
+  RuntimeStats.bounded (key "vector" "recover" size) 4 256 (fun n -> sum (n + 1)) check ctx
+
+let tall ctx =
+  let input = storage 32769
+  let n = 64
+  let objects = input.objects + 2 * n * input.height
+  RuntimeStats.measure ctx "vector:keep:32769" n (sum n) (BranchingTests.retained n objects (input.bytes + n * input.right) (n * input.height))
+
+// A push past an exactly full root builds a new root and one new
+// right spine, each with reserved capacity 32. No old array changes.
+let full size ctx =
+  let input = storage size
+  let n = 64
+  let objects = input.objects + 2 * n * (input.height + 1)
+  let bytes = input.bytes + n * (312 + input.height * 328)
+  let answer = size + n * (size + 1) + sum n
+  RuntimeStats.measure ctx (key "extend" "keep" size) n answer (BranchingTests.retained n objects bytes 0)
+
+let width = 4094
+
+// In a subtree with at least three entries, the heavier child holds
+// at most three quarters of the entries below the root.
+let height n = if n <= 2 then n else 1 + height (3 * (n - 1) / 4)
+
+// A leftist heap of rank r has at least 2^r - 1 entries.
+let rank n = if n = 0 then 0 else 1 + rank ((n - 1) / 2)
+
+// These siblings all follow the same path. Bound the path independently
+// of the chosen tree shape, then require exactly that volume per sibling.
+// The unshared final edit needs only the new item (zero for replacement
+// and deletion). A growing history retains every path together.
+let paths name bytes bound fresh answer ctx =
+  let one stats =
+    let path = stats.allocations - width
+    let check n observed = Expect.all [
+      count "recycle the path on last use" (width + n * path + fresh) observed.allocations,
+      count "only nodes of the original width" (observed.allocations * bytes) observed.allocatedBytes,
+      count "one path alongside the input" ((width + path) * bytes) observed.peakLiveBytes
+    ]
+    let kept = width + 64 * path
+    Expect.all [
+      Expect.isTrue "one edit stays within the height bound" (path > fresh && path <= bound),
+      RuntimeStats.bounded (key name "recover" width) 4 256 (fun n -> answer (n + 1)) check ctx,
+      RuntimeStats.measure ctx (key name "keep" width) 64 (answer 64) (BranchingTests.retained 64 kept (bytes * kept) 0)
+    ]
+  RuntimeStats.measure ctx (key name "fork" width) 1 (answer 1) one
+
+let added n = width + n * (width + 1)
+
+let removed n = width + n * (width - 1)
+
+let related ctx =
+  let a = rank width
+  let b = rank (width + 1)
+  let base = width + a + 1
+  let path = a + b - 1
+  let answer n = width + n * (2 * width + 1)
+  let inspect n stats = Expect.all [
+    Expect.isTrue "both right spines bound each merge" (stats.allocations <= base + n * path),
+    Expect.isTrue "only one merge alongside the two inputs" (stats.peakLiveObjects <= base + path),
+    count "only six-slot heap nodes" (56 * stats.allocations) stats.allocatedBytes
+  ]
+  RuntimeStats.bounded "related:fork:4094" 4 256 answer inspect ctx
+
+tests : Test.Suite Test.Context { Env, ProcessHost.Process }
+let tests = Test.describe "native tree histories" [
+  Test.test "a shared vector leaf becomes exclusive again" (vector 32),
+  Test.test "each sibling copies the first partial leaf and its parent" (vector 33),
+  Test.test "each sibling copies three levels after the second height transition" (vector 1025),
+  Test.test "the last sibling releases a four-level vector path" (vector 32769),
+  Test.test "retaining four-level siblings keeps just the changed buffers" tall,
+  Test.test "growing past a full leaf transfers it unchanged to every branch" (full 32),
+  Test.test "siblings growing past 1024 items share the old root" (full 1024),
+  Test.test "siblings growing past 32768 items share the old root" (full 32768),
+  Test.test "heap insertions copy at most the right spine and the singleton" (paths "heap" 56 (rank width + 1) 1 added),
+  Test.test "a heap can repeatedly merge with a sibling sharing its descendants" related,
+  Test.test "replacements copy a single ordered dictionary path" (paths "dict" 48 (height width) 0 sum),
+  Test.test "descending set inserts copy just the search path and new minimum" (paths "set" 40 (height width + 1) 1 added),
+  Test.test "middle deletion reuses the promoted minimum after sharing" (paths "removeMiddle" 40 (2 * height width) 0 removed)
+]
