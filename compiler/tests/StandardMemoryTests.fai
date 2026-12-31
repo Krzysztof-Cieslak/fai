@@ -9,7 +9,9 @@ let group claim entries =
 
 let functions = group "function total" [
   ("Array", "clamp depthLimit isEmpty length member memberFrom minInt sum sumFrom"),
-  ("Bytes", "get isEmpty isValidUtf8 length unsafeGet"),
+  ("Bytes", "get hasSpan isEmpty isValidUtf8 length unsafeGet unsafeGetF32Be unsafeGetF32Le"),
+  ("Bytes", "unsafeGetF64Be unsafeGetF64Le unsafeGetI64Be unsafeGetI64Le unsafeGetU16Be unsafeGetU16Le"),
+  ("Bytes", "unsafeGetU32Be unsafeGetU32Le"),
   ("Char", "fromCode toCode"),
   ("Crypto", "equal"),
   ("DateTimeFormat", "agrees hour12 isDigit isFieldChar monthVal pow10 validWidth"),
