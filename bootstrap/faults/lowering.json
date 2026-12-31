@@ -1,5 +1,38 @@
 [
   {
+    "module": "CollectionTransfer",
+    "fault": "Lose aliases of the set operations inside a copied helper",
+    "before": "let source = FunctionAliases.expose typed",
+    "after": "let source = typed",
+    "tests": {
+      "SetDifferenceTests": [
+        "a helper keeps its decision when inlined"
+      ]
+    }
+  },
+  {
+    "module": "CollectionTransfer",
+    "fault": "Use the ordered difference worker for an unknown key type",
+    "before": "Pipeline.scalar item && inputs && Dict.get site typed.types",
+    "after": "inputs && Dict.get site typed.types",
+    "tests": {
+      "SetDifferenceTests": [
+        "a polymorphic key has no comparison proof"
+      ]
+    }
+  },
+  {
+    "module": "CollectionTransfer",
+    "fault": "Skip the final binding when the consumer reads a local",
+    "before": "match combine typed use init with",
+    "after": "match (if Dict.member slot uses then None else combine typed use init) with",
+    "tests": {
+      "SetDifferenceTests": [
+        "an adjacent single-use binding qualifies"
+      ]
+    }
+  },
+  {
     "module": "Ownership",
     "fault": "Materialize the intermediate Boolean at the join",
     "before": "BooleanFlow.optimize result",

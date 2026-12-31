@@ -115,7 +115,7 @@ let resolve key contributions result =
     | Ok (row, next) -> satisfy key row next
 
 let close lower upper bounds solver =
-  if not (Set.isEmpty (Set.difference lower.labels upper.labels)) then
+  if not (Set.isSubset lower.labels upper.labels) then
     Err Unify.Mismatch
   else
     match lower.tail with

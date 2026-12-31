@@ -133,6 +133,7 @@ let settings key input =
       orderedListFold = opts.orderedListFold,
       results = opts.results,
       returnContexts = opts.returnContexts,
+      setDifferenceList = opts.setDifferenceList,
       shadow = opts.shadow,
       spread = opts.spread
     })

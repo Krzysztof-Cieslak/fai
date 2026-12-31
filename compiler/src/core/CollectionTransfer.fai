@@ -24,11 +24,6 @@ let operation name =
   }
   | _ -> None
 
-let count _ op known =
-  match op with
-  | Functional.Local slot -> Dict.insert slot (1 + Dict.getOr 0 slot known) known
-  | _ -> known
-
 let argument body uses (pat, site) =
   match pat with
   | Functional.Pattern _ (Functional.Bind slot) ->
@@ -160,6 +155,12 @@ let vectorPush = Global.name "Vector" "push"
 
 let vectorPop = Global.name "Vector" "pop"
 
+let setDifference = Global.name "Set" "difference"
+
+let setToList = Global.name "Set" "toList"
+
+let setWorker = Global.name "Set" "differenceList"
+
 let node typed site = Dict.get (FunctionalOptimize.bare typed.body site) typed.body.nodes
 
 // The pipe evaluates its left operand first, including when the right
@@ -188,9 +189,19 @@ let ordered piped x v = if piped then [v, x] else [x, v]
 
 let option item vector = Poly.Apply "Prelude.Option" [Poly.Apply "*" [item, vector]]
 
-// Keep the generic declaration for ABI selection and the instantiated
-// type for the use site. In particular, an Int element still crosses
-// the worker's uniform argument boundary.
+// The producer site becomes the worker reference. Keep its generic
+// declaration for ABI selection and its instantiated type at the call.
+let pairedCall typed site input target args scheme instance =
+  let body = typed.body
+  let signature = { arity = 2, forcing = Poly.pure, scheme = scheme, visibility = Ast.Internal }
+  let refs = Dict.insert input (Functional.Reference target) body.nodes
+  let call = Functional.Application input args
+  Some { typed with
+    body = { body with globals = target :: body.globals, nodes = Dict.insert site call refs },
+    targets = Dict.insert target (FunctionInfo.Function signature) typed.targets,
+    types = Dict.insert input instance typed.types
+  }
+
 let roundTrip typed pop push =
   let body = typed.body
   let input = FunctionalOptimize.bare body push
@@ -203,29 +214,41 @@ let roundTrip typed pop push =
       let scheme element source =
         Poly.function (ordered piped element source) Poly.pure (option element source)
       let element = Poly.Parameter 0
-      let signature = {
-        arity = 2,
-        forcing = Poly.pure,
-        scheme = scheme element (Poly.Apply "Vector.Vector" [element]),
-        visibility = Ast.Internal
-      }
-      let refs = Dict.insert input (Functional.Reference target) body.nodes
-      let call = Functional.Application input (ordered piped x v)
-      Some { typed with
-        body = { body with globals = target :: body.globals, nodes = Dict.insert pop call refs },
-        targets = Dict.insert target (FunctionInfo.Function signature) typed.targets,
-        types = Dict.insert input (scheme item vector) typed.types
-      }
+      let declared = scheme element (Poly.Apply "Vector.Vector" [element])
+      pairedCall typed pop input target (ordered piped x v) declared (scheme item vector)
+  | _ -> None
+
+let enumerated typed site =
+  match Pipeline.application typed site with
+  | Some ("Set", "toList", [source]) -> Some source
+  | Some ("Prelude", "|>", [source, op]) ->
+    if FunctionalOptimize.direct typed.body op = Some setToList then Some source else None
+  | _ -> None
+
+// The worker can change which keys are compared and when a discarded
+// key is released. Require a total scalar order and no native resources.
+let differenceList typed site producer =
+  let input = FunctionalOptimize.bare typed.body producer
+  match (Pipeline.application typed input, Dict.get input typed.types) with
+  | (Some ("Set", "difference", [a, b]), Some (Poly.Apply "Set.Set" [item] as set)) ->
+    let scheme element =
+      let source = Poly.Apply "Set.Set" [element]
+      Poly.function [source, source] Poly.pure (Poly.list element)
+    let inputs = Dict.get a typed.types = Some set && Dict.get b typed.types = Some set
+    if Pipeline.scalar item && inputs && Dict.get site typed.types = Some (Poly.list item) then
+      pairedCall typed site input setWorker [a, b] (scheme (Poly.Parameter 0)) (scheme item)
+    else
+      None
   | _ -> None
 
 // A final binding can be consumed immediately by the tail expression
 // or its match scrutinee. An intervening statement or another reference
-// keeps the materialized vector and the original release points.
-let vectorUse uses site op typed =
+// keeps the intermediate collection and the original release points.
+let singleUse consumer combine uses site op typed =
   match op with
   | Functional.Application _ _ ->
-    match popped typed site with
-    | Some push -> Option.withDefault typed (roundTrip typed site push)
+    match consumer typed site with
+    | Some input -> Option.withDefault typed (combine typed site input)
     | _ -> typed
   | Functional.Sequence statements tail ->
     let body = typed.body
@@ -233,13 +256,13 @@ let vectorUse uses site op typed =
       match node typed tail with
       | Some (Functional.Match input _) -> input
       | _ -> tail
-    let pop = FunctionalOptimize.bare body source
-    match (List.reverse statements, popped typed pop) with
-    | ({ body = push, pattern = Functional.Pattern _ (Functional.Bind slot) } :: rest, Some read) ->
+    let use = FunctionalOptimize.bare body source
+    match (List.reverse statements, consumer typed use) with
+    | ({ body = init, pattern = Functional.Pattern _ (Functional.Bind slot) } :: rest, Some read) ->
       if Dict.get slot uses <> Some 1 || node typed read <> Some (Functional.Local slot) then
         typed
       else
-        match roundTrip typed pop push with
+        match combine typed use init with
         | None -> typed
         | Some revised ->
           let outer =
@@ -253,10 +276,20 @@ let vectorUse uses site op typed =
     | _ -> typed
   | _ -> typed
 
-let vectors typed =
-  match (Dict.get vectorPush typed.targets, Dict.get vectorPop typed.targets) with
-  | (Some (FunctionInfo.Function push), Some (FunctionInfo.Function pop)) ->
-    push.arity = 2 && pop.arity = 1 && push.forcing = Poly.pure && pop.forcing = Poly.pure
+// A helper can be inlined before its ordinary function aliases are
+// exposed. Keep that preparation local to a successful replacement.
+let setUses uses typed =
+  let source = FunctionAliases.expose typed
+  let result = Dict.foldl (singleUse enumerated differenceList uses) source source.body.nodes
+  if Dict.member setWorker result.targets then result else typed
+
+let paired typed first second =
+  match Dict.get first typed.targets with
+  | Some (FunctionInfo.Function producer) ->
+    match Dict.get second typed.targets with
+    | Some (FunctionInfo.Function consumer) ->
+      producer.arity = 2 && consumer.arity = 1 && producer.forcing = Poly.pure && consumer.forcing = Poly.pure
+    | _ -> false
   | _ -> false
 
 internal expose : FunctionalOptimize.Options -> FunctionInfo.Typed -> FunctionInfo.Typed
@@ -268,14 +301,17 @@ let expose options typed =
   else
     let reads = List.any (fun id -> Option.isSome (traversal id)) body.globals
     let moves = options.niche && List.any pop body.globals
-    let ends = vectors typed
-    if not (reads || moves || ends) || Library.reserved (Global.file body.id.scope) then
+    let ends = paired typed vectorPush vectorPop
+    let lists = options.setDifferenceList && paired typed setDifference setToList
+    if not (reads || moves || ends || lists) || Library.reserved (Global.file body.id.scope) then
       typed
     else
       let folds = if reads then Dict.foldl directTraversal typed body.nodes else typed
-      if moves || ends then
-        let uses = Dict.foldl count Dict.empty body.nodes
-        let revised = if ends then Dict.foldl (vectorUse uses) folds body.nodes else folds
+      if moves || ends || lists then
+        let uses = FoldSource.references body
+        let vectors =
+          if ends then Dict.foldl (singleUse popped roundTrip uses) folds body.nodes else folds
+        let revised = if lists then setUses uses vectors else vectors
         if moves then Dict.foldl (candidate uses) revised revised.body.nodes else revised
       else
         folds

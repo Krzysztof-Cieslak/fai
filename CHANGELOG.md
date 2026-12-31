@@ -41,6 +41,12 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The compiler skips temporary sets when checking effect and loan
+  membership and calculating common branch releases. Ownership verification
+  and native import discovery traverse their existing indexes directly.
+- `Set.toList (Set.difference a b)` can produce the sorted result directly
+  for `Int`, `Float`, `Char`, `Bool` and `Unit` keys, including through an
+  immediately consumed local binding.
 - `List.foldl` can run a small lambda directly over a materialized list,
   including steps that perform effects or can fail. Known binary functions
   also qualify with a scalar accumulator or element. The input still

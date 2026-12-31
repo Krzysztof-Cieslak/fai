@@ -22,6 +22,17 @@ let exhausted ctx =
   RuntimeStats.measure ctx "orderedExhausted" 4094 0 (fun stats ->
     RuntimeStats.count "no temporary triple for an empty split" (2 * 4094) stats.allocations)
 
+let equalInputs ctx =
+  RuntimeStats.measure ctx "orderedEqual" 4097 8194 (fun stats ->
+    RuntimeStats.count "initial objects only" 8194 stats.allocations)
+
+let singleResult =
+  RuntimeStats.bounded "orderedDifference" 8 4097 (fun n ->
+    31 + 16 * n) (fun n stats -> Expect.all [
+    RuntimeStats.count "one link per surviving key" (31 + n) stats.allocations,
+    RuntimeStats.count "no split or temporary tree cells" (31 * 40 + n * 24) stats.allocatedBytes
+  ])
+
 let cycle =
   RuntimeStats.bounded "orderedCycle" 255 8193 (fun _ ->
     2044) (fun count stats ->
@@ -74,6 +85,53 @@ let bulk (xs, ys) =
     Expect.isTrue "difference can shrink a subtree to empty" (verify diff (Dict.difference left right) (Set.difference a b))
   ]
 
+let orderedDifference (xs, ys) =
+  let insert acc x = if List.member x acc then acc else x :: acc
+  let ordered values = List.sort (List.foldl insert [] values)
+  let expected = List.filter (fun x -> not (List.member x ys)) (ordered xs)
+  let a = Set.fromList xs
+  let b = Set.fromList ys
+  let direct = Set.toList (Set.difference a b)
+  let piped = Set.difference (Set.fromList (List.reverse xs)) b |> Set.toList
+  let alias = Set.difference a b
+  let saved = Set.toList alias
+  let show = (Test.list Test.int).show
+  Expect.all [
+    Expect.equal show expected direct,
+    Expect.equal show expected piped,
+    Expect.equal show expected saved,
+    Expect.equal Int.toString (List.length expected) (Set.size alias),
+    Expect.equal show (ordered xs) (Set.toList a),
+    Expect.equal show (ordered ys) (Set.toList b)
+  ]
+
+let boundary n =
+  let keys = List.range 0 n
+  let excluded = List.filter (fun x -> x % 3 = 1) keys
+  orderedDifference (List.reverse keys, excluded)
+
+let floating _ =
+  let nan = Float.fromBits 0x7ff8000000000042
+  let other = Float.fromBits 0x7ff8000000000043
+  let a = Set.fromList [nan, 0.0, other, -0.0, nan]
+  let b = Set.fromList [0.0, nan]
+  let remaining = Set.toList (Set.difference a b)
+  Expect.equal (Test.list Test.int).show [
+    -9223372036854775808,
+    0x7ff8000000000043
+  ] (List.map Float.toBits remaining)
+
+let siblings ctx =
+  let base = Set.fromList (List.range 1 4098)
+  let first = Set.remove 2 base
+  let second = Set.remove 4096 base
+  let (a, b) =
+    Async.parallel2 ctx.runtime.concurrency (fun _ ->
+      Set.toList (Set.difference first second)) (fun _ -> Set.toList (Set.difference second first))
+  Expect.isTrue "both paths and their shared parent survive" (a = [
+    4096
+  ] && b = [2] && Set.size base = 4097 && Set.member 2 base && Set.member 4096 base)
+
 let wide _ =
   let low = -9223372036854775808
   let high = 9223372036854775807
@@ -112,6 +170,33 @@ let tests = Test.describe "weight-balanced updates" [
   Test.test "insert every existing set element in place" (path "setExisting" 4 n),
   Test.test "a retained tree copies only changed paths" shared,
   Test.test "an exhausted intersection side needs no split storage" exhausted,
+  Test.test "enumerating equal sets needs no intermediate cells" equalInputs,
+  Test.test "a bound difference allocates only its result and preserves later updates" singleResult,
+  Test.property "difference enumeration follows an independent ordered list model" (Test.tuple2 (Test.list Test.int) (Test.list Test.int)) orderedDifference,
+  Test.test "probe the last small subtree size" (fun _ -> boundary 16),
+  Test.test "partition the first larger subtree" (fun _ -> boundary 17),
+  Test.test "a singleton exclusion searches one side of a large tree" (fun _ ->
+    orderedDifference (List.range 0 257, [249])),
+  Test.test "the right tree can be much larger than the left" (fun _ ->
+    orderedDifference ([-1, 252, 257], List.range 0 257)),
+  Test.test "a full-width difference keeps both extrema in order" (fun _ ->
+    orderedDifference ([9223372036854775807, 0, -9223372036854775808], [0])),
+  Test.test "Float differences distinguish signed zeros and NaN payloads" floating,
+  Test.test "Char survivors keep Unicode scalar order" (fun _ ->
+    Expect.isTrue "ascending characters" (Set.toList (Set.difference (Set.fromList [
+      '雪',
+      'x',
+      'λ',
+      'a'
+    ]) (Set.singleton 'x')) = ['a', 'λ', '雪'])),
+  Test.test "false remains after excluding true" (fun _ ->
+    Expect.isTrue "Boolean keys" (Set.toList (Set.difference (Set.fromList [
+      true,
+      false
+    ]) (Set.singleton true)) = [false])),
+  Test.test "a Unit key survives an empty exclusion" (fun _ ->
+    Expect.isTrue "a single key" (Set.toList (Set.difference (Set.singleton ()) Set.empty) = [()])),
+  Test.test "concurrent differences preserve shared sibling versions" siblings,
   Test.test "fixed-size edits recycle ancestors through changing rotations" cycle,
   Test.test "full-width keys survive minimum promotion and replacement" wide,
   Test.test "workers edit the same ordered trees independently" parallel,

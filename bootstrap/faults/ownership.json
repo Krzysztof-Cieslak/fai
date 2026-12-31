@@ -1,5 +1,38 @@
 [
   {
+    "module": "Ownership",
+    "fault": "Assume every one-register difference is the condition flag",
+    "before": "missing = 1 && not (Set.member flag keep)",
+    "after": "missing = 1",
+    "tests": {
+      "ReferenceCountTests": [
+        "one arm retains the flag and releases a different owner"
+      ]
+    }
+  },
+  {
+    "module": "OwnershipVerify",
+    "fault": "Allow an inherited register to carry two references",
+    "before": "ok && n = 1 && Set.member id inherited",
+    "after": "ok && n > 0 && Set.member id inherited",
+    "tests": {
+      "ReferenceCountTests": [
+        "an inherited owner cannot arrive twice"
+      ]
+    }
+  },
+  {
+    "module": "OwnershipVerify",
+    "fault": "Accept any loan set with the expected size",
+    "before": "Set.size expected = Set.size fn.loans && Set.isSubset expected fn.loans",
+    "after": "Set.size expected = Set.size fn.loans",
+    "tests": {
+      "ReferenceCountTests": [
+        "the verifier compares loan membership independently of shape"
+      ]
+    }
+  },
+  {
     "module": "TraversalFlow",
     "fault": "Accept any adjustment to the pending callback count",
     "before": "definition change steps = Some (Anf.Literal delta)",

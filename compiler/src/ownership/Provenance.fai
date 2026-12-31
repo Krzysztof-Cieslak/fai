@@ -242,7 +242,7 @@ let compact heap visible fact =
   match invalid with
   | Some id -> blocked (Dict.getOr Call id heap.invalid) reachable
   | None ->
-    if Set.isEmpty (Set.difference fact.roots visible) then
+    if Set.isSubset fact.roots visible then
       { fact with depth = if fact.depth > 3 then 3 else fact.depth, reachable = reachable }
     else
       blocked Depth reachable

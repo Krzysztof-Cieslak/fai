@@ -177,6 +177,7 @@ NativeFieldTests	test	distinct consecutive reads move before release
 NativeFieldTests	test	retain the complete parent for reconstruction
 NativeFieldTests	test	the branch returning the parent keeps its contents
 NativeFieldTests	test	two disjoint branches can both consume a product
+NativeImportTests	test	calls, addresses and relocations share a symbol domain
 NativeLiteralTests	test	array elements can come from two permanent records
 NativeLiteralTests	test	the constant alternative needs no dynamic integer or tuple
 NativeObjectTests	test	a borrowed generic constructor returns an acquired field
@@ -253,6 +254,9 @@ RecordUpdateTests	test	a consumed literal record uses one permanent input
 RecordUpdateTests	test	a dynamic shared record acquires one extra owner before updating
 RecordUpdateTests	test	a dynamic unique record reaches the updater without duplication
 RecordUpdateTests	test	a shared literal record keeps its old value when permanent data is disabled
+ReferenceCountTests	test	an inherited owner cannot arrive twice
+ReferenceCountTests	test	one arm retains the flag and releases a different owner
+ReferenceCountTests	test	the verifier compares loan membership independently of shape
 ResetTests	test	a call before the first construction keeps early reset
 ResetTests	test	a dead parent leaves the projected cell eligible
 ResetTests	test	a later closure retains the parent
@@ -284,6 +288,9 @@ ScalarSelectTests	test	both alternatives spend one shared work budget
 SequenceTests	test	a direct concatenation has two cursors and no flat list
 SequenceTests	test	an ineligible producer edit cuts off before its consumer
 SequenceTests	test	repeated folds share all seven cells of the nested list literal
+SetDifferenceTests	test	a helper keeps its decision when inlined
+SetDifferenceTests	test	a polymorphic key has no comparison proof
+SetDifferenceTests	test	an adjacent single-use binding qualifies
 StateLayoutTests	test	a Float state keeps a uniform result
 StateLayoutTests	test	a generic state keeps a uniform result
 StateLayoutTests	test	two register results and a first-class bridge

@@ -1,0 +1,74 @@
+module NativeImportTests
+
+let code name calls addresses =
+  let refs = List.map Machine.Address addresses
+  let invoke target = Machine.Call (Machine.word target 0) []
+  let ops = Machine.Const Machine.I64 0 :: List.append refs (List.map invoke calls)
+  Machine.function (Machine.word name 0) [] [{ exit = Machine.Return [0], ops = ops, params = [] }]
+
+let data name refs =
+  let offsets = List.map (fun i -> i * 8) (List.range 0 (List.length refs))
+  {
+    align = 8,
+    bytes = NativeLayout.bytes (List.map (fun _ -> 0) (name :: refs)),
+    export = false,
+    name = name,
+    relocations = List.zip offsets refs,
+    writable = false
+  }
+
+let check functions items calls addresses =
+  let batch = NativeBatch.batch functions items
+  Expect.all [
+    Expect.equal (Test.list Test.string).show calls (List.map (fun sig -> sig.name) batch.imports),
+    Expect.equal (Test.list Test.string).show addresses batch.dataImports,
+    Expect.isTrue "classifying an emitted batch is idempotent" (NativeBatch.batch batch.functions batch.data = batch)
+  ]
+
+let mixed _ =
+  let entry = code "entry" ["write", "read", "helper", "write"] ["z", "helper", "a", "write"]
+  let other = code "helper" ["read"] ["entry", "cell", "a"]
+  let table = data "cell" ["read", "z", "m", "entry", "m"]
+  check [entry, other] [table] ["read", "write"] ["a", "m", "z"]
+
+let emptyPair _ =
+  let cell = data "holder" [NativeLayout.emptyPairName, NativeLayout.emptyPairName]
+  let result = NativeBatch.batch [] [cell]
+  Expect.all [
+    Expect.isTrue "a relocation can request the permanent pair" (result.data = [
+      NativeLayout.emptyPair,
+      cell
+    ]),
+    check [] [cell] [] []
+  ]
+
+// Build the answer from the source references, independently of the
+// shape and insertion order of the two indexes in NativeBatch.
+let symbols (targets, direct, indirect) =
+  let symbol n = "sym" ++ Int.toString (Int.floorMod n 37)
+  let names xs = List.map symbol (List.take 64 xs)
+  let calls = names targets
+  let addresses = names direct
+  let links = names indirect
+  let local = ["sym1", "sym7", "sym19"]
+  let defined = List.map (fun name -> code name [] []) local
+  let cell = data "table" (List.append links ["sym1", "table"])
+  let universe = List.sort (List.map symbol (List.range 0 37))
+  let external key = not (List.member key local)
+  let imported key = external key && List.member key calls
+  let address key =
+    external key && not (List.member key calls) && (List.member key addresses || List.member key links)
+  check (code "entry" calls addresses :: defined) [
+    cell
+  ] (List.filter imported universe) (List.filter address universe)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "ordered native imports" [
+  Test.test "empty input requires no imports" (fun _ -> check [] [] [] []),
+  Test.test "calls, addresses and relocations share a symbol domain" mixed,
+  Test.test "a relocation to the empty pair is resolved locally once" emptyPair,
+  Test.test "external data follows structural String order" (fun _ -> check [
+    code "main" [] ["λ", "z", "ñ", "a", "λ"]
+  ] [] [] ["a", "z", "ñ", "λ"]),
+  Test.property "only unresolved names survive, once and in order" (Test.tuple3 (Test.list Test.int) (Test.list Test.int) (Test.list Test.int)) symbols
+]

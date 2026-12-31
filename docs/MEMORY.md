@@ -88,6 +88,18 @@ retired; IDs are not reused).
   fields and clears the count, retaining size metadata for a possible free.
   Shared and immortal inputs take the runtime path.
 
+- An ordered difference consumed only by `Set.toList` can use one shared
+  standard-library worker. It prepends keys from high to low, preserving the
+  left operand's values and ascending output. Equal roots delimit independent
+  subtrees. A single exclusion searches one path; a left subtree of at most
+  16 nodes can use membership probes. Larger mismatches split the left tree
+  and pass the result list between the two ranges. This bounds repeated
+  searches and requires no explicit cursor stacks. The typed rule uses the
+  existing collection budget and requires scalar keys: comparison paths and
+  discarded key lifetimes can differ. A final adjacent binding must have one
+  read, including captures. Both arguments keep their original evaluation
+  positions. A retained difference still has the ordinary tree shape.
+
 - Ordered key and value projections consume entries from least to greatest,
   then reverse their private list. Hash projections prepend entries from
   low to high slots. Neither needs temporary key/value pairs. Hash folds

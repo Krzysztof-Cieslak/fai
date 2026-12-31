@@ -90,6 +90,17 @@ let carried live label = Dict.getOr Set.empty label live
 let discard ctx original keep =
   List.filter (Owned.owned ctx) (Set.toList (Set.difference original keep))
 
+// Every successor's inputs are a subset of live. If just the flag is
+// missing, no other register can need a release on this edge.
+let branchDrops ctx flag live keep =
+  let missing = Set.size live - Set.size keep
+  if missing = 0 then
+    []
+  else if missing = 1 && not (Set.member flag keep) then
+    if Owned.owned ctx flag then [flag] else []
+  else
+    discard ctx live keep
+
 exit : Owned.Context -> Liveness -> Anf.Exit -> Life * List Int * List Int
 let exit ctx known ending =
   match ending with
@@ -97,7 +108,7 @@ let exit ctx known ending =
     let a = carried known yes
     let b = carried known no
     let live = Set.insert flag (Set.union a b)
-    ({ live = live, steps = [] }, discard ctx live a, discard ctx live b)
+    ({ live = live, steps = [] }, branchDrops ctx flag live a, branchDrops ctx flag live b)
   | _ ->
     let later =
       match ending with
@@ -112,23 +123,38 @@ type Backwards = {
   inherited : Liveness
 }
 
+enter : Owned.Context -> List Int -> Life -> Life
+let enter ctx params start =
+  match params with
+  | [] -> start
+  | _ ->
+    let slots = Set.fromList params
+    let inherited = Set.difference start.live slots
+    let steps =
+      // The decrease counts exactly the parameters in use.
+      if Set.size start.live - Set.size inherited = Set.size slots then
+        start.steps
+      else
+        List.append (List.map Owned.Drop (discard ctx slots start.live)) start.steps
+    { live = inherited, steps = steps }
+
 block : FunctionalOptimize.Options -> Dict Int Int -> Owned.Context -> Anf.Block -> Backwards -> Backwards
 let block options parents ctx source acc =
   let (ending, yes, no) = exit ctx acc.inherited source.exit
   let start =
     List.foldr (binding (options.borrow && options.callbacks) parents ctx) ending source.bindings
-  let params = Set.fromList source.label.params
-  let inherited = Set.difference start.live params
-  let unused = List.map Owned.Drop (discard ctx params start.live)
-  let all = List.append unused start.steps
+  let incoming = enter ctx source.label.params start
   let sizes =
-    if options.reuse then Reset.candidates parents ctx.loans ending.live all else Dict.empty
-  let steps = Reset.insert ctx.calls sizes all
+    if options.reuse then
+      Reset.candidates parents ctx.loans ending.live incoming.steps
+    else
+      Dict.empty
+  let steps = Reset.insert ctx.calls sizes incoming.steps
   let owned = {
     exit = source.exit,
     freeNo = [],
     freeYes = [],
-    inherited = inherited,
+    inherited = incoming.live,
     label = source.label,
     no = no,
     steps = steps,
@@ -141,7 +167,7 @@ let block options parents ctx source acc =
       acc.candidates
     else
       Dict.insert source.label.id sizes acc.candidates,
-    inherited = Dict.insert source.label.id inherited acc.inherited
+    inherited = Dict.insert source.label.id incoming.live acc.inherited
   }
 
 let loan acc pair =
