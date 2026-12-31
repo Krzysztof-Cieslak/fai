@@ -367,5 +367,16 @@
         "the back-edge carries a triple with one shared Int word"
       ]
     }
+  },
+  {
+    "module": "Pipeline",
+    "fault": "Generate an extra named fold loop solely because its operand types agree",
+    "before": "Some ([state, item], _, _) -> scalar state || scalar item",
+    "after": "Some ([state, item], _, _) -> scalar state || scalar item || state = item",
+    "tests": {
+      "ListFoldTests": [
+        "a named step on two records keeps the shared fold"
+      ]
+    }
   }
 ]

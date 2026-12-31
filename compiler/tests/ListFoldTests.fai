@@ -59,6 +59,20 @@ let retained source = inspect (compile source initial) 0 true (const false)
 
 let division = "let f xs = List.foldl (fun a x -> a / x) 60 xs"
 
+let choose seed =
+  "let choose a x = if a = x then a else x\nlet f xs = List.foldl choose " ++ seed ++ " xs"
+
+let shapeEdit _ =
+  let first = compile (choose "0") initial
+  let shared = compile (choose "\"\"") first.db
+  let restored = compile (choose "0") shared.db
+  Expect.all [
+    inspect first 1 false (convention Anf.Word),
+    inspect shared 0 true (const false),
+    Expect.isTrue "a uniform call removes the worker" (shared.output = (compile (choose "\"\"") initial).output),
+    Expect.isTrue "the concrete integer call recovers its loop" (restored.output = first.output)
+  ]
+
 let bounds _ =
   let run = compile division initial
   let (_, answer) = Query.get (FunctionalBackend.MemoryOf name) run.db
@@ -222,6 +236,9 @@ let tests = Test.describe "ordered folds over existing lists" [
   Test.test "recursive steps keep a direct call" recursiveStep,
   Test.test "a borrowing reader retains its direct entry" borrowed,
   Test.test "a named callback forwards its caller's row evidence" offsets,
+  Test.test "a generic named step follows its actual operand types across edits" shapeEdit,
+  Test.test "a named step on two records keeps the shared fold" (fun _ ->
+    retained "type Row = { value : Int }\nstep : Row -> Row -> Row\nlet step a x = { value = a.value / x.value }\nlet f xs = List.foldl step { value = 60 } xs"),
   Test.test "a literal carries both row offsets and the captured record once" capturedOffsets,
   Test.test "a straight-line step can recycle the original pair" rebuild,
   Test.test "the back-edge carries a triple with one shared Int word" sharedBox,
