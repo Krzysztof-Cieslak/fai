@@ -585,7 +585,7 @@ A `foreign` declaration calls native code, so its signature must name a capabili
 
 **Severity:** error
 
-A user `foreign` declaration's arguments and result are marshalled across a plain native ABI, so each must be `Int`, `Float`, `Bool`, or `String` (and the result may also be `Unit`). A richer type (a list, record, tuple, function, or type variable) cannot cross the boundary; wrap the native function so its signature uses only the supported types.
+A user `foreign` declaration's arguments and result are marshalled across a plain native ABI, so each must be `Int`, `Float`, `Bool`, `String`, `Bytes`, or `Unit`. A richer type (a list, record, tuple, function, or type variable) cannot cross the boundary; wrap the native function so its signature uses only the supported types.
 
 ## FAI6xxx — Contracts
 

@@ -16,7 +16,7 @@ let arity scheme = count scheme 0
 
 let portable ty =
   match ty with
-  | Poly.Apply name [] -> List.member name ["Int", "Float", "Bool", "String", "Unit"]
+  | Poly.Apply name [] -> List.member name ["Int", "Float", "Bool", "String", "Bytes", "Unit"]
   | _ -> false
 
 let capability effect =
@@ -56,7 +56,7 @@ let problems name visibility target inputs effect result =
   match unsupported with
   | Some ty ->
     let message =
-      prefix ++ "uses the type `" ++ TypeDisplay.show ty ++ "`, which cannot cross the FFI boundary (use `Int`, `Float`, `Bool`, or `String`)"
+      prefix ++ "uses the type `" ++ TypeDisplay.show ty ++ "`, which cannot cross the FFI boundary (use `Int`, `Float`, `Bool`, `String`, `Bytes`, or `Unit`)"
     Global.problem "FAI5003" message :: checked
   | None ->
     if target.symbol = "" || String.contains target.symbol "\0" then

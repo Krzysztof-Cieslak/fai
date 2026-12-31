@@ -2822,11 +2822,13 @@ server:
   symbol and explicit signature with a nonempty capability effect. Reject public or
   internal declarations, missing effects and unsupported ABI types. User calls marshal
   Int and Bool as 64-bit integers, Float as double and Unit as the empty value. Borrow
-  UTF-8 arguments as pointer and byte count. Copy a returned pointer and its
-  out-length into a Fai String before releasing arguments, including when the result
-  aliases an input. First-class and partial calls preserve that ABI. Only
-  authenticated standard sources use the raw host ABI. See [native inputs](CLI.md) for
-  library and object selection.
+  String and Bytes arguments as pointer and byte count. Copy a returned pointer and
+  its out-length into a Fai String or Bytes before releasing arguments, including
+  when the result aliases an input. A Bytes out-length slot is zeroed before the
+  call, so a null pointer, nonpositive length or unwritten length yields empty
+  bytes. First-class and partial calls preserve that ABI. Only authenticated
+  standard sources use the raw host ABI. See [native inputs](CLI.md) for library and
+  object selection.
 
 - **D138 Biased reference counting (the foundation for sharing across tasks).**
   Perceus counts (D2) are non-atomic, which is unsound once a value is reachable

@@ -6,6 +6,8 @@ let clock = "foreign \"clock_value\" now : Unit -> Int / { Clock }\n"
 
 let logger = "interface Logger 'e =\n  log : String -> Unit / 'e\n"
 
+let binaryInterface = "interface Binary =\n  echo : Bytes -> Bytes / { Binary }\n"
+
 let both =
   "both : (Unit -> Unit / 'e) -> (Unit -> Unit / 'e) -> Unit / 'e\nlet both a b = const (a ()) (b ())\n"
 
@@ -154,6 +156,8 @@ let tests = Test.describe "capability typing and dispatch" [
     DataTests.rejected "let f = { Option with get x = x }" "FAI3016"),
   Test.test "foreign declarations must name a real capability" (fun _ ->
     DataTests.rejected "foreign \"clock_value\" native : Int -> Int / { Missing }" "FAI5002"),
+  Test.test "a Bytes foreign declaration backs a capability interface" (fun _ ->
+    DataTests.typed (binaryInterface ++ "foreign \"bytes_echo\" nativeEcho : Bytes -> Bytes / { Binary }\nlet f = { Binary with echo b = nativeEcho b }") "M.Binary"),
   Test.test "a user declaration cannot use a native list" (fun _ ->
     DataTests.rejected "foreign \"echo\" echo : List Int -> Int / { Console }" "FAI5003"),
   Test.test "a method edit invalidates use and repairs cleanly" edits

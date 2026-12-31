@@ -46,6 +46,54 @@ let mixed _ =
     ]) batch.imports)
   | _ -> Expect.fail "missing foreign entry"
 
+let zeroSlotBefore symbol ops =
+  match ops with
+  | [] -> false
+  | Machine.Stack 0 :: Machine.Const Machine.I64 0 :: Machine.Store value base 0 :: Machine.Call sig args :: _ ->
+    sig.name = symbol && value = base + 1 && List.head (List.reverse args) = Some base
+  | _ :: rest -> zeroSlotBefore symbol rest
+
+let mixedBytes _ =
+  let source =
+    "foreign \"typed\" text : String -> Bytes -> String / { Console }\n" ++ "foreign \"raw\" binary : Bytes -> String -> Bytes / { Console }"
+  let result = compile source initial
+  match (Dict.get "M.text" result.output.objects, Dict.get "M.binary" result.output.objects) with
+  | (Some text, Some binary) ->
+    let params = [Machine.I64, Machine.I64, Machine.I64, Machine.I64, Machine.I64]
+    let entries =
+      List.member (Machine.signature "typed" params [
+        Machine.I64
+      ]) text.imports && List.member (Machine.signature "raw" params [Machine.I64]) binary.imports
+    let marshalling batch =
+      List.member (Machine.word "fai_marshal_string_ptr" 1) batch.imports && List.member (Machine.word "fai_marshal_string_len" 1) batch.imports && List.member (Machine.word "fai_marshal_bytes_ptr" 1) batch.imports && List.member (Machine.word "fai_marshal_bytes_len" 1) batch.imports
+    let results =
+      List.member (Machine.word "fai_marshal_string_result" 2) text.imports && List.member (Machine.word "fai_marshal_bytes_result" 2) binary.imports
+    let zeroed =
+      List.any (fun fn ->
+        List.any (fun block -> zeroSlotBefore "raw" block.ops) fn.blocks) binary.functions
+    Expect.isTrue "mixed String and Bytes entries marshal both layouts and zero the Bytes length slot" (List.isEmpty result.output.diagnostics && entries && marshalling text && marshalling binary && results && zeroed)
+  | _ -> Expect.fail "missing mixed foreign entry"
+
+let foreignBytesAlias _ =
+  let text ty =
+    "type Payload = " ++ ty ++ "\nforeign \"native\" f : Payload -> Payload / { Console }"
+  let asString = text "String"
+  let asBytes = text "Bytes"
+  let first = compile asString initial
+  let revision = compile asBytes first.db
+  let fresh = compile asBytes initial
+  let restored = compile asString revision.db
+  let names run =
+    match Dict.get "M.f" run.output.objects with
+    | Some batch -> List.map (fun sig -> sig.name) batch.imports
+    | None -> []
+  let uses run name = List.member name (names run)
+  let stringCalls run =
+    uses run "fai_marshal_string_ptr" && uses run "fai_marshal_string_len" && uses run "fai_marshal_string_result"
+  let bytesCalls run =
+    uses run "fai_marshal_bytes_ptr" && uses run "fai_marshal_bytes_len" && uses run "fai_marshal_bytes_result"
+  Expect.isTrue "a String and Bytes alias switch re-lowers and restores the emitted marshalling" (List.isEmpty first.output.diagnostics && List.isEmpty revision.output.diagnostics && revision.output = fresh.output && restored.output = first.output && first.output.objects <> revision.output.objects && List.member (FunctionalBackend.Lower name) revision.trace.runs && List.member (FunctionalBackend.Object name) revision.trace.runs && stringCalls first && bytesCalls revision && not (uses first "fai_marshal_bytes_ptr") && not (uses revision "fai_marshal_string_ptr") && stringCalls restored)
+
 let syntaxError source code start finish =
   let output = (compile source initial).output
   match output.diagnostics with
@@ -131,6 +179,8 @@ let tests = Test.describe "lowering boundaries and recovery" [
   Test.test "the automatic module keeps its scalar expansion" standard,
   Test.test "only user pipelines reduce to their operations" piping,
   Test.test "foreign alias arity changes match clean build and revert" foreignAlias,
+  Test.test "mixed String and Bytes marshalling uses both layouts" mixedBytes,
+  Test.test "a String and Bytes signature alias switch re-lowers and restores" foreignBytesAlias,
   Test.test "mixed marshalled fields keep the full declaration" mixed,
   Test.test "an exhaustive property match has no lowering error" (fun _ ->
     contract "$forall0" "forall x: (match Some x with | None -> false | Some value -> value = x)" (fun def ->

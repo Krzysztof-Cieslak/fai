@@ -18,9 +18,41 @@ foreign "fai_ffi_load" load : Unit -> Int / { Console }
 
 foreign "fai_ffi_noop" noop : Unit -> Unit / { Console }
 
+foreign "fai_ffi_bytes_id" bytesId : Bytes -> Bytes / { Console }
+
+foreign "fai_ffi_bytes_skip" bytesSkip : Int -> Bytes -> Bytes / { Console }
+
+foreign "fai_ffi_mixed" mixed : String -> Bytes -> Bytes / { Console }
+
+foreign "fai_ffi_null_bytes" nullBytes : Unit -> Bytes / { Console }
+
+foreign "fai_ffi_zero_length" zeroLength : Bytes -> Bytes / { Console }
+
+foreign "fai_ffi_negative_length" negativeLength : Bytes -> Bytes / { Console }
+
+foreign "fai_ffi_unwritten_length" unwrittenLength : Bytes -> Bytes / { Console }
+
+foreign "fai_ffi_bytes_checksum" bytesChecksum : Bytes -> Int / { Console }
+
+foreign "fai_ffi_bytes_frame" bytesFrame : Bytes -> Bytes / { Console }
+
+foreign "fai_ffi_bytes_tag" bytesTag : Bytes -> String / { Console }
+
 type Unary = Int -> Int / { Console }
 
 foreign "fai_ffi_increment" aliased : Unary
+
+let showBytes bytes = String.join "," (List.map Int.toString (Bytes.toList bytes))
+
+let doubleBytes steps acc =
+  if steps <= 0 then acc else doubleBytes (steps - 1) (Bytes.concat acc acc)
+
+let frameLoop n acc =
+  if n <= 0 then
+    acc
+  else
+    let framed = bytesFrame (Bytes.fromList [n % 256, 0, 255, 128])
+    frameLoop (n - 1) (acc + Bytes.length framed + bytesChecksum framed)
 
 public main : Runtime -> Unit / { Console }
 let main r =
@@ -36,4 +68,45 @@ let main r =
   let _ = Helper.apply store 42
   let _ = line (Int.toString (Helper.apply load ()))
   let _ = line (if Helper.apply noop () = () then "unit" else "wrong")
-  line (Int.toString (Helper.apply aliased 41))
+  let _ = line (Int.toString (Helper.apply aliased 41))
+  let _ = line (showBytes (bytesId Bytes.empty))
+  let _ = line (showBytes (Helper.apply bytesId (Bytes.fromList [0, 1, 0, 255])))
+  let binary = Bytes.fromList [255, 254, 128, 0]
+  let _ = line (showBytes (mixed "mixed" binary))
+  let _ = line (showBytes (Helper.apply bytesId binary))
+  let raw = Bytes.fromList [10, 20, 30, 40, 50]
+  let _ = line (showBytes (bytesSkip 2 raw))
+  let _ = line (showBytes (Helper.apply (bytesSkip 2) raw))
+  let _ = line (showBytes (bytesSkip 2 (Bytes.fromList [10, 20, 30, 40, 50])))
+  let _ = line (showBytes (nullBytes ()))
+  let _ = line (showBytes (zeroLength raw))
+  let _ = line (showBytes (negativeLength raw))
+  let _ = line (showBytes (unwrittenLength raw))
+  let _ = line (bytesTag binary)
+  let large =
+    doubleBytes 10 (Bytes.fromList [
+      0,
+      255,
+      128,
+      1,
+      254,
+      0,
+      127,
+      64,
+      192,
+      3,
+      253,
+      2,
+      16,
+      32,
+      48,
+      96,
+      160,
+      200,
+      240,
+      15
+    ])
+  let framedLarge = bytesFrame large
+  let _ =
+    line (Int.toString (Bytes.length large) ++ ":" ++ Int.toString (bytesChecksum large) ++ ":" ++ Int.toString (Bytes.length framedLarge) ++ ":" ++ Int.toString (bytesChecksum framedLarge))
+  line (Int.toString (frameLoop 32 0))

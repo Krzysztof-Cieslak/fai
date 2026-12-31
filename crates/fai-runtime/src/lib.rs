@@ -5872,8 +5872,9 @@ pub extern "C" fn fai_run_main_concurrent(entry: Value, runtime: Value) -> i32 {
 // ---------------------------------------------------------------------------
 // Marshalling glue for user `foreign` calls. A user foreign function uses a
 // plain native ABI rather than the raw Fai value ABI: each `Int`/`Bool` argument
-// arrives as an `int64_t`, a `Float` as a `double`, and a `String` as a borrowed
-// `(const char* ptr, int64_t len)` pair; the result is converted back. Codegen
+// arrives as an `int64_t`, a `Float` as a `double`, a `String` as a borrowed
+// `(const char* ptr, int64_t len)` pair, and `Bytes` as a borrowed
+// `(const uint8_t* ptr, int64_t len)` pair; the result is converted back. Codegen
 // emits these conversions around the call. (The built-in host capabilities are
 // not marshalled — they take/return raw Fai values directly.)
 // ---------------------------------------------------------------------------
@@ -5912,6 +5913,21 @@ pub extern "C" fn fai_marshal_string_len(v: Value) -> i64 {
     unsafe { string_bytes(v).len() as i64 }
 }
 
+/// A borrowed pointer to a Fai `Bytes` argument's bytes, valid for the duration
+/// of the foreign call (the caller keeps the buffer alive and drops it after).
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_marshal_bytes_ptr(v: Value) -> i64 {
+    // SAFETY: `v` is a boxed `Bytes` value.
+    unsafe { bytes_bytes(v).as_ptr() as i64 }
+}
+
+/// The byte length of a Fai `Bytes` argument (borrowing it).
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_marshal_bytes_len(v: Value) -> i64 {
+    // SAFETY: `v` is a boxed `Bytes` value.
+    unsafe { bytes_bytes(v).len() as i64 }
+}
+
 /// Builds a Fai `Bool` from a native `i64` result (`0` is `false`, else `true`).
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_marshal_bool_result(n: i64) -> Value {
@@ -5932,6 +5948,24 @@ pub unsafe extern "C" fn fai_marshal_string_result(ptr: i64, len: i64) -> Value 
     // SAFETY: the foreign contract guarantees `len` readable bytes at `ptr`.
     let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
     make_string(bytes)
+}
+
+/// Builds a fresh Fai `Bytes` by **copying** `len` bytes from a native `ptr` (a
+/// foreign Bytes result). The foreign function owns its buffer; the runtime only
+/// reads it, so the caller is responsible for freeing the native memory. A null
+/// pointer or a nonpositive length yields the empty `Bytes` value.
+///
+/// # Safety
+/// When `ptr` is nonzero and `len` is positive, `ptr` must point to at least
+/// `len` readable bytes for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fai_marshal_bytes_result(ptr: i64, len: i64) -> Value {
+    if ptr == 0 || len <= 0 {
+        return make_bytes(&[]);
+    }
+    // SAFETY: the foreign contract guarantees `len` readable bytes at `ptr`.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    make_bytes(bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -6251,6 +6285,8 @@ mod hash_tests;
 mod intrinsic_closure_tests;
 #[cfg(test)]
 mod linear_drop_tests;
+#[cfg(test)]
+mod marshal_bytes_tests;
 #[cfg(test)]
 mod pair_ops_tests;
 #[cfg(test)]

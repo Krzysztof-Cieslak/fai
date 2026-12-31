@@ -11,6 +11,10 @@ let marshal types args native values builder =
       let (ptr, a) = NativeOps.call "fai_marshal_string_ptr" [arg] builder
       let (len, b) = NativeOps.call "fai_marshal_string_len" [arg] a
       marshal rest more (Machine.I64 :: Machine.I64 :: native) (len :: ptr :: values) b
+    | Poly.Apply "Bytes" [] ->
+      let (ptr, a) = NativeOps.call "fai_marshal_bytes_ptr" [arg] builder
+      let (len, b) = NativeOps.call "fai_marshal_bytes_len" [arg] a
+      marshal rest more (Machine.I64 :: Machine.I64 :: native) (len :: ptr :: values) b
     | Poly.Apply "Bool" [] ->
       let (bit, a) = NativeOps.call "fai_marshal_bool" [arg] builder
       marshal rest more (Machine.I64 :: native) (bit :: values) a
@@ -31,6 +35,15 @@ let call spec args builder =
     let (ptr, b) = ScalarMachine.call sig (List.append inputs [slot]) a
     let (len, c) = Flow.emit Machine.I64 (Machine.Load Machine.I64 slot 0) b
     NativeOps.call "fai_marshal_string_result" [ptr, len] c
+  | Poly.Apply "Bytes" [] ->
+    // Zero the out-length slot so a callee that leaves it unwritten yields empty bytes.
+    let (slot, a) = NativeOps.stack 0 first
+    let (zero, b) = NativeOps.constant 0 a
+    let c = NativeOps.store zero slot 0 b
+    let sig = Machine.signature spec.symbol (List.append params [Machine.I64]) [Machine.I64]
+    let (ptr, d) = ScalarMachine.call sig (List.append inputs [slot]) c
+    let (len, e) = Flow.emit Machine.I64 (Machine.Load Machine.I64 slot 0) d
+    NativeOps.call "fai_marshal_bytes_result" [ptr, len] e
   | Poly.Apply "Bool" [] ->
     let sig = Machine.signature spec.symbol params [Machine.I64]
     let (bit, a) = ScalarMachine.call sig inputs first

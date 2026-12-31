@@ -41,6 +41,13 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   bounds. Reports include native result storage, cleanup callbacks and the
   ownership and layout needed to transfer buffers between Bytes and String.
   Compiler tests check zero-allocation guarantees and their ownership conditions.
+- `Bytes` is supported in user `foreign` declarations. A `Bytes` argument is
+  passed as a borrowed pointer and byte count like `String`, and a returned
+  buffer is copied into an owned `Bytes` value, with a null pointer or
+  nonpositive length yielding `Bytes.empty`. The out-length slot is zeroed
+  before the call, so a pointer returned without writing the length yields an
+  empty buffer. `FAI5003` now lists `Int`, `Float`, `Bool`, `String`, `Bytes`,
+  and `Unit` as supported types.
 
 ### Changed
 

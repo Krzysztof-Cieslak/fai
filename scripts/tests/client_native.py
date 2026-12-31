@@ -43,7 +43,9 @@ def foreign(test):
         static = [cc, "-c", "-fPIC", "fixture.c", "-o", obj]
     checked(shared, location, test.env)
     write(location / "fai.toml", '[native]\nlibrary-dirs=["."]\nlibraries=["fixture"]\n')
-    expected = "42\n42\n2.5\nfalse\ncafé\0😀\nhello\nowned buffer\n17\n42\nunit\n42\n".encode()
+    expected = ("42\n42\n2.5\nfalse\ncafé\0😀\nhello\nowned buffer\n17\n42\nunit\n42\n"
+                "\n0,1,0,255\n255,254,128,0\n255,254,128,0\n30,40,50\n30,40,50\n30,40,50\n\n\n\n\n"
+                "4:ff\n20480:2136064:20484:2447694\n26224\n").encode()
     assert checked([test.client, "--no-daemon", "-C", location, "run", "Main.fai"], location, test.env) == expected
     checked(static, location, test.env)
     write(location / "fai.toml", f'[native]\nobjects=["{obj}"]\n')
