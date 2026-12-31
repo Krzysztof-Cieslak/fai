@@ -2048,6 +2048,56 @@ untimed boundary-input answers are checked against the exact warm-worker hashes
 before publication. Contract changes require fresh measurements, never relabeling
 historical observations. See `docs/BENCHMARK.md` for the current workload matrix.
 
+### Branching collection histories
+
+For changes to collections, ownership, borrowing, reuse or layout that can
+affect collection costs, run the [branching histories](compiler/perceus/README.md#branching-histories).
+Compare the base and candidate with the same workload sources, target, seeds,
+widths and edit counts. Rebuild `measure` with each revision's own kit.
+For the focused check, use the assertion-enabled `fai` from §7 at the
+repository root:
+
+```sh
+mkdir -p target
+fai --no-local --frozen -C compiler/perceus build --bin measure --out "$PWD/target/measure"
+FAI_PERCEUS_PROGRAM="$PWD/target/measure" fai --no-daemon --no-local --frozen \
+  -C compiler/perceus test --deny-focused --seed 42 --count 128 --max-size 100 --match histories tests
+```
+
+For each affected workload, compare an exclusive path (`linear`), discarded
+siblings (`fork`) and retained siblings (`keep`). Compare `recover` with
+`fork` at the same count to isolate one extra edit after releasing the children.
+Use `chain`, `split` and `random` to vary ancestry while retaining every
+version. Vary the edit count at fixed width and test both sides of carry
+or growth boundaries. A zero-edit run measures setup and observation,
+except in `recover`, which still performs the last edit. Save each answer
+(stdout) and allocation report (stderr) with its inputs. For example:
+
+```sh
+for policy in linear fork keep recover chain split random; do
+  for edits in 0 1 64 256; do
+    FAI_WORKERS=1 FAI_REPORT_ALLOCATIONS=1 target/measure "deque:$policy:4092" "$edits"
+  done
+done
+```
+
+Compiler CI runs the named tests. For performance PRs in this area, run
+Valgrind/Callgrind separately on Linux to count actual work. Set
+`FAI_BENCH_COMPILER` to the matching release kit's `bin/fai` and keep
+the executable unstripped:
+
+```sh
+"$FAI_BENCH_COMPILER" --no-local --frozen -C compiler/perceus build --bin measure --out "$PWD/target/measure-release"
+python3 -B scripts/perceus_work.py target/measure-release
+```
+
+Recheck which functions the profiler counts if lowering changes. Follow the
+[published baseline and replay protocol](https://gist.github.com/Krzysztof-Cieslak/b900fc0de4dcc051d55e396cedab6875/5fd3e1f624a6a52b1f95397d01ed8a0d985dd8a7#file-methods-md)
+for separate RSS and repeated, interleaved timing runs without counters or
+profiling. Timings are informational. Report both revisions, kit identities,
+inputs, checked answers, work and storage deltas (§13), timing variation and
+any unmeasured cases in the PR. Link the raw observations and replay commands.
+
 ## 10. Diagnostics & error codes
 
 - Every diagnostic has: a stable **code** (`FAInnnn`), a **severity**, a
@@ -2700,6 +2750,17 @@ test; under-testing a phase is a defect, not a shortcut.
   Runtime-owned storage must remain bounded even after values die; large buffers
   keep prompt final-drop release. These counters exclude OS page rounding and the
   host allocator's own arenas, so measure process RSS separately too.
+- **Check snapshots and last-use updates.** For the [§9 histories](#branching-collection-histories),
+  compare each version with an independent model and revisit ancestors and
+  siblings after later edits. Keep generation and model checks outside the
+  allocation window. Report work (e.g. carries or comparisons), allocation
+  requests and bytes, buffer copies, peak live objects and bytes, retained
+  backing and process RSS separately. A rehash can move every entry with
+  zero defensive copies. Bound peak storage with a fixed live set, account
+  for deliberately retained versions and their index, and check that live
+  objects and bytes return to baseline after release. Flag a lost in-place
+  update on an exclusively owned path as a regression even if reference-count
+  traffic falls.
 - **Every bug fix ships with a regression test** that fails before the fix and
   passes after.
 - **Tests are deterministic and reviewed.** No reliance on `HashMap` iteration
