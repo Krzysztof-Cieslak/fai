@@ -198,3 +198,24 @@ items, another `b` pushes cost `C(n + b) − C(n)` carries on one path.
 At a full boundary, `b` independent children each cross the same `h`
 levels, even if each child dies immediately. A saved cell can supply
 storage on an exclusive path; it cannot eliminate work on future siblings.
+
+[TreeHistoryTests](tests/TreeHistoryTests.fai) compares vectors with lists,
+heaps with multisets and ordered maps and sets with distinct entries.
+Popping any least-priority pair is valid, including one of several equal
+pairs. A merge may use two versions with a shared ancestor, or one version
+twice. [TreeBranchTests](tests/TreeBranchTests.fai) checks native costs:
+
+| Workload | Guarantee |
+|---|---|
+| `vector` | Replacing the last slot copies one array per shared level. It copies no arrays on the final exclusive edit. |
+| `extend` | Pushing past a full root shares the old root and adds a new root and one path. |
+| `heap` | Merging a singleton whose key exceeds every other key visits the right spine. Rank `r` requires at least `2ʳ − 1` entries. |
+| `related` | Merging heaps of ranks `a` and `b` compares at most `a + b − 1` pairs of nonempty roots. The second heap remains shared. |
+| `dict` | Replacing the minimum key's value copies at most a search path, with no rotations. |
+| `set` | A new minimum can rebalance the path. After release only the new entry needs storage. |
+| `removeMiddle` | The middle key of a descending `2ᵏ − 2` build exercises minimum promotion. The last exclusive removal needs no fresh nodes. |
+
+The optional profiles count vector levels and heap comparisons. For ordered
+updates they distinguish entries into balancing or promotion helpers from
+iterations of the loops inside those helpers. A separate zero-edit run
+accounts for input construction.

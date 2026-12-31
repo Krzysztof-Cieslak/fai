@@ -101,12 +101,69 @@ def deques(program):
                    "initialCarries": initial, "carries": pushed, "borrows": pulled}
 
 
+def additional(program, key, count, zero, answer, names):
+    """Count the same input construction separately from the additional edits."""
+    base = profile(program, key, 0, zero, names)
+    visits = profile(program, key, count, answer, names)
+    extra = {name: visits[name] - base[name] for name in names}
+    check(min(extra.values()) >= 0, f"{key}: setup changed: {base} -> {visits}")
+    return {"key": key, "edits": count, "answer": answer, "calls": visits,
+            "setup": base, "additional": extra}
+
+
+def trees(program):
+    count = 64
+    for height in (1, 2, 3):
+        for offset in (0, 1):
+            key = f"vector:fork:{32**height + offset}"
+            answer = count * (count + 1) // 2
+            visits = profile(program, key, count, answer, ["Vector.set", "Vector.put"])
+            check(visits == {"Vector.set": count, "Vector.put": (height + offset) * count},
+                  f"{key}: expected one visit per level, got {visits}")
+            yield {"key": key, "edits": count, "answer": answer, "calls": visits}
+
+    for width in (62, 1022, 4094):
+        for name in ("heap", "related"):
+            key = f"{name}:fork:{width}"
+            other = 1 if name == "heap" else width + 1
+            answer = width + count * (width + other)
+            row = additional(program, key, count, width, answer,
+                             ["PriorityQueue.mergeUnder", "PriorityQueue.merge"])
+            # Each nonempty comparison descends one right spine. Each
+            # public merge has one further call with an empty input.
+            comparisons = row["additional"]["PriorityQueue.mergeUnder"]
+            limit = (width + 1).bit_length() + (other + 1).bit_length() - 3
+            check(count <= comparisons <= limit * count and
+                  row["additional"]["PriorityQueue.merge"] == comparisons + count,
+                  f"{key}: inconsistent merge visits: {row}")
+            yield row
+
+        # These are entries into balancing and minimum-promotion helpers.
+        # A tail loop inside a helper does not create another call.
+        for name, change in (("dict", 0), ("set", 1), ("removeMiddle", -1)):
+            key = f"{name}:fork:{width}"
+            if name == "dict":
+                row = additional(program, key, count, 0, count * (count + 1) // 2,
+                                 ["Dict.descend", "Dict.balance"])
+                check(row["setup"]["Dict.balance"] and
+                      row["additional"] == {"Dict.descend": count, "Dict.balance": 0},
+                      f"{key}: replacing a value required rebalancing: {row}")
+            else:
+                answer = width + count * (width + change)
+                row = additional(program, key, count, width, answer, ["Set.balance", "Set.takeMin"])
+                check(row["additional"]["Set.takeMin"] == (count if change < 0 else 0)
+                      and row["additional"]["Set.balance"] > 0,
+                      f"{key}: missing rotation or promotion path: {row}")
+            yield row
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("program", type=Path, help="unstripped native measure executable")
     program = parser.parse_args().program.resolve(strict=True)
-    for row in deques(program):
-        print(json.dumps(row), flush=True)
+    for group in (deques, trees):
+        for row in group(program):
+            print(json.dumps(row), flush=True)
 
 
 if __name__ == "__main__":

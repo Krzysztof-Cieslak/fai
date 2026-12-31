@@ -3,6 +3,7 @@
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import perceus_work as work
@@ -30,3 +31,13 @@ class HistoryWork(unittest.TestCase):
 
     def test_sixty_four_successive_pushes_cross_sixty_seven_levels(self):
         self.assertEqual(work.carries(4092 + 64) - work.carries(4092), 67)
+
+    def test_repeated_visits_exclude_initial_construction(self):
+        with patch.object(work, "profile", side_effect=[{"visit": 253}, {"visit": 573}]):
+            row = work.additional("measure", "heap:fork:62", 64, 62, 4094, ["visit"])
+        self.assertEqual(row["additional"], {"visit": 320})
+
+    def test_lost_setup_work_invalidates_a_pair(self):
+        with patch.object(work, "profile", side_effect=[{"visit": 253}, {"visit": 0}]):
+            with self.assertRaisesRegex(ValueError, "setup changed"):
+                work.additional("measure", "heap:fork:62", 64, 62, 4094, ["visit"])

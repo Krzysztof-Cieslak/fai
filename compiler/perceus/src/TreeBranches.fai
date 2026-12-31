@@ -1,0 +1,64 @@
+module TreeBranches
+
+let last _ v = Option.withDefault (-1) (Vector.last v)
+
+let replace i v =
+  match Vector.set (Vector.length v - 1) i v with
+  | None -> Vector.empty
+  | Some changed -> changed
+
+let zeros width = Vector.init width (fun _ -> 0)
+
+let vector mode width n = Branching.run mode n replace last (zeros width)
+
+let extend mode width n =
+  Branching.run mode n Vector.push (fun i v -> Vector.length v + last i v) (zeros width)
+
+let build i width q = if i >= width then q else build (i + 1) width (PriorityQueue.insert i i q)
+
+let heapSize _ q = PriorityQueue.size q
+
+// The inserted priority exceeds every existing priority. The singleton
+// must descend the entire right spine of the initial heap.
+let heap mode width n =
+  let attach i q = PriorityQueue.merge q (PriorityQueue.singleton (65536 + i) i)
+  Branching.run mode n attach heapSize (build 0 width PriorityQueue.empty)
+
+// Both inputs of the first merge share untouched subtrees. Reusing this
+// same secondary parent bounds logical growth even along a long chain.
+let related mode width n =
+  let root = build 0 width PriorityQueue.empty
+  let sibling = PriorityQueue.insert 65536 0 root
+  Branching.run mode n (fun _ q -> PriorityQueue.merge q sibling) heapSize root
+
+let dictionary i d = if i = 0 then d else dictionary (i - 1) (Dict.insert i 0 d)
+
+let overwrite mode width n =
+  Branching.run mode n (fun i d ->
+    Dict.insert 1 i d) (fun _ d -> Dict.getOr (-1) 1 d) (dictionary width Dict.empty)
+
+let elements i s = if i = 0 then s else elements (i - 1) (Set.insert i s)
+
+let setSize _ s = Set.size s
+
+let insert mode width n =
+  Branching.run mode n (fun i s -> Set.insert (-i) s) setSize (elements width Set.empty)
+
+// For descending builds of size 2^k - 2, the middle key has two
+// children. Removing it promotes the minimum of the right subtree.
+let remove mode width n =
+  let middle = if width = 1 then 1 else width / 2
+  let read i s = if Set.member middle s = (i = 0) then Set.size s else -1
+  Branching.run mode n (fun _ s -> Set.remove middle s) read (elements width Set.empty)
+
+internal select : String -> Option Branching.Work
+let select name =
+  match name with
+  | "vector" -> Some vector
+  | "extend" -> Some extend
+  | "heap" -> Some heap
+  | "related" -> Some related
+  | "dict" -> Some overwrite
+  | "set" -> Some insert
+  | "removeMiddle" -> Some remove
+  | _ -> None
