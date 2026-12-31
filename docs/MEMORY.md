@@ -2210,7 +2210,16 @@ server:
     checks its value independently of capacity and ownership. The private
     `no-element-ranges` control retains ordinary slot conversions, while
     `shadow-bounds` checks the loaded tag and the encoded value's round trip.
-    Keep the ordinary element scan on final release of an integer array.
+    At the original drop a separate, per-register result can prove all
+    initialized elements immediate. Only the exact one-local-owner header
+    permits clearing the count and freeing storage directly. Other counts
+    and published values use the ordinary runtime drop. Keep the result
+    separate from type-based array release: a length-preserving update
+    can introduce a box, and a proven append says nothing about earlier
+    slots. A caller can own a generated result while lending it to both
+    scans. The private `no-int-array-drop` control disables only this
+    release choice. `shadow-bounds` verifies the uniform array descriptor
+    and each initialized slot before the direct free.
     One nested layer can carry the guarantee for each inner array. The
     enclosing slots still own those arrays. For a single-use literal
     callback passed directly to the standard `Array.foldl`, bind the

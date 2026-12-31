@@ -13,6 +13,26 @@ let ranges ctx =
   ]
   RuntimeStats.bounded "sharedRange" 2 512 (fun n -> n * 3 * 4095 * 2048) check ctx
 
+let forks ctx =
+  let check n stats = Expect.all [
+    count "one copy per branch" (2 * n) stats.arrayCopies,
+    count "one source, two copies and one full-width box" (4 * n) stats.allocations,
+    count "both siblings coexist with the original" 4 stats.peakLiveObjects
+  ]
+  RuntimeStats.bounded "integerForks" 6 300 identity check ctx
+
+let published ctx =
+  let total = IntegerBuffers.published ctx.runtime.concurrency 4097
+  count "the original survives the other task's boxed write" (4097 * 4096) total
+
+let queued ctx =
+  let total = IntegerBuffers.queued ctx.runtime.concurrency 4097
+  count "the queued owner survives the local release" (4097 * 4096) total
+
+let prefix n =
+  let expected = if n <= 0 then 0 else 1 + n % 31
+  count "only initialized slots participate" expected (IntegerBuffers.prefix n)
+
 let mixed (offset, choice) =
   let original = Array.range 0 17
   let i = Int.and offset 15
@@ -81,9 +101,21 @@ let edits name copies =
   ]
   RuntimeStats.bounded name 2 512 answer check
 
-tests : Test.Suite Test.Context { Env, ProcessHost.Process }
+tests : Test.Suite Test.Context { Concurrency, Env, ProcessHost.Process }
 let tests = Test.describe "integer array storage" [
   Test.test "two traversals retain exactly one source" ranges,
+  Test.test "narrow and boxed siblings release independently at both ends and the middle" forks,
+  Test.test "a published buffer with one remaining reference keeps its shared count" published,
+  Test.test "a queued buffer remains valid after the sender's last scan" queued,
+  Test.test "an empty reservation has no slots to release" (fun _ -> prefix 0),
+  Test.test "a singleton reservation initializes its only slot" (fun _ -> prefix 1),
+  Test.test "the last pooled reservation can retain a short prefix" (fun _ -> prefix 60),
+  Test.test "the first unpooled reservation can retain a short prefix" (fun _ -> prefix 61),
+  Test.test "a short prefix below the mapping boundary" (fun _ -> prefix 2043),
+  Test.test "a short prefix at the mapping boundary" (fun _ -> prefix 2044),
+  Test.test "a short prefix beyond the mapping boundary" (fun _ -> prefix 2045),
+  Test.property "an arbitrary reservation leaves spare capacity untouched" Test.int (fun n ->
+    prefix (Int.and n 8191 - 1)),
   Test.test "a nested fold retains and releases both matrices" products,
   Test.test "the dynamic program updates one private row" (edits "privateEditRow" 0),
   Test.test "the dynamic program copies a shared row once" (edits "sharedEditRow" 1),

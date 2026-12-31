@@ -982,10 +982,14 @@ operations. Single-buffer scans keep their shorter predicate lifetimes. Growth,
 replacement and nested loops keep ordinary layout reads; all reference-count
 operations and owner release positions remain in place.
 Known `Array Bool`, `Array Char`, `Array Unit` and raw `Array Float` values
-release their final buffer without scanning element slots. Their element class
-guides emission for both native objects and worker images. Int arrays,
-unknown elements and nested arrays retain child release; shared buffers
-still wait for their final owner.
+release their final buffer without scanning element slots. An `Array Int`
+can do the same when the bounded file analysis proves every initialized
+slot of that exact value immediate. Updates need their own proof. Both
+native objects and worker images check for one local owner at the original
+drop. Unknown contents, outer arrays of buffers and published owners keep
+ordinary release. The private `no-int-array-drop` control leaves read and
+write specialization enabled; `shadow-bounds` checks the descriptor and
+each initialized tag before a direct free.
 Typed Bool, Char and Unit array reads return tagged words without acquiring
 references. An in-place overwrite can skip reading and releasing the old
 word. The array itself retains its ownership and bounds checks.
