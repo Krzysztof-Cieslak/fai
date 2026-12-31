@@ -1,0 +1,101 @@
+module HashHistoryTests
+
+// Enumeration order depends on capacity and placement. The same models
+// as the ordered tables check contents, including left-biased unions.
+let dictionary steps =
+  TreeHistoryTests.maps {
+    empty = HashDict.empty,
+    entries = fun d -> List.sort (HashDict.toList d),
+    insert = HashDict.insert,
+    remove = HashDict.remove,
+    size = HashDict.size,
+    union = HashDict.union
+  } steps
+
+let elements steps =
+  TreeHistoryTests.sets {
+    empty = HashSet.empty,
+    entries = fun s -> List.sort (HashSet.toList s),
+    insert = HashSet.insert,
+    remove = HashSet.remove,
+    size = HashSet.size,
+    union = HashSet.union
+  } steps
+
+let cluster () = List.map HashBranches.cluster (List.range 0 6)
+
+let remove k xs = List.filter (fun x -> x <> k) xs
+
+let shiftedEntries _ =
+  let keys = cluster ()
+  let entry x = (x, 9223372036854775807 - x)
+  let source = HashDict.fromList (List.map entry keys)
+  let first = HashDict.remove 9 source
+  let middle = HashDict.remove 33 source
+  let next = HashDict.remove 44 first
+  let same d xs =
+    let present k = HashDict.get k d = Some (9223372036854775807 - k)
+    List.all present xs && List.sort (HashDict.toList d) = List.map entry xs
+  Expect.all [
+    Expect.isTrue "two shifted gaps" (same next (remove 44 (remove 9 keys))),
+    Expect.isTrue "first sibling" (same first (remove 9 keys)),
+    Expect.isTrue "second sibling" (same middle (remove 33 keys)),
+    Expect.isTrue "all original probe chains still work" (same source keys)
+  ]
+
+let shiftedElements _ =
+  let keys = cluster ()
+  let source = HashSet.fromList keys
+  let first = HashSet.remove 9 source
+  let middle = HashSet.remove 33 source
+  let next = HashSet.insert 9 first
+  let same s xs = List.all (fun k -> HashSet.member k s) xs && List.sort (HashSet.toList s) = xs
+  Expect.all [
+    Expect.isTrue "a removed key can be reinserted" (same next keys),
+    Expect.isTrue "first sibling" (same first (remove 9 keys)),
+    Expect.isTrue "second sibling" (same middle (remove 33 keys)),
+    Expect.isTrue "the original run crosses the table boundary" (same source keys)
+  ]
+
+let replacement _ =
+  let entries = List.map (fun i -> (i, i)) (List.range 0 96)
+  let root = HashDict.fromList entries
+  let a = HashDict.insert 0 1 root
+  let b = HashDict.updateOr 0 (fun _ -> 1) 0 root
+  let c = HashDict.insert (-1) 42 root
+  let items d = List.sort (HashDict.toList d)
+  let changed = (0, 1) :: List.tail entries
+  Expect.all [
+    Expect.isTrue "both replacements change just the existing value" (items a = changed && items b = changed),
+    Expect.isTrue "the absent key is new" (items c = (-1, 42) :: entries),
+    Expect.isTrue "the threshold snapshot still has its original value" (items root = entries)
+  ]
+
+let duplicate _ =
+  let keys = List.range 0 96
+  let root = HashSet.fromList keys
+  let a = HashSet.insert 0 root
+  let b = HashSet.insert (-1) root
+  let c = HashSet.remove 0 a
+  let same s xs = HashSet.size s = List.length xs && List.sort (HashSet.toList s) = xs
+  Expect.all [
+    Expect.isTrue "the duplicate appears just once" (same a keys && same c (List.tail keys)),
+    Expect.isTrue "a sibling has a new key" (same b (-1 :: keys)),
+    Expect.isTrue "the original has no new key" (same root keys)
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "hash table histories" [
+  Test.property "unordered dictionary branches preserve old values and keys" HistoryTests.traces (fun t ->
+    dictionary t.steps),
+  Test.property "unordered set branches conserve membership" HistoryTests.traces (fun t ->
+    elements t.steps),
+  Test.test "unions of related hash dictionaries keep the left value" (fun _ ->
+    dictionary TreeHistoryTests.overlap),
+  Test.test "unions of overlapping hash sets preserve deleted siblings" (fun _ ->
+    elements TreeHistoryTests.overlap),
+  Test.test "dictionary deletion repairs a wrapping run independently on both paths" shiftedEntries,
+  Test.test "set deletion and reinsertion preserve a wrapping run" shiftedElements,
+  Test.test "dictionary replacement and insertion branch at the growth threshold" replacement,
+  Test.test "duplicate and fresh set insertions branch at the growth threshold" duplicate
+]

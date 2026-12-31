@@ -199,6 +199,8 @@ At a full boundary, `b` independent children each cross the same `h`
 levels, even if each child dies immediately. A saved cell can supply
 storage on an exclusive path; it cannot eliminate work on future siblings.
 
+### Shared tree paths
+
 [TreeHistoryTests](tests/TreeHistoryTests.fai) compares vectors with lists,
 heaps with multisets and ordered maps and sets with distinct entries.
 Popping any least-priority pair is valid, including one of several equal
@@ -219,3 +221,26 @@ The optional profiles count vector levels and heap comparisons. For ordered
 updates they distinguish entries into balancing or promotion helpers from
 iterations of the loops inside those helpers. A separate zero-edit run
 accounts for input construction.
+
+### Hash table growth
+
+[HashHistoryTests](tests/HashHistoryTests.fai) uses the same independent
+models as the ordered tables, sorting the enumerated items first. It also
+checks every lookup after deleting keys in a probe chain that wraps from
+bucket seven to bucket zero. [HashBranchTests](tests/HashBranchTests.fai)
+checks live storage, defensive copies and reuse on the final edit.
+
+`hashDict` and `hashSet` insert distinct absent keys. At 95 entries in
+128 buckets, a shared insertion copies the current buffer. At 96 entries
+it places the existing entries into a new reservation of 512 or 256 slots
+respectively. The latter records **zero** array copies. The number of
+existing entries placed and the bytes allocated expose the work that
+this counter misses. The next 64 sequential inserts need just one growth;
+64 children of the 96-entry version can repeat that growth 64 times.
+
+At the same boundary, `overwrite` and `duplicate` exercise `insert` with
+an existing key. The current implementation tests the load before probing.
+`update` writes the same dictionary value with `HashDict.updateOr`, which
+finds the hit first and avoids growth. The profiles report these paths
+separately. For `shiftDict` and `shiftSet` use width six. Every first-key
+removal tests five displaced slots and copies at most one shared buffer.

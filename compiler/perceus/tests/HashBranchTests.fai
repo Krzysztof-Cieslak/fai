@@ -1,0 +1,100 @@
+module HashBranchTests
+
+let count = RuntimeStats.count
+
+let key = BranchingTests.key
+
+let buffer capacity = 32 + 8 * capacity
+
+let root width entry = 24 + width * entry + buffer 128
+
+let score width n = width + n * (width + 1) + BranchingTests.sum n
+
+// At 95 and 96 entries both tables have 128 buckets. The former copies
+// the shared array; the latter rehashes into a different reservation.
+// Either way each child adds just a wrapper, one buffer and one entry.
+let children name entry width capacity ctx =
+  let grow = capacity > 128
+  let child = 24 + entry + buffer capacity
+  let extra = if grow then child else 24 + entry
+  let check base =
+    let fixed n stats = Expect.all [
+      count "a shared write copies only without growth" (if grow then 0 else n) stats.arrayCopies,
+      count "no reconstructed entries, including on last use" (base.allocatedBytes + n * child + extra) stats.allocatedBytes,
+      count "only the root and one branch" (root width entry + child) stats.peakLiveBytes
+    ]
+    let kept n stats =
+      let index = buffer (n + 1)
+      Expect.all [
+        count "one root array and three objects per child" (base.allocations + 1 + n * 3) stats.allocations,
+        count "all unchanged entries are shared" (root width entry + index + n * child) stats.peakLiveBytes,
+        count "only the shared non-growing tables copy" (if grow then 0 else n) stats.arrayCopies
+      ]
+    Expect.all [
+      RuntimeStats.bounded (key name "recover" width) 4 256 (fun n ->
+        score width (n + 1)) fixed ctx,
+      RuntimeStats.measure ctx (key name "keep" width) 64 (score width 64) (kept 64)
+    ]
+  RuntimeStats.measure ctx (key name "fork" width) 0 width check
+
+// A linear sequence crosses the threshold once. There is room for all
+// remaining edits in that reservation even for the smaller growth factor.
+let linear name entry capacity ctx =
+  let n = 64
+  let check base =
+    RuntimeStats.measure ctx (key name "linear" 96) n (96 * (n + 1) + 2 * BranchingTests.sum n) (fun stats -> Expect.all [
+      count "no array copies" 0 stats.arrayCopies,
+      count "one growth buffer and one entry and wrapper per insert" (base.allocatedBytes + buffer capacity + (entry + 24) * n) stats.allocatedBytes
+    ])
+  RuntimeStats.measure ctx (key name "linear" 96) 0 96 check
+
+let replacement ctx =
+  let check base =
+    let inspect n stats = Expect.all [
+      count "each sibling copies the current buffer; the last use is exclusive" n stats.arrayCopies,
+      count "the callback replaces the entry without growing" (base.allocatedBytes + n * (buffer 128 + 48) + 24) stats.allocatedBytes,
+      count "only one extra path" (root 96 24 + buffer 128 + 48) stats.peakLiveBytes
+    ]
+    RuntimeStats.bounded "update:recover:96" 4 256 (fun n -> 96 + (n + 1) * 97) inspect ctx
+  RuntimeStats.measure ctx "update:fork:96" 0 96 check
+
+let duplicate ctx =
+  let inspect n stats = Expect.all [
+    count "no slot write on a duplicate below the threshold" 0 stats.arrayCopies,
+    Expect.isTrue "at most an extra wrapper" (stats.peakLiveBytes <= root 95 16 + 24)
+  ]
+  RuntimeStats.bounded "duplicate:fork:95" 4 256 (fun n -> 95 * (n + 1)) inspect ctx
+
+// A hit can take the current pre-probe growth path. Bound its cost
+// without requiring a future implementation to grow on a hit.
+let hit name entry capacity replacementBytes change ctx =
+  let limit = buffer capacity + 24 + replacementBytes
+  let check base =
+    let inspect n stats = Expect.all [
+      Expect.isTrue "unchanged entries are shared" (stats.allocatedBytes <= base.allocatedBytes + n * limit),
+      Expect.isTrue "one additional table at most" (stats.peakLiveBytes <= root 96 entry + limit)
+    ]
+    let answer n = 96 + n * (96 + change)
+    RuntimeStats.bounded (key name "fork" 96) 4 256 answer inspect ctx
+  RuntimeStats.measure ctx (key name "fork" 96) 0 96 check
+
+let shift name ctx =
+  let inspect n stats =
+    count "at most one copy across five shifts, none on final removal" n stats.arrayCopies
+  RuntimeStats.bounded (key name "recover" 6) 4 256 (fun n -> 6 + (n + 1) * 5) inspect ctx
+
+tests : Test.Suite Test.Context { Env, ProcessHost.Process }
+let tests = Test.describe "native hash histories" [
+  Test.test "dictionary siblings stop one entry short of rehashing" (children "hashDict" 24 95 128),
+  Test.test "set siblings stop one entry short of rehashing" (children "hashSet" 16 95 128),
+  Test.test "each dictionary sibling can grow without rebuilding 96 entries" (children "hashDict" 24 96 512),
+  Test.test "each set sibling can grow without rebuilding 96 entries" (children "hashSet" 16 96 256),
+  Test.test "successive dictionary inserts need just one larger buffer" (linear "hashDict" 24 512),
+  Test.test "successive set inserts need just one larger buffer" (linear "hashSet" 16 256),
+  Test.test "updateOr on a retained threshold hit never grows" replacement,
+  Test.test "replacement at the growth threshold shares unchanged entries" (hit "overwrite" 24 512 24 1),
+  Test.test "duplicate threshold inserts share all existing set entries" (hit "duplicate" 16 256 0 0),
+  Test.test "a duplicate below the set threshold does not write any slot" duplicate,
+  Test.test "dictionary deletion copies one buffer for an entire wrapping cluster" (shift "shiftDict"),
+  Test.test "set deletion copies one buffer for an entire wrapping cluster" (shift "shiftSet")
+]
