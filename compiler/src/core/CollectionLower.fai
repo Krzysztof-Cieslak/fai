@@ -212,9 +212,9 @@ let input body builder =
     let (next, b) = oneMore ctx.site i a
     (item, next, b)
 
-// A tuple parameter without a whole-value binder reads only the two
-// fields. It can project them from Full itself. An as-pattern or indirect
-// call needs an actual tuple with its own tag and independent ownership.
+// A tuple parameter without a whole-value binder can take the two owners
+// in registers. An as-pattern or indirect call needs an actual tuple with
+// its own tag and independent ownership.
 let projectionsOnly ctx =
   match ctx.loop.consumer with
   | Pipeline.Fold (Pipeline.Literal _ { parameters = [_, Functional.Pattern _ (Functional.TuplePattern [_, _] | Functional.Any)] | _ }) _ ->
@@ -222,19 +222,17 @@ let projectionsOnly ctx =
   | _ -> false
 
 let hashItem ctx kind slot builder =
-  let field ty = Anf.typedField (Some 1) (Some ty) ctx.site slot
-  match kind with
-  | Pipeline.Key ty ->
+  let field ty i width =
     // A Float instantiation still has the generic constructor's boxed layout.
-    let stored = if ty = Poly.atom "Float" then Poly.Parameter 0 else ty
-    field stored 0 1 builder
-  | Pipeline.Entry ->
-    if projectionsOnly ctx then
-      (slot, builder)
-    else
-      let (key, a) = field (Poly.Parameter 0) 0 2 builder
-      let (value, b) = field (Poly.Parameter 1) 1 2 a
-      Anf.add ctx.site Anf.Word (Anf.Make 0 [key, value]) b
+    let stored = if ty = Poly.atom "Float" then Poly.Parameter i else ty
+    Anf.typedField (Some 1) (Some stored) ctx.site slot i width
+  match kind with
+  | Pipeline.Key ty -> field ty 0 1 builder
+  | Pipeline.Entry k v ->
+    let (key, a) = field k 0 2 builder
+    let (value, b) = field v 1 2 a
+    let layout = if projectionsOnly ctx then Anf.Fields 2 else Anf.Word
+    Anf.product ctx.site layout [key, value] b
 
 // Both verified tables contain (count, slots). Empty is immediate; Full
 // stores one or two uniform fields, even for a concrete Float. The cursor
@@ -303,7 +301,7 @@ let generate ctx keys shape =
       // projections after callback inlining. Whole-value uses block removal.
       let local =
         match ctx.loop.source with
-        | Pipeline.HashSlots _ Pipeline.Entry ->
+        | Pipeline.HashSlots _ (Pipeline.Entry _ _) ->
           if ctx.options.constructors && ctx.options.spread && not (projectionsOnly ctx) then
             LocalCells.optimize fn
           else
@@ -347,7 +345,8 @@ let prepare owner names ctx zero builder =
     ({ cursor = xs, limit = zero, source = zero }, a)
   | Pipeline.HashSlots id _ ->
     let (table, a) = read id builder
-    let (slots, b) = Anf.project ctx.site table 1 2 a
+    let array = Poly.Apply "Array" [Poly.Parameter 0]
+    let (slots, b) = Anf.typedField (Some 0) (Some array) ctx.site table 1 2 a
     let (n, c) = NativeRule.emit ctx.site DataOp.Length [slots] b
     ({ cursor = n, limit = zero, source = slots }, c)
   | Pipeline.Chunks _ | Pipeline.MappedChunks _ _ _ ->

@@ -99,9 +99,12 @@ retired; IDs are not reused).
   For an explicit `List.foldl` over a hash enumeration, the compiler checks
   both private constructor layouts before generating a descending loop.
   The table expression stays at its original site, including at a single-use
-  binding before callback and seed evaluation. Only field projections can
-  read a dictionary slot as a pair. A whole-value use receives a normal tuple
-  with independent ownership. Shared lists retain their original construction.
+  binding before callback and seed evaluation. A destructuring callback
+  can take the two entry fields directly. The bucket array and the entry's
+  generic payloads have uniform slots, even when the payload is a Float.
+  The memory query uses this evidence to rule out projection boxes.
+  A whole-value use receives a normal tuple with independent ownership.
+  Shared lists retain their original construction.
   When the same local supplies the table and the seed, the accumulator
   may need exclusive ownership of the buckets. Retaining an entry can also
   force a copy of an entire list, array, string or byte buffer when a callback
