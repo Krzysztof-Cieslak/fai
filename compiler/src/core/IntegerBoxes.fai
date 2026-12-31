@@ -104,12 +104,12 @@ let payload binding =
 // A terminal block can forward an Option payload or encode one selected
 // Result several times. Only use values already in that block. No conversion
 // moves into a predecessor or across the branch that selected the value.
-rewrite : Bool -> Dict Int Anf.Rep -> Anf.Block -> (List Anf.Block * Dict Int Anf.Rep) -> List Anf.Block * Dict Int Anf.Rep
-let rewrite straight original block rest =
+rewrite : Bool -> Bool -> Dict Int Anf.Rep -> Anf.Block -> (List Anf.Block * Dict Int Anf.Rep) -> List Anf.Block * Dict Int Anf.Rep
+let rewrite step straight original block rest =
   let (later, table) = rest
   let unchanged = (block :: later, table)
-  match block.exit with
-  | Anf.Return result ->
+  match (step, block.exit) with
+  | (false, Anf.Return _) | (true, Anf.Recur _) ->
     if not (straight || List.any payload block.bindings) || not (List.any boxed block.bindings) || List.foldl size 0 block.bindings > 256 then
       unchanged
     else
@@ -117,20 +117,32 @@ let rewrite straight original block rest =
       if not state.shared then
         unchanged
       else
-        let output = rename state.aliases result
-        let (_, bindings) =
-          List.foldl (finish state.sources) (Set.singleton output, []) state.bindings
+        let output =
+          match block.exit with
+          | Anf.Return id -> Anf.Return (rename state.aliases id)
+          | Anf.Recur args -> Anf.Recur (List.map (rename state.aliases) args)
+          | other -> other
+        let live = Set.fromList (Anf.operands output)
+        let (_, bindings) = List.foldl (finish state.sources) (live, []) state.bindings
         let used = Set.fromList (List.map (fun b -> b.id) bindings)
         let prune repr b = if Set.member b.id used then repr else Dict.remove b.id repr
         let repr = List.foldl prune table block.bindings
-        ({ block with bindings = bindings, exit = Anf.Return output } :: later, repr)
+        ({ block with bindings = bindings, exit = output } :: later, repr)
   | _ -> unchanged
 
-internal optimize : Anf.Function -> Anf.Function
-let optimize fn =
+let share step fn =
   if not (List.isEmpty fn.captures) then
     fn
   else
-    let one = List.length fn.blocks = 1
-    let (blocks, repr) = List.foldr (rewrite one fn.repr) ([], fn.repr) fn.blocks
+    // A single-block step has two more blocks for the list test and exit.
+    let one = List.length fn.blocks = (if step then 3 else 1)
+    let (blocks, repr) = List.foldr (rewrite step one fn.repr) ([], fn.repr) fn.blocks
     { fn with blocks = blocks, repr = repr }
+
+internal optimize : Anf.Function -> Anf.Function
+let optimize fn = share false fn
+
+// A copied list callback ends at the back-edge. Every carried register
+// remains live there, including the tail and any invariant arguments.
+internal orderedStep : Anf.Function -> Anf.Function
+let orderedStep fn = share true fn

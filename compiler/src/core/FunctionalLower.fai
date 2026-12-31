@@ -273,8 +273,8 @@ let indirect ctx names site head args builder =
   let (arguments, last) = values ctx names args [] first
   apply site callee arguments last
 
-invoke : Context -> Anf.Label -> EnvMap -> Pipeline.Callback -> List Int -> Build -> Int * Build
-let invoke ctx failure env callback args builder =
+invoke : (Context -> EnvMap -> Int -> Build -> Int * Build) -> Context -> Anf.Label -> EnvMap -> Pipeline.Callback -> List Int -> Build -> Int * Build
+let invoke resultOf ctx failure env callback args builder =
   let id = Pipeline.site callback
   if not ctx.options.callbacks then
     apply id (argument env id) args builder
@@ -288,7 +288,7 @@ let invoke ctx failure env callback args builder =
       | None -> Anf.error "missing partially applied callback" builder
     | Pipeline.Literal _ lambda ->
       let (bound, next) = MatchLower.parameters (matching nested) env lambda.parameters args builder
-      value nested bound lambda.body next
+      resultOf nested bound lambda.body next
     | Pipeline.Named _ name ->
       let ty = Dict.getOr Poly.unit id ctx.typed.types
       let result =
@@ -311,7 +311,7 @@ let unroll ctx names site loop items builder =
     | Pipeline.Fold _ initial -> value ctx names initial builder
     | _ -> Anf.add site Anf.Raw (Anf.Literal 0) builder
   let (strict, b) = values ctx names items [] a
-  let call = invoke ctx ctx.failure names
+  let call = invoke value ctx ctx.failure names
   let stage state current =
     let (item, previous) = state
     match current with
@@ -385,7 +385,7 @@ let ordered ctx names site recipe builder =
     let args = if recipe.backwards then [item, acc] else [acc, item]
     let (answer, next) =
       match known with
-      | Some callback -> invoke ctx ctx.failure names callback args start
+      | Some callback -> invoke value ctx ctx.failure names callback args start
       | None -> apply site fn args start
     Anf.coerce site (representation ctx site) answer next
   List.foldl step (seed, c) (if recipe.backwards then List.reverse inputs else inputs)
@@ -420,32 +420,48 @@ let ordinaryApplication environment ctx names site head args builder =
     | Some recipe -> ordered ctx names site recipe builder
     | None -> applicationBody loop ctx names site head args builder
 
-// A named entry may borrow its input through a call after a projection.
-// Inlining that read here could finalize an unselected sibling too soon.
-// Only copy a pure scalar helper. Other named steps keep their direct entry.
-let stepContext ctx recipe =
+// A named reader may borrow its input across an effect that observes
+// a sibling. Keep the call unless the signature is pure and scalar.
+// Match the declared accumulator slot: a generic step may forward the
+// original full-width Int or Float box through arbitrarily many visits.
+let step ctx site recipe =
+  let output = representation ctx site
   match (recipe.source, recipe.consumer) with
   | (Pipeline.OrderedSpine _ _, Pipeline.Fold (Pipeline.Named _ name) _) ->
-    let scalar =
-      match Dict.get name ctx.typed.targets with
-      | Some (FunctionInfo.Function sig) -> Pipeline.scalarSignature sig
-      | _ -> false
-    if scalar then
-      ctx
-    else
-      { ctx with helpers = Dict.empty, peel = ScalarPeel.none, wrappers = Dict.empty }
-  | _ -> ctx
+    match Dict.get name ctx.typed.targets with
+    | Some (FunctionInfo.Function sig) ->
+      let nested =
+        if Pipeline.scalarSignature sig then
+          ctx
+        else
+          { ctx with helpers = Dict.empty, peel = ScalarPeel.none, wrappers = Dict.empty }
+      let state =
+        match Poly.split 2 sig.scheme with
+        | Some ([acc, _], _, _) -> Anf.rep acc
+        | _ -> Anf.Word
+      (invoke value nested, state)
+    | _ -> (invoke value ctx, Anf.Word)
+  | (Pipeline.OrderedSpine _ _, _) ->
+    // A literal returns a rebuilt pair into a uniform slot. Keep its
+    // construction visible so a consumed input can provide the cell.
+    match output with
+    | Anf.Raw | Anf.Real | Anf.Word -> (invoke value ctx, output)
+    | _ -> (invoke (fun ctx env -> boundaryValue ctx env Anf.Word) ctx, Anf.Word)
+  | _ -> (invoke value ctx, output)
 
 applicationBody : Option Pipeline.Loop -> Context -> EnvMap -> Int -> Int -> List Int -> Build -> Int * Build
 let applicationBody loop ctx names site head args builder =
   match loop with
   | Some recipe ->
+    let (invokeStep, output) = step ctx site recipe
     let hooks = {
       hidden = OffsetEvidence.slots ctx.keys,
-      invoke = invoke (stepContext ctx recipe),
+      invoke = invokeStep,
       read = value ctx names
     }
-    CollectionLower.lower ctx.typed.body.id site ctx.options (representation ctx site) hooks names recipe builder
+    match CollectionLower.lower ctx.typed.body.id site ctx.options output hooks names recipe builder with
+    | Some lowered -> lowered
+    | None -> call ctx names site head args builder
   | None ->
     let choice =
       if ctx.options.dictionaries && not (Dict.isEmpty ctx.typed.selections) then
