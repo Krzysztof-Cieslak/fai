@@ -1,0 +1,68 @@
+module HashBranches
+
+let dictionary key i width table =
+  if i = width then table else dictionary key (i + 1) width (HashDict.insert (key i) i table)
+
+let elements key i width table =
+  if i = width then table else elements key (i + 1) width (HashSet.insert (key i) table)
+
+// The initial keys are nonnegative. Each edit adds a distinct negative
+// key. Version zero observes the original zero key on the same read path.
+let addEntry mode width n =
+  let write i d = HashDict.insert (-i) i d
+  let read i d = HashDict.size d + HashDict.getOr (-1) (-i) d
+  Branching.run mode n write read (dictionary identity 0 width HashDict.empty)
+
+let addElement mode width n =
+  let write i s = HashSet.insert (-i) s
+  let read i s = if HashSet.member (-i) s then HashSet.size s + i else -1
+  Branching.run mode n write read (elements identity 0 width HashSet.empty)
+
+// Both forms replace the same existing value. Keep the callback closed
+// so capturing an edit number cannot affect the allocation comparison.
+let replace write mode width n =
+  let read _ d = HashDict.size d + HashDict.getOr (-1) 0 d
+  Branching.run mode n write read (dictionary identity 0 width HashDict.empty)
+
+let overwrite mode width n = replace (fun _ d -> HashDict.insert 0 1 d) mode width n
+
+let update mode width n = replace (fun _ d -> HashDict.updateOr 0 (fun _ -> 1) 0 d) mode width n
+
+let duplicate mode width n =
+  let read _ s = if HashSet.member 0 s then HashSet.size s else -1
+  Branching.run mode n (fun _ s ->
+    HashSet.insert 0 s) read (elements identity 0 width HashSet.empty)
+
+// These six keys all start in bucket 7 of an eight-slot table. Deleting
+// the first moves the rest across the end of the buffer.
+internal cluster : Int -> Int
+let cluster i =
+  match i with
+  | 0 -> 9
+  | 1 -> 19
+  | 2 -> 33
+  | 3 -> 44
+  | 4 -> 49
+  | 5 -> 52
+  | _ -> 100 + i
+
+let removeEntry mode width n =
+  let read i d = if HashDict.member 9 d = (i = 0) then HashDict.size d else -1
+  Branching.run mode n (fun _ d ->
+    HashDict.remove 9 d) read (dictionary cluster 0 width HashDict.empty)
+
+let removeElement mode width n =
+  let read i s = if HashSet.member 9 s = (i = 0) then HashSet.size s else -1
+  Branching.run mode n (fun _ s -> HashSet.remove 9 s) read (elements cluster 0 width HashSet.empty)
+
+internal select : String -> Option Branching.Work
+let select name =
+  match name with
+  | "hashDict" -> Some addEntry
+  | "hashSet" -> Some addElement
+  | "overwrite" -> Some overwrite
+  | "update" -> Some update
+  | "duplicate" -> Some duplicate
+  | "shiftDict" -> Some removeEntry
+  | "shiftSet" -> Some removeElement
+  | _ -> None

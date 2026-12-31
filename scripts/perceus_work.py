@@ -157,11 +157,48 @@ def trees(program):
             yield row
 
 
+def hashes(program):
+    # Both start with eight slots. Every second doubling of HashSet is
+    # also a growth point of HashDict, which quadruples its capacity.
+    count = 64
+    tips = count * (count + 1) // 2
+    for module, add in (("HashDict", "hashDict"), ("HashSet", "hashSet")):
+        grow = module + ".rehash"
+        entry = module + ".placeEntry"
+        hit = "overwrite" if module == "HashDict" else "duplicate"
+        for width in (96, 384, 1536):
+            for kind, policy in ((add, "linear"), (add, "fork"), (hit, "fork")):
+                key = f"{kind}:{policy}:{width}"
+                depth = count if policy == "fork" else tips
+                change = tips + depth if kind == add else count if kind == "overwrite" else 0
+                answer = width * (count + 1) + change
+                row = additional(program, key, count, width, answer, [grow, entry, module + ".insert"])
+                work = row["additional"]
+                limit = 1 if policy == "linear" else count
+                # A hit currently can resize before probing. Allow an
+                # implementation that avoids the unnecessary growth.
+                check(work[module + ".insert"] == count and work[entry] == width * work[grow]
+                      and (work[grow] == limit or (kind == hit and work[grow] == 0)),
+                      f"{key}: unexpected table growth: {row}")
+                yield row
+
+        key = "shift" + module.removeprefix("Hash") + ":fork:6"
+        visits = profile(program, key, count, 6 + 5 * count, [module + ".keepInPlace"])
+        check(visits[module + ".keepInPlace"] == 5 * count, f"{key}: missed the wrapping cluster")
+        yield {"key": key, "edits": count, "answer": 6 + 5 * count, "calls": visits}
+
+    row = additional(program, "update:fork:96", count, 96, 96 + count * 97,
+                     ["HashDict.rehash", "HashDict.updateIndex"])
+    check(row["additional"] == {"HashDict.rehash": 0, "HashDict.updateIndex": count},
+          f"updateOr should probe once per hit without growth: {row}")
+    yield row
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("program", type=Path, help="unstripped native measure executable")
     program = parser.parse_args().program.resolve(strict=True)
-    for group in (deques, trees):
+    for group in (deques, trees, hashes):
         for row in group(program):
             print(json.dumps(row), flush=True)
 

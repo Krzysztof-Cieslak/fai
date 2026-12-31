@@ -44,6 +44,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Native collection tests now measure branching updates and reuse after
+  releasing snapshots. They distinguish repeated hash table growth from
+  defensive copies and check that `HashDict.updateOr` avoids resizing on a hit.
 - The compiler skips temporary sets when checking effect and loan
   membership and calculating common branch releases. Ownership verification
   and native import discovery traverse their existing indexes directly.

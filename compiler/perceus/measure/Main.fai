@@ -24,7 +24,11 @@ let history work mode width n =
 let branching key n =
   match String.split ":" key with
   | [name, policy, text] ->
-    match (further name [Branching.select, TreeBranches.select], Int.fromString text) with
+    match (further name [
+      Branching.select,
+      TreeBranches.select,
+      HashBranches.select
+    ], Int.fromString text) with
     | (Some work, Some width) ->
       match Branching.prepare policy width n with
       | Some mode -> Int.toString (history work mode width n)
