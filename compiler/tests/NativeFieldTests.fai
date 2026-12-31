@@ -225,19 +225,17 @@ let offset n op =
 
 let mixedProduct _ =
   let text = "f : Float * String -> String\nlet f (_, s) = s"
-  ScalarCodeTests.inspect text (fun fn ->
-    count "fai_data_field" fn = 0 && count "fai_dup" fn = 1 && List.any (offset 16) (ScalarCodeTests.operations fn))
+  ScalarCodeTests.fieldAccessor FunctionalOptimize.enabled text [16]
 
 let recordSource width =
   let keys = List.map (fun i -> "k" ++ Int.toString i ++ " : String") (List.range 0 width)
   "f : { " ++ String.join ", " keys ++ " } -> String\nlet f r = r.k0"
 
 let closedRecord width =
-  ScalarCodeTests.inspect (recordSource width) (fun fn ->
-    if width = 8 then
-      count "fai_data_field" fn = 0 && count "fai_dup" fn = 1 && List.any (offset 8) (ScalarCodeTests.operations fn)
-    else
-      count "fai_data_field" fn = 1)
+  if width = 8 then
+    ScalarCodeTests.fieldAccessor FunctionalOptimize.enabled (recordSource width) [8]
+  else
+    ScalarCodeTests.inspect (recordSource width) (fun fn -> count "fai_data_field" fn = 1)
 
 let recordEdit _ =
   let run width db =
@@ -261,9 +259,7 @@ let compactArms _ =
 
 let control _ =
   let text = "f : String * String -> String\nlet f (_, s) = s"
-  ScalarCodeTests.configured { FunctionalOptimize.enabled with
-    native = false
-  } text (fun fn -> count "fai_data_field" fn = 1)
+  ScalarCodeTests.fieldAccessor { FunctionalOptimize.enabled with native = false } text []
 
 let head _ =
   let text =

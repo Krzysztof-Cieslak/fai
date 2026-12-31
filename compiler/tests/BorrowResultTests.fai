@@ -198,6 +198,12 @@ let chain depth =
   let body = List.foldl (fun s _ -> s ++ ".child") "tree" (List.range 0 depth)
   "f : " ++ ty ++ " -> String\nlet f tree = " ++ body
 
+let wide count =
+  let name i = "p" ++ Int.toString i
+  let params = List.map name (List.range 0 count)
+  let inputs = String.join "" (List.map (fun _ -> "Page -> ") params)
+  "type Page = { extra : Int, text : String }\nf : " ++ inputs ++ "String\nlet f " ++ String.join " " params ++ " = " ++ name (count - 1) ++ ".text"
+
 let invalidLayout _ =
   let check def extra _ =
     let source = extra.original
@@ -255,6 +261,9 @@ let tests = Test.describe "borrowing direct results" [
   Test.test "a uniform path can have four links" (fun _ ->
     convention options (chain 4) (CallFacts.WithBorrowedResult 0)),
   Test.test "a fifth link exceeds the path budget" (fun _ -> reject (chain 5)),
+  Test.test "the sixteenth register can borrow from the last parameter" (fun _ ->
+    convention options (wide 15) (CallFacts.WithBorrowedResult 14)),
+  Test.test "a seventeenth register keeps the owning entry alone" (fun _ -> reject (wide 16)),
   Test.test "the broad borrowing control disables borrowed returns" (fun _ ->
     convention { options with borrow = false } (chain 1) CallFacts.Ordinary),
   Test.test "a whole input is not a descendant" (fun _ -> reject "let f x = x"),
