@@ -532,8 +532,10 @@ array and a tagged Int. Other callers retain both layout paths.
 Helpers referenced by contracts keep conservative entry assumptions: generated
 contract inputs are independent of the module's ordinary call sites.
 
-An ordered `List.foldl` over a materialized list can use a direct binary
-step or a small lambda, including effects, traps and calls to helpers.
+An ordered `List.foldl` over a materialized list can use a small lambda
+or a direct binary step, including effects, traps and calls to helpers.
+New loops for named steps require a scalar accumulator or element at
+the call site, limiting the number of objects to relink after edits.
 The seed and complete input precede the first step. Each link releases at
 the original traversal point, and a named step that can borrow a resource
 keeps its direct entry. A generic step can forward an unchanged numeric

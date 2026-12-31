@@ -132,6 +132,10 @@ retired; IDs are not reused).
   A branch that returns a constructed value can instead need a reset
   before the branch and a reconstruction in each return arm. Keep the
   shared fold when the lowered callback might lose this reuse.
+  Limit new named steps to calls with a scalar accumulator or element.
+  Generating a separate object for every uniform pair of operands also
+  slows unrelated relinks. A small literal can eliminate its lifted entry
+  and remains eligible independently of the scalar test.
   Limit new sites per definition before requesting remote callback facts.
   A remote step can change from total to trapping without invalidating
   this traversal when its convention and primitive wrapper stay the same.

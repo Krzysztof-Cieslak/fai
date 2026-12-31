@@ -250,13 +250,22 @@ let requested options typed ordered site op known =
     | None -> known
   | _ -> known
 
+// A small literal can disappear into the loop. For a named step that
+// only forwards uniform words, the extra object still costs link time
+// on every edit. Check the operand types at this call: a generic step
+// can receive scalar elements from this particular list.
+let scalarOperand typed action =
+  match Option.andThen (Poly.split 2) (Dict.get action typed.types) with
+  | Some ([state, item], _, _) -> scalar state || scalar item
+  | _ -> false
+
 let orderedCallback typed action =
   match node typed.body action with
   | Some (Functional.Lambda [_, _] body) -> tree typed false 16 [body]
   | Some (Functional.Reference name) ->
     match Dict.get name typed.targets with
     | Some (FunctionInfo.Function sig) ->
-      sig.arity = 2 && sig.forcing = Poly.pure && List.length (OffsetEvidence.keys sig.scheme) <= 8
+      sig.arity = 2 && sig.forcing = Poly.pure && scalarOperand typed action && List.length (OffsetEvidence.keys sig.scheme) <= 8
     | _ -> false
   | _ -> false
 
