@@ -21,3 +21,9 @@ let indexed = HashDict.fromList jobs
 example: List.zip (HashDict.keys indexed) (HashDict.values indexed) = HashDict.toList indexed
 example: HashDict.foldl (fun _ job n -> n + String.length job) 0 indexed = 17
 example: HashSet.foldl (fun key n -> key + n) 0 (HashSet.fromList [2, 1, 2, 3]) = 6
+example: List.foldl (fun n (_, job) -> n + String.length job) 0 (HashDict.toList indexed) = 17
+
+let sumKeys set =
+  let keys = HashSet.toList set
+  List.foldl (fun n key -> n + key) 0 keys
+example: sumKeys (HashSet.fromList [2, 1, 2, 3]) = 6

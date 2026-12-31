@@ -5,16 +5,16 @@
       "rust": "Shared logical algorithm; native scalar/data layout, ownership, allocation and legal compiler transformations remain visible."
     },
     "DictHistogram": {
-      "ocaml": "Fai linear probing versus OCaml chained buckets; OCaml uses lookup then replacement for updates. Fai public folds currently materialize lists; OCaml iterates directly. Empty-start minimum capacity, growth and GC remain native.",
-      "rust": "Fai structural hash/linear probing/separate entries versus Rust seeded SwissTable/inline entries; both update through one entry lookup. Fai public folds currently materialize lists; Rust iterates directly. Empty-start minimum capacity and growth remain native."
+      "ocaml": "Fai linear probing versus OCaml chained buckets; OCaml uses lookup then replacement for updates. Both traverse their tables directly. Empty-start minimum capacity, growth and GC remain native.",
+      "rust": "Fai structural hash/linear probing/separate entries versus Rust seeded SwissTable/inline entries; both update through one entry lookup and traverse their tables directly. Empty-start minimum capacity and growth remain native."
     },
     "WordCount": {
       "ocaml": "Word arrays and split arrays on both sides; OCaml uses a sized join buffer and a count/fill array split. Fai/Rust use their array-producing string operations. Scalar-length scanning and GC remain native.",
       "rust": "Owned word arrays and split arrays on both sides; native decimal conversion, joining, split scanning/reservation and scalar-length implementations differ."
     },
     "SetDedup": {
-      "ocaml": "Fai linear probing versus OCaml chained buckets. All tables start empty without input-size reservation. Fai set folds currently materialize lists; traversal, native capacity/growth, optional-value layout and GC remain visible.",
-      "rust": "Fai structural hash/linear probing/separate entries versus Rust seeded SwissTable/inline entries. All tables start empty without input-size reservation. Fai set folds currently materialize lists; traversal, native capacity/growth and optional-value layout remain visible."
+      "ocaml": "Fai linear probing versus OCaml chained buckets. All tables start empty without input-size reservation. Both traverse their tables directly; native capacity/growth, optional-value layout and GC remain visible.",
+      "rust": "Fai structural hash/linear probing/separate entries versus Rust seeded SwissTable/inline entries. All tables start empty without input-size reservation. Both traverse their tables directly; native capacity/growth and optional-value layout remain visible."
     },
     "ExprEval": {
       "ocaml": "Shared linked logical structures and phase order; GC versus last-use reference counting, native ADT layout and buffer policies remain visible.",

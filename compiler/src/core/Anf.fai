@@ -244,6 +244,11 @@ let resourceFree ty =
     (known || record) && List.all resourceFree args
   | _ -> false
 
+// A polymorphic collection slot holds even a Float as a uniform word.
+// Keeping that word alive through later callbacks cannot delay a finalizer.
+internal plainSlot : Poly.Ty -> Bool
+let plainSlot ty = ty = Poly.atom "Float" || resourceFree ty
+
 // The zero width means an intact payload. A direct Float field has a
 // scalar slot and cannot travel in the uniform owner group.
 let width ty =

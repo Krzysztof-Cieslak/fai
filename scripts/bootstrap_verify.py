@@ -34,6 +34,7 @@ def scalar_answers():
 
 
 CASES = {
+    "HashEnumerations": ("1343160480\n", "no-hash-list-fold"),
     "MutualReturns": ("4196352\n6294531\n9223372036854775807\n-9223372036854775807\n", "no-return-contexts"),
     "ReturnVisits": ("4097\n9223372036846385152\n9223372036846385151\n-8390656\n4097\n1\n524800\n39\n9\n2\n3\n4\n",
                      "no-return-contexts"),
@@ -179,7 +180,21 @@ def controls(name, enabled, disabled):
     check(enabled["signatures"] == disabled["signatures"] and enabled["locals"] == disabled["locals"],
           f"{name}: control changed inference")
     savings = disabled["counters"]["allocations"] - enabled["counters"]["allocations"]
-    if name == "MutualReturns":
+    if name == "HashEnumerations":
+        def scans(run):
+            return {key for key in run["native"] if key.startswith("HashEnumerations.scan$loop$")}
+
+        loops = scans(enabled)
+        check(len(loops) == 4 and scans(disabled) == loops
+              and all(APPLICATIONS.isdisjoint(run["native"][key]["imports"])
+                      for run in (enabled, disabled) for key in loops),
+              "both builds must keep all four specialized fold callbacks")
+        enumerators = {"HashDict.toList", "HashSet.toList"}
+        check(enumerators.isdisjoint(enabled["native"]) and enumerators <= disabled["native"].keys(),
+              "only the control should materialize the hash enumerations")
+        # Each round removes four list links and two tuples per live key.
+        check(savings == 16 * 4097 * 6, "expected all four spines and both dictionary pair allocations")
+    elif name == "MutualReturns":
         for left, right in (("weight", "forest"), ("eval", "difference")):
             names = ["MutualReturns." + key for key in (left, right)]
             for on, run in ((True, enabled), (False, disabled)):

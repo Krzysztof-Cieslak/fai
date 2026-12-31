@@ -152,6 +152,7 @@ let test body builder =
     let (tag, a) = Anf.add site Anf.Raw (Anf.Tag body.cursor (TagLayout.Bit 0)) builder
     let (zero, b) = literal site 0 a
     Anf.add site Anf.Word (Anf.Compare "=" tag zero) b
+  | Pipeline.HashSlots _ _ -> Anf.add site Anf.Word (Anf.Compare ">" body.cursor body.limit) builder
   | _ -> Anf.add site Anf.Word (Anf.Compare "<" body.cursor body.limit) builder
 
 // A chunk loop owns the remaining outer list and the current inner
@@ -211,11 +212,55 @@ let input body builder =
     let (next, b) = oneMore ctx.site i a
     (item, next, b)
 
+// A tuple parameter without a whole-value binder reads only the two
+// fields. It can project them from Full itself. An as-pattern or indirect
+// call needs an actual tuple with its own tag and independent ownership.
+let projectionsOnly ctx =
+  match ctx.loop.consumer with
+  | Pipeline.Fold (Pipeline.Literal _ { parameters = [_, Functional.Pattern _ (Functional.TuplePattern [_, _] | Functional.Any)] | _ }) _ ->
+    ctx.options.callbacks
+  | _ -> false
+
+let hashItem ctx kind slot builder =
+  let field ty = Anf.typedField (Some 1) (Some ty) ctx.site slot
+  match kind with
+  | Pipeline.Key ty ->
+    // A Float instantiation still has the generic constructor's boxed layout.
+    let stored = if ty = Poly.atom "Float" then Poly.Parameter 0 else ty
+    field stored 0 1 builder
+  | Pipeline.Entry ->
+    if projectionsOnly ctx then
+      (slot, builder)
+    else
+      let (key, a) = field (Poly.Parameter 0) 0 2 builder
+      let (value, b) = field (Poly.Parameter 1) 1 2 a
+      Anf.add ctx.site Anf.Word (Anf.Make 0 [key, value]) b
+
+// Both verified tables contain (count, slots). Empty is immediate; Full
+// stores one or two uniform fields, even for a concrete Float. The cursor
+// is the exclusive end of the unread prefix, so the load is always in bounds.
+let hashStep body kind builder =
+  let ctx = body.context
+  let site = ctx.site
+  let (one, a) = literal site 1 builder
+  let (next, b) = Anf.add site Anf.Raw (Anf.Arithmetic "-" body.cursor one) a
+  let (slot, c) = NativeRule.emit site (DataOp.Get DataOp.Uniform (proof ctx)) [body.source, next] b
+  let (tag, d) = Anf.add site Anf.Raw (Anf.Tag slot (TagLayout.Bit 0)) c
+  let (zero, e) = literal site 0 d
+  let (full, f) = Anf.add site Anf.Word (Anf.Compare "=" tag zero) e
+  let (visit, g) = Anf.reserve [] f
+  let (skip, h) = Anf.reserve [] g
+  let empty = Anf.enter skip (Anf.branch full visit skip h)
+  let start = Anf.enter visit (again body next body.acc empty)
+  let (item, ready) = hashItem ctx kind slot start
+  consume body next item ready
+
 // A generic membership test on a materialized array only needs a
 // predicate. A preceding map or filter still needs the actual element.
 let iteration body builder =
   let ctx = body.context
   match (ctx.options.native, ctx.loop.source, ctx.loop.stages, ctx.loop.consumer, body.extras) with
+  | (_, Pipeline.HashSlots _ kind, [], Pipeline.Fold _ _, _) -> hashStep body kind builder
   | (true, Pipeline.Buffer _ DataOp.Dynamic, [], Pipeline.Member _ Anf.Word, key :: _) ->
     let (found, a) =
       NativeRule.emit ctx.site (DataOp.EqualAt false (proof ctx)) [
@@ -253,7 +298,19 @@ let generate ctx keys shape =
     let f = exhausted body (Anf.enter stop e)
     let g = iteration body (Anf.enter advance f)
     let completed = Anf.finish Anf.Trap (Anf.enter failure g)
-    Result.map (IndexProof.optimize ctx.options) (Anf.function (-1) shape [] slots completed)
+    let optimize fn =
+      // A named helper or an explicit match may expose the tuple's only
+      // projections after callback inlining. Whole-value uses block removal.
+      let local =
+        match ctx.loop.source with
+        | Pipeline.HashSlots _ Pipeline.Entry ->
+          if ctx.options.constructors && ctx.options.spread && not (projectionsOnly ctx) then
+            LocalCells.optimize fn
+          else
+            fn
+        | _ -> fn
+      IndexProof.optimize ctx.options local
+    Result.map optimize (Anf.function (-1) shape [] slots completed)
   | _ -> Err "missing collection loop state"
 
 // A fused producer still validates the allocation range at the original
@@ -288,6 +345,11 @@ let prepare owner names ctx zero builder =
   | Pipeline.Spine id ->
     let (xs, a) = read id builder
     ({ cursor = xs, limit = zero, source = zero }, a)
+  | Pipeline.HashSlots id _ ->
+    let (table, a) = read id builder
+    let (slots, b) = Anf.project ctx.site table 1 2 a
+    let (n, c) = NativeRule.emit ctx.site DataOp.Length [slots] b
+    ({ cursor = n, limit = zero, source = slots }, c)
   | Pipeline.Chunks _ | Pipeline.MappedChunks _ _ _ ->
     let (chunks, a) =
       match ctx.loop.source with
@@ -317,8 +379,9 @@ let closures read pending reversed builder =
 
 let captured ctx names builder =
   let indirect =
-    match ctx.loop.stages with
-    | [Pipeline.Map (Pipeline.Indirect _)] -> true
+    match (ctx.loop.stages, ctx.loop.consumer) with
+    | ([Pipeline.Map (Pipeline.Indirect _)], _) | ([], Pipeline.Fold (Pipeline.Indirect _) _) ->
+      true
     | _ -> false
   if ctx.options.callbacks && not indirect then
     let keys = List.append ctx.hooks.hidden (Pipeline.captures ctx.loop)

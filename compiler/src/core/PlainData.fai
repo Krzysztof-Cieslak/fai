@@ -136,6 +136,7 @@ let eligible catalog ty =
 // not force another walk of every typed body in the workspace.
 internal opaque type Requests = {
   boxed : List String,
+  hashTables : List String,
   plain : List Poly.Ty,
   rendered : Option Poly.Ty
 }
@@ -232,8 +233,40 @@ let requests typed =
       (List.foldl pointer facts.boxed args, plain, rendered)
     | _ -> (facts.boxed, facts.plain, None)
   let pointers = Dict.foldl (fun _ ty names -> boxed names ty) parameters typed.types
+  let tables =
+    if Dict.member (Global.name "List" "foldl") typed.targets then
+      List.filter (fun scope ->
+        Dict.member (Global.name scope "toList") typed.targets) ["HashDict", "HashSet"]
+    else
+      []
   // Query keys must not depend on the insertion order of either set.
-  { boxed = Set.toList pointers, plain = Set.toList plain, rendered = rendered }
+  {
+    boxed = Set.toList pointers,
+    hashTables = tables,
+    plain = Set.toList plain,
+    rendered = rendered
+  }
+
+// Direct enumeration uses private storage. Verify the wrapper, the
+// immediate empty alternative and the exact order of the uniform payloads.
+// An SDK change to either constructor must invalidate the caller's proof.
+hashTable : Algebra.Catalog -> String -> Bool
+let hashTable table scope =
+  let (name, args) =
+    if scope = "HashDict" then
+      ("HD", [Poly.Parameter 0, Poly.Parameter 1])
+    else
+      ("HS", [Poly.Parameter 0])
+  let slot = Poly.Apply (scope ++ ".Slot") args
+  let wrapper = Poly.Apply (scope ++ "." ++ scope) args
+  let constructor id = Dict.get (Global.name scope id) table.constructors
+  match (constructor name, constructor "Full") with
+  | (Some { family = [_], scheme | _ }, Some { family = [{ count = 0 | _ }, _], scheme = full | _ }) ->
+    scheme = Poly.function [
+      Poly.int,
+      Poly.Apply "Array" [slot]
+    ] Poly.pure wrapper && full = Poly.function args Poly.pure slot
+  | _ -> false
 
 // A union is always boxed exactly when every constructor has fields.
 // A scan over a nullary type and the transfer of a pair or Result use
@@ -254,4 +287,8 @@ let resolve table requested =
     match requested.rendered with
     | None -> selected
     | Some ty -> if plainValue (Some table) ty then Set.insert ty selected else selected
-  { boxed = Set.fromList (List.filter pointer requested.boxed), plain = inputs }
+  {
+    boxed = Set.fromList (List.filter pointer requested.boxed),
+    hashTables = List.filter (hashTable table) requested.hashTables,
+    plain = inputs
+  }

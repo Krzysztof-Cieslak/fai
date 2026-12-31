@@ -30,8 +30,7 @@ let unit state id =
       (loaded, units)
   | _ -> (loaded, units)
 
-let build settings source db =
-  let paths = if String.contains source "Array." then ["M", Library.key "Array"] else ["M"]
+let compile paths settings source db =
   let options = FunctionalBackend.configure settings db
   let input = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ source)) options
   let compiled = FunctionalWorkspace.run ScalarWorkspace.Objects paths input
@@ -66,13 +65,13 @@ let isolated mode expected =
 
 // Exercise a setting change, a body edit under that setting, a repair
 // and the previously retained snapshot. Only the edit can need inference.
-history : String -> FunctionalOptimize.Options -> String -> (Evidence -> Evidence -> Bool) -> Test.Check
-let history mode requested template distinguishes =
+historyIn : List String -> FunctionalBackend.Database -> String -> FunctionalOptimize.Options -> String -> (Evidence -> Evidence -> Bool) -> Test.Check
+let historyIn paths empty mode requested template distinguishes =
+  let build = compile paths
   let text n = String.join n (String.split "$" template)
   let source = text "1"
   let edit = text "2"
   let options = settings mode
-  let empty = PipelineTests.initial enabled
   let (first, initial) = build enabled source empty
   let (warm, stable) = build enabled source first.db
   let (control, changed) = build options source warm.db
@@ -99,6 +98,10 @@ let history mode requested template distinguishes =
       Expect.isTrue "restoring defaults recovers every object and worker unit" (restored.output = first.output && normal = initial),
       Expect.isTrue "the original snapshot remains a warm read" (unchanged old && snapshot = initial && old.output = first.output)
     ]
+
+let history mode requested template =
+  let paths = if String.contains template "Array." then ["M", Library.key "Array"] else ["M"]
+  historyIn paths (PipelineTests.initial enabled) mode requested template
 
 let calls code = ScalarCodeTests.calls code.code
 
@@ -188,6 +191,14 @@ let fusion _ =
     fusion = false
   } pipeline (fun on off ->
     loops on = 1 && loops off = 3 && not (imports "fai_alloc_array" on || imports "fai_alloc_array_for_fill" on) && imports "fai_alloc_array_for_fill" off)
+
+let hashListFold _ =
+  let source =
+    "f : HashDict.HashDict Int Int -> Int\nlet f d = List.foldl (fun a (k, v) -> a + k + v + $) 0 (HashDict.toList d)"
+  let enumerates code = List.member (Global.name "HashDict" "toList") (CallFacts.calls code.lowered)
+  historyIn HashListFoldTests.paths HashListFoldTests.initial "no-hash-list-fold" { enabled with
+    hashListFold = false
+  } source (fun on off -> loops on = 1 && loops off = 1 && not (enumerates on) && enumerates off)
 
 let constructors _ =
   let boxed op =
@@ -311,6 +322,7 @@ let tests = Test.describe "incremental optimization controls" [
   Test.test "repeated Int fields share their uniform representation" constructors,
   Test.test "a known method avoids indirect application" dictionaries,
   Test.test "cross-stage fusion removes both intermediate buffers" fusion,
+  Test.test "hash enumeration removal leaves ordinary list fold lowering enabled" hashListFold,
   Test.test "a direct helper expands at its call" inline,
   Test.test "an Int cursor and owned list have a separate return control" intState,
   Test.test "a recursive map links its output spine instead of calling itself" recursive,

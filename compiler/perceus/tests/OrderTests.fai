@@ -239,6 +239,38 @@ let hashSetOrder ctx =
     HashSet.foldl step 0 s
   observe run 210 (HashSet.toList s) ctx
 
+let listedDict bound d log =
+  let step acc (k, v) = mark log (k + v) (acc + v)
+  if bound then
+    let xs = HashDict.toList (mark log 3 d)
+    let _ = mark log 4 ()
+    List.foldl (mark log 1 step) (mark log 2 7) xs
+  else
+    List.foldl (mark log 1 step) (mark log 2 7) (HashDict.toList (mark log 3 d))
+
+let listedSet bound s log =
+  let step acc k = mark log k (acc * 31 + k)
+  if bound then
+    let xs = HashSet.toList (mark log 3 s)
+    List.foldl (mark log 1 step) (mark log 2 7) xs
+  else
+    List.foldl (mark log 1 step) (mark log 2 7) (HashSet.toList (mark log 3 s))
+
+let listedOrder bound ctx =
+  let d = HashDict.fromList [(5, 20), (6, 30), (7, 10), (5, 21)]
+  let s = HashSet.fromList [9, 6, 11, 12, 8, 9]
+  let keys = HashSet.toList s
+  let answer = List.foldl (fun acc k -> acc * 31 + k) 7 keys
+  let entries = List.map (fun (k, v) -> k + v) (HashDict.toList d)
+  let dictStart = if bound then [3, 4, 1, 2] else [1, 2, 3]
+  let setStart = if bound then [3, 1, 2] else [1, 2, 3]
+  Expect.all [
+    observe (listedDict bound d) 68 (List.append dictStart entries) ctx,
+    observe (listedSet bound s) answer (List.append setStart keys) ctx,
+    observe (listedDict bound HashDict.empty) 7 dictStart ctx,
+    observe (listedSet bound HashSet.empty) 7 setStart ctx
+  ]
+
 let dequeOrder log =
   let q = Deque.reverse (Deque.fromList (List.range 0 16))
   let mapped = Deque.map (fun x -> mark log x (x + 16)) q
@@ -308,6 +340,8 @@ tests : Test.Suite Test.Context { Concurrency }
 let tests = Test.describe "observable evaluation order" [
   Test.test "hash dictionary folds evaluate operands first and follow slot order" hashDictOrder,
   Test.test "hash set folds visit occupied slots in enumeration order" hashSetOrder,
+  Test.test "direct hash enumerations evaluate callback, seed, table, then entries" (listedOrder false),
+  Test.test "bound hash enumerations evaluate the table before callback and seed" (listedOrder true),
   Test.test "a branching map completes the left subtree and middle callback before the right subtree" (observe treeOrder 42 (List.range 1 8)),
   Test.test "every constructor resumes at the next callback in source order" (observe manyOrder 42 (List.range 0 11)),
   Test.test "a shared right-first fold keeps operand and callback order" (observe foldOrder 7654321 [

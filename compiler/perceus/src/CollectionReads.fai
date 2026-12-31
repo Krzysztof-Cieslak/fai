@@ -26,6 +26,69 @@ let readSet shared n =
   else
     HashSet.foldl item 0 s
 
+let sumEntry total pair =
+  match pair with
+  | (key, value) -> total + key + value
+
+let directEntries n =
+  List.foldl (fun a (k, v) -> a + k + v) 0 (HashDict.toList (hashed n HashDict.empty))
+
+let boundEntries n =
+  let table = hashed n HashDict.empty
+  let pairs = HashDict.toList table
+  let total = List.foldl sumEntry 0 pairs
+  total + HashDict.size table
+
+let directItems n = List.foldl (fun a x -> a + x) 0 (HashSet.toList (elements n HashSet.empty))
+
+let boundItems n =
+  let set = elements n HashSet.empty
+  let items = HashSet.toList set
+  let total = List.foldl (fun a x -> a + x) 0 items
+  total + HashSet.size set
+
+let sharedEntries n =
+  let pairs = HashDict.toList (hashed n HashDict.empty)
+  let total = List.foldl sumEntry 0 pairs
+  total + List.length pairs
+
+let sharedItems n =
+  let items = HashSet.toList (elements n HashSet.empty)
+  let total = List.foldl (fun a x -> a + x) 0 items
+  total + List.length items
+
+let replaceBeforeFold n =
+  let d = hashed n HashDict.empty
+  let entries = HashDict.toList d
+  let seed = HashDict.getOr 0 1 (HashDict.insert 1 123 d)
+  List.foldl sumEntry seed entries
+
+let replaceDuringFold n =
+  let d = hashed n HashDict.empty
+  let changed = List.foldl (fun acc (k, v) -> HashDict.insert k (v + 1) acc) d (HashDict.toList d)
+  HashDict.getOr 0 1 changed
+
+let buffers n d = if n <= 0 then d else buffers (n - 1) (HashDict.insert n (Array.repeat 128 n) d)
+
+let replaceValues n =
+  let d = buffers n HashDict.empty
+  let entries = HashDict.toList d
+  let changed = List.foldl (fun xs (k, v) -> Array.unsafeSet 0 (k + 1) v :: xs) [] entries
+  List.foldl (fun total v -> total + Array.unsafeGet 0 v) 0 changed
+
+// Both tables survive every scan. The dictionary's last use must still
+// update its original buckets after the final return from the fold.
+let repeatReads n table set acc =
+  if n <= 0 then
+    HashDict.getOr (-1) 1 (HashDict.insert 1 acc table)
+  else
+    let items = HashSet.toList set
+    let a = List.foldl (fun total x -> total + x) acc items
+    let b = List.foldl (fun total (k, v) -> total + k + v) a (HashDict.toList table)
+    repeatReads (n - 1) table set b
+
+let repeated n = repeatReads n (hashed 32 HashDict.empty) (elements 32 HashSet.empty) 0
+
 internal select : String -> Option (Int -> Int)
 let select name =
   match name with
@@ -39,4 +102,14 @@ let select name =
   | "sharedHashDictFold" -> Some (readDict true)
   | "hashSetFold" -> Some (readSet false)
   | "sharedHashSetFold" -> Some (readSet true)
+  | "directEntries" -> Some directEntries
+  | "boundEntries" -> Some boundEntries
+  | "directItems" -> Some directItems
+  | "boundItems" -> Some boundItems
+  | "sharedEntries" -> Some sharedEntries
+  | "sharedItems" -> Some sharedItems
+  | "replaceBeforeFold" -> Some replaceBeforeFold
+  | "replaceDuringFold" -> Some replaceDuringFold
+  | "replaceValues" -> Some replaceValues
+  | "repeatedHashReads" -> Some repeated
   | _ -> None

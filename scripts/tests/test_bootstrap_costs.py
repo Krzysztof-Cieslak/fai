@@ -120,6 +120,35 @@ class NativeControls(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing native control"):
             verify.controls("Unclassified", result, result)
 
+    def enumerations(self):
+        native = {f"HashEnumerations.scan$loop${i}": {"imports": []} for i in range(4)}
+        fast = {"native": native, "signatures": "t", "locals": "l", "counters": {"allocations": 50}}
+        slow = deepcopy(fast)
+        slow["native"].update({"HashDict.toList": {}, "HashSet.toList": {}})
+        slow["counters"]["allocations"] += 393_312
+        return fast, slow
+
+    def test_hash_enumeration_control_keeps_the_list_loops(self):
+        verify.controls("HashEnumerations", *self.enumerations())
+
+    def test_generic_callback_cannot_pass_the_enumeration_control(self):
+        fast, slow = self.enumerations()
+        slow["native"]["HashEnumerations.scan$loop$0"]["imports"].append("fai_apply_n_borrowed")
+        with self.assertRaisesRegex(ValueError, "specialized fold callbacks"):
+            verify.controls("HashEnumerations", fast, slow)
+
+    def test_an_enumerator_cannot_survive_in_the_direct_program(self):
+        fast, slow = self.enumerations()
+        fast["native"]["HashSet.toList"] = {}
+        with self.assertRaisesRegex(ValueError, "materialize the hash enumerations"):
+            verify.controls("HashEnumerations", fast, slow)
+
+    def test_a_remaining_dictionary_pair_fails_the_allocation_check(self):
+        fast, slow = self.enumerations()
+        fast["counters"]["allocations"] += 1
+        with self.assertRaisesRegex(ValueError, "dictionary pair allocations"):
+            verify.controls("HashEnumerations", fast, slow)
+
     def branches(self, cost):
         entry = {"imports": ["fai_reset_fields", "fai_free"], "selfCalls": 0, "dupCalls": 0}
         return {"native": {"BranchFields.eval": entry}, "signatures": "t", "locals": "l",

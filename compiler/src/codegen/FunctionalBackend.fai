@@ -122,6 +122,7 @@ let settings key input =
       dictionaries = opts.dictionaries,
       elementRanges = opts.elementRanges,
       fusion = opts.fusion,
+      hashListFold = opts.hashListFold,
       inline = opts.inline,
       intState = opts.intState,
       loops = opts.loops,
@@ -280,7 +281,9 @@ let bytePredicate result =
   | _ -> Query.Done (ByteMask None)
 
 let emitBody controls helpers typed factories literals scalar =
-  let family = ScalarVariants.prepare typed scalar
+  // The callback proof requests and lowering must see the same enumeration,
+  // including a table held at an earlier binding.
+  let family = ScalarVariants.prepare (FoldSource.hashes controls typed) scalar
   let compile totals known scan adapter =
     match FunctionalLower.family controls helpers factories literals known totals scan adapter family with
     | Ok definition -> Query.Done (Body definition)
@@ -365,7 +368,7 @@ let admit controls id rest seen known result =
   | Helper (Some helper) ->
     // Producers are collected for the definition containing the consuming
     // call. Moving it would lose the producer dependency.
-    if Pipeline.generates controls helper || not (List.isEmpty (OrderedFold.requests controls helper)) || not (List.isEmpty (DemandedResult.requests controls helper)) then
+    if Pipeline.generates controls (FoldSource.hashes controls helper) || not (List.isEmpty (OrderedFold.requests controls helper)) || not (List.isEmpty (DemandedResult.requests controls helper)) then
       helpers controls rest seen known
     else
       let continue = includeHelper controls id rest seen known helper

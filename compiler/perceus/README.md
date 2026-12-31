@@ -53,6 +53,11 @@ original for a second sum returns 2,600 and allocates 100 cells.
 Matching two small optional integers needs no temporary cells, even when
 the first result is absent. The order tests record both initializers
 before the selected arm and ensure that later patterns reuse the results.
+[CollectionReadTests](tests/CollectionReadTests.fai) compares direct and bound
+hash enumerations against the cost of building the same table. Repeated folds
+retain both tables, then update the dictionary in place. Shared enumerations
+still pay for their list links and dictionary pairs. Updates to the table
+used as a seed and to array-valued entries must keep their original buffers.
 [RebuildTests](tests/RebuildTests.fai) also checks that a descending
 insertion order needs exactly one fresh `Dict` or `Set` node per entry.
 [MapOwnerTests](tests/MapOwnerTests.fai) exercises arbitrary 64-bit words
