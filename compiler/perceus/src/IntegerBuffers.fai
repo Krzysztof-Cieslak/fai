@@ -10,6 +10,49 @@ let traverse n total =
 
 let shared n = traverse n 0
 
+// Both branches retain the original. The dynamic wide value needs a
+// real box even when constant data can live in permanent storage.
+let forks n total =
+  if n <= 0 then
+    total
+  else
+    let xs = Array.range 0 4096
+    let index = if n % 3 = 0 then 0 else if n % 3 = 1 then 2048 else 4095
+    let magnitude = 4611686018427387904 + n
+    let wide = if n % 2 = 0 then magnitude else -magnitude
+    let boxed = Array.unsafeSet index wide xs
+    let small = Array.unsafeSet index (n % 7) xs
+    let a = Array.unsafeGet index boxed
+    let b = Array.unsafeGet index small
+    let kept = Array.unsafeGet index xs
+    let answer = if a = wide && b = n % 7 && kept = index then 1 else 0
+    forks (n - 1) (total + answer)
+
+internal published : Concurrency -> Int -> Int / { Concurrency }
+let published c n =
+  let xs = Array.range 0 n
+  let replace () = Array.sum (Array.unsafeSet 0 9223372036854775807 xs)
+  let changed = c.scope (fun scope -> c.await (c.spawn scope replace))
+  changed - 9223372036854775807 + Array.sum xs
+
+// The local drop after the scan must leave the channel's owner intact.
+internal queued : Concurrency -> Int -> Int / { Concurrency }
+let queued c n =
+  let messages = c.channel 1
+  let xs = Array.range 0 n
+  let _ = c.send messages xs
+  let first = Array.sum xs
+  let _ = c.close messages
+  match c.recv messages with
+  | Some retained -> first + Array.sum retained
+  | None -> -1
+
+internal prefix : Int -> Int
+let prefix n =
+  let reserved = Array.withCapacity n
+  let xs = if n <= 0 then reserved else Array.push (n % 31) reserved
+  Array.length xs + Array.sum xs
+
 let row width i = Array.init width (fun j -> (i + j) % 4)
 
 let rows width = Array.init width (fun i -> row width i)
@@ -69,6 +112,7 @@ internal select : String -> Option (Int -> Int)
 let select key =
   match key with
   | "sharedRange" -> Some shared
+  | "integerForks" -> Some (fun n -> forks n 0)
   | "rowProducts" -> Some (fun n -> products n 0)
   | "privateEditRow" -> Some (fun n -> edits n false 0)
   | "sharedEditRow" -> Some (fun n -> edits n true 0)

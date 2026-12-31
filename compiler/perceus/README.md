@@ -87,8 +87,10 @@ above 2 MiB, peak backing growth must equal one array plus its alignment prefix.
 [IntegerBufferTests](tests/IntegerBufferTests.fai) checks materialized
 zero-based ranges, nested products and a single-row edit distance against
 an independent list implementation. Retaining the initial row requires
-exactly one extra copy. Mixed-width checks retain the original array
-while replacing a single element with a boxed extreme.
+exactly one extra copy. Two branches from one source must make two copies
+and release the box held by only one of them. Short prefixes exercise
+spare capacity across allocation boundaries; a spawned task updates a
+published array while the caller retains the original.
 The private HTTP request parser and allocator thread-exit behavior have
 separate native integration checks.
 

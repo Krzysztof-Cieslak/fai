@@ -50,7 +50,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   materialized zero-based ranges and small signed remainders. Nested
   `Array.foldl` callbacks can carry this information for each inner array.
   Proven integer updates can also skip releasing the overwritten slot,
-  and equality can compare two known immediate integers directly.
+  and equality can compare two known immediate integers directly. The
+  last local owner can release a proven all-immediate integer array
+  without scanning its slots.
 - On Linux x86-64, standalone `Array.range` and `Array.repeat` can prepare
   writable pages in batches or use transparent huge pages for large fills.
   Capacity hints remain lazy and large mappings still release at final drop.

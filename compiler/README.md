@@ -473,8 +473,14 @@ owner and source site, with independent call, ownership and object queries.
 The loop parameters include its captured inputs. A changed helper body can
 therefore regenerate a loop without replacing the caller's machine code.
 
+`ArrayElements` proves integer contents for each array value across a
+bounded set of callers. `no-int-array-drop` retains the final slot scan
+while keeping proven reads and writes. `no-element-ranges` disables both
+uses of the proof. `shadow-bounds` checks the descriptor and initialized
+slots before a proven integer buffer's last local release.
+
 Additional controls are `no-native`, `no-spread`, `no-bounds`,
-`shadow-bounds`, `no-collections`, `no-callbacks`, `no-fusion` and
+`no-collections`, `no-callbacks`, `no-fusion` and
 `no-map-reuse`. Run `fai --no-local --frozen -C compiler test
 tests/OptimizationControlTests.fai` for the individual settings. See
 [native controls](../bootstrap/README.md#choosing-an-optimization-test)
