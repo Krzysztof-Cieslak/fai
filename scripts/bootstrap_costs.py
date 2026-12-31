@@ -27,6 +27,7 @@ CONTROLS = {
     "no-constructors": ("PerceusTests", "the next integer shares"),
     "no-dictionaries": ("PerceusTests", "a selected method uses the captured amount"),
     "no-fusion": ("PerceusTests", "a fused array sum"),
+    "no-hash-list-fold": ("CollectionReadTests", "fold a dictionary enumeration without pairs or links"),
     "no-inline": ("RebuildTests", "sorted Dict insertion and rotations"),
     "no-int-state": ("PerceusTests", "a direct cursor and list return"),
     "no-loops": ("MapOwnerTests", "a callback parameter maps a unique array"),

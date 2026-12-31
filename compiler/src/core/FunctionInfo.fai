@@ -28,10 +28,10 @@ internal type Environment = Dict Global.Name Target
 
 // Constructor shape and early release are independent facts. A boxed
 // payload can itself own resources or closures.
-internal type Layouts = { boxed : Set String, plain : Set Poly.Ty }
+internal type Layouts = { boxed : Set String, hashTables : List String, plain : Set Poly.Ty }
 
 internal unknownLayouts : Layouts
-let unknownLayouts = { boxed = Set.empty, plain = Set.empty }
+let unknownLayouts = { boxed = Set.empty, hashTables = [], plain = Set.empty }
 
 internal type Typed = {
   body : Functional.Body,

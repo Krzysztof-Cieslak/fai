@@ -687,6 +687,9 @@ match Dict.get key table with
 `HashDict.foldl` and `HashSet.foldl` forward the callback's effects. The
 callback runs once per live entry in `toList` order. Sort explicitly when
 the order must be independent of the table's construction history.
+`List.foldl f seed (HashDict.toList table)` visits entries in that same
+order with `f acc (key, value)`. Binding the enumeration first evaluates
+the table before `f` and `seed`, even when the compiler removes the list.
 
 Compression needs no capability: `Gzip`, `Zlib`, and `Deflate` transform `Bytes`
 purely, and incremental states are immutable snapshots. `CompressionStream`
@@ -1975,6 +1978,11 @@ unspecified (but deterministic).
 `keys` and `values` produce just their respective lists, in `toList` order.
 Direct calls to `HashDict.foldl` and `HashSet.foldl` can skip the list when
 the compiler can rule out resource lifetimes in the entries.
+The same applies to `List.foldl` over a direct or single-use `toList`
+result. A dictionary callback can destructure the entry without a pair
+allocation. Shared lists and retained pairs keep their ordinary values.
+The list can also remain when a fold needs exclusive access to update the
+table or buffers stored in its entries.
 `updateOr fallback f key dict` stores `f old` on a hit or `f fallback` on a miss,
 using one hash/probe chain. A replacement does not resize; adding an absent key
 may grow and re-place using the saved hash. The callback is pure and runs once.

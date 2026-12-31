@@ -166,6 +166,7 @@ let view typed =
     ("signature", signature typed.signature),
     ("plain", array (List.map ty (Set.toList typed.layouts.plain))),
     ("boxed", array (List.map text (Set.toList typed.layouts.boxed))),
+    ("hashTables", array (List.map text typed.layouts.hashTables)),
     ("types", array (List.map ty types)),
     ("terms", names typed.types),
     ("locals", names typed.locals),

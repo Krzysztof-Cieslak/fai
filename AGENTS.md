@@ -149,6 +149,12 @@ order. `HashDict.keys` and `HashDict.values` follow the table's enumeration.
 Each builds just its output list. A saturated `HashDict.foldl` or `HashSet.foldl`
 over proven resource-free entries can read the occupied slots backwards in
 `toList` order. Unknown element lifetimes keep the original per-item releases.
+`List.foldl` can consume the same enumeration directly or through a single-use
+binding. The table expression stays at its original evaluation point. The
+compiler checks the private layout before generating a loop that passes the
+accumulator first and preserves escaping dictionary pairs. The list remains
+when one local supplies both table and seed or when a callback may update
+a stored buffer.
 
 `PriorityQueue` uses a leftist heap. Each node caches size and the distance
 to its nearest empty subtree. Merge follows right spines, recycling unique

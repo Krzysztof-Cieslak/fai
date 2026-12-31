@@ -1539,7 +1539,7 @@ let relocate ctx used index method previous =
 
 internal definition : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Result Anf.Definition String
 let definition options helpers typed =
-  specialize options helpers Dict.empty Dict.empty Dict.empty Set.empty None None typed
+  specialize options helpers Dict.empty Dict.empty Dict.empty Set.empty None None (FoldSource.hashes options typed)
 
 // A scalar entry may call another generated level, or inline a leaf. Emit
 // only members still reachable from actual calls, including a call in
@@ -1650,7 +1650,7 @@ let repeated options typed loop helpers step =
 
 specialize : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> NativeRule.Wrappers -> Set Global.Name -> TextCheck -> Adapter -> FunctionInfo.Typed -> Result Anf.Definition String
 let specialize options helpers factories producers wrappers totals scan adapter source =
-  let aliases = FunctionAliases.expose (ChunkFold.expose options source)
+  let aliases = FunctionAliases.expose (FoldSource.chunks options source)
   let typed = CollectionTransfer.expose options aliases
   let ctx = context options helpers factories producers wrappers totals typed
   let lambdas = ctx.lambdas

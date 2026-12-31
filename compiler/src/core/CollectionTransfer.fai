@@ -129,8 +129,6 @@ let traversal id =
   | ("Deque", "filter") -> Some (2, 1, "filterDirect")
   | _ -> None
 
-let plainSlot ty = ty = Poly.atom "Float" || Anf.resourceFree ty
-
 let directTraversal _ op typed =
   let body = typed.body
   match op with
@@ -141,7 +139,7 @@ let directTraversal _ op typed =
       | Some (arity, count, worker) ->
         match (Dict.get source typed.types, Dict.get id typed.targets) with
         | (Some (Poly.Apply name items), Some (FunctionInfo.Function sig)) ->
-          if List.length args = arity && sig.arity = arity && name = id.scope ++ "." ++ id.scope && List.length items = count && List.all plainSlot items then
+          if List.length args = arity && sig.arity = arity && name = id.scope ++ "." ++ id.scope && List.length items = count && List.all Anf.plainSlot items then
             let target = Global.name id.scope worker
             let signature = FunctionInfo.Function { sig with visibility = Ast.Internal }
             { typed with

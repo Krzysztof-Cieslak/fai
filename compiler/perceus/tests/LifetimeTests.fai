@@ -1253,6 +1253,48 @@ hashCallback : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
 let hashCallback rt path temp =
   HashDict.foldl (hashStep rt.fs path temp) Test.pass (HashDict.singleton 2 40)
 
+listEntryOwner : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let listEntryOwner rt path temp =
+  let entries = HashDict.toList (HashDict.singleton 1 temp)
+  let step _ (k, item) =
+    let read = rt.fs.temporaryPath item
+    Expect.all [
+      Expect.isTrue "the entry owns the file" (k = 1 && read = Ok path),
+      exists rt.fs path false
+    ]
+  List.foldl step Test.pass entries
+
+listItemOwner : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let listItemOwner rt path temp =
+  let step _ item =
+    let read = rt.fs.temporaryPath item
+    Expect.all [Expect.isTrue "the key owns the file" (read = Ok path), exists rt.fs path false]
+  List.foldl step Test.pass (HashSet.toList (HashSet.singleton temp))
+
+listStep : FileSystem -> Path -> Io.Temporary -> Test.Check -> (Int * Int) -> Test.Check / { FileSystem }
+let listStep fs path temp _ (k, v) =
+  let read = fs.temporaryPath temp
+  Expect.all [
+    Expect.isTrue "the callback owns the file" (read = Ok path && k + v = 42),
+    exists fs path true
+  ]
+
+listCallback : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let listCallback rt path temp =
+  List.foldl (listStep rt.fs path temp) Test.pass (HashDict.toList (HashDict.singleton 2 40))
+
+listCapture : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let listCapture rt path temp =
+  let step acc (k, v) =
+    let read = rt.fs.temporaryPath temp
+    Expect.all [
+      acc,
+      Expect.isTrue "the local callback sees its capture" (read = Ok path && k + v = 42),
+      exists rt.fs path true
+    ]
+  let entries = HashDict.toList (HashDict.singleton 2 40)
+  List.foldl step Test.pass entries
+
 tests : Test.Suite Test.Context { Clock, Concurrency, FileSystem, Net, Tls }
 let tests = Test.describe "last use of native resources" [
   Test.test "a pending sibling owns its file through the left descent" (withOwner pendingOwner),
@@ -1267,6 +1309,10 @@ let tests = Test.describe "last use of native resources" [
   Test.test "a retained hash dictionary keeps its value alive" (withOwner (hashOwner true)),
   Test.test "an owned hash set transfers the final key to its callback" (withOwner setOwner),
   Test.test "a direct hash fold keeps its partial callback through the final call" (withOwner hashCallback),
+  Test.test "a bound entry list releases a file inside the callback" (withOwner listEntryOwner),
+  Test.test "a set enumeration releases a file inside the callback" (withOwner listItemOwner),
+  Test.test "a fused enumeration holds its partial callback through return" (withOwner listCallback),
+  Test.test "the last visit of a bound enumeration retains its local callback capture" (withOwner listCapture),
   Test.test "the final leaf takes the last owner of a partial callback" (withOwner treeCallback),
   Test.test "the callback after the final child consumes its last saved owner" (withOwner finalBoundary),
   Test.test "the final fold leaf can release its partial callback's saved owner" (withOwner foldCallback),

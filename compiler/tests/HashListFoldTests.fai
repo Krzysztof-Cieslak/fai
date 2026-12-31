@@ -1,0 +1,265 @@
+module HashListFoldTests
+
+// Keep the two opaque table layouts and the consumer's callback convention
+// visible in a small query workspace. Execution uses the authenticated SDK.
+let lists =
+  "module List\npublic foldl : ('s -> 'a -> 's / 'e) -> 's -> List 'a -> 's / 'e\nlet foldl f s xs = match xs with | [] -> s | x :: rest -> foldl f (f s x) rest"
+
+let dictionary =
+  "module HashDict\npublic opaque type HashDict 'k 'v = | HD Int (Array (Slot 'k 'v))\ntype Slot 'k 'v = Empty | Full 'k 'v\npublic toList : HashDict 'k 'v -> List ('k * 'v)\nlet toList d = []"
+
+let elements =
+  "module HashSet\npublic opaque type HashSet 'a = | HS Int (Array (Slot 'a))\ntype Slot 'a = Empty | Full 'a\npublic toList : HashSet 'a -> List 'a\nlet toList s = []\npublic size : HashSet 'a -> Int\nlet size s = 0"
+
+let arrays = "module Array\npublic length : Array 'a -> Int\nlet length xs = Prim.arrayLength xs"
+
+let library = [("List", lists), ("HashDict", dictionary), ("HashSet", elements), ("Array", arrays)]
+
+internal paths : List String
+let paths = "M" :: List.map (fun (name, _) -> Library.key name) library
+
+internal initial : FunctionalBackend.Database
+let initial =
+  let add db (name, text) = FunctionalBackend.put (Library.key name) (Bytes.fromString text) db
+  List.foldl add (FunctionalBackend.empty 4096) library
+
+let name = Global.name "M" "f"
+
+let run text db =
+  let source = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+  FunctionalWorkspace.run ScalarWorkspace.Objects paths source
+
+let ops fn = List.map (fun b -> b.op) (List.concatMap (fun b -> b.bindings) fn.blocks)
+
+let bucket op =
+  match op with
+  | Anf.Native (DataOp.Get DataOp.Uniform _) _ -> true
+  | _ -> false
+
+let cell op =
+  match op with
+  | Anf.Make 0 [_, _] | Anf.Encode _ -> true
+  | _ -> false
+
+let verified db id =
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf id) db
+  match reply.result with
+  | Ok (FunctionalBackend.Function def) -> OwnershipVerify.check def = Ok ()
+  | _ -> false
+
+let inspect result predicate =
+  let (_, reply) = Query.get (FunctionalBackend.Lower name) result.db
+  let errors = String.join "; " (List.map (fun d -> d.issue.message) result.output.diagnostics)
+  match reply.result with
+  | Ok (FunctionalBackend.Body def) ->
+    let names = name :: Dict.keys def.generated
+    let compiled id = Dict.member (Global.text id) result.output.objects && verified result.db id
+    let calls = CallFacts.calls def
+    let loops = List.filter (fun fn -> List.any bucket (ops fn)) (Dict.values def.generated)
+    Expect.isTrue (errors ++ " calls: " ++ String.join ", " (List.map Global.text calls)) (List.isEmpty result.output.diagnostics && List.all compiled names && predicate calls loops)
+  | _ -> Expect.fail ("missing lowered consumer: " ++ errors)
+
+let fused pair calls loops =
+  match loops with
+  | [fn] ->
+    let remaining id = id.binding = "toList" || id = Global.name "List" "foldl"
+    let steps = ops fn
+    let down op =
+      match op with
+      | Anf.Arithmetic "-" _ _ -> true
+      | _ -> false
+    let back block =
+      match block.exit with
+      | Anf.Recur _ -> true
+      | _ -> false
+    not (List.any remaining calls) && List.length (List.filter bucket steps) = 1 && List.any down steps && List.length (List.filter back fn.blocks) = 2 && List.any cell steps = pair
+  | _ -> false
+
+let kept scope calls loops = List.isEmpty loops && List.member (Global.name scope "toList") calls
+
+let check text = inspect (run text initial)
+
+let dict = "f : HashDict.HashDict Int Int -> Int\nlet f d = "
+
+let set = "f : HashSet.HashSet Int -> Int\nlet f s = "
+
+let add = "List.foldl (fun a (k, v) -> a + k + v) 0 "
+
+let sum = "List.foldl (fun a x -> a * 31 + x) 0 "
+
+let direct = dict ++ add ++ "(HashDict.toList d)"
+
+let bound = set ++ "\n  let items = HashSet.toList s\n  " ++ sum ++ "items"
+
+let scalar rep calls loops =
+  let dynamic op =
+    match op with
+    | Anf.Box _ | Anf.Apply _ _ | Anf.ApplyBorrowed _ _ -> true
+    | _ -> false
+  fused false calls loops && List.all (fun fn ->
+    fn.shape.output = rep && not (List.any dynamic (ops fn))) loops
+
+let guarded fn =
+  let divides b =
+    match b.op with
+    | Anf.Arithmetic "/" _ _ -> true
+    | _ -> false
+  let branch block =
+    match block.exit with
+    | Anf.Branch _ full empty ->
+      let at label = List.find (fun b -> b.label.id = label) fn.blocks
+      match (at full, at empty) with
+      | (Some visit, Some skip) ->
+        List.any (fun b ->
+          bucket b.op) block.bindings && List.any divides visit.bindings && List.isEmpty skip.bindings
+      | _ -> false
+    | _ -> false
+  List.any branch fn.blocks
+
+let edit _ =
+  let version ty =
+    "f : HashDict.HashDict Int " ++ ty ++ " -> Int\nlet f d =\n  let xs = HashDict.toList d\n  List.foldl (fun a (key, _) -> a + key) 0 xs"
+  let before = version "String"
+  let after = version "(Unit -> String)"
+  let first = run before initial
+  let moved = run ("// λ\n" ++ before) first.db
+  let changed = run after moved.db
+  let back = run before changed.db
+  let twice = bound ++ " + count items\nlet count xs = match xs with | [] -> 0 | _ :: _ -> 1"
+  let shared = run twice back.db
+  let single = run bound shared.db
+  let broken = run (bound ++ " + false") single.db
+  let repaired = run bound broken.db
+  Expect.all [
+    inspect first (fused false),
+    inspect changed (kept "HashDict"),
+    inspect back (fused false),
+    inspect shared (kept "HashSet"),
+    inspect single (fused false),
+    Expect.isTrue "a layout edit stops before lowering" (not (List.member (FunctionalBackend.Lower name) moved.trace.runs) && first.output.objects = moved.output.objects),
+    Expect.isTrue "the changed payload agrees with fresh compilation" (changed.output = (run after initial).output && changed.output.objects <> first.output.objects),
+    Expect.isTrue "restoring a plain payload recovers its original loop" (back.output = first.output),
+    Expect.isTrue "the shared list agrees with fresh compilation" (shared.output = (run twice initial).output),
+    Expect.isTrue "removing the second use agrees with a fresh build" (single.output = (run bound initial).output),
+    Expect.isTrue "a failed revision cannot return the last generated loop" (not (List.isEmpty broken.output.diagnostics) && broken.output = (run (bound ++ " + false") initial).output),
+    Expect.isTrue "repair after a type error recovers the loop" (repaired.output = single.output)
+  ]
+
+let layoutEdit scope library original altered program _ =
+  let change text = FunctionalBackend.put (Library.key scope) (Bytes.fromString text)
+  let revised = String.join altered (String.split original library)
+  let first = run program initial
+  let second = run program (change revised first.db)
+  let back = run program (change library second.db)
+  Expect.all [
+    inspect first (fused false),
+    inspect second (kept scope),
+    inspect back (fused false),
+    Expect.isTrue "a private layout change reaches the caller" (List.member (FunctionalBackend.Lower name) second.trace.runs && second.output = (run program (change revised initial)).output),
+    Expect.isTrue "restoring the table restores the original objects" (first.output = back.output)
+  ]
+
+let separate _ =
+  let code =
+    "fold : (Int -> Int -> Int) -> HashSet.HashSet Int -> Int\nlet fold g s =\n  let items = HashSet.toList s\n  List.foldl g 0 items\nlet f g s = fold g s"
+  let result = run code initial
+  let id = Global.name "M" "fold"
+  let (_, answer) = Query.get (FunctionalBackend.Lower id) result.db
+  match answer.result with
+  | Ok (FunctionalBackend.Body body) ->
+    inspect result (fun calls _ ->
+      List.member id calls && not (List.member (Global.name "HashSet" "toList") (CallFacts.calls body)) && Dict.size body.generated = 1)
+  | _ -> Expect.fail "the helper lost its generated loop"
+
+let remote _ =
+  let caller = "module M\n" ++ set ++ "\n  let xs = HashSet.toList s\n  List.foldl Helper.step 0 xs"
+  let base = FunctionalBackend.put "M" (Bytes.fromString caller) initial
+  let compile body db =
+    let source = "module Helper\npublic step : Int -> Int -> Int\nlet step a b = " ++ body
+    let loaded = FunctionalBackend.put "Helper" (Bytes.fromString source) db
+    FunctionalWorkspace.run ScalarWorkspace.Objects ("Helper" :: paths) loaded
+  let first = compile "a + b * b" base
+  let changed = compile "a + a / b" first.db
+  let proof = FunctionalBackend.ElementTotal (Global.name "Helper" "step")
+  Expect.all [
+    inspect first (fused false),
+    inspect changed (fused false),
+    Expect.isTrue "ordered traversal needs no cross-module totality proof" (not (List.member proof first.trace.runs)),
+    Expect.isTrue "a changed callback body leaves the consumer warm" (not (List.member (FunctionalBackend.Lower name) changed.trace.runs) && changed.output = (compile "a + a / b" base).output)
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "folding hash enumerations" [
+  Test.test "a dictionary feeds an unboxed sum without entry pairs" (fun _ ->
+    check direct (scalar Anf.Raw)),
+  Test.test "a local dictionary enumeration keeps only its table" (fun _ ->
+    check (dict ++ "\n  let xs = HashDict.toList d\n  " ++ add ++ "xs") (fused false)),
+  Test.test "a set supplies its occupied slots directly" (fun _ ->
+    check (set ++ sum ++ "(HashSet.toList s)") (fused false)),
+  Test.test "a local set enumeration keeps only its table" (fun _ -> check bound (fused false)),
+  Test.test "resolved aliases of the fold and enumeration share the same traversal" (fun _ ->
+    check "let f d =\n  let enum = HashDict.toList\n  let fold = List.foldl\n  let xs = enum d\n  fold (fun a (k,v) -> a+k+v) 0 xs" (scalar Anf.Raw)),
+  Test.test "reading the retained set size in the seed does not require a list" (fun _ ->
+    check (set ++ "\n  let xs = HashSet.toList s\n  List.foldl (fun a k -> a+k) (HashSet.size s) xs") (fused false)),
+  Test.test "tuple keys and Float payloads keep a raw accumulator" (fun _ ->
+    check "f : HashDict.HashDict (Int * Int) Float -> Float\nlet f d = List.foldl (fun a ((x, y), v) -> if x > y then a + v else a - v) 0.0 (HashDict.toList d)" (scalar Anf.Real)),
+  Test.test "the loop retains a Float set accumulator" (fun _ ->
+    check "f : HashSet.HashSet Float -> Float\nlet f s =\n  let xs = HashSet.toList s\n  List.foldl (fun a x -> a - x) 0.0 xs" (scalar Anf.Real)),
+  Test.test "a possibly trapping callback remains inside the occupied branch" (fun _ ->
+    check (dict ++ "List.foldl (fun n (k,v) -> n + v / k) 0 (HashDict.toList d)") (fun calls loops ->
+      fused false calls loops && List.any guarded loops)),
+  Test.test "a captured accumulator-first callback receives one whole tuple" (fun _ ->
+    check "f : (Int -> (Int * Int) -> Int) -> HashDict.HashDict Int Int -> Int\nlet f g d = List.foldl g 0 (HashDict.toList d)" (fused true)),
+  Test.test "an escaping entry keeps its pair" (fun _ ->
+    check "f : HashDict.HashDict Int String -> List (Int * String)\nlet f d = List.foldl (fun xs pair -> pair :: xs) [] (HashDict.toList d)" (fused true)),
+  Test.test "a named projection needs no pair" (fun _ ->
+    check ("let weight a entry = match entry with | (k, v) -> a + k * v\n" ++ dict ++ "List.foldl weight 0 (HashDict.toList d)") (fused false)),
+  Test.test "a saved prefix exposes the same pair projections" (fun _ ->
+    check "let weight n a entry = match entry with | (k,v) -> a + n * k + v\nlet f n d = List.foldl (weight n) 0 (HashDict.toList d)" (scalar Anf.Raw)),
+  Test.test "a single-use local callback can destructure entries and capture a scalar" (fun _ ->
+    check "let f n d =\n  let step a (k,v) = a + k + v + n\n  let xs = HashDict.toList d\n  List.foldl step 0 xs" (scalar Anf.Raw)),
+  Test.test "a callback producing a nested closure keeps the complete entry" (fun _ ->
+    check "f : HashDict.HashDict Int String -> Unit -> (Int * String)\nlet f d = List.foldl (fun _ pair -> fun _ -> pair) (fun _ -> (0,\"\")) (HashDict.toList d)" (fused true)),
+  Test.test "keeping a whole tuple through an as-pattern preserves the tuple tag" (fun _ ->
+    check "f : HashDict.HashDict Int Int -> List (Int * Int)\nlet f d = List.foldl (fun a ((k,v) as pair) -> if k > v then pair :: a else a) [] (HashDict.toList d)" (fused true)),
+  Test.test "a first-class fold over a local enumeration keeps its own generated entry" separate,
+  Test.test "an imported callback stays behind its signature" remote,
+  Test.test "a shared dictionary list survives the fold" (fun _ ->
+    check ("let f d =\n  let xs = HashDict.toList d\n  (" ++ add ++ "xs, xs)") (kept "HashDict")),
+  Test.test "a retained set does not require a retained list" (fun _ ->
+    check ("let f s =\n  let xs = HashSet.toList s\n  let value = " ++ sum ++ "xs\n  (value, s)") (fused false)),
+  Test.test "a seed consuming the original table retains its ownership" (fun _ ->
+    check "f : HashSet.HashSet Int -> HashSet.HashSet Int\nlet f s =\n  let xs = HashSet.toList s\n  List.foldl (fun a _ -> a) s xs" (kept "HashSet")),
+  Test.test "a direct enumeration cannot share the accumulator's buckets" (fun _ ->
+    check "f : HashDict.HashDict Int Int -> HashDict.HashDict Int Int\nlet f d = List.foldl (fun a _ -> a) d (HashDict.toList d)" (kept "HashDict")),
+  Test.test "a first-class callback can consume arrays in place" (fun _ ->
+    check "f : (Int -> (Int * Array Int) -> Int) -> HashDict.HashDict Int (Array Int) -> Int\nlet f step d = List.foldl step 0 (HashDict.toList d)" (kept "HashDict")),
+  Test.test "a bound string can supply unique storage for concatenation" (fun _ ->
+    check "f : HashSet.HashSet String -> List String\nlet f s =\n  let xs = HashSet.toList s\n  List.foldl (fun a x -> (x ++ \"!\") :: a) [] xs" (kept "HashSet")),
+  Test.test "an unknown call can consume a nested list" (fun _ ->
+    check "f : (List Int -> Int) -> HashDict.HashDict Int (Int * List Int) -> Int\nlet f g d = List.foldl (fun a (_, (_, xs)) -> a + g xs) 0 (HashDict.toList d)" (kept "HashDict")),
+  Test.test "a bound enumeration retains byte buffer ownership for an unknown consumer" (fun _ ->
+    check "f : (Int -> Bytes -> Int) -> HashSet.HashSet Bytes -> Int\nlet f g s =\n  let xs = HashSet.toList s\n  List.foldl g 0 xs" (kept "HashSet")),
+  Test.test "inspecting a buffered value can still use the direct traversal" (fun _ ->
+    check "f : HashDict.HashDict Int (Array Int) -> Int\nlet f d = List.foldl (fun n (k, xs) -> n + k + Array.length xs) 0 (HashDict.toList d)" (fused false)),
+  Test.test "a reference inside a callback also shares the materialized list" (fun _ ->
+    check "let f s =\n  let xs = HashSet.toList s\n  List.foldl (fun a x -> match xs with | [] -> 1 | head :: _ -> a + head + x) 0 xs" (kept "HashSet")),
+  Test.test "a captured set list can be consumed more than once" (fun _ ->
+    check ("let f s =\n  let xs = HashSet.toList s\n  fun _ -> " ++ sum ++ "xs") (kept "HashSet")),
+  Test.test "unknown elements retain their release points" (fun _ ->
+    check "let f s = List.foldl (fun a _ -> a + 1) 0 (HashSet.toList s)" (kept "HashSet")),
+  Test.test "a closure in a value can own a handle" (fun _ ->
+    check "f : HashDict.HashDict Int (Unit -> Int) -> Int\nlet f d = List.foldl (fun a (_, v) -> a + v ()) 0 (HashDict.toList d)" (kept "HashDict")),
+  Test.test "unknown keys cannot gain the consumer's concrete type" (fun _ ->
+    check "let f d = List.foldl (fun a (_, v) -> a + v) 0 (HashDict.toList d)" (kept "HashDict")),
+  Test.test "a closure in a bound set keeps its list" (fun _ ->
+    check "f : HashSet.HashSet (Int * (Unit -> Int)) -> Int\nlet f s =\n  let xs = HashSet.toList s\n  List.foldl (fun a (x, _) -> a + x) 0 xs" (kept "HashSet")),
+  Test.test "a nested module named HashDict does not own the standard enumerator" (fun _ ->
+    check ("module HashDict =\n  let toList n = [(n,n)]\nlet f n = " ++ add ++ "(HashDict.toList n)") (fun _ loops ->
+      List.isEmpty loops)),
+  Test.test "a nested module named List does not own the standard fold" (fun _ ->
+    check ("module List =\n  let foldl g seed xs = match xs with | [] -> seed | _ :: _ -> 1\n" ++ set ++ sum ++ "(HashSet.toList s)") (kept "HashSet")),
+  Test.test "editing payloads and sharing changes eligibility and reverts cleanly" edit,
+  Test.test "a changed dictionary payload order invalidates the loop" (layoutEdit "HashDict" dictionary "Full 'k 'v" "Full 'v 'k" direct),
+  Test.test "a changed bucket field invalidates a bound set loop" (layoutEdit "HashSet" elements "HS Int (Array (Slot 'a))" "HS (Array (Slot 'a)) Int" bound)
+]

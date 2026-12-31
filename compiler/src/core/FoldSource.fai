@@ -1,0 +1,185 @@
+module FoldSource
+
+// Count all references, including reads in a callback or another closure.
+let count _ op uses =
+  match op with
+  | Functional.Local slot -> Dict.insert slot (1 + Dict.getOr 0 slot uses) uses
+  | _ -> uses
+
+let node body id = Dict.get (FunctionalOptimize.bare body id) body.nodes
+
+// Evaluate the original operand at the binding, before the fold's callback
+// and seed. Move only the pure list construction to its single use. The
+// old initializer site precedes the read, preserving postorder for captures.
+let move init slot head input read result =
+  let body = result.body
+  let ty = Dict.getOr Poly.unit input result.types
+  let saved = Dict.insert init (Functional.Local slot) body.nodes
+  let moved = Dict.insert read (Functional.Application head [init]) saved
+  { result with
+    body = { body with nodes = moved },
+    locals = Dict.insert slot ty result.locals,
+    types = Dict.insert slot ty (Dict.insert init ty result.types)
+  }
+
+exposeOne : FunctionInfo.Typed -> Dict Int Int -> Int -> Functional.Op -> FunctionInfo.Typed -> FunctionInfo.Typed
+let exposeOne typed uses site op result =
+  match op with
+  | Functional.Sequence statements tail ->
+    match (List.reverse statements, Pipeline.application typed tail) with
+    | (({ body = init, pattern = Functional.Pattern _ (Functional.Bind slot) } as arm) :: earlier, Some ("List", "foldl", [_, _, source])) ->
+      let body = result.body
+      let read = FunctionalOptimize.bare body source
+      if Dict.get slot uses <> Some 1 || Dict.get read body.nodes <> Some (Functional.Local slot) then
+        result
+      else
+        match (Pipeline.application typed init, node body init) with
+        | (Some ("List", "concat", [chunks]), Some (Functional.Application head _)) ->
+          let held = { arm with body = chunks }
+          let sequence = Functional.Sequence (List.reverse (held :: earlier)) tail
+          let revised = move init slot head chunks read result
+          { revised with
+            body = { revised.body with nodes = Dict.insert site sequence revised.body.nodes }
+          }
+        | _ -> result
+    | _ -> result
+  | _ -> result
+
+internal chunks : FunctionalOptimize.Options -> FunctionInfo.Typed -> FunctionInfo.Typed
+let chunks options typed =
+  let body = typed.body
+  let target name = Dict.member (Global.name "List" name) typed.targets
+  if options.collections && options.loops && options.fusion && target "concat" && target "foldl" && Dict.size body.nodes <= 1024 && not (Library.reserved body.id.scope) then
+    let uses = Dict.foldl count Dict.empty body.nodes
+    Dict.foldl (exposeOne typed uses) typed body.nodes
+  else
+    typed
+
+// A single syntactic reference inside a closure can run many times.
+// Only look for consumers in the current frame, where generated loops
+// belong to this definition.
+type Fold = { callback : Int, input : Int, seed : Int }
+
+type Reads = { actions : Dict Int Fold, inputs : Dict Int Fold, strict : Dict Int (List Int) }
+
+let consumer body action seed source reads =
+  let input = FunctionalOptimize.bare body source
+  let callback = FunctionalOptimize.bare body action
+  let fold = { callback = callback, input = input, seed = seed }
+  let inputs =
+    match Dict.get input body.nodes with
+    | Some (Functional.Local slot) -> Dict.insert slot fold reads.inputs
+    | _ -> reads.inputs
+  let actions =
+    match Dict.get callback body.nodes with
+    | Some (Functional.Local slot) -> Dict.insert slot fold reads.actions
+    | _ -> reads.actions
+  { reads with actions = actions, inputs = inputs }
+
+consumers : FunctionInfo.Typed -> List Int -> Reads -> Reads
+let consumers typed pending reads =
+  match pending with
+  | [] -> reads
+  | site :: rest ->
+    let body = typed.body
+    match Dict.get site body.nodes with
+    | None | Some (Functional.Lambda _ _) -> consumers typed rest reads
+    | Some (Functional.Local slot) ->
+      let uses = site :: Dict.getOr [] slot reads.strict
+      consumers typed rest { reads with strict = Dict.insert slot uses reads.strict }
+    | Some (Functional.Application _ [table] as op) ->
+      // These reads cannot update a local's bucket array. A computed
+      // argument may still consume the original table before the read.
+      match (Pipeline.application typed site, node body table) with
+      | (Some (("HashDict" | "HashSet"), ("size" | "isEmpty" | "toList"), _), Some (Functional.Local _)) ->
+        consumers typed rest reads
+      | _ -> consumers typed (List.append (Functional.children op) rest) reads
+    | Some (Functional.Application _ [_, _, _] as op) ->
+      let next =
+        match Pipeline.application typed site with
+        | Some ("List", "foldl", [action, seed, input]) -> consumer body action seed input reads
+        | _ -> reads
+      consumers typed (List.append (Functional.children op) rest) next
+    | Some op -> consumers typed (List.append (Functional.children op) rest) reads
+
+// A seed or intervening binding may consume the table itself, for instance
+// by updating it in place. Holding its buckets through that use would force
+// a copy. A read after the fold or inside its callback is harmless.
+let intervening body strict table init read =
+  match node body table with
+  | Some (Functional.Local slot) ->
+    List.any (fun site -> init < site && site < read) (Dict.getOr [] slot strict)
+  | _ -> false
+
+let hold typed uses reads (reversed, result) arm =
+  let unchanged = (arm :: reversed, result)
+  match arm.pattern with
+  | Functional.Pattern _ (Functional.Bind slot) ->
+    match (Dict.get slot uses, Dict.get slot reads.inputs) with
+    | (Some 1, Some { callback, input = read, seed }) ->
+      let init = arm.body
+      match node typed.body init with
+      | Some (Functional.Application head [table]) ->
+        let same = Dict.get init typed.types = Dict.get read typed.types
+        if same && Pipeline.hashInput typed callback seed init && not (intervening typed.body reads.strict table init read) then
+          ({ arm with body = table } :: reversed, move init slot head table read result)
+        else
+          unchanged
+      | _ -> unchanged
+    | _ -> unchanged
+  | _ -> unchanged
+
+// A local function literal is pure to construct. Only expose its body
+// for the same instantiation with no private record evidence. A computed
+// callback must still run at its binding, including on an empty input.
+let action typed uses reads (reversed, result) arm =
+  let unchanged = (arm :: reversed, result)
+  match arm.pattern with
+  | Functional.Pattern _ (Functional.Bind slot) ->
+    match (Dict.get slot uses, Dict.get slot reads.actions, node typed.body arm.body) with
+    | (Some 1, Some { callback = read, input, seed }, Some (Functional.Lambda [_, _] _)) ->
+      match Dict.get arm.body typed.types with
+      | Some ty ->
+        if Dict.get read typed.types = Some ty && List.isEmpty (OffsetEvidence.keys ty) && Pipeline.hashInput typed arm.body seed input then
+          let nodes = Dict.insert read (Functional.Alias arm.body) result.body.nodes
+          (reversed, { result with body = { result.body with nodes = nodes } })
+        else
+          unchanged
+      | None -> unchanged
+    | _ -> unchanged
+  | _ -> unchanged
+
+let bindings change typed =
+  let expose site op result =
+    match op with
+    | Functional.Sequence statements tail ->
+      let (reversed, revised) = List.foldl change ([], result) statements
+      let sequence =
+        if List.isEmpty reversed then
+          Functional.Alias tail
+        else
+          Functional.Sequence (List.reverse reversed) tail
+      { revised with
+        body = { revised.body with nodes = Dict.insert site sequence revised.body.nodes }
+      }
+    | _ -> result
+  Dict.foldl expose typed typed.body.nodes
+
+internal hashes : FunctionalOptimize.Options -> FunctionInfo.Typed -> FunctionInfo.Typed
+let hashes options source =
+  if List.isEmpty source.layouts.hashTables || not (options.hashListFold && options.collections && options.loops && options.fusion) || Dict.size source.body.nodes > 1024 || Library.reserved (Global.file source.body.id.scope) then
+    source
+  else
+    let typed = FunctionAliases.expose source
+    let body = typed.body
+    let empty = { actions = Dict.empty, inputs = Dict.empty, strict = Dict.empty }
+    let reads = consumers typed [body.root] empty
+    if Dict.isEmpty reads.inputs && Dict.isEmpty reads.actions then
+      typed
+    else
+      let uses = Dict.foldl count Dict.empty body.nodes
+      let held = if Dict.isEmpty reads.inputs then typed else bindings (hold typed uses reads) typed
+      if options.callbacks && not (Dict.isEmpty reads.actions) then
+        bindings (action held uses reads) held
+      else
+        held

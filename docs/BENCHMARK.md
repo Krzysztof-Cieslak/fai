@@ -268,7 +268,14 @@ structural hashing, linear probing and separate entry cells; Rust uses seeded
 SwissTable with inline entries; OCaml uses chained buckets. Minimum capacity,
 growth, iteration order and lifetime policy remain native. Histogram updates
 use one entry lookup in Fai/Rust, versus lookup then replacement in OCaml.
-Fai's public hash folds currently traverse a materialized list.
+`DictHistogram`, `SetDedup` and `GameOfLife` use public hash folds whose
+entries qualify for direct bucket traversal. To measure list elimination
+separately, the private `no-hash-list-fold` control keeps explicit `toList`
+inputs materialized while leaving public hash folds and ordinary list folds
+unchanged. [HashEnumerations](../bootstrap/fixtures/qualification/HashEnumerations.fai)
+runs four folds over 4,097 keys for 16 rounds. Both builds must specialize
+all four callbacks. The control builds four list links and two dictionary
+pairs per key per round, a difference of 393,312 allocations.
 
 `GraphBFS` uses linked three-edge adjacency and linked frontiers everywhere:
 look up one node, visit its neighbors in order, test membership before insertion,

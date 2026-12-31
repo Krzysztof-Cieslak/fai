@@ -13,12 +13,100 @@ let hashed input operation factor retained links ctx =
   let n = 4097
   let result = factor * sum n + (if retained then n else 0)
   let verify before after = Expect.all [
-    RuntimeStats.count "only the result spine needs new storage" (n * links) (after.allocations - before.allocations),
-    RuntimeStats.count "no temporary pairs or copies" (24 * n * links) (after.allocatedBytes - before.allocatedBytes),
+    RuntimeStats.count "fresh allocations" (n * links) (after.allocations - before.allocations),
+    RuntimeStats.count "storage for the expected pairs and links" (24 * n * links) (after.allocatedBytes - before.allocatedBytes),
     RuntimeStats.count "a read keeps the existing buckets" before.arrayCopies after.arrayCopies
   ]
   RuntimeStats.measure ctx input n n (fun before ->
     RuntimeStats.measure ctx operation n result (verify before))
+
+let repeated ctx =
+  let answer n = 5 * sum 32 * n
+  let verify setup _ stats = Expect.all [
+    RuntimeStats.count "initial objects only" setup.allocations stats.allocations,
+    RuntimeStats.count "no intermediate storage" setup.allocatedBytes stats.allocatedBytes,
+    RuntimeStats.count "the last update reuses its buckets" 0 stats.arrayCopies
+  ]
+  RuntimeStats.measure ctx "repeatedHashReads" 0 0 (fun setup ->
+    RuntimeStats.bounded "repeatedHashReads" 8 4097 answer (verify setup) ctx)
+
+let replaceBeforeFold ctx =
+  let n = 4097
+  RuntimeStats.measure ctx "replaceBeforeFold" n (123 + 4 * sum n) (fun stats ->
+    RuntimeStats.count "an intervening replacement can still reuse the bucket array" 0 stats.arrayCopies)
+
+let reuse name answer ctx =
+  RuntimeStats.measure ctx name 257 answer (fun stats ->
+    RuntimeStats.count "the fold keeps its exclusive buffers" 0 stats.arrayCopies)
+
+enumerations : HashDict Int Int -> HashSet Int -> Test.Check
+let enumerations d s =
+  let entries = HashDict.toList d
+  let items = HashSet.toList s
+  let saved = List.foldl (fun acc pair -> pair :: acc) [] entries
+  let reversed = List.foldl (fun acc k -> k :: acc) [] items
+  let direct = List.foldl (fun acc (k, v) -> (k, v) :: acc) [] (HashDict.toList d)
+  let keys = List.foldl (fun acc k -> k :: acc) [] (HashSet.toList s)
+  let pairs = List.reverse (HashDict.toList d)
+  let expected = List.reverse (HashSet.toList s)
+  Expect.all [
+    Expect.isTrue "a retained entry stays an ordinary tuple" (saved = pairs),
+    Expect.isTrue "destructured entries follow the original order" (direct = pairs),
+    Expect.isTrue "both set folds use the original order" (keys = expected && reversed = expected)
+  ]
+
+let enumerated xs =
+  let d = HashDict.fromList (List.map (fun k -> (k, k * 17)) xs)
+  enumerations d (HashSet.fromList xs)
+
+let wide _ =
+  let lo = -9223372036854775808
+  let hi = 9223372036854775807
+  let d = HashDict.fromList [(lo, hi), (hi, lo), (0, hi)]
+  let s = HashSet.fromList [lo, hi, 0]
+  let values = HashSet.toList s
+  let total = List.foldl (fun n x -> n + x) 0 values
+  let sumBoth = List.foldl (fun n (k, v) -> n + k + v) 0 (HashDict.toList d)
+  Expect.all [
+    Expect.equal Int.toString (-1) total,
+    Expect.equal Int.toString (hi - 2) sumBoth,
+    enumerations d s
+  ]
+
+let floating _ =
+  let wide = 9223372036854775807
+  let nan = Float.fromBits 9221120237041090626
+  let d = HashDict.fromList [((wide, 1), -0.0), ((0, wide), nan), ((1, 2), 1.5)]
+  let s = HashSet.fromList [0.0, -0.0, nan, 1.5]
+  let pairs = HashDict.toList d
+  let values = List.foldl (fun acc ((x, y), v) -> (x, y, Float.toBits v) :: acc) [] pairs
+  let bits = List.foldl (fun acc x -> Float.toBits x :: acc) [] (HashSet.toList s)
+  let expected = List.map (fun ((x, y), v) -> (x, y, Float.toBits v)) (HashDict.toList d)
+  Expect.all [
+    Expect.isTrue "tuple keys and Float values keep their bits" (List.reverse values = expected),
+    Expect.isTrue "signed zeros and NaN keys keep their bits" (List.reverse bits = List.map Float.toBits (HashSet.toList s))
+  ]
+
+let escaping _ =
+  let d = HashDict.singleton 7 "seven"
+  let result = List.foldl (fun _ pair -> pair) (0, "") (HashDict.toList d)
+  let pairs = HashDict.toList d
+  let keep = List.foldl (fun _ pair -> fun _ -> pair) (fun _ -> (0, "")) pairs
+  let saved =
+    List.foldl (fun xs ((key, _) as pair) ->
+      if key = 7 then pair :: pair :: xs else xs) [] (HashDict.toList d)
+  let expected = (7, "seven")
+  Expect.all [
+    Expect.isTrue "returned tuples use the ordinary tag" (result = expected),
+    Expect.isTrue "a captured tuple survives release of the table" (keep () = expected),
+    Expect.isTrue "an as-pattern can retain the same entry twice" (saved = [expected, expected])
+  ]
+
+let empty d s =
+  let xs = HashDict.toList d
+  let a = List.foldl (fun n (k, v) -> (n + k) / (v - v)) 42 xs
+  let b = List.foldl (fun n x -> n / (x - x)) 37 (HashSet.toList s)
+  Expect.equal Int.toString 79 (a + b)
 
 let matches entries =
   let pairs = List.map (fun k -> (k, Int.toString k)) entries
@@ -51,6 +139,9 @@ let sparse _ =
   let last = HashSet.remove 17 (HashSet.remove 256 s)
   let none = HashDict.remove 17 (HashDict.remove 256 d)
   Expect.all [
+    enumerations d s,
+    enumerations none last,
+    enumerations HashDict.empty HashSet.empty,
     Expect.isTrue "deletions preserve the dictionary's enumeration" (HashDict.foldl (fun k v acc ->
       (k, v) :: acc) [] d = List.reverse (HashDict.toList d)),
     Expect.isTrue "deletions preserve the set's enumeration" (HashSet.foldl (fun k acc ->
@@ -62,6 +153,15 @@ let sparse _ =
 tests : Test.Suite Test.Context { Env, ProcessHost.Process }
 let tests = Test.describe "direct collection reads" [
   Test.property "projections and folds follow the original iteration order" (Test.list Test.int) matches,
+  Test.property "direct and bound list folds preserve each enumerated value" (Test.list Test.int) enumerated,
+  Test.test "full-width integer keys and values survive traversal and return" wide,
+  Test.test "hash enumerations preserve tuple keys and Float bits" floating,
+  Test.test "an entry can escape by return, capture and repeated storage" escaping,
+  Test.test "empty enumerations never enter a trapping callback" (fun _ ->
+    empty HashDict.empty HashSet.empty),
+  Test.test "a seed update preserves the enumerated snapshot and its own reuse" replaceBeforeFold,
+  Test.test "the table itself can be updated as the accumulator" (reuse "replaceDuringFold" 4),
+  Test.test "a fold can update each value array in place" (reuse "replaceValues" (sum 257 + 257)),
   Test.test "fold sparse and emptied tables with retained capacity" sparse,
   Test.test "ordered keys avoid entry pairs" (ordered "orderedKeys" 1),
   Test.test "ordered values avoid entry pairs" (ordered "orderedValues" 3),
@@ -70,5 +170,12 @@ let tests = Test.describe "direct collection reads" [
   Test.test "fold an owned hash dictionary directly" (hashed "hashTable" "hashDictFold" 4 false 0),
   Test.test "fold a retained hash dictionary directly" (hashed "hashTable" "sharedHashDictFold" 4 true 0),
   Test.test "fold an owned hash set directly" (hashed "hashElements" "hashSetFold" 1 false 0),
-  Test.test "fold a retained hash set directly" (hashed "hashElements" "sharedHashSetFold" 1 true 0)
+  Test.test "fold a retained hash set directly" (hashed "hashElements" "sharedHashSetFold" 1 true 0),
+  Test.test "fold a dictionary enumeration without pairs or links" (hashed "hashTable" "directEntries" 4 false 0),
+  Test.test "fold a bound enumeration of a retained dictionary" (hashed "hashTable" "boundEntries" 4 true 0),
+  Test.test "fold a set enumeration without links" (hashed "hashElements" "directItems" 1 false 0),
+  Test.test "fold a bound enumeration of a retained set" (hashed "hashElements" "boundItems" 1 true 0),
+  Test.test "a shared dictionary enumeration keeps its pairs and links" (hashed "hashTable" "sharedEntries" 4 true 2),
+  Test.test "a shared set enumeration keeps its links" (hashed "hashElements" "sharedItems" 1 true 1),
+  Test.test "repeated hash enumeration folds keep fixed space and final reuse" repeated
 ]

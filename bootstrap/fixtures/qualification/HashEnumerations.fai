@@ -1,0 +1,23 @@
+module HashEnumerations
+
+let tables n d s =
+  if n = 0 then (d, s) else tables (n - 1) (HashDict.insert n (3 * n) d) (HashSet.insert n s)
+
+// All four callbacks use the ordinary scalar list loop when the list is
+// materialized. Keep the input tables alive across every pass.
+let scan n d s total =
+  if n = 0 then
+    total
+  else
+    let a = List.foldl (fun acc (k, v) -> acc + k + v) total (HashDict.toList d)
+    let b = List.foldl (fun acc x -> acc + x) a (HashSet.toList s)
+    let entries = HashDict.toList d
+    let c = List.foldl (fun acc (k, v) -> acc + k + v) b entries
+    let items = HashSet.toList s
+    let next = List.foldl (fun acc x -> acc + x) c items
+    scan (n - 1) d s next
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let (d, s) = tables 4097 HashDict.empty HashSet.empty
+  rt.console.writeLine (Int.toString (scan 16 d s 0))

@@ -96,6 +96,16 @@ retired; IDs are not reused).
   compiler selects that worker only at saturated calls with proven
   resource-free entries. Other folds transfer the individual items
   through the ordinary list, preserving observable last uses.
+  For an explicit `List.foldl` over a hash enumeration, the compiler checks
+  both private constructor layouts before generating a descending loop.
+  The table expression stays at its original site, including at a single-use
+  binding before callback and seed evaluation. Only field projections can
+  read a dictionary slot as a pair. A whole-value use receives a normal tuple
+  with independent ownership. Shared lists retain their original construction.
+  When the same local supplies the table and the seed, the accumulator
+  may need exclusive ownership of the buckets. Retaining an entry can also
+  force a copy of an entire list, array, string or byte buffer when a callback
+  consumes it. Those entries require a separate check for read-only use.
 
 - In a recursive group with at most one group call on each path, invocations
   form a chain. Only its terminal invocation can execute regions that neither

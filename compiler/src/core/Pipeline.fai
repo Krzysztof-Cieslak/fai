@@ -1,7 +1,7 @@
 module Pipeline
 
-// Recognize only resolved, saturated standard combinators. A local name or
-// an already bound input is a materialized sequence, even at a single use.
+// Recognize only resolved, saturated standard combinators. Local inputs
+// remain materialized unless their sole consuming fold has been exposed.
 internal type Callback =
   | Literal Int FreeVariables.Lambda
   | Named Int Global.Name
@@ -12,11 +12,16 @@ internal type Stage =
   | Map Callback
   | Keep Callback
 
+internal type HashItem =
+  | Key Poly.Ty
+  | Entry
+
 internal type Source =
   | Buffer Int DataOp.Element
   | Spine Int
   | Chunks Int
   | MappedChunks Int Int Callback
+  | HashSlots Int HashItem
   | Range Bool Int Int
   | Indices Int
   | Copies Int Int
@@ -194,7 +199,19 @@ let producer typed scope site known =
     else if scope = "Array" && name = "init" then candidate typed 1 second known else known
   | _ -> known
 
-let requested typed site op known =
+// A slot scan has no producer callback to interleave. It needs no
+// totality proof about a remote function body.
+internal hashInput : FunctionInfo.Typed -> Int -> Int -> Int -> Bool
+let hashInput typed callback seed source =
+  if List.isEmpty typed.layouts.hashTables then
+    false
+  else
+    match application typed source with
+    | Some (scope, "toList", [table]) ->
+      Option.isSome (hashSlots typed callback seed source scope table)
+    | _ -> false
+
+let requested options typed site op known =
   match op with
   | Functional.Application _ _ ->
     match application typed site with
@@ -204,9 +221,12 @@ let requested typed site op known =
       else
         match (name, args) with
         | ("sum", [source]) | ("length", [source]) -> producer typed scope source known
-        | ("foldl", [callback, _, source]) ->
+        | ("foldl", [callback, seed, source]) ->
           let stages = producer typed scope source known
-          if scope = "List" then candidate typed 2 callback stages else stages
+          if scope = "List" && not (options.hashListFold && hashInput typed callback seed source) then
+            candidate typed 2 callback stages
+          else
+            stages
         | ("map", [callback, source]) ->
           let stages = producer typed scope source known
           if scope = "List" && parameter typed.body source then
@@ -228,7 +248,7 @@ let requests options typed =
     id.scope = "List" || id.scope = "Array") (Dict.keys typed.targets)) then
     Set.empty
   else
-    Dict.foldl (requested typed) Set.empty typed.body.nodes
+    Dict.foldl (requested options typed) Set.empty typed.body.nodes
 
 let total ctx f =
   match f with
@@ -325,10 +345,10 @@ let builder ctx site name f source =
     | _ -> ordinary
   Some { consumer = consumer, source = input, stages = stages }
 
-// A known binary function partially applied to an already evaluated
-// scalar can take it in a loop slot. The loop also carries the caller's
-// row offsets, so the direct call can supply ordinary record evidence.
-let partialMap ctx callback =
+// A known function partially applied to an already evaluated local can
+// take it in a loop slot. The loop also carries the caller's row offsets,
+// so the direct call can supply ordinary record evidence.
+let partial ctx arity accepts callback =
   let body = ctx.typed.body
   match node body callback with
   | Some (Functional.Application head [arg]) ->
@@ -336,7 +356,7 @@ let partialMap ctx callback =
     | (Some target, Some (Functional.Local slot)) ->
       match Dict.get target ctx.typed.targets with
       | Some (FunctionInfo.Function sig) ->
-        if sig.arity = 2 && sig.forcing = Poly.pure && scalar (typeAt ctx arg) then
+        if sig.arity = arity && sig.forcing = Poly.pure && accepts (typeAt ctx arg) then
           let source = FunctionalOptimize.bare body head
           match OffsetEvidence.arguments sig.scheme (typeAt ctx source) with
           | Some evidence ->
@@ -413,7 +433,76 @@ let pure ctx arity id =
   | Some (_, effect, _) -> effect = Poly.pure
   | None -> false
 
-let chunks ctx source =
+// Retaining an otherwise unique buffer or list during a callback can
+// force a copy proportional to its size. Only admit such entries when the
+// callback's evaluated operations cannot update the stored values.
+let buffered ty =
+  match ty with
+  | Poly.Apply name fields ->
+    List.member name ["Array", "List", "String", "Bytes"] || List.any buffered fields
+  | _ -> false
+
+let readsOnly typed fuel pending =
+  match pending with
+  | [] -> true
+  | site :: rest ->
+    if fuel <= 0 then
+      false
+    else
+      let next = readsOnly typed (fuel - 1)
+      match Dict.get site typed.body.nodes with
+      | Some (Functional.Application _ _) ->
+        match application typed site with
+        | Some (("Array" | "List" | "String" | "Bytes"), ("length" | "isEmpty"), [input]) | Some (("Array" | "List"), "sum", [input]) ->
+          next (input :: rest)
+        | _ -> false
+      | Some (Functional.Binary "++" _ _ | Functional.Update _ _ | Functional.External _ _) | None ->
+        false
+      | Some (Functional.Lambda _ _) -> next rest
+      | Some op -> next (List.append (Functional.children op) rest)
+
+let reusable typed callback item =
+  if not (buffered item) then
+    true
+  else
+    match node typed.body callback with
+    | Some (Functional.Lambda [_, _] body) -> readsOnly typed 128 [body]
+    | _ -> false
+
+// The buckets survive every visit. Preserve per-item releases and keep
+// the accumulator's buckets exclusive when the table itself is the seed.
+hashSlots : FunctionInfo.Typed -> Int -> Int -> Int -> String -> Int -> Option Source
+let hashSlots typed callback seed source scope table =
+  let same =
+    match (node typed.body table, node typed.body seed) with
+    | (Some (Functional.Local x), Some (Functional.Local y)) -> x = y
+    | _ -> false
+  if same || not (List.member scope typed.layouts.hashTables) then
+    None
+  else
+    match (scope, Dict.get table typed.types, Dict.get source typed.types) with
+    | ("HashDict", Some (Poly.Apply "HashDict.HashDict" [k, v]), Some (Poly.Apply "List" [pair])) ->
+      if pair = Poly.Apply "*" [
+        k,
+        v
+      ] && Anf.plainSlot k && Anf.plainSlot v && reusable typed callback pair then
+        Some (HashSlots table Entry)
+      else
+        None
+    | ("HashSet", Some (Poly.Apply "HashSet.HashSet" [k]), Some (Poly.Apply "List" [a])) ->
+      if k = a && Anf.plainSlot k && reusable typed callback k then
+        Some (HashSlots table (Key k))
+      else
+        None
+    | _ -> None
+
+let savedInput ty =
+  match ty with
+  | Poly.Apply "HashSet.HashSet" [k] -> Anf.plainSlot k
+  | Poly.Apply "HashDict.HashDict" [k, v] -> Anf.plainSlot k && Anf.plainSlot v
+  | _ -> Anf.plainSlot ty
+
+let foldSource ctx action seed source =
   if not ctx.options.fusion then
     None
   else
@@ -421,6 +510,8 @@ let chunks ctx source =
     | Some ("List", "concat", [lists]) -> Some (Chunks lists)
     | Some ("List", "concatMap", [callback, input]) ->
       Option.map (MappedChunks source input) (resolve ctx 1 callback)
+    | Some (scope, "toList", [table]) ->
+      if ctx.options.hashListFold then hashSlots ctx.typed action seed source scope table else None
     | _ -> None
 
 // On a materialized list there is no intermediate spine to remove. Avoid
@@ -441,9 +532,16 @@ let listFold ctx consumer callback source =
   | _ -> loop
 
 let fold ctx scope callback initial source =
-  let grouped = if scope = "List" then chunks ctx source else None
+  let grouped = if scope = "List" then foldSource ctx callback initial source else None
   if scope = "Array" || (scope = "List" && (Option.isSome grouped || pure ctx 2 callback)) then
-    match resolve ctx 2 callback with
+    let resolved = resolve ctx 2 callback
+    let action =
+      match (grouped, resolved) with
+      | (Some (HashSlots _ _), None) ->
+        let saved = if ctx.options.callbacks then partial ctx 3 savedInput callback else None
+        Some (Option.withDefault (Indirect callback) saved)
+      | _ -> resolved
+    match action with
     | Some f ->
       let consumer = Fold f initial
       match grouped with
@@ -495,7 +593,7 @@ let identify ctx site =
         | Some f -> builder ctx site name f source
         | None ->
           let saved =
-            if name = "map" && ctx.options.callbacks then partialMap ctx callback else None
+            if name = "map" && ctx.options.callbacks then partial ctx 2 scalar callback else None
           match saved with
           | Some f -> builder ctx site name f source
           | None -> indirectMap ctx site name callback source
