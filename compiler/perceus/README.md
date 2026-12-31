@@ -125,3 +125,76 @@ build.
 The [allocation controls](../../bootstrap/README.md#choosing-an-optimization-test)
 run in Linux CI. They verify that the named assertions fail for the intended
 reason when rebuilding the same sources with an optimization disabled.
+
+## Branching histories
+
+[HistoryTests](tests/HistoryTests.fai) generates at most 64 edits, with at
+most three two-parent operations to bound repeated self-concatenation.
+Version zero is the input. Step `i` (starting at one) can use any earlier
+version. The histories follow one path, choose random parents, repeatedly
+split halfway along a path, or give one late version many children.
+[SequenceHistoryTests](tests/SequenceHistoryTests.fai) checks each result
+against a different representation, then reads **all** versions again.
+Failures include the trial seed, size and a Fai list of steps. Paste the
+list at the call to `HistoryTests.check` to replay it directly. Shrinking
+can prune descendants, contract an edit onto its parent, or simplify an
+input. Both references of a merge are renumbered together.
+
+The [native cases](tests/BranchingTests.fai) run without that oracle. Use
+the same `measure` binary as above. Its arguments are `workload:policy:width`
+and a count of edits after building the input. For example:
+
+```sh
+FAI_REPORT_ALLOCATIONS=1 target/measure deque:fork:4092 64
+FAI_REPORT_ALLOCATIONS=1 target/measure deque:keep:4092 64
+FAI_REPORT_ALLOCATIONS=1 target/measure array:recover:4096 256
+```
+
+| Policy | Parent and lifetime |
+|---|---|
+| `linear` | Transfer the current version to the next edit. |
+| `fork` | Edit the original each time, consume each result and finally read the original. |
+| `recover` | As above, then perform **one additional edit** on the last use of the original. |
+| `keep` | Retain all children of the original, then read every version. |
+| `chain`, `random`, `split` | Retain the entire path, random history (seed 42) or repeated midpoint splits. |
+
+The window includes the initial value, edits, observations and final
+releases. Count zero measures just setup and observation. The retained
+cases prepare their parent indices outside the window and keep them alive
+across it. The one array of roots inside costs `32 + 8 × (count + 1)` bytes.
+Both dimensions are limited to 65,536, with positive width. Retained
+histories require `count × (width + count) ≤ 4,194,304`.
+
+`list` repaints up to eight links and shares the remaining suffix. `array`
+writes the first slot. Each shared write copies a complete buffer. Both
+can reuse the original storage on the final exclusive edit. `deque` pushes
+at the back; `reversed` pushes at the logical front after reversal. From
+`4 × (2ʰ − 1)` items built at the back, the next push carries through `h`
+levels. Each changed level of a shared path needs a parent, digit and
+pair, plus a terminal singleton and a queue wrapper for the entire push.
+The exclusive push needs just one new cell. `removed` pops at the opposite
+end, borrowing from the middle `h − 1` times. `rebuild` deliberately
+round-trips the deque through a list and must exceed the same path budget.
+
+### Checking work independently of storage
+
+On Linux with Valgrind, run the optional [work checks](../../scripts/perceus_work.py)
+on an unstripped `measure` binary. A counter-free release kit is suitable.
+
+```sh
+python3 -B scripts/perceus_work.py target/measure
+```
+
+The script prints JSON lines. Callgrind counts actual entries into the
+standard library's typed bodies, including recursive contexts and excluding
+first-class adapters. These checks depend on the named bodies remaining
+visible in generated code. Recheck attribution if lowering changes. Keep
+profiling separate from elapsed-time and memory measurements.
+
+For `n` successive pushes from empty, the number of items passed to the
+next level is `m = max(0, floor((n − 3) / 2))`. The total carry count is
+`C(0) = 0`, `C(n) = m + C(m) < n` for positive `n`. After building `n`
+items, another `b` pushes cost `C(n + b) − C(n)` carries on one path.
+At a full boundary, `b` independent children each cross the same `h`
+levels, even if each child dies immediately. A saved cell can supply
+storage on an exclusive path; it cannot eliminate work on future siblings.

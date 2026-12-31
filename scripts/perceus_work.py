@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Optional Linux work counts for a compiled compiler/perceus measure program."""
+
+import argparse
+from collections import Counter
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+from bootstrap_native import check
+
+
+def symbol(name):
+    # NativeLayout.direct uses this prefix for all signatures of the definition.
+    return "ff_" + hashlib.sha256(name.encode()).hexdigest() + "_"
+
+
+def calls(text, names):
+    """Count entries into typed bodies, ignoring first-class adapters.
+
+    Callgrind can separate a recursive call into contexts marked '2, '3, ...
+    The call into the adapter and the one into its target are the same visit.
+    """
+    labels = {symbol(name): name for name in names}
+    visits = Counter()
+    target = None
+    summary = totals = None
+    for line in text.splitlines():
+        if line.startswith("cfn="):
+            target = line[4:].split("'")[0]
+        elif line.startswith("calls="):
+            check(target is not None, "missing call target")
+            name = labels.get(target[:68])
+            if name and not target.endswith("_value"):
+                visits[name] += int(line.split()[0][6:])
+            target = None
+        elif line.startswith("summary: "):
+            check(summary is None, "multiple profiles")
+            summary = int(line.split()[1])
+        elif line.startswith("totals: "):
+            totals = int(line.split()[1])
+    check(summary and summary == totals, "incomplete Callgrind profile")
+    return {name: visits[name] for name in names}
+
+
+def profile(program, key, count, answer, names):
+    env = os.environ.copy()
+    env.pop("FAI_REPORT_ALLOCATIONS", None)
+    env.pop("FAI_REPORT_RSS", None)
+    env["FAI_WORKERS"] = "1"
+    with tempfile.TemporaryDirectory() as folder:
+        log = Path(folder) / "work"
+        command = ["valgrind", "--quiet", "--tool=callgrind", "--compress-strings=no",
+                   "--compress-pos=no", f"--callgrind-out-file={log}", program, key, str(count)]
+        run = subprocess.run(command, env=env, capture_output=True, check=True, timeout=120)
+        check(not run.stderr and run.stdout == f"{answer}\n".encode(),
+              f"{key} {count}: expected {answer}, got {run.stdout!r} {run.stderr[:300]!r}")
+        return calls(log.read_text(), names)
+
+
+def carries(n):
+    """Total pair transfers building a one-ended deque of size n from empty."""
+    total = 0
+    while n > 4:
+        n = (n - 3) // 2
+        total += n
+    return total
+
+
+def deques(program):
+    names = ["Deque.carryElements", "Deque.carryBlocks", "Deque.borrowElements", "Deque.borrowBlocks"]
+    for h in (4, 6, 8, 10, 12):
+        width = 4 * (2**h - 1)
+        initial = carries(width)
+        for kind, policy, count in (("deque", "linear", 64), ("deque", "fork", 1),
+                                    ("deque", "fork", 64), ("reversed", "keep", 64),
+                                    ("removed", "fork", 64), ("rebuild", "fork", 8)):
+            key = f"{kind}:{policy}:{width}"
+            tips = count * (count + 1) // 2
+            depth = tips if policy == "linear" else count
+            answer = (count + 1) * width + (tips + depth if kind != "removed" else -depth)
+            visits = profile(program, key, count, answer, names)
+            pushed = visits[names[0]] + visits[names[1]] - initial
+            pulled = visits[names[2]] + visits[names[3]]
+            if policy == "linear":
+                expected = carries(width + count) - initial
+            elif kind == "rebuild":
+                expected = count * carries(width + 1)
+                check(pushed > count * h, "full rebuild escaped the carry budget")
+            elif kind == "removed":
+                expected = 0
+            else:
+                expected = count * h
+            borrows = count * (h - 1) if kind == "removed" else 0
+            check((pushed, pulled) == (expected, borrows),
+                  f"{key} {count}: expected {expected} carries and {borrows} borrows, got {visits}")
+            yield {"key": key, "edits": count, "answer": answer, "calls": visits,
+                   "initialCarries": initial, "carries": pushed, "borrows": pulled}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("program", type=Path, help="unstripped native measure executable")
+    program = parser.parse_args().program.resolve(strict=True)
+    for row in deques(program):
+        print(json.dumps(row), flush=True)
+
+
+if __name__ == "__main__":
+    main()

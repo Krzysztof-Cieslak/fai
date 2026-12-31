@@ -12,6 +12,26 @@ let measure work n =
   let _ = finish result
   result
 
+let history work mode width n =
+  let _ = begin 0
+  let result = work mode width n
+  let _ = finish result
+  // Keep the precomputed schedule alive through both baseline readings.
+  match mode with
+  | Branching.Snapshots parents -> if Array.length parents = n then result else -1
+  | _ -> result
+
+let branching key n =
+  match String.split ":" key with
+  | [name, policy, text] ->
+    match (Branching.select name, Int.fromString text) with
+    | (Some work, Some width) ->
+      match Branching.prepare policy width n with
+      | Some mode -> Int.toString (history work mode width n)
+      | None -> "invalid history size or policy"
+    | _ -> "invalid history workload"
+  | _ -> "invalid workload"
+
 let makeList n tail = if n <= 0 then tail else makeList (n - 1) (n :: tail)
 
 let sumList total xs =
@@ -276,5 +296,6 @@ let main rt =
   | [key, text] ->
     match (select key, Int.fromString text) with
     | (Some work, Some n) -> rt.console.writeLine (Int.toString (measure work n))
+    | (None, Some n) -> rt.console.writeLine (branching key n)
     | _ -> rt.console.writeLine "invalid workload"
   | _ -> rt.console.writeLine "expected a workload and size"

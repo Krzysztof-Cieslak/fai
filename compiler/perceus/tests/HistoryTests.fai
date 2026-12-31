@@ -1,0 +1,234 @@
+module HistoryTests
+
+// Each suite interprets the two integers as an operation and its input.
+// A merge consumes two independently selected versions, possibly aliases.
+internal type Step =
+  | Edit Int Int Int
+  | Merge Int Int
+
+internal type Trace = { seed : Int, size : Int, steps : List Step }
+
+let parent step =
+  match step with
+  | Edit p _ _ | Merge p _ -> p
+
+let valid i step =
+  let earlier p = p >= 0 && p < i
+  match step with
+  | Edit p _ _ -> earlier p
+  | Merge p q -> earlier p && earlier q
+
+let build i joins seed parents acc =
+  match parents with
+  | [] -> (List.reverse acc, seed)
+  | p :: more ->
+    let (choice, a) = Test.int.gen 1000 seed
+    let (value, b) = Test.int.gen 1000 a
+    let tag = Int.floorMod choice 16
+    if tag = 15 && joins > 0 then
+      build (i + 1) (joins - 1) b more (Merge p (Int.floorMod value i) :: acc)
+    else
+      let x =
+        match Int.floorMod value 31 with
+        | 0 -> -9223372036854775808
+        | 1 -> 9223372036854775807
+        | _ -> value
+      build (i + 1) joins b more (Edit p tag x :: acc)
+
+let generate size seed =
+  let n = if size > 64 then 64 else size
+  let (choice, a) = Test.int.gen 1000 seed
+  let shape =
+    match Int.floorMod choice 4 with
+    | 0 -> History.Chain
+    | 1 -> History.RandomParent
+    | 2 -> History.Split
+    | _ -> History.Fan
+  let (draw, b) = Test.int.gen 1000000 a
+  let joins =
+    // Even three consecutive self-merges can expand the model eightfold.
+    if shape = History.Chain then 0 else 3
+  let (steps, next) = build 1 joins b (History.parents shape draw n) []
+  ({ seed = seed, size = size, steps = steps }, next)
+
+// Contract one edge onto its first parent. References below the removed
+// version keep their meaning; both operands above it move down by one.
+let contract i p step =
+  let move j = if j < i then j else if j = i then p else j - 1
+  match step with
+  | Edit j k x -> Edit (move j) k x
+  | Merge j k -> Merge (move j) (move k)
+
+// Remove an entire branch, including any merge that depends on it.
+// The mapping contains -1 for a discarded version and a dense new
+// index for every survivor.
+let prune removed mapping next steps =
+  match steps with
+  | [] -> []
+  | s :: rest ->
+    let index j = Array.unsafeGet j mapping
+    let p = index (parent s)
+    let child =
+      match s with
+      | Edit _ k x -> Some (Edit p k x)
+      | Merge _ q -> if index q < 0 then None else Some (Merge p (index q))
+    if p < 0 || Array.length mapping = removed then
+      prune removed (Array.push (-1) mapping) next rest
+    else
+      match child with
+      | None -> prune removed (Array.push (-1) mapping) next rest
+      | Some kept -> kept :: prune removed (Array.push next mapping) (next + 1) rest
+
+let smaller step =
+  match step with
+  | Edit p k x ->
+    List.append (List.map (fun y ->
+      Edit p k y) (Test.int.shrink x)) (List.map (fun t -> Edit p t x) (Test.int.shrink k))
+  | Merge p q -> List.map (fun r -> Merge p r) (Test.int.shrink q)
+
+let reductions i before steps =
+  match steps with
+  | [] -> []
+  | step :: rest ->
+    let cut = List.map (contract i (parent step)) rest
+    let changes = List.map (fun s -> s :: rest) (smaller step)
+    let here = List.map (List.append (List.reverse before)) (cut :: changes)
+    List.append here (reductions (i + 1) (step :: before) rest)
+
+let shrink trace =
+  match trace.steps with
+  | [] -> []
+  | steps ->
+    let branches =
+      List.map (fun i -> prune i (Array.singleton 0) 1 steps) (List.range 1 (List.length steps))
+    List.map (fun xs -> { trace with
+      steps = xs
+    }) ([] :: List.append branches (reductions 1 [] steps))
+
+let showInt x = if x < 0 then "(" ++ Int.toString x ++ ")" else Int.toString x
+
+let showStep step =
+  match step with
+  | Edit p k x -> "HistoryTests.Edit " ++ showInt p ++ " " ++ showInt k ++ " " ++ showInt x
+  | Merge p q -> "HistoryTests.Merge " ++ showInt p ++ " " ++ showInt q
+
+let show trace =
+  "seed " ++ Int.toString trace.seed ++ ", size " ++ Int.toString trace.size ++ ": [" ++ String.join ", " (List.map showStep trace.steps) ++ "]"
+
+internal traces : Test.Arbitrary Trace
+let traces = { gen = generate, show = show, shrink = shrink }
+
+let revisit agrees i versions =
+  if i = Array.length versions then
+    Test.pass
+  else if agrees (Array.unsafeGet i versions) then
+    revisit agrees (i + 1) versions
+  else
+    Expect.fail ("retained version " ++ Int.toString i ++ " changed")
+
+let replay edit merge agrees steps versions =
+  match steps with
+  | [] -> revisit agrees 0 versions
+  | step :: rest ->
+    let i = Array.length versions
+    if not (valid i step) then
+      Expect.fail ("invalid parent at version " ++ Int.toString i)
+    else
+      let get j = Array.unsafeGet j versions
+      let child =
+        match step with
+        | Edit p k x -> edit k x (get p)
+        | Merge p q -> merge (get p) (get q)
+      if agrees child then
+        replay edit merge agrees rest (Array.push child versions)
+      else
+        Expect.fail ("disagreement at version " ++ Int.toString i ++ ": " ++ showStep step)
+
+internal check : 's -> (Int -> Int -> 's -> 's) -> ('s -> 's -> 's) -> ('s -> Bool) -> List Step -> Test.Check
+let check initial edit merge agrees steps = replay edit merge agrees steps (Array.singleton initial)
+
+let legal i steps =
+  match steps with
+  | [] -> true
+  | s :: rest -> valid i s && legal (i + 1) rest
+
+let generated trace =
+  let candidates = shrink trace
+  let ok t = t.steps <> trace.steps && legal 1 t.steps
+  Expect.isTrue "every edge points backward, including both merge operands" (legal 1 trace.steps && List.all ok candidates)
+
+let sample = [Edit 0 1 5, Edit 1 0 4, Edit 1 1 2, Merge 2 3, Merge 4 2]
+
+let contracted _ =
+  let shrinks = reductions 1 [] sample
+  let expected = [Edit 0 1 5, Edit 1 1 2, Merge 1 2, Merge 3 1]
+  Expect.isTrue "both operands follow the surviving versions" (List.member expected shrinks)
+
+let minimal _ =
+  let kit = { traces with gen = fun _ seed -> ({ seed = seed, size = 5, steps = sample }, seed) }
+  let noMerge t =
+    List.all (fun step ->
+      match step with
+      | Edit _ _ _ -> true
+      | Merge _ _ -> false) t.steps
+  Expect.isTrue "the last failing edge is reproducible" (Test.checkForall 42 1 5 kit noMerge = Test.Failed "seed 42, size 5: [HistoryTests.Merge 0 0]")
+
+let shape kind expected _ =
+  Expect.equal (Test.list Test.int).show expected (History.parents kind 42 (List.length expected))
+
+let reproducible _ =
+  let (trace, next) = traces.gen 200 123
+  Expect.all [
+    Expect.equal Int.toString 64 (List.length trace.steps),
+    Expect.isTrue "same trace and next seed" (traces.gen 200 123 = (trace, next)),
+    Expect.isTrue "a fresh draw advances the seed" (next <> 123)
+  ]
+
+let limits _ =
+  let refused mode width n = Option.isNone (Branching.prepare mode width n)
+  Expect.all [
+    Expect.isTrue "no empty native buffer" (refused "fork" 0 1),
+    Expect.isTrue "negative counts" (refused "split" 1 (-1)),
+    Expect.isTrue "check bounds before multiplication" (refused "keep" 9223372036854775807 2),
+    Expect.isTrue "bound the product for retained histories" (refused "keep" 4096 4096),
+    Expect.isTrue "a fixed live set can still run a long time" (Branching.prepare "fork" 4096 65536 = Some Branching.Fork),
+    Expect.isTrue "reject an unknown policy" (refused "other" 1 1)
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "version histories" [
+  Test.test "an empty path has just the initial version" (shape History.Chain []),
+  Test.test "each linear edit selects its predecessor" (shape History.Chain [0, 1, 2, 3]),
+  Test.test "both subtrees split at the end of the shared stem" (shape History.Split [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    4,
+    7
+  ]),
+  Test.test "the last children select one late version" (shape History.Fan [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    6
+  ]),
+  Test.test "a fixed seed and size reproduce a bounded history" reproducible,
+  Test.test "bound the native history before reserving any storage" limits,
+  Test.test "forward and negative references are invalid" (fun _ ->
+    Expect.isTrue "check both merge inputs" (not (valid 1 (Edit 1 0 0)) && not (valid 2 (Merge (-1) 0)) && not (valid 2 (Merge 1 2)))),
+  Test.property "generated and shrunk histories keep valid references" traces generated,
+  Test.test "pruning drops dependent merges and keeps an earlier sibling" (fun _ ->
+    Expect.isTrue "a removed second operand invalidates the merge" (prune 3 (Array.singleton 0) 1 sample = [
+      Edit 0 1 5,
+      Edit 1 0 4
+    ])),
+  Test.test "deleting an interior edit redirects and renumbers descendants" contracted,
+  Test.test "shrinking reports the trial seed, size and minimal source trace" minimal
+]

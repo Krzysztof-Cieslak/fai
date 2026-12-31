@@ -1,0 +1,124 @@
+module BranchingTests
+
+let count = RuntimeStats.count
+
+internal key : String -> String -> Int -> String
+let key name policy width = name ++ ":" ++ policy ++ ":" ++ Int.toString width
+
+internal sum : Int -> Int
+let sum n = n * (n + 1) / 2
+
+// All versions coexist. Charge exactly one independently sized root
+// array in addition to the collection cells and buffers. The parent
+// schedule is outside the window and must still exist when it closes.
+internal retained : Int -> Int -> Int -> Int -> RuntimeStats.Window -> Test.Check
+let retained n objects bytes copies stats =
+  let total = bytes + 32 + 8 * (n + 1)
+  Expect.all [
+    count "collection objects and one root array" (objects + 1) stats.allocations,
+    count "only the output and its index" total stats.allocatedBytes,
+    count "all versions coexist" (objects + 1) stats.peakLiveObjects,
+    count "live snapshots and their root slots" total stats.peakLiveBytes,
+    count "no copies of the root array" copies stats.arrayCopies
+  ]
+
+let prefix n stats = Expect.all [
+  count "only retained updates need eight links" (4096 + n * 8) stats.allocations,
+  count "the last edit reuses the prefix" (24 * (4096 + n * 8)) stats.allocatedBytes,
+  count "only one changed prefix stays live" (4096 + 8) stats.peakLiveObjects
+]
+
+let buffer n stats = Expect.all [
+  count "a copy for every sibling, none on the final write" n stats.arrayCopies,
+  count "one original buffer and one per sibling" (n + 1) stats.allocations,
+  count "only the parent and current child" (2 * (32 + 4096 * 8)) stats.peakLiveBytes
+]
+
+let recover name inspect =
+  RuntimeStats.bounded (key name "recover" 4096) 2 256 (fun n -> sum (n + 1)) inspect
+
+let fixed name size n answer cells ctx =
+  RuntimeStats.measure ctx (key name "linear" size) n answer (fun stats -> Expect.all [
+    count "only the final structure" cells stats.allocations,
+    count "no scratch or defensive copies" 0 stats.arrayCopies
+  ])
+
+// Back pushes leave one front item per level. With a full back digit,
+// four items live at this level and each remaining pair is one item in
+// the middle. Each carried level rebuilds a digit, a parent and a pair.
+// At the stop, count the wrapper and at most three more cells.
+let pathCells size =
+  if size >= 4 && size % 2 = 0 then
+    3 + pathCells ((size - 4) / 2)
+  else if size < 2 then 2 + size else 4
+
+let predict lengths cells score parents =
+  match parents with
+  | [] -> (cells, score)
+  | p :: rest ->
+    let size = Array.unsafeGet p lengths
+    let child = size + 1
+    let value = child + Array.length lengths
+    predict (Array.push child lengths) (cells + pathCells size) (score + value) rest
+
+let saved name policy parents ctx =
+  let width = 4092
+  let n = List.length parents
+  let (cells, answer) = predict (Array.singleton width) (width + 1) width parents
+  RuntimeStats.measure ctx (key name policy width) n answer (retained n cells (cells * 32) 0)
+
+let score size n = size + n * (size + 1) + sum n
+
+let allowed size n stats =
+  stats.allocations <= size + 1 + n * pathCells size && stats.peakLiveObjects <= size + 1 + pathCells size
+
+let siblings size ctx =
+  let countCells = pathCells size
+  let check n stats = Expect.all [
+    count "one copied path per sibling" (size + 1 + n * countCells) stats.allocations,
+    count "the original and a single path" ((size + 1 + countCells) * 32) stats.peakLiveBytes,
+    Expect.isTrue "no whole-tree rebuild" (allowed size n stats)
+  ]
+  RuntimeStats.bounded (key "deque" "fork" size) 2 512 (score size) check ctx
+
+let rebuilding ctx =
+  RuntimeStats.measure ctx "rebuild:fork:252" 8 (score 252 8) (fun stats ->
+    Expect.isTrue "rebuilding produces the right answer but exceeds the path budget" (not (allowed 252 8 stats) && stats.allocations >= 253 + 8 * 252))
+
+let regained ctx =
+  let n = 128
+  RuntimeStats.measure ctx "deque:recover:4092" n (score 4092 (n + 1)) (fun stats ->
+    count "three cells per carried level, a singleton and a wrapper; then one unique push" (4093 + n * (3 * 10 + 2) + 1) stats.allocations)
+
+let removals =
+  RuntimeStats.bounded "removed:fork:4092" 4 512 (fun n ->
+    4092 + n * 4091) (fun n stats ->
+    Expect.isTrue "borrow down the front path without copying the blocks" (stats.allocations <= 4093 + n * (4 * 10 + 4)))
+
+tests : Test.Suite Test.Context { Env, ProcessHost.Process }
+let tests = Test.describe "native sequence histories" [
+  Test.test "a unique prefix is rewritten in place" (fixed "list" 4096 256 (sum 256) 4096),
+  Test.test "list prefixes share their tails and regain reuse" (recover "list" prefix),
+  Test.test "simultaneous prefixes have one common suffix" (fun ctx ->
+    RuntimeStats.measure ctx "list:keep:4096" 64 (sum 64) (retained 64 4608 (24 * 4608) 0)),
+  Test.test "an exclusive array stays in its original buffer" (fixed "array" 4096 256 (sum 256) 1),
+  Test.test "a parent array can update in place after its siblings die" (recover "array" buffer),
+  Test.test "every retained array write pays for one complete buffer" (fun ctx ->
+    RuntimeStats.measure ctx "array:keep:4096" 64 (sum 64) (retained 64 65 (65 * (32 + 8 * 4096)) 64)),
+  Test.test "linear carries reuse every original tree cell" (fixed "deque" 4092 64 (4092 * 65 + 2 * sum 64) (4093 + 64)),
+  Test.test "the digit before the long carry stays local" (siblings 4091),
+  Test.test "one retained parent repeats the ten-level carry" (siblings 4092),
+  Test.test "the digit after the long carry stays local" (siblings 4093),
+  Test.test "the final carry can use the original saved cells again" regained,
+  Test.test "repeated front removals retain bounded storage" removals,
+  Test.test "rebuilding the whole deque violates the same sibling budget" rebuilding,
+  Test.test "retaining the initial version alone adds one root slot" (saved "deque" "keep" []),
+  Test.test "retained back pushes copy only each changed path" (fun ctx ->
+    saved "deque" "chain" (History.parents History.Chain 42 64) ctx),
+  Test.test "retained random parents can spend their own paths repeatedly" (fun ctx ->
+    saved "deque" "random" (History.parents History.RandomParent 42 64) ctx),
+  Test.test "repeated midpoint splits share all unaffected blocks" (fun ctx ->
+    saved "deque" "split" (History.parents History.Split 42 64) ctx),
+  Test.test "reversed front siblings repeat exactly the physical back carry" (fun ctx ->
+    saved "reversed" "keep" (Array.toList (Array.repeat 64 0)) ctx)
+]
