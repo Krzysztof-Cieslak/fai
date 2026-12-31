@@ -50,21 +50,85 @@ let generic _ =
     "let build n x = if n = 0 then Array.repeat 64 x else build (n-1) x\nlet f n = Array.length (build n false)"
   Expect.isTrue text (releases (run text base) false)
 
+let contents text count =
+  let select options =
+    let built = run text (FunctionalBackend.configure options base)
+    match ArrayElementTests.inspect built "M.f" with
+    | Some (_, entry) ->
+      let calls = ScalarCodeTests.calls entry
+      if List.member "fai_drop" calls then Some (ArrayElementTests.releases entry) else None
+    | None -> None
+  let on = FunctionalOptimize.enabled
+  Expect.all [
+    Expect.equal (Test.option Test.int).show (Some count) (select on),
+    Expect.equal (Test.option Test.int).show (Some 0) (select { on with intArrayDrop = false })
+  ]
+
+let length array count = contents ("let f n = Array.length (" ++ array ++ ")") count
+
+let updated value count =
+  contents ("let f n =\n  let xs = Array.repeat n 1\n  let ys = Array.unsafeSet 0 (" ++ value ++ ") xs\n  Array.length xs + Array.length ys") count
+
+let returning =
+  "pass : Int -> Array Int -> Array Int\nlet pass i xs = if i <= 0 then xs else pass (i-1) xs\nlet f n = Array.length (pass n [| 1, 2 |])"
+
+let fromCall suffix count = contents (returning ++ suffix) count
+
+let external _ =
+  let first =
+    FunctionalBackend.put "A" (Bytes.fromString "module A\npublic build : Int -> Array Int\nlet build n = [| 1, 2 |]") base
+  let db =
+    FunctionalBackend.put "M" (Bytes.fromString "module M\nlet f n = Array.length (A.build n)") first
+  let built = FunctionalWorkspace.run ScalarWorkspace.Objects ["A", "M", array] db
+  Expect.isTrue "another file's implementation is private" (releases built false && not (List.member (FunctionalBackend.BoundsOf f) built.trace.runs))
+
+let conditional _ =
+  let text = "let f n =\n  let xs = Array.repeat n 7\n  if n < 0 then 0 else Array.length xs"
+  let built = run text base
+  let (_, result) = Query.get (FunctionalBackend.OwnershipOf f) built.db
+  match result.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let marked id = Dict.member id def.entry.original.arrayDrops
+    let edge b = List.any marked (List.append b.yes b.no)
+    Expect.all [
+      Expect.isTrue "one release belongs to a branch edge" (List.any edge def.entry.blocks),
+      contents text 2
+    ]
+  | _ -> Expect.fail text
+
+let invalid select =
+  let built = run (pass "1") base
+  let (_, result) = Query.get (FunctionalBackend.OwnershipOf f) built.db
+  match result.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let fn = def.entry.original
+    let source = { fn with arrayDrops = select fn }
+    let broken = { def with entry = { def.entry with original = source } }
+    Expect.isTrue "reject a missing or misplaced release proof before emission" (OwnershipVerify.check def = Ok () && NativeBatch.emit broken = Err "invalid integer array release evidence")
+  | _ -> Expect.fail "missing repeated array"
+
+let scalar fn =
+  let find b =
+    match b.op with
+    | Anf.Native (DataOp.TagInteger _) _ -> [(b.id, DataOp.Proven)]
+    | _ -> []
+  Dict.fromList (List.concatMap (fun b -> List.concatMap find b.bindings) fn.blocks)
+
 let resultEdit _ =
   let compile value db =
     let built = run (returned value) db
     FunctionalWorkspace.demand (FunctionalBackend.WorkerUnit NativeTarget.LinuxX64 f) built
   let (first, flags) = compile "false" base
-  let (changed, numbers) = compile "1" first.db
+  let (changed, numbers) = compile "4611686018427387904" first.db
   let (restored, again) = compile "false" changed.db
-  let (clean, fresh) = compile "1" base
+  let (clean, fresh) = compile "4611686018427387904" base
   Expect.isTrue "a new return type changes cleanup in the unchanged caller" (releases first true && releases changed false && flags <> numbers && numbers = fresh && clean.output = changed.output && again = flags && restored.output = first.output)
 
 let edited _ =
   let first = run (pass "true") base
-  let next = run (pass "1") first.db
+  let next = run (pass "4611686018427387904") first.db
   let back = run (pass "true") next.db
-  Expect.isTrue "a different element class changes the final release" (List.isEmpty first.output.diagnostics && List.isEmpty next.output.diagnostics && next.output.objects <> first.output.objects && next.output = (run (pass "1") base).output && back.output = first.output)
+  Expect.isTrue "a different element class changes the final release" (releases first true && releases next false && next.output = (run (pass "4611686018427387904") base).output && back.output = first.output)
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "release of repeated array buffers" [
@@ -72,10 +136,52 @@ let tests = Test.describe "release of repeated array buffers" [
     direct "false" true),
   Test.test "a returned Char array keeps its immediate elements" (fun _ -> direct "'λ'" true),
   Test.test "a returned Unit array has no children" (fun _ -> direct "()" true),
+  Test.test "a returned immediate Int array can release its buffer directly" (fun _ ->
+    direct "1" true),
   Test.test "a returned Int array can contain boxes" (fun _ -> direct "9223372036854775807" false),
   Test.test "a returned String array owns its elements" (fun _ -> direct "\"test\"" false),
   Test.test "a returned outer array owns its Boolean buffers" (fun _ -> direct "[| false |]" false),
   Test.test "a generic return keeps the element scan" generic,
+  Test.test "a signed immediate repetition needs only one guard" (fun _ ->
+    contents (pass "(-1)") 1),
+  Test.test "both immediate endpoints qualify together" (fun _ ->
+    length "[| -4611686018427387904, 4611686018427387903 |]" 1),
+  Test.test "a box in the first slot survives two tagged appends" (fun _ ->
+    length "[| 4611686018427387904, 1, 2 |]" 0),
+  Test.test "a hidden middle box prevents early release" (fun _ ->
+    length "[| 1, -4611686018427387905, 2 |]" 0),
+  Test.test "a box in the final slot prevents early release" (fun _ ->
+    length "[| 1, 2, 9223372036854775807 |]" 0),
+  Test.test "a wide write leaves only the original snapshot eligible" (fun _ ->
+    updated "9223372036854775807" 1),
+  Test.test "an arbitrary write also preserves the earlier proof" (fun _ -> updated "n" 1),
+  Test.test "a bounded update preserves both versions" (fun _ -> updated "n % 3" 2),
+  Test.test "a bounded append can grow the buffer before release" (fun _ ->
+    length "Array.push (n % 3) [| -2 |]" 1),
+  Test.test "freeing a grown allocation cannot justify a wide final buffer" (fun _ ->
+    length "Array.push 9223372036854775807 [| -2 |]" 0),
+  Test.test "a nested array owns all its inner buffers" (fun _ ->
+    length "[| [| 1 |], [| 2 |] |]" 0),
+  Test.test "a join can retain the guarantee through an empty alternative" (fun _ ->
+    length "if n < 0 then [| |] else [| 1 |]" 1),
+  Test.test "one unknown input prevents a join proof" (fun _ ->
+    length "if n < 0 then [| n |] else [| 1 |]" 0),
+  Test.test "a recursive helper can return an unchanged narrow input" (fun _ -> fromCall "" 1),
+  Test.test "a second caller can introduce a box into the returned value" (fun _ ->
+    fromCall "\nlet other n = pass n [| 9223372036854775807 |]" 0),
+  Test.test "a first-class helper can have unknown callers" (fun _ ->
+    fromCall "\nlet save () = pass" 0),
+  Test.test "a contract is an independent caller of the returning helper" (fun _ ->
+    fromCall "\nexample: Array.length (pass 1 [| 1 |]) = 1" 0),
+  Test.test "an exported helper's input stays general" (fun _ ->
+    contents ("public " ++ returning) 0),
+  Test.test "a caller cannot depend on a producer body in a different file" external,
+  Test.test "both branch and in-block releases use the same proof" conditional,
+  Test.test "a checked marker cannot authorize a release" (fun _ ->
+    invalid (fun fn -> Dict.map (fun _ _ -> DataOp.Checked) fn.arrayDrops)),
+  Test.test "a raw length is never a buffer owner" (fun _ ->
+    invalid (fun _ -> Dict.singleton 0 DataOp.Proven)),
+  Test.test "a tagged initializer is not its enclosing buffer" (fun _ -> invalid scalar),
   Test.test "an edit and revert invalidate the caller's buffer release" resultEdit,
   Test.test "a repeated Unit array has no child references" (fun _ -> test (pass "()") true),
   Test.test "a Char array has no child references" (fun _ -> test (pass "'λ'") true),

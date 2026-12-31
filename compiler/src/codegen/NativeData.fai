@@ -70,6 +70,26 @@ let checkTag proof word builder =
   else
     builder
 
+// Check the complete initialized prefix before surrendering the last
+// owner. Raw Float bits can pass a tag test, and spare slots have no value.
+internal checkIntegerArray : Int -> Flow.Builder -> Flow.Builder
+let checkIntegerArray array builder =
+  let (descriptor, a) = load array 8 builder
+  let (expected, b) = NativeOps.address "FAI_ARRAY_DESC" a
+  let (uniform, c) = test Machine.Equal descriptor expected b
+  let (n, d) = length false array (guard uniform "fai_bce_unsound_panic" c)
+  let (head, e) = Flow.reserve [Machine.I64] d
+  let (body, f) = Flow.reserve [] e
+  let (done, g) = Flow.reserve [] f
+  let remaining = first head
+  let start = Flow.enter head (Flow.jump head [n] g)
+  let (more, h) = Flow.emit Machine.I8 (Machine.Imm Machine.Different remaining 0) start
+  let (index, i) =
+    Flow.emit Machine.I64 (Machine.Imm Machine.Add remaining (-1)) (Flow.enter body (Flow.branch more body done h))
+  let (base, j) = address array index i
+  let (slot, k) = load base 32 j
+  Flow.enter done (Flow.innerJump head [index] (checkTag DataOp.Shadow slot k))
+
 // An array lends the loaded word. A transferred field instead owns its
 // full-width box and releases it after extracting the payload.
 internal readInteger : Bool -> Int -> Flow.Builder -> NativeOps.Emission

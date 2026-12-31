@@ -352,9 +352,11 @@ let account ctx reg duplicate builder id =
   else
     let count = Anf.owners (Dict.getOr Anf.Word id ctx.fn.original.repr)
     if count = 1 then
-      match (callback ctx id, Dict.get id ctx.fn.original.counts) with
-      | (Some code, _) -> NativeCallback.account duplicate code (slot reg id) builder
-      | (_, Some shape) -> NativeCount.account duplicate shape (slot reg id) builder
+      let array = if duplicate then None else Dict.get id ctx.fn.original.arrayDrops
+      match (array, callback ctx id, Dict.get id ctx.fn.original.counts) with
+      | (Some proof, _, _) -> NativeCount.dropIntegers proof (slot reg id) builder
+      | (_, Some code, _) -> NativeCallback.account duplicate code (slot reg id) builder
+      | (_, _, Some shape) -> NativeCount.account duplicate shape (slot reg id) builder
       | _ ->
         match Dict.get id ctx.compactFields with
         | Some ValueShape.Immediate -> builder

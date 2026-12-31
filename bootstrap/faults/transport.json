@@ -79,11 +79,44 @@
   {
     "module": "NativeCount",
     "fault": "Ignore the array element class when emitting its release",
-    "before": "| ValueShape.LeafArray -> if duplicate then action value builder else dispose 1 [] value builder",
+    "before": "| ValueShape.LeafArray ->\n    if duplicate then action value builder else dispose 1 [] false value builder",
     "after": "| ValueShape.LeafArray -> action value builder",
     "tests": {
       "WireTests": [
         "shape evidence participates in the object fingerprint"
+      ]
+    }
+  },
+  {
+    "module": "NativeCount",
+    "fault": "Scan the proven integer buffer after both borrowing traversals",
+    "before": "| _ -> dispose 1 [] (proof = DataOp.Shadow) value builder",
+    "after": "| _ -> NativeOps.drop value builder",
+    "tests": {
+      "ArrayElementTests": [
+        "the owning caller can release a generated range without reading its slots"
+      ]
+    }
+  },
+  {
+    "module": "ArrayElements",
+    "fault": "Inherit every integer buffer's old contents across a replacement",
+    "before": "save state id (replace frame value id source item) safe",
+    "after": "save state id source safe",
+    "tests": {
+      "LeafBufferTests": [
+        "a wide write leaves only the original snapshot eligible"
+      ]
+    }
+  },
+  {
+    "module": "ArrayElements",
+    "fault": "Ignore an ordinary same-file integer array result when requesting cleanup facts",
+    "before": "Global.sameFile def.id.scope name.scope",
+    "after": "false",
+    "tests": {
+      "WorkerOwnershipTests": [
+        "a same-signature array edit invalidates just the affected releases"
       ]
     }
   },
