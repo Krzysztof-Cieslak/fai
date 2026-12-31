@@ -191,6 +191,9 @@ def controls(name, enabled, disabled):
         check(ordinary.isdisjoint(enabled["native"]) and ordinary <= disabled["native"].keys()
               and "Set.differenceList" in enabled["native"] and "Set.differenceList" not in disabled["native"],
               "only the enabled program should use the ordered difference worker")
+        traversal = enabled["native"]["Set.toListOnto"]["entry"]["name"]
+        check(traversal in enabled["native"]["Set.differenceList"]["imports"],
+              "an empty exclusion must reach the plain traversal directly")
         check(savings >= 8 * 4097, "equal trees should require no temporary split results")
     elif name == "OrderedList":
         for direct, run in ((True, enabled), (False, disabled)):

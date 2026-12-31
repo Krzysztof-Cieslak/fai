@@ -342,7 +342,9 @@ let differenceOnto a b acc =
         | (low, _, high) -> differenceOnto low smaller (differenceOnto high larger acc)
 
 internal differenceList : Set 'a -> Set 'a -> List 'a
-let differenceList a b = differenceOnto a b []
+let differenceList a b =
+  // An empty exclusion needs no projections before the ordinary traversal.
+  if isEmpty b then toListOnto a [] else differenceOnto a b []
 
 /// Map a function over the elements (rebuilding, since it may reorder or merge).
 public map : ('a -> 'b) -> Set 'a -> Set 'b
