@@ -2391,11 +2391,15 @@ scheduler before the runtime initializer runs.
 A **user** `foreign` (one outside `std/`) uses a **marshalled** native ABI rather
 than the raw value ABI the built-in hosts use, so a plain C function is callable:
 `Int`/`Bool` ↔ `int64_t`, `Float` ↔ `double`, a `String` argument ↔ a borrowed
-`(const char* ptr, int64_t len)` pair, a `String` result ↔ a `const char*`
-returned with its length through a trailing `int64_t* out_len` (copied into a Fai
-`String` before releasing arguments; the pointer may borrow an input buffer, and
-any other returned buffer stays foreign-owned), and `Unit` is the empty value. A foreign
-signature outside that subset is **`FAI5003`**. A program's native libraries and
+`(const char* ptr, int64_t len)` pair, a `Bytes` argument ↔ a borrowed
+`(const uint8_t* ptr, int64_t len)` pair, a `String` or `Bytes` result ↔ a
+`const char*` or `const uint8_t*` returned with its length through a trailing
+`int64_t* out_len` (copied into a Fai `String` or `Bytes` before releasing
+arguments; the pointer may borrow an input buffer, and any other returned buffer
+stays foreign-owned), and `Unit` is the empty value. `Bytes` passes raw bytes
+without UTF-8 validation, and its out-length slot is zeroed before the call, so
+a null pointer, a nonpositive length, or an unwritten length yields
+`Bytes.empty`. A foreign signature outside that subset is **`FAI5003`**. A program's native libraries and
 object files are declared in an optional **`fai.toml`** (`[native]`:
 `library-dirs`/`libraries`/`objects`) at the workspace root: `fai build` links
 them (AOT) and `fai run` `dlopen`s the shared libraries (JIT). See `docs/CLI.md`.

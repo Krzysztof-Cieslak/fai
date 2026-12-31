@@ -200,9 +200,11 @@ images.
 
 Foreign functions can be passed to higher-order helpers or partially applied;
 their expanded declared signatures determine marshalling on each call path.
-String arguments stay alive until any returned string has been copied, so a
-native result may refer to an input buffer. Other returned buffers remain owned
-by the native library.
+`String` and `Bytes` arguments stay alive until any returned buffer has been
+copied, so a native result may refer to an input buffer. Other returned buffers
+remain owned by the native library. A `Bytes` result's out-length slot is zeroed
+before the call, so a null pointer, a nonpositive length, or an unwritten length
+yields `Bytes.empty`.
 
 ### Daemon, briefly
 

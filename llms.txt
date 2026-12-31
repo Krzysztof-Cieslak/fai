@@ -1018,13 +1018,16 @@ Rules for `foreign`:
 - Its signature **must name a capability** in its effect row (`FAI5002`), so the
   native side effect is visible: every caller surfaces that capability.
 - Arguments and result are **marshalled** across a plain C ABI, so each must be
-  `Int`, `Float`, `Bool`, or `String` (and the result may also be `Unit`) — anything
-  else is `FAI5003`. The native shape is: `Int`/`Bool` ↔ `int64_t`, `Float` ↔
+  one of `Int`, `Float`, `Bool`, `String`, `Bytes`, or `Unit` — anything else is
+  `FAI5003`. The native shape is: `Int`/`Bool` ↔ `int64_t`, `Float` ↔
   `double`, a `String` argument ↔ a borrowed `(const char* ptr, int64_t len)`, a
-  `String` result ↔ a `const char*` returned with its length through a trailing
-  `int64_t* out_len` (copied before input buffers are released; other returned
-  buffers remain foreign-owned), and
-  `Unit` ↔ no argument / `void`.
+  `Bytes` argument ↔ a borrowed `(const uint8_t* ptr, int64_t len)`, a `String`
+  or `Bytes` result ↔ a `const char*` or `const uint8_t*` returned with its
+  length through a trailing `int64_t* out_len` (copied before input buffers are
+  released; other returned buffers remain foreign-owned), and
+  `Unit` ↔ no argument / `void`. `Bytes` passes raw bytes without UTF-8
+  validation; its out-length slot is zeroed before the call, so a null pointer,
+  nonpositive length, or unwritten length yields `Bytes.empty`.
   Foreign functions may be passed as values or partially applied; their expanded
   declared signatures determine the same marshalling on every call path.
   A user file always uses this ABI, including under a directory named `<std>`;
@@ -3314,7 +3317,7 @@ their current guarantees, including operators and excluding value initializers.
 | `FAI3005` | Ambiguous type | Add a type annotation or a conversion. |
 | `FAI5001` | Declared effect row ≠ inferred | Make the `/ { ... }` row match what the body actually does (no missing or unused capability). |
 | `FAI5002` | A `foreign` names no capability in its effect row | Add `/ { Cap }` naming the capability the native function provides. |
-| `FAI5003` | A `foreign` type cannot be marshalled | Use only `Int`/`Float`/`Bool`/`String` (and `Unit` as a result) in a `foreign` signature. |
+| `FAI5003` | A `foreign` type cannot be marshalled | Use only `Int`/`Float`/`Bool`/`String`/`Bytes`/`Unit` in a `foreign` signature. |
 | `FAI2019` | A `foreign` declaration is `public` | Make it private; expose it only through a capability interface instance. |
 | `FAI4001` | Non-exhaustive `match` | Add the missing arms or a `_` catch-all. |
 | `FAI4002` | Unreachable `match` arm | Remove or reorder the arm. |

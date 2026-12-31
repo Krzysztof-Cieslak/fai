@@ -27,7 +27,7 @@ public interface Process =
 //    native function is exposed only through a capability interface), and its
 //    signature must name a capability in its effect row. A user `foreign` is
 //    marshalled across a plain C ABI, so its arguments and result are
-//    `Int`/`Float`/`Bool`/`String`/`Unit`.
+//    `Int`/`Float`/`Bool`/`String`/`Bytes`/`Unit`.
 foreign "app_getpid" getProcessId : Unit -> Int / { Process }
 
 // A native function is a first-class value; a helper keeps its declared ABI.
