@@ -473,6 +473,14 @@ owner and source site, with independent call, ownership and object queries.
 The loop parameters include its captured inputs. A changed helper body can
 therefore regenerate a loop without replacing the caller's machine code.
 
+For `List.foldl` on a materialized input, `Pipeline` reserves up to eight
+sites per definition. A known binary step can be called directly and a
+literal with up to 16 expression nodes can run in the loop. A preceding
+effectful map still finishes first. The loop forwards captures and row
+offsets, with the same release points as the original step. The private
+`no-ordered-list-fold` control retains the earlier pure and total list
+loops, literal expansions, range fusion, chunk folds and hash scans.
+
 `ArrayElements` proves integer contents for each array value across a
 bounded set of callers. `no-int-array-drop` retains the final slot scan
 while keeping proven reads and writes. `no-element-ranges` disables both

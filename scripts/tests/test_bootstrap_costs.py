@@ -120,6 +120,40 @@ class NativeControls(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing native control"):
             verify.controls("Unclassified", result, result)
 
+    def list_folds(self):
+        native = {"List.foldl": {"entry": {"name": "fold"}}, "List.map": {"entry": {"name": "map"}},
+                  "OrderedList.ordered": {"imports": ["map", "fold"]},
+                  "OrderedList.computed": {"imports": ["fold"]}, "OrderedList.floats": {"imports": ["fold"]}}
+        plain = {"native": native,
+                 "signatures": "t", "locals": "l", "counters": {"allocations": 32769}}
+        direct = deepcopy(plain)
+        direct["native"]["OrderedList.ordered"]["imports"] = ["map", "ordered-loop"]
+        direct["native"]["OrderedList.floats"]["imports"] = ["float-loop"]
+        direct["native"]["OrderedList.floats$loop$1"] = {"imports": ["fai_drop"]}
+        direct["counters"]["allocations"] = 1
+        return direct, plain
+
+    def test_ordered_list_control_specializes_only_the_new_loop(self):
+        verify.controls("OrderedList", *self.list_folds())
+
+    def test_ordered_list_control_detects_indirect_calls(self):
+        on, off = self.list_folds()
+        on["native"]["OrderedList.floats$loop$1"]["imports"].append("fai_apply_n_borrowed")
+        with self.assertRaisesRegex(ValueError, "Float accumulator"):
+            verify.controls("OrderedList", on, off)
+
+    def test_ordered_list_control_detects_a_missing_producer(self):
+        on, off = self.list_folds()
+        on["native"]["OrderedList.ordered"]["imports"].remove("map")
+        with self.assertRaisesRegex(ValueError, "effectful producer"):
+            verify.controls("OrderedList", on, off)
+
+    def test_ordered_list_control_requires_removing_every_result_box(self):
+        on, off = self.list_folds()
+        on["counters"]["allocations"] += 1
+        with self.assertRaisesRegex(ValueError, "result box"):
+            verify.controls("OrderedList", on, off)
+
     def enumerations(self):
         native = {f"HashEnumerations.scan$loop${i}": {"imports": []} for i in range(4)}
         fast = {"native": native, "signatures": "t", "locals": "l", "counters": {"allocations": 50}}

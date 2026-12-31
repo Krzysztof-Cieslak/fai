@@ -25,6 +25,14 @@ let fixed name expected objects bytes =
 
 let list name expected = fixed name expected 32 (32 * cell 2)
 
+let retainedFold =
+  let inspect _ stats = Expect.all [
+    count "the retained seed requires one copy" 1 stats.arrayCopies,
+    count "list links, original seed and one working array" 34 stats.allocations,
+    count "no heap callbacks" 0 stats.closureAllocations
+  ]
+  RuntimeStats.bounded "retainedFold" 8 4097 (fun n -> n * 32) inspect
+
 let records name expected width = fixed name expected 17 (array 16 + 16 * cell width)
 
 let scalar name expected = fixed name expected 0 0
@@ -112,6 +120,11 @@ let tests = Test.describe "space at fixed state size" [
   Test.test "reversing the first seven cells preserves the suffix" (list "prefixes" prefix),
   Test.test "a repeated list traversal never duplicates the spine" (list "scans" (fun n ->
     496 * n)),
+  Test.test "a materialized list fold keeps its Float accumulator in a register" (list "floatingFold" (fun n ->
+    496 * n)),
+  Test.test "a list fold updates its array seed in place" (fixed "replacingFold" (fun n ->
+    32 * n) 33 (32 * cell 2 + array 32)),
+  Test.test "a list fold copies a retained seed only on its first update" retainedFold,
   Test.test "checked byte scans share one payload and return in registers" (fixed "buffers" (fun n ->
     64 * n) 33 (32 * cell 2 + 40)),
   Test.test "a borrowed array slot stays available through repeated matches" (records "slots" slots 1),

@@ -1,0 +1,204 @@
+module ListFoldTests
+
+let path = Library.key "List"
+
+let standard =
+  "module List\npublic foldl : ('a -> 'b -> 'a / 'e) -> 'a -> List 'b -> 'a / 'e\nlet foldl f n xs = match xs with | [] -> n | x :: rest -> foldl f (f n x) rest"
+
+internal paths : List String
+let paths = ["M", path]
+
+internal initial : FunctionalBackend.Database
+let initial = FunctionalBackend.put path (Bytes.fromString standard) (FunctionalBackend.empty 4096)
+
+let compile text db =
+  let input = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+  FunctionalWorkspace.run ScalarWorkspace.Objects paths input
+
+let name = Global.name "M" "f"
+
+let verified result id =
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf id) result.db
+  match reply.result with
+  | Ok (FunctionalBackend.Function def) ->
+    OwnershipVerify.check def = Ok () && Dict.member (Global.text id) result.output.objects
+  | _ -> false
+
+let inspect run expected shared check =
+  let (_, reply) = Query.get (FunctionalBackend.Lower name) run.db
+  let reason = String.join "; " (List.map (fun d -> d.issue.message) run.output.diagnostics)
+  match reply.result with
+  | Ok (FunctionalBackend.Body def) ->
+    let calls = CallFacts.calls def
+    let loops = Dict.keys def.generated
+    Expect.all [
+      Expect.isTrue reason (List.isEmpty run.output.diagnostics && List.all (verified run) (name :: loops)),
+      Expect.equal Int.toString expected (List.length loops),
+      Expect.isTrue "shared List.foldl" (List.member (Global.name "List" "foldl") calls = shared),
+      Expect.isTrue "loop convention" (List.all check (Dict.values def.generated))
+    ]
+  | _ -> Expect.fail ("missing lowered fold: " ++ reason)
+
+let operations fn = List.map (fun b -> b.op) (List.concatMap (fun b -> b.bindings) fn.blocks)
+
+let convention rep fn =
+  let direct op =
+    match op with
+    | Anf.Apply _ _ | Anf.ApplyBorrowed _ _ | Anf.Closure _ _ -> false
+    | _ -> true
+  let back block =
+    match block.exit with
+    | Anf.Recur (_ :: _ :: _ :: acc :: _) -> Dict.get acc fn.repr = Some rep
+    | _ -> false
+  let prefix = [Anf.Word, Anf.Raw, Anf.Raw, rep]
+  fn.shape.output = rep && List.take 4 fn.shape.inputs = prefix && List.any back fn.blocks && List.all direct (operations fn)
+
+let specialized source rep = inspect (compile source initial) 1 false (convention rep)
+
+let retained source = inspect (compile source initial) 0 true (const false)
+
+let division = "let f xs = List.foldl (fun a x -> a / x) 60 xs"
+
+let bounds _ =
+  let run = compile division initial
+  let (_, answer) = Query.get (FunctionalBackend.MemoryOf name) run.db
+  match answer.result with
+  | Ok (FunctionalBackend.Memory report) ->
+    let cost = report.cost.total.always
+    Expect.isTrue "the fold needs neither boxes nor recursive frames" (cost.allocation = MemoryCost.AtMost 0 && cost.cells = MemoryCost.AtMost 0 && cost.stack = MemoryCost.Constant)
+  | _ -> Expect.fail "missing memory report"
+
+let rendered _ =
+  let run = compile division initial
+  let compiled fn =
+    convention Anf.Raw fn && Dict.values fn.compactFields = [ValueShape.Integer, ValueShape.Uniform]
+  let loops =
+    Dict.values (Dict.filter (fun key _ -> String.contains key "$loop$") run.output.objects)
+  let calls = List.concatMap (fun b -> List.map (fun s -> s.name) b.imports) loops
+  let slow name =
+    ScalarCodeTests.runtimeApply name || List.member name ["fai_data_field", "fai_box_int"]
+  Expect.all [
+    inspect run 1 false compiled,
+    Expect.isTrue "compact head and tail, raw accumulator" (not (List.any slow calls))
+  ]
+
+let floating _ =
+  let source =
+    "let step a x = if x < 0.0 then a else a + x\nf : List Float -> Float\nlet f xs = List.foldl (fun a x -> step a x) 0.0 xs"
+  inspect (compile source initial) 1 false (fun fn ->
+    convention Anf.Real fn && Dict.values fn.compactFields = [
+      ValueShape.Uniform,
+      ValueShape.Uniform
+    ])
+
+let recursiveStep _ =
+  let code =
+    "let step a b = if b = 0 then a else step (a + 1) (b - 1)\nlet f xs = List.foldl step 0 xs"
+  let call op =
+    match op with
+    | Anf.Direct target [_, _] -> target = Global.name "M" "step"
+    | _ -> false
+  inspect (compile code initial) 1 false (fun fn ->
+    convention Anf.Raw fn && List.any call (operations fn))
+
+let offsets _ =
+  let source = "let step a row = a / row.value\nlet f xs = List.foldl step 100 xs"
+  let call op =
+    match op with
+    | Anf.Direct target [_, _, _] -> target = Global.name "M" "step"
+    | _ -> false
+  inspect (compile source initial) 1 false (fun fn ->
+    convention Anf.Raw fn && List.drop 4 fn.shape.inputs = [
+      Anf.Raw
+    ] && List.any call (operations fn))
+
+let borrowed _ =
+  let code =
+    "type Row = { check : Int -> Int, other : Unit -> Int }\nstep : Int -> Row -> Int\nlet step n row = row.check n\nlet f xs = List.foldl step 0 xs"
+  let call op =
+    match op with
+    | Anf.Direct target [_, _] -> target = Global.name "M" "step"
+    | _ -> false
+  inspect (compile code initial) 1 false (fun fn ->
+    convention Anf.Raw fn && List.any call (operations fn))
+
+let budget n =
+  let expression = String.join " + " ("a / x" :: List.map (const "1") (List.range 0 n))
+  "let f xs = List.foldl (fun a x -> " ++ expression ++ ") 60 xs"
+
+let sites _ =
+  let source =
+    "let f xs = " ++ String.join " + " (List.map (const "List.foldl (fun a x -> a / x) 60 xs") (List.range 0 9))
+  inspect (compile source initial) 8 true (convention Anf.Raw)
+
+let captureCount n =
+  let names = List.map (fun i -> "v" ++ Int.toString i) (List.range 0 n)
+  "let f " ++ String.join " " names ++ " xs = List.foldl (fun a x -> g a x " ++ String.join " " names ++ ") 60 xs\nlet g a x " ++ String.join " " names ++ " = a / x + " ++ String.join " + " names
+
+let wideRow _ =
+  let fields = List.map (fun i -> "r.f" ++ Int.toString i) (List.range 0 9)
+  retained ("let step a r = a + " ++ String.join " + " fields ++ "\nlet f xs = List.foldl step 0 xs")
+
+let helper _ =
+  let code = "let div a x = a / x\nlet reduce xs = List.foldl div 60 xs\nlet f xs = reduce xs"
+  let run = compile code initial
+  let owner = Global.name "M" "reduce"
+  let definition id = Query.get (FunctionalBackend.Lower id) run.db
+  let (_, callee) = definition owner
+  let (_, caller) = definition name
+  match (callee.result, caller.result) with
+  | (Ok (FunctionalBackend.Body saved), Ok (FunctionalBackend.Body user)) ->
+    Expect.isTrue "the helper owns the loop and its caller keeps the direct entry" (Dict.size saved.generated = 1 && Dict.isEmpty user.generated && List.member owner (CallFacts.calls user))
+  | _ -> Expect.fail "missing helper or caller"
+
+let edit _ =
+  let original = budget 6
+  let changed = budget 7
+  let bad = division ++ " + false"
+  let first = compile original initial
+  let shifted = compile ("// λ\n" ++ original) first.db
+  let next = compile changed shifted.db
+  let failed = compile bad next.db
+  let repaired = compile original failed.db
+  let warm = compile original first.db
+  Expect.all [
+    inspect first 1 false (convention Anf.Raw),
+    inspect next 0 true (const false),
+    Expect.isTrue "positions do not change the generated loop" (first.output = shifted.output && not (List.member (FunctionalBackend.Lower name) shifted.trace.runs)),
+    Expect.isTrue "crossing the budget removes the loop" (next.output = (compile changed initial).output),
+    Expect.isTrue "a failed edit cannot reuse a stale loop" (not (List.isEmpty failed.output.diagnostics) && failed.output = (compile bad initial).output),
+    Expect.isTrue "repair and retained snapshot agree" (first.output = repaired.output && warm.output = first.output && List.isEmpty warm.trace.runs)
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "ordered folds over existing lists" [
+  Test.test "a variable divisor stays inside the native loop" rendered,
+  Test.test "the memory query sees the complete scalar traversal" bounds,
+  Test.test "Float elements stay boxed in the cons cell" floating,
+  Test.test "recursive steps keep a direct call" recursiveStep,
+  Test.test "a borrowing reader retains its direct entry" borrowed,
+  Test.test "a named callback forwards its caller's row evidence" offsets,
+  Test.test "a wide row keeps the existing callback convention" wideRow,
+  Test.test "a small helper keeps its loop in its own definition" helper,
+  Test.test "eight captures fit in the ordered loop" (fun _ ->
+    specialized (captureCount 8) Anf.Raw),
+  Test.test "a ninth capture preserves the original callback" (fun _ -> retained (captureCount 9)),
+  Test.test "a generic accumulator keeps its word convention" (fun _ ->
+    specialized "let f seed xs = List.foldl (fun a x -> if a = x then a else x) seed xs" Anf.Word),
+  Test.test "a shared list can also supply the accumulator" (fun _ ->
+    specialized "let f xs = List.foldl (fun a x -> x :: a) xs xs" Anf.Word),
+  Test.test "a function-valued initializer is forced before entering the shared fold" (fun _ ->
+    retained "let step = fun a b -> a / b\nlet f xs = List.foldl step 60 xs"),
+  Test.test "a unary step returning a function cannot be called as a binary function" (fun _ ->
+    retained "let step a = fun b -> a / b\nlet f xs = List.foldl step 60 xs"),
+  Test.test "the ordered loop is independent of producer fusion" (fun _ ->
+    inspect (compile division (FunctionalBackend.configure { FunctionalOptimize.enabled with
+      fusion = false
+    } initial)) 1 false (convention Anf.Raw)),
+  Test.test "disabling direct callbacks keeps the shared entry" (fun _ ->
+    inspect (compile division (FunctionalBackend.configure { FunctionalOptimize.enabled with
+      callbacks = false
+    } initial)) 0 true (const false)),
+  Test.test "each definition has a fixed number of additional loops" sites,
+  Test.test "editing across the callback budget matches fresh compilation" edit
+]

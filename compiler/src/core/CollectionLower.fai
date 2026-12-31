@@ -148,7 +148,7 @@ let stages body next item pending builder =
 let test body builder =
   let site = body.context.site
   match body.context.loop.source with
-  | Pipeline.Spine _ | Pipeline.Chunks _ | Pipeline.MappedChunks _ _ _ ->
+  | Pipeline.Spine _ | Pipeline.OrderedSpine _ _ | Pipeline.Chunks _ | Pipeline.MappedChunks _ _ _ ->
     let (tag, a) = Anf.add site Anf.Raw (Anf.Tag body.cursor (TagLayout.Bit 0)) builder
     let (zero, b) = literal site 0 a
     Anf.add site Anf.Word (Anf.Compare "=" tag zero) b
@@ -192,6 +192,12 @@ let input body builder =
   let ctx = body.context
   let i = body.cursor
   match ctx.loop.source with
+  | Pipeline.OrderedSpine _ ty ->
+    // Cons stores its element as a uniform word, even for List Float.
+    let stored = if ty = Poly.atom "Float" then Poly.Parameter 0 else ty
+    let (head, a) = Anf.typedField (Some 1) (Some stored) ctx.site i 0 2 builder
+    let (tail, b) = Anf.typedField (Some 1) (Some (Poly.list ty)) ctx.site i 1 2 a
+    (head, tail, b)
   | Pipeline.Spine _ | Pipeline.Chunks _ | Pipeline.MappedChunks _ _ _ ->
     let (head, a) = Anf.project ctx.site i 0 2 builder
     let (tail, b) = Anf.project ctx.site i 1 2 a
@@ -274,7 +280,16 @@ let iteration body builder =
 
 generate : Context -> List Int -> Anf.Shape -> Result Anf.Function String
 let generate ctx keys shape =
-  let start = Anf.begin shape.inputs
+  let initial = Anf.begin shape.inputs
+  let start =
+    // A copied named body gets a small allowance. A literal replaces its
+    // lifted entry and must retain that entry's helper inlining decisions:
+    // a different call boundary can change when a borrowed input dies.
+    match (ctx.loop.source, ctx.loop.consumer) with
+    | (Pipeline.OrderedSpine _ _, Pipeline.Fold (Pipeline.Named _ _) _) -> { initial with
+      budget = 16
+    }
+    | _ -> initial
   let slots = start.current.params
   match slots with
   | cursor :: limit :: source :: acc :: extras ->
@@ -306,6 +321,9 @@ let generate ctx keys shape =
             LocalCells.optimize fn
           else
             fn
+        | Pipeline.OrderedSpine _ _ -> { fn with
+          counts = Dict.singleton cursor ValueShape.CheckTag
+        }
         | _ -> fn
       IndexProof.optimize ctx.options local
     Result.map optimize (Anf.function (-1) shape [] slots completed)
@@ -340,7 +358,7 @@ let prepare owner names ctx zero builder =
     let (count, a) = read n builder
     let (value, b) = read item a
     counted ctx zero count value b
-  | Pipeline.Spine id ->
+  | Pipeline.Spine id | Pipeline.OrderedSpine id _ ->
     let (xs, a) = read id builder
     ({ cursor = xs, limit = zero, source = zero }, a)
   | Pipeline.HashSlots id _ ->
@@ -383,7 +401,12 @@ let captured ctx names builder =
       true
     | _ -> false
   if ctx.options.callbacks && not indirect then
-    let keys = List.append ctx.hooks.hidden (Pipeline.captures ctx.loop)
+    let keys =
+      match (ctx.loop.source, ctx.loop.consumer) with
+      | (Pipeline.OrderedSpine _ _, Pipeline.Fold (Pipeline.Literal _ fn) _) ->
+        // The lifted frame already includes the inherited row offsets.
+        fn.captures
+      | _ -> List.append ctx.hooks.hidden (Pipeline.captures ctx.loop)
     (keys, List.map (fun id -> Dict.getOr (-1) id names) keys, builder)
   else
     let keys = List.map Pipeline.site (Pipeline.callbacks ctx.loop)
@@ -420,6 +443,13 @@ let start ctx zero seed input builder =
 
 internal lower : Global.Name -> Int -> FunctionalOptimize.Options -> Anf.Rep -> Hooks -> Dict Int Int -> Pipeline.Loop -> Build -> Int * Build
 let lower owner site options output hooks names loop builder =
+  // A named step may reuse the accumulator's original box. Keep it intact
+  // across the back-edge unless the accumulator is a scalar register.
+  let output =
+    match (loop.source, output) with
+    | (Pipeline.OrderedSpine _ _, Anf.Raw | Anf.Real) -> output
+    | (Pipeline.OrderedSpine _ _, _) -> Anf.Word
+    | _ -> output
   let ctx = { hooks = hooks, loop = loop, options = options, output = output, site = site }
   let (keys, extra, first) = invariants ctx names builder
   let (zero, a) = literal site 0 first

@@ -150,8 +150,33 @@ let sparse _ =
     Expect.equal Int.toString 42 (HashDict.foldl (fun _ _ _ -> 0) 42 none)
   ]
 
+let reference total last words =
+  match words with
+  | [] -> (total, last)
+  | word :: rest -> reference (Int.xor (Int.shiftLeft total 5 - total) word) word rest
+
+let combine a x = Int.xor (a * 31) x
+
+let final seed xs = List.foldl (fun a x -> if a = x then a else x) seed xs
+
+let foldedBits (seed, xs) =
+  let words = List.map Float.toBits xs
+  let initial = Float.toBits seed
+  let (expected, last) = reference initial initial words
+  let integer = List.foldl combine initial words
+  let floating =
+    List.foldl (fun a x -> Float.fromBits (combine (Float.toBits a) (Float.toBits x))) seed xs
+  Expect.all [
+    Expect.equal Int.toString expected integer,
+    Expect.equal Int.toString expected (Float.toBits floating),
+    Expect.equal Int.toString last (final initial words),
+    Expect.equal Int.toString last (Float.toBits (final seed xs)),
+    Expect.isTrue "retained list values still have their original bits" (List.map Float.toBits xs = words)
+  ]
+
 tests : Test.Suite Test.Context { Env, ProcessHost.Process }
 let tests = Test.describe "direct collection reads" [
+  Test.property "ordered list steps preserve full-width Int, Float and generic state" (Test.tuple2 Test.floatAll (Test.list Test.floatAll)) foldedBits,
   Test.property "projections and folds follow the original iteration order" (Test.list Test.int) matches,
   Test.property "direct and bound list folds preserve each enumerated value" (Test.list Test.int) enumerated,
   Test.test "full-width integer keys and values survive traversal and return" wide,

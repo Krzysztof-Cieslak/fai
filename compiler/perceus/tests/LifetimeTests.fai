@@ -1295,8 +1295,107 @@ let listCapture rt path temp =
   let entries = HashDict.toList (HashDict.singleton 2 40)
   List.foldl step Test.pass entries
 
+inspectListItem : FileSystem -> Path -> Bool -> Test.Check -> Option Io.Temporary -> Test.Check / { FileSystem }
+let inspectListItem fs path shared prior item =
+  match item with
+  | Some owner ->
+    let seen = fs.temporaryPath owner
+    Expect.all [
+      prior,
+      Expect.isTrue "the first item owns the file" (seen = Ok path),
+      exists fs path shared
+    ]
+  | None -> Expect.all [prior, exists fs path shared]
+
+let inspectItems fs path shared xs =
+  List.foldl (fun check item -> inspectListItem fs path shared check item) Test.pass xs
+
+listItems : Bool -> Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let listItems shared rt path temp =
+  let items = [Some temp, None]
+  if shared then
+    let observed = inspectItems rt.fs path true items
+    match items with
+    | Some owner :: _ -> Expect.all [
+      observed,
+      Expect.isTrue "the original list still owns its file" (rt.fs.temporaryPath owner = Ok path)
+    ]
+    | _ -> Expect.fail "lost the first item"
+  else
+    inspectItems rt.fs path false items
+
+type FileState = { checks : Test.Check, file : Option Io.Temporary, fs : FileSystem, path : Path }
+
+releaseSeed : FileState -> Int -> FileState / { FileSystem }
+let releaseSeed state n =
+  let { checks, file, fs, path } = state
+  let result =
+    match file with
+    | Some owner ->
+      Expect.isTrue "the first step received the seed" (n = 1 && fs.temporaryPath owner = Ok path)
+    | None -> exists fs path false
+  { checks = Expect.all [checks, result], file = None, fs = fs, path = path }
+
+listSeed : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let listSeed rt path temp =
+  let initial = { checks = Test.pass, file = Some temp, fs = rt.fs, path = path }
+  let xs = [1, 2, 3]
+  (List.foldl releaseSeed initial xs).checks
+
+listWait : Runtime -> Path -> Io.Temporary -> Nursery -> Test.Check / { Concurrency, FileSystem }
+let listWait rt path temp nursery =
+  let c = rt.concurrency
+  let ready = c.channel 1
+  let resume = c.channel 1
+  let worker = c.spawn nursery (waitForReader rt path ready resume)
+  let hold owner =
+    let seen = rt.fs.temporaryPath owner
+    let _ = c.send ready ()
+    let _ = c.recv resume
+    Expect.all [
+      Expect.isTrue "the final callback received its capture" (seen = Ok path),
+      exists rt.fs path true
+    ]
+  let xs = [()]
+  let result = List.foldl (fun _ _ -> hold temp) Test.pass xs
+  Expect.all [result, c.await worker, exists rt.fs path false]
+
+listSuspended : Runtime -> Path -> Io.Temporary -> Test.Check / { Concurrency, FileSystem }
+let listSuspended rt path temp = rt.concurrency.scope (listWait rt path temp)
+
+// The named reader borrows the item. Extracting the observer and releasing
+// the item before the call would also release its sibling file too soon.
+type ObservedItem = { file : Io.Temporary, observe : Int -> Int / { FileSystem } }
+
+readItem : Int -> ObservedItem -> Int / { FileSystem }
+let readItem n item = item.observe n
+
+// This helper and the small reader together exceed the expansion budget
+// for a named callback. The literal's own lifted body inlines both.
+let adjust n = n + 1 + 2 + 3 + 4 + 5 + 6 + 7
+
+listReader : Bool -> Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let listReader literal rt path temp =
+  let observe n =
+    match rt.fs.metadata path with
+    | Ok _ -> n + 1
+    | Err why -> if why.kind = FileSystem.NotFound then n - 1 else 0
+  let xs = [{ file = temp, observe = observe }]
+  let seen =
+    if literal then
+      List.foldl (fun a item -> readItem (adjust a) item) 15 xs
+    else
+      List.foldl readItem 41 xs
+  Expect.all [Expect.equal Int.toString 42 seen, exists rt.fs path false]
+
 tests : Test.Suite Test.Context { Clock, Concurrency, FileSystem, Net, Tls }
 let tests = Test.describe "last use of native resources" [
+  Test.test "an ordered list fold releases the first item inside its callback" (withOwner (listItems false)),
+  Test.test "a shared list keeps its first item through all callbacks" (withOwner (listItems true)),
+  Test.test "a list fold releases the old accumulator before the next step" (withOwner listSeed),
+  Test.test "the final list callback retains its capture across suspension" (withOwner listSuspended),
+  Test.test "a named list reader borrows its item through the callback" (withOwner (listReader false)),
+  Test.test "a literal list reader releases the item at its original projection" (withOwner (listReader true)),
   Test.test "a pending sibling owns its file through the left descent" (withOwner pendingOwner),
   Test.test "a postorder callback consumes its file in the last combine" (withOwner postorderOwner),
   Test.test "a postorder leaf reader can release its file before the unwind" (withOwner lastLeaf),

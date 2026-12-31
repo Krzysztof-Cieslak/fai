@@ -41,6 +41,10 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `List.foldl` can call a known binary function or a small lambda directly
+  over a materialized list, including steps that perform effects or can
+  fail. The loop keeps scalar `Int` and `Float` accumulators in registers.
+  The input still finishes evaluating before the first step.
 - Borrowed list and tree scans can decode an `Int` field once per node
   for several comparisons. Full-width integers stay in their original
   boxes and short-circuit tests keep their evaluation order. Tree searches
