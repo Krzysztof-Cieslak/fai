@@ -74,6 +74,8 @@ let tests = Test.describe "InstalledCommand" [
     "float order and negation survive the worker bundle",
     "large generated lists preserve their seed in native code",
     "large generated lists preserve their seed in the worker",
+    "large generated strings preserve their seed in native code",
+    "large generated strings preserve their seed in the worker",
     "local function effects are latent through the run bundle",
     "negative radix patterns and full width literals run in native code",
     "negative radix patterns and full width literals run through the worker",

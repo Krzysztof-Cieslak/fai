@@ -48,7 +48,7 @@ let functions = group "function total" [
   ("Result", "isErr isOk toOption withDefault"),
   ("Set", "isEmpty isSubset member size"),
   ("String", "contains length"),
-  ("Test", "checkExample issues mix nonNeg nthOr sizeFor successful"),
+  ("Test", "advanceSeed checkExample issues mix nonNeg nthOr pickChar sizeFor successful"),
   ("TextCells", "width"),
   ("TextPairs", "contains isEmpty"),
   ("Url", "effectivePort fragment host isAlnumCode isAlphaCode isHttps isSome isUnreserved path popSegment port"),

@@ -1441,6 +1441,8 @@ forall xs: mirror (mirror xs) = xs
 - A generated list draws its length first and threads the seed through its
   elements in order. Recursive list fields divide the remaining size budget
   among their elements.
+- `Test.string` draws its length first and appends characters in seed order.
+  A zero-size draw still advances the seed once.
 
 ---
 
@@ -2650,8 +2652,9 @@ supplies `--seed`, `--count` and `--max-size`, shrinks failures, and reports the
 counterexample and reproduction settings with the original assertion details.
 Generation is deferred until execution; listing and skipping do not run it.
 `(Test.list Test.int).gen size seed` returns the items in draw order and
-the seed for the next draw. Building the list uses constant stack space
-outside the element generator. See `samples/Properties.fai`.
+the seed for the next draw. `Test.string.gen size seed` returns a string
+and the next seed. Both builders use constant stack space outside any
+element generator. See `samples/Properties.fai`.
 
 `Test.test name callback` and `Test.describe name children` construct pure suite
 descriptions. `Test.focus suite` narrows a run; `Test.skip reason suite` skips a

@@ -23,6 +23,11 @@ let draw size seed = (Test.list Test.int).gen size seed
 example: match draw 7 42 with
 | (items, _) -> items = [-6, -4, 2, 3, -3]
 
+/// A string draws its length, then one character per step.
+public word : Test.Size -> Test.Seed -> String * Test.Seed
+let word size seed = Test.string.gen size seed
+example: word 7 42 = ("baa22", -5382687378899015512)
+
 /// Clamp a number up to zero.
 public atLeastZero : Int -> Int
 let atLeastZero n = if n < 0 then 0 else n
