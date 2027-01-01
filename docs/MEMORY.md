@@ -73,6 +73,26 @@ retired; IDs are not reused).
 
 ## Decision log
 
+- **Storage for changing constructors.** Give a private loop a common
+  payload width only when its first operation reads the state tag, every
+  other state use is a field projection, and each back-edge supplies its
+  own single-use constructor. `LoopFields` checks the represented parameter
+  and every arm, including cases that can arrive only from a caller. It
+  requires at least two different boxed widths, at most eight alternatives
+  and at most eight uniform words. A declared Float needs a different
+  layout. A type parameter always uses the uniform representation.
+
+  The calling convention and closure lifetimes are fixed before the rewrite.
+  Only the incoming case is unpacked. The new header carries the original
+  tag, with Unit in unused positions of the owned product. The ordinary
+  ownership pass and verifier account for every word. A combined low-bit
+  test can skip a group of immediate releases; one pointer keeps all the
+  releases in reverse order. Heap-wide padding would also charge every
+  retained version and can displace a compatible reset from another type.
+  A local group has neither cost. The heap layout, public surface and
+  first-class entry stay unchanged. `no-loop-fields` restores the ordinary
+  constructor loop without changing lowering or inference.
+
 - `Dict` and `Set` updates use the zipper technique of [Lorenzen, Leijen
   and Swierstra, §4.1](https://doi.org/10.1145/3607840). They retain the
   weight-balanced rotation rules. The selected child slot stores a parent

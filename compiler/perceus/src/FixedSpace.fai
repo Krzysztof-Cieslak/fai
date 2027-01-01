@@ -439,9 +439,31 @@ let parseLoop n total =
 
 let optionalTokens n = parseLoop n 0
 
+type Reading 'a =
+  | Current 'a
+  | Previous 'a 'a Int
+
+// Each transition changes the number of fields. Repeated references in
+// Previous still own the same payload independently.
+let sample n reading =
+  match reading with
+  | Current x -> if n <= 0 then x else sample (n - 1) (Previous x x n)
+  | Previous x y remaining -> if n <= 0 || remaining <> n + 1 then y else sample (n - 1) (Current x)
+
+let alternating n = sample n (Current n)
+
+let savedReading n =
+  let reading = Current (Int.or 0x6000000000000000 n)
+  let answer = sample n reading
+  match reading with
+  | Current x -> if x = answer then answer - 0x6000000000000000 else -1
+  | _ -> -1
+
 internal select : String -> Option (Int -> Int)
 let select name =
   match name with
+  | "alternating" -> Some alternating
+  | "savedReading" -> Some savedReading
   | "optionalTokens" -> Some optionalTokens
   | "openRecord" -> Some openRecord
   | "points" -> Some points

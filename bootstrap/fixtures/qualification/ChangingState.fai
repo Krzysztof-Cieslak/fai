@@ -1,0 +1,63 @@
+module ChangingState
+
+type State 'a =
+  | Stop
+  | Ready 'a
+  | Busy 'a Int 'a
+
+let step n state fallback =
+  match state with
+  | Stop -> fallback
+  | Ready x -> if n = 0 then x else step (n - 1) (Busy x n x) fallback
+  | Busy x remaining y ->
+    if remaining <> n + 1 || x <> y then
+      step 0 Stop fallback
+    else if n = 0 then y else step (n - 1) (Ready x) fallback
+
+let run constructor value blank =
+  let start = constructor value
+  let result = step 4097 start blank
+  match start with
+  | Ready saved -> if result = saved then result else blank
+  | _ -> blank
+
+let mark line x =
+  let _ = stdConsole.writeLine line
+  x
+
+let ordered state n =
+  match state with
+  | Stop -> "empty"
+  | Ready x ->
+    if n = 0 then x else ordered (Busy (mark "left" x) n (mark "right" x)) (mark "next" (n - 1))
+  | Busy _ _ x -> ordered (Ready (mark "again" x)) n
+
+let save state n kept =
+  match state with
+  | Stop -> kept
+  | Ready x -> if n = 0 then kept else save (Busy x n x) (n - 1) (state :: kept)
+  | Busy _ _ y -> if n = 0 then kept else save (Ready y) (n - 1) (state :: kept)
+
+let inspect total state =
+  match state with
+  | Ready s -> total + String.length s
+  | Busy x _ y -> total + String.length x + String.length y
+  | Stop -> -1
+
+public main : Runtime -> Unit / { Concurrency, Console }
+let main rt =
+  let write = rt.console.writeLine
+  let _ = write (ordered (Ready "λ") 1)
+  let _ = write (step 42 Stop "done")
+  let _ = write (Int.toString (List.foldl inspect 0 (save (Ready "λ") 100 [])))
+  let word = -9223372036854775808
+  let bits = Float.fromBits 0x7ff8000000000042
+  let (x, y) =
+    Async.parallel2 rt.concurrency (fun _ -> run Ready word 0) (fun _ -> run Ready bits 0.0)
+  let _ = write (Int.toString x)
+  let _ = write (Int.toString (Float.toBits y))
+  let start = Ready (Int.toString word)
+  let answer =
+    Async.parallel2 rt.concurrency (fun _ -> step 8192 start "") (fun _ -> step 8193 start "")
+  let (left, right) = answer
+  write (if left = right && start = Ready left then left else "lost shared state")

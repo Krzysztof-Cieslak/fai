@@ -22,6 +22,23 @@ let guarded immediate immortal action value builder =
       object
   Flow.enter done (Flow.jump done [] (action value counted))
 
+// Unused words of a loop state can all be Unit. The combined low bit
+// establishes that every word is immediate. Any pointer retains the
+// complete reverse-order release, including repeated references.
+internal releaseGroup : Bool -> List Int -> Flow.Builder -> Flow.Builder
+let releaseGroup check words builder =
+  let release _ state = List.foldr NativeOps.drop state words
+  match words with
+  | [] -> builder
+  | first :: rest ->
+    if check then
+      let both (bits, state) word =
+        Flow.emit Machine.I64 (Machine.Bin Machine.BitAnd bits word) state
+      let (bits, next) = List.foldl both (first, builder) rest
+      guarded true false release bits next
+    else
+      release first builder
+
 // The unsigned interval 2..IMMORTAL excludes zero, the final owner and
 // both state flags. A second local reference cannot disappear concurrently.
 internal retained : Int -> Flow.Builder -> NativeOps.Emission

@@ -335,6 +335,12 @@ times, so dropping the tail never performs look-ahead effects or traps.
 Ordinary self-tail calls become loop back-edges even when the function also has
 non-tail recursive calls. Those calls retain the normal stack and evaluation
 order; constructor-modulo recursion keeps its stricter reordering checks.
+A bounded tail loop can carry the tag and owned words of a private union in
+a register group. The incoming value keeps its declared layout. Each new
+state must be constructed for that edge alone, with at least two different
+boxed widths across the edges. Only the loop group has spare Unit slots.
+Retained states, unknown alternatives and raw Float fields keep ordinary
+construction. The private `no-loop-fields` control isolates this rewrite.
 An eligible shape-preserving map uses two private loop headers. Each
 constructor can have a different sequence of recursive children. The current
 child's slot holds the parent link, with earlier results and later inputs in

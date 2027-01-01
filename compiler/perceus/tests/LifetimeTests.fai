@@ -33,6 +33,44 @@ let lastUse rt path temp =
   let gone = exists rt.fs path false
   Expect.all [Expect.isTrue "the final read returned the path" (value = Ok path), gone]
 
+type FileStep =
+  | HoldingFile Io.Temporary
+  | TwoFiles Io.Temporary Io.Temporary Int
+  | RetireFiles Bool Io.Temporary Io.Temporary Io.Temporary
+
+// The last arm observes the file after discarding all three references.
+// Each can be the last owner only if no earlier state survives the call.
+advanceFile : FileSystem -> Path -> Int -> Bool -> FileStep -> Test.Check / { FileSystem }
+let advanceFile fs path n shared step =
+  match step with
+  | HoldingFile file ->
+    if n <= 0 then
+      let live = fs.temporaryPath file = Ok path
+      advanceFile fs path 0 shared (RetireFiles live file file file)
+    else
+      advanceFile fs path (n - 1) shared (TwoFiles file file n)
+  | TwoFiles a b old ->
+    if old = n + 1 && a = b then
+      advanceFile fs path n shared (HoldingFile b)
+    else
+      Expect.fail "the loop changed one of the file owners"
+  | RetireFiles live _ _ _ ->
+    let status = exists fs path shared
+    Expect.all [Expect.isTrue "the last state could still read the file" live, status]
+
+fileLoop : Bool -> Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let fileLoop shared rt path temp =
+  let start = HoldingFile temp
+  if shared then
+    let done = advanceFile rt.fs path 257 true start
+    match start with
+    | HoldingFile original ->
+      let kept = rt.fs.temporaryPath original
+      Expect.all [done, Expect.isTrue "the saved state survives every transition" (kept = Ok path)]
+    | _ -> Expect.fail "the saved state changed constructor"
+  else
+    advanceFile rt.fs path 257 false start
+
 retain : FileSystem -> Io.Temporary -> (Unit -> Result Path FileSystem.Error / { FileSystem })
 let retain fs temp = fun _ -> fs.temporaryPath temp
 
@@ -1612,6 +1650,8 @@ let listReader literal rt path temp =
 
 tests : Test.Suite Test.Context { Clock, Concurrency, FileSystem, Net, Tls }
 let tests = Test.describe "last use of native resources" [
+  Test.test "a loop drops duplicate file owners before the next effect" (withOwner (fileLoop false)),
+  Test.test "an earlier loop state retains its file through the final effect" (withOwner (fileLoop true)),
   Test.test "an ordered list fold releases the first item inside its callback" (withOwner (listItems false)),
   Test.test "a shared list keeps its first item through all callbacks" (withOwner (listItems true)),
   Test.test "a list fold releases the old accumulator before the next step" (withOwner listSeed),

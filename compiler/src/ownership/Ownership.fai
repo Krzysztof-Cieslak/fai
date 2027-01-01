@@ -268,8 +268,13 @@ let insertWith options ordinary analysis profiles source =
     if not (SlotTransfer.validSources definition) then
       Err "map loop requires a private source array"
     else
+      let body =
+        if options.loopFields && options.loops && options.constructors && options.spread then
+          LoopFields.optimize definition signature
+        else
+          definition.entry
       let entry =
-        scheduled (function options entries analysis profiles definition.scan Dict.empty signature definition.entry)
+        scheduled (function options entries analysis profiles definition.scan Dict.empty signature body)
       let second sig =
         match signature.mode with
         | CallFacts.RetainedInput i ->

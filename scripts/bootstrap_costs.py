@@ -32,6 +32,7 @@ CONTROLS = {
     "no-hash-list-fold": ("CollectionReadTests", "fold a dictionary enumeration without pairs or links"),
     "no-inline": ("RebuildTests", "sorted Dict insertion and rotations"),
     "no-int-state": ("PerceusTests", "a direct cursor and list return"),
+    "no-loop-fields": ("FixedSpaceTests", "alternating constructors need only the incoming cell"),
     "no-loops": ("MapOwnerTests", "a callback parameter maps a unique array"),
     "no-map-reuse": ("PerceusTests", "a unique array map transfers"),
     "no-native": ("FixedSpaceTests", "a decimal prefix read"),
