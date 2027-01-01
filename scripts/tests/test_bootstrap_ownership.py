@@ -1383,6 +1383,44 @@ class BackendTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "count operation"):
             ownership.project(self.entry, {})
 
+    def test_fixed_width_int_byte_read_accepts_a_borrowed_field_projection(self):
+        self.lend()
+        self.entry["registers"][1][1] = "int"
+        self.entry["signature"]["result"] = "int"
+        self.block["steps"][3][3:5] = [["native", ["bytesRead", "u16le"]], [3, 4]]
+        checked = ownership.project(self.entry, {})
+        self.assertEqual(checked["blocks"][0]["paths"], [{"transfers": [2, 3], "drops": []}])
+
+    def test_fixed_width_float_byte_read_accepts_a_borrowed_field_projection(self):
+        self.lend()
+        self.entry["registers"][1][1] = "float"
+        self.entry["signature"]["result"] = "float"
+        self.block["steps"][3][3:5] = [["native", ["bytesRead", "f64be"]], [3, 4]]
+        checked = ownership.project(self.entry, {})
+        self.assertEqual(checked["blocks"][0]["paths"], [{"transfers": [2, 3], "drops": []}])
+
+    def test_push_string_accepts_a_borrowed_text_field_projection(self):
+        self.lend()
+        self.entry["registers"].append([5, "word"])
+        self.block["steps"].insert(3, ["eval", 5, 14, ["native", ["bytesReserve"]], [4], None])
+        self.block["steps"][4][3:5] = [["native", ["bytesPushString"]], [5, 3]]
+        checked = ownership.project(self.entry, {})
+        self.assertEqual(checked["blocks"][0]["paths"], [{"transfers": [1, 2, 3], "drops": []}])
+
+    def test_push_string_rejects_a_borrowed_destination_buffer(self):
+        self.lend()
+        self.entry["registers"].append([5, "word"])
+        self.block["steps"].insert(3, ["eval", 5, 14, ["text", "hi"], [], None])
+        self.block["steps"][4][3:5] = [["native", ["bytesPushString"]], [3, 5]]
+        with self.assertRaisesRegex(ValueError, "transferred a borrowed slot"):
+            ownership.project(self.entry, {})
+
+    def test_fixed_width_byte_push_rejects_a_borrowed_destination_buffer(self):
+        self.lend()
+        self.block["steps"][3][3:5] = [["native", ["bytesPush", "u32le"]], [3, 4]]
+        with self.assertRaisesRegex(ValueError, "transferred a borrowed slot"):
+            ownership.project(self.entry, {})
+
     def test_seven_words_and_a_raw_tag(self):
         result = ["result", 7, 2]
         self.assertEqual(ownership.owner_width(result), 7)

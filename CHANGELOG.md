@@ -48,6 +48,16 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   before the call, so a pointer returned without writing the length yields an
   empty buffer. `FAI5003` now lists `Int`, `Float`, `Bool`, `String`, `Bytes`,
   and `Unit` as supported types.
+- Binary `Bytes` builders and readers: `Bytes.withCapacity` reserves a unique
+  buffer that keeps its reservation through the first append (including
+  `concat`); `pushByte`, `pushU16Le`/`Be`, `pushU32Le`/`Be`, `pushI64Le`/`Be`,
+  `pushF32Le`/`Be`, `pushF64Le`/`Be` and `pushString` append fixed-width values
+  or raw UTF-8 bytes; `get*`/`unsafeGet*` for `U16`, `U32`, `I64`, `F32` and
+  `F64` in both byte orders read unaligned offsets while borrowing the buffer,
+  with checked variants returning `None` for negative or truncated windows.
+  Direct, fully applied writes with sufficient unique capacity and direct reads
+  producing raw scalars use raw integer and floating-point registers without
+  intermediate allocations; piped calls can still box computed Float arguments.
 
 ### Changed
 

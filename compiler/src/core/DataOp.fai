@@ -23,6 +23,22 @@ internal type HashInput =
   | Guarded
   | Boxed
 
+// Endianness is big-endian when true, little-endian when false.
+internal type ByteWrite =
+  | WriteU8
+  | WriteU16 Bool
+  | WriteU32 Bool
+  | WriteI64 Bool
+  | WriteF32 Bool
+  | WriteF64 Bool
+
+internal type ByteRead =
+  | ReadU16 Bool
+  | ReadU32 Bool
+  | ReadI64 Bool
+  | ReadF32 Bool
+  | ReadF64 Bool
+
 internal type Code =
   | Length
   | ByteLength
@@ -39,6 +55,10 @@ internal type Code =
   | TextClass
   | UnsignedPower Bool Int Bounds
   | ByteAt Bounds
+  | BytesReserve
+  | BytesPush ByteWrite
+  | BytesPushString
+  | BytesRead ByteRead
   | Get Element Bounds
   | EqualAt Bool Bounds
   | EqualIntAt Bool Bounds Bounds
@@ -128,6 +148,10 @@ let borrowed op =
     false,
     false
   ]
+  | BytesReserve -> [false]
+  | BytesPush _ -> [false, false]
+  | BytesPushString -> [false, true]
+  | BytesRead _ -> [true, false]
   | Bits "complement" -> [false]
   | Bits _ -> [false, false]
   | _ -> [false]

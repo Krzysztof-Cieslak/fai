@@ -207,6 +207,10 @@ def access(op, args, calls):
             return [True, True, False, False]
         if op[1][0] == "spanBytes":
             return [True, False, False, True]
+        if op[1][0] == "bytesRead":
+            return [True, False]
+        if op[1][0] == "bytesPushString":
+            return [False, True]
         if op[1][0] in {"textByte", "textEnd", "textClass"}:
             return [True] + [False] * (len(args) - 1)
         return [op[1][0] in {"length", "byteLength", "textLength", "get", "takeSlot", "byte",

@@ -2149,7 +2149,9 @@ An empty operand returns the other value. Inputs remain immutable values.
 Spare growth capacity stays below the 16 KiB independent-mapping boundary while
 the required complete allocation fits there; later growth resumes normal
 doubling sizes. Genuinely large buffers still release their mappings on final drop.
-Empty buffers share immortal storage. Appending and converting preserve aliases.
+`Bytes.empty` (and a nonpositive `withCapacity`) shares immortal storage, while a
+positive `withCapacity` allocates a fresh, unique empty buffer that keeps its
+reservation through its first append. Appending and converting preserve aliases.
 `concatMany` collects ordered chunks into one checked final allocation; a sole
 nonempty chunk can transfer directly without a copy.
 `slice` transfers the input for a clamped full-width range and copies partial
@@ -2168,6 +2170,18 @@ offsets unboxed. HTTP also uses this native search for its delimiters and
 filters irrelevant header names before lowercase metadata comparison.
 Conversions between String and Bytes can transfer uniquely owned inline storage.
 Shared values and substring views copy; UTF-8 validation remains required for text.
+`withCapacity n` reserves room for `n` bytes (nonpositive gives `empty`). A
+uniquely owned buffer keeps that reservation through its first append, including
+`concat`, the `push*` family and `pushString`. `pushByte` writes the low 8 bits;
+`pushU16*`/`pushU32*` the low 16/32 bits; `pushI64*` all 64 bits; `pushF32*`/
+`pushF64*` an IEEE-754 value (binary32 rounds ties to even, binary64 preserves
+every bit including NaN payloads); `pushString` appends raw UTF-8 bytes. The
+`get*`/`unsafeGet*` readers for `U16`, `U32`, `I64`, `F32` and `F64` accept any
+byte offset and both byte orders (`Le`/`Be`) without copying the buffer. Checked
+readers return `None` for negative or truncated windows; unsafe readers abort
+like `Bytes.unsafeGet`. Unsigned widths are zero-extended to `0..65535` and
+`0..4294967295`; `I64` is signed; binary32 widens exactly to `Float`; binary64
+preserves every bit.
 
 A contiguous buffer of raw bytes, **distinct from the UTF-8 `String`** (the two
 never compare equal). Its elements are bytes read and written as `Int`s (0–255).
@@ -2191,6 +2205,29 @@ toList      : Bytes -> List Int
 fromString  : String -> Bytes                          // the string's UTF-8 bytes
 toString    : Bytes -> Option String                   // Some iff valid UTF-8
 isValidUtf8 : Bytes -> Bool
+withCapacity : Int -> Bytes                            // nonpositive gives empty; unique first append keeps the reservation
+pushByte    : Int -> Bytes -> Bytes                    // low 8 bits
+pushU16Le   : Int -> Bytes -> Bytes                    // low 16 bits, little-endian
+pushU16Be   : Int -> Bytes -> Bytes                    // low 16 bits, big-endian
+pushU32Le   : Int -> Bytes -> Bytes                    // low 32 bits, little-endian
+pushU32Be   : Int -> Bytes -> Bytes                    // low 32 bits, big-endian
+pushI64Le   : Int -> Bytes -> Bytes                    // all 64 bits, little-endian
+pushI64Be   : Int -> Bytes -> Bytes                    // all 64 bits, big-endian
+pushF32Le   : Float -> Bytes -> Bytes                  // IEEE-754 binary32, little-endian
+pushF32Be   : Float -> Bytes -> Bytes                  // IEEE-754 binary32, big-endian
+pushF64Le   : Float -> Bytes -> Bytes                  // IEEE-754 binary64, little-endian
+pushF64Be   : Float -> Bytes -> Bytes                  // IEEE-754 binary64, big-endian
+pushString  : String -> Bytes -> Bytes                 // raw UTF-8 bytes, no prefix or terminator
+getU16Le/getU16Be       : Int -> Bytes -> Option Int
+getU32Le/getU32Be       : Int -> Bytes -> Option Int
+getI64Le/getI64Be       : Int -> Bytes -> Option Int
+getF32Le/getF32Be       : Int -> Bytes -> Option Float
+getF64Le/getF64Be       : Int -> Bytes -> Option Float
+unsafeGetU16Le/unsafeGetU16Be : Int -> Bytes -> Int
+unsafeGetU32Le/unsafeGetU32Be : Int -> Bytes -> Int
+unsafeGetI64Le/unsafeGetI64Be : Int -> Bytes -> Int
+unsafeGetF32Le/unsafeGetF32Be : Int -> Bytes -> Float
+unsafeGetF64Le/unsafeGetF64Be : Int -> Bytes -> Float
 ```
 
 ### Concurrency / Net — capabilities

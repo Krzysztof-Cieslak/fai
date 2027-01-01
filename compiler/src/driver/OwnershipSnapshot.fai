@@ -78,6 +78,25 @@ let hashInput kind =
   | DataOp.Guarded -> "guard"
   | DataOp.Boxed -> "boxed"
 
+let endian big = if big then "be" else "le"
+
+let byteWrite write =
+  match write with
+  | DataOp.WriteU8 -> "u8"
+  | DataOp.WriteU16 big -> "u16" ++ endian big
+  | DataOp.WriteU32 big -> "u32" ++ endian big
+  | DataOp.WriteI64 big -> "i64" ++ endian big
+  | DataOp.WriteF32 big -> "f32" ++ endian big
+  | DataOp.WriteF64 big -> "f64" ++ endian big
+
+let byteRead read =
+  match read with
+  | DataOp.ReadU16 big -> "u16" ++ endian big
+  | DataOp.ReadU32 big -> "u32" ++ endian big
+  | DataOp.ReadI64 big -> "i64" ++ endian big
+  | DataOp.ReadF32 big -> "f32" ++ endian big
+  | DataOp.ReadF64 big -> "f64" ++ endian big
+
 let native value =
   match value with
   | DataOp.Length -> tag "length" []
@@ -100,6 +119,10 @@ let native value =
     bounds policy
   ]
   | DataOp.ByteAt policy -> tag "byte" [bounds policy]
+  | DataOp.BytesReserve -> tag "bytesReserve" []
+  | DataOp.BytesPush write -> tag "bytesPush" [text (byteWrite write)]
+  | DataOp.BytesPushString -> tag "bytesPushString" []
+  | DataOp.BytesRead read -> tag "bytesRead" [text (byteRead read)]
   | DataOp.Get ty policy -> tag "get" [element ty, bounds policy]
   | DataOp.EqualAt different policy -> tag "equalAt" [bool different, bounds policy]
   | DataOp.EqualIntAt different policy proof -> tag "equalIntAt" [

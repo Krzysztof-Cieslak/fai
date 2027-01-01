@@ -1,0 +1,66 @@
+module ByteBufferTests
+
+let count = RuntimeStats.count
+
+let sized = 4097
+
+let builderCheck n stats =
+  let size = 32 + 28 * n + 4 * (n % 2)
+  Expect.all [
+    count "one reserved buffer" 1 stats.allocations,
+    count "only the reserved buffer storage" size stats.allocatedBytes,
+    count "one live buffer" 1 stats.peakLiveObjects,
+    count "one live buffer's storage" size stats.peakLiveBytes,
+    count "no array copies" 0 stats.arrayCopies,
+    count "no captured callbacks" 0 stats.closureAllocations,
+    count "no partial applications" 0 stats.partialAllocations,
+    count "no String copies" 0 stats.stringCopies,
+    count "no String views" 0 stats.stringViews
+  ]
+
+let builder ctx = RuntimeStats.measure ctx "byteBuilder" sized (28 * sized) (builderCheck sized)
+
+let pipedCheck n stats =
+  let size = 32 + 8 * n
+  Expect.all [
+    count "one reserved buffer plus one boxed Float per piped step" (1 + n) stats.allocations,
+    count "the reserved buffer plus one 32-byte Float box per step" (size + 32 * n) stats.allocatedBytes,
+    count "only the buffer and one transient Float box stay live" 2 stats.peakLiveObjects,
+    count "buffer plus one Float box peak storage" (size + 32) stats.peakLiveBytes,
+    count "no array copies" 0 stats.arrayCopies,
+    count "no captured callbacks" 0 stats.closureAllocations,
+    count "no partial applications" 0 stats.partialAllocations
+  ]
+
+let piped ctx = RuntimeStats.measure ctx "bytePiped" sized (8 * sized) (pipedCheck sized)
+
+let snapshotCheck _ stats = Expect.all [
+  count "the reservation and its copy" 2 stats.allocations,
+  count "only the two buffers" 80 stats.allocatedBytes,
+  count "the snapshot and the changed buffer" 2 stats.peakLiveObjects,
+  count "both buffers stay live together" 80 stats.peakLiveBytes,
+  count "no array copies" 0 stats.arrayCopies,
+  count "no captured callbacks" 0 stats.closureAllocations,
+  count "no partial applications" 0 stats.partialAllocations
+]
+
+let snapshot ctx = RuntimeStats.bounded "byteSnapshot" 8 4097 (fun _ -> 12) snapshotCheck ctx
+
+let readsCheck _ stats = Expect.all [
+  count "only the single prepared buffer" 1 stats.allocations,
+  count "only the prepared buffer storage" 64 stats.allocatedBytes,
+  count "one live buffer" 1 stats.peakLiveObjects,
+  count "one live buffer storage" 64 stats.peakLiveBytes,
+  count "no captured callbacks" 0 stats.closureAllocations,
+  count "no partial applications" 0 stats.partialAllocations
+]
+
+let reads ctx = RuntimeStats.bounded "byteReads" 8 4097 (fun n -> 10 * n) readsCheck ctx
+
+tests : Test.Suite Test.Context { Env, ProcessHost.Process }
+let tests = Test.describe "binary byte buffers" [
+  Test.test "a preallocated builder writes mixed fields with one allocation" builder,
+  Test.test "piped binary64 appends reuse the buffer in place while boxing each computed Float" piped,
+  Test.test "a retained snapshot stays intact while an append copies" snapshot,
+  Test.test "reading mixed fields in a loop allocates no objects" reads
+]

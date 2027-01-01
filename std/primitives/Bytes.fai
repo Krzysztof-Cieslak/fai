@@ -59,7 +59,9 @@ example: findIn 9 8 empty (fromList [0, 1, 2]) = Some 3
 
 /// `a` followed by `b`. A uniquely owned left buffer can append in place; growth
 /// doubles its capacity. Shared inputs retain their original contents. An empty
-/// operand returns the other buffer directly.
+/// right operand returns `a` directly; an empty left operand with no reserved
+/// capacity (or a shared one) returns `b`, while a unique empty `withCapacity`
+/// buffer receives `b` in place.
 public concat : Bytes -> Bytes -> Bytes
 let concat a b = Prim.bytesConcat a b
 example: concat (fromList [1, 2]) (fromList [3, 4]) = fromList [1, 2, 3, 4]
@@ -109,3 +111,237 @@ public isValidUtf8 : Bytes -> Bool
 let isValidUtf8 b = Prim.bytesIsUtf8 b
 example: isValidUtf8 (fromString "hi")
 example: isValidUtf8 (fromList [255]) = false
+
+/// An empty buffer reserving room for `capacity` bytes. A nonpositive capacity
+/// returns `empty`. A uniquely owned buffer keeps its reservation for its first
+/// append, including `concat`, `pushByte`, the `push*` family and `pushString`.
+public withCapacity : Int -> Bytes
+let withCapacity capacity = Prim.bytesWithCapacity capacity
+example: length (withCapacity 8) = 0
+example: withCapacity 0 = empty
+example: withCapacity (-1) = empty
+
+/// Append the low 8 bits of `value` to `buffer`.
+public pushByte : Int -> Bytes -> Bytes
+let pushByte value buffer = Prim.bytesPushByte buffer value
+example: toList (pushByte 255 empty) = [255]
+example: toList (pushByte 256 (fromList [1])) = [1, 0]
+example: toList (pushByte (-1) empty) = [255]
+
+/// Append the low 16 bits of `value` to `buffer` in little-endian order.
+public pushU16Le : Int -> Bytes -> Bytes
+let pushU16Le value buffer = Prim.bytesPushU16Le buffer value
+example: toList (pushU16Le 0x1234 empty) = [0x34, 0x12]
+example: toList (pushU16Le 0x12345 empty) = [0x45, 0x23]
+example: toList (pushU16Le (-1) empty) = [255, 255]
+
+/// Append the low 16 bits of `value` to `buffer` in big-endian order.
+public pushU16Be : Int -> Bytes -> Bytes
+let pushU16Be value buffer = Prim.bytesPushU16Be buffer value
+example: toList (pushU16Be 0x1234 empty) = [0x12, 0x34]
+example: toList (pushU16Be (-1) empty) = [255, 255]
+
+/// Append the low 32 bits of `value` to `buffer` in little-endian order.
+public pushU32Le : Int -> Bytes -> Bytes
+let pushU32Le value buffer = Prim.bytesPushU32Le buffer value
+example: toList (pushU32Le 0x12345678 empty) = [0x78, 0x56, 0x34, 0x12]
+example: toList (pushU32Le 0x123456789 empty) = [0x89, 0x67, 0x45, 0x23]
+
+/// Append the low 32 bits of `value` to `buffer` in big-endian order.
+public pushU32Be : Int -> Bytes -> Bytes
+let pushU32Be value buffer = Prim.bytesPushU32Be buffer value
+example: toList (pushU32Be 0x12345678 empty) = [0x12, 0x34, 0x56, 0x78]
+example: toList (pushU32Be (-1) empty) = [255, 255, 255, 255]
+
+/// Append all 64 bits of `value` to `buffer` in little-endian order.
+public pushI64Le : Int -> Bytes -> Bytes
+let pushI64Le value buffer = Prim.bytesPushI64Le buffer value
+example: toList (pushI64Le 1 empty) = [1, 0, 0, 0, 0, 0, 0, 0]
+example: toList (pushI64Le (-1) empty) = [255, 255, 255, 255, 255, 255, 255, 255]
+
+/// Append all 64 bits of `value` to `buffer` in big-endian order.
+public pushI64Be : Int -> Bytes -> Bytes
+let pushI64Be value buffer = Prim.bytesPushI64Be buffer value
+example: toList (pushI64Be 1 empty) = [0, 0, 0, 0, 0, 0, 0, 1]
+example: toList (pushI64Be (-9223372036854775808) empty) = [128, 0, 0, 0, 0, 0, 0, 0]
+
+/// Append `value` as IEEE-754 binary32 in little-endian order, rounding to
+/// nearest with ties to even. Signed zero, infinities and NaN are preserved.
+public pushF32Le : Float -> Bytes -> Bytes
+let pushF32Le value buffer = Prim.bytesPushF32Le buffer value
+example: toList (pushF32Le 1.5 empty) = [0, 0, 0xC0, 0x3F]
+
+/// Append `value` as IEEE-754 binary32 in big-endian order, rounding to
+/// nearest with ties to even. Signed zero, infinities and NaN are preserved.
+public pushF32Be : Float -> Bytes -> Bytes
+let pushF32Be value buffer = Prim.bytesPushF32Be buffer value
+example: toList (pushF32Be 1.5 empty) = [0x3F, 0xC0, 0, 0]
+
+/// Append every bit of `value` as IEEE-754 binary64 in little-endian order.
+public pushF64Le : Float -> Bytes -> Bytes
+let pushF64Le value buffer = Prim.bytesPushF64Le buffer value
+example: toList (pushF64Le 1.5 empty) = [0, 0, 0, 0, 0, 0, 0xF8, 0x3F]
+
+/// Append every bit of `value` as IEEE-754 binary64 in big-endian order.
+public pushF64Be : Float -> Bytes -> Bytes
+let pushF64Be value buffer = Prim.bytesPushF64Be buffer value
+example: toList (pushF64Be 1.5 empty) = [0x3F, 0xF8, 0, 0, 0, 0, 0, 0]
+
+/// Append the raw UTF-8 bytes of `text` to `buffer`, without a length prefix or
+/// NUL terminator.
+public pushString : String -> Bytes -> Bytes
+let pushString text buffer = Prim.bytesPushString buffer text
+example: toList (pushString "AB" empty) = [65, 66]
+example: toList (pushString "é" empty) = [195, 169]
+
+let hasSpan width offset b = offset >= 0 && width <= length b && offset <= length b - width
+
+/// The little-endian 16-bit value at `offset` (0–65535), or `None` when the two
+/// bytes would extend past the buffer's end.
+public getU16Le : Int -> Bytes -> Option Int
+let getU16Le offset b = if hasSpan 2 offset b then Some (unsafeGetU16Le offset b) else None
+example: getU16Le 0 (fromList [0x34, 0x12]) = Some 0x1234
+example: getU16Le 1 (fromList [0x34, 0x12]) = None
+example: getU16Le (-1) (fromList [0x34, 0x12]) = None
+example: getU16Le 9223372036854775807 (fromList [0x34, 0x12]) = None
+example: getU16Le (-9223372036854775808) (fromList [0x34, 0x12]) = None
+
+/// The big-endian 16-bit value at `offset` (0–65535), or `None` when the two
+/// bytes would extend past the buffer's end.
+public getU16Be : Int -> Bytes -> Option Int
+let getU16Be offset b = if hasSpan 2 offset b then Some (unsafeGetU16Be offset b) else None
+example: getU16Be 0 (fromList [0x12, 0x34]) = Some 0x1234
+example: getU16Be 1 (fromList [0x12, 0x34]) = None
+
+/// The little-endian 32-bit value at `offset` (0–4294967295), or `None` when
+/// the four bytes would extend past the buffer's end.
+public getU32Le : Int -> Bytes -> Option Int
+let getU32Le offset b = if hasSpan 4 offset b then Some (unsafeGetU32Le offset b) else None
+example: getU32Le 0 (fromList [0x78, 0x56, 0x34, 0x12]) = Some 0x12345678
+example: getU32Le 1 (fromList [0x78, 0x56, 0x34, 0x12]) = None
+example: getU32Le (-1) (fromList [0x78, 0x56, 0x34, 0x12]) = None
+example: getU32Le 9223372036854775807 (fromList [0x78, 0x56, 0x34, 0x12]) = None
+
+/// The big-endian 32-bit value at `offset` (0–4294967295), or `None` when the
+/// four bytes would extend past the buffer's end.
+public getU32Be : Int -> Bytes -> Option Int
+let getU32Be offset b = if hasSpan 4 offset b then Some (unsafeGetU32Be offset b) else None
+example: getU32Be 0 (fromList [0x12, 0x34, 0x56, 0x78]) = Some 0x12345678
+example: getU32Be 1 (fromList [0x12, 0x34, 0x56, 0x78]) = None
+
+/// The little-endian signed 64-bit value at `offset`, or `None` when the eight
+/// bytes would extend past the buffer's end.
+public getI64Le : Int -> Bytes -> Option Int
+let getI64Le offset b = if hasSpan 8 offset b then Some (unsafeGetI64Le offset b) else None
+example: getI64Le 0 (pushI64Le (-1) empty) = Some (-1)
+example: getI64Le 1 (pushI64Le (-1) empty) = None
+
+/// The big-endian signed 64-bit value at `offset`, or `None` when the eight
+/// bytes would extend past the buffer's end.
+public getI64Be : Int -> Bytes -> Option Int
+let getI64Be offset b = if hasSpan 8 offset b then Some (unsafeGetI64Be offset b) else None
+example: getI64Be 0 (pushI64Be (-9223372036854775808) empty) = Some (-9223372036854775808)
+example: getI64Be 1 (pushI64Be (-1) empty) = None
+
+/// The little-endian IEEE-754 binary32 value at `offset`, widened to `Float`,
+/// or `None` when the four bytes would extend past the buffer's end.
+public getF32Le : Int -> Bytes -> Option Float
+let getF32Le offset b = if hasSpan 4 offset b then Some (unsafeGetF32Le offset b) else None
+example: getF32Le 0 (pushF32Le 1.5 empty) = Some 1.5
+example: getF32Le 1 (pushF32Le 1.5 empty) = None
+
+/// The big-endian IEEE-754 binary32 value at `offset`, widened to `Float`, or
+/// `None` when the four bytes would extend past the buffer's end.
+public getF32Be : Int -> Bytes -> Option Float
+let getF32Be offset b = if hasSpan 4 offset b then Some (unsafeGetF32Be offset b) else None
+example: getF32Be 0 (pushF32Be 1.5 empty) = Some 1.5
+example: getF32Be 1 (pushF32Be 1.5 empty) = None
+
+/// The little-endian IEEE-754 binary64 value at `offset`, or `None` when the
+/// eight bytes would extend past the buffer's end.
+public getF64Le : Int -> Bytes -> Option Float
+let getF64Le offset b = if hasSpan 8 offset b then Some (unsafeGetF64Le offset b) else None
+example: getF64Le 0 (pushF64Le 1.5 empty) = Some 1.5
+example: getF64Le 1 (pushF64Le 1.5 empty) = None
+
+/// The big-endian IEEE-754 binary64 value at `offset`, or `None` when the eight
+/// bytes would extend past the buffer's end.
+public getF64Be : Int -> Bytes -> Option Float
+let getF64Be offset b = if hasSpan 8 offset b then Some (unsafeGetF64Be offset b) else None
+example: getF64Be 0 (pushF64Be 1.5 empty) = Some 1.5
+example: getF64Be 1 (pushF64Be 1.5 empty) = None
+
+/// The little-endian 16-bit value at `offset`, aborting when the two bytes
+/// would extend past the buffer's end. Prefer `getU16Le` for untrusted offsets.
+public unsafeGetU16Le : Int -> Bytes -> Int
+let unsafeGetU16Le offset b = Prim.bytesGetU16Le b offset
+example: unsafeGetU16Le 0 (fromList [0x34, 0x12]) = 0x1234
+example: unsafeGetU16Le 1 (pushU16Le 0x1234 (pushByte 0 empty)) = 0x1234
+
+/// The big-endian 16-bit value at `offset`, aborting when the two bytes would
+/// extend past the buffer's end. Prefer `getU16Be` for untrusted offsets.
+public unsafeGetU16Be : Int -> Bytes -> Int
+let unsafeGetU16Be offset b = Prim.bytesGetU16Be b offset
+example: unsafeGetU16Be 0 (fromList [0x12, 0x34]) = 0x1234
+example: unsafeGetU16Be 1 (pushU16Be 0x1234 (pushByte 0 empty)) = 0x1234
+
+/// The little-endian 32-bit value at `offset` (0–4294967295), aborting when the
+/// four bytes would extend past the buffer's end. Prefer `getU32Le` for
+/// untrusted offsets.
+public unsafeGetU32Le : Int -> Bytes -> Int
+let unsafeGetU32Le offset b = Prim.bytesGetU32Le b offset
+example: unsafeGetU32Le 0 (fromList [0x78, 0x56, 0x34, 0x12]) = 0x12345678
+example: unsafeGetU32Le 1 (pushU32Le 0x12345678 (pushByte 0 empty)) = 0x12345678
+
+/// The big-endian 32-bit value at `offset` (0–4294967295), aborting when the
+/// four bytes would extend past the buffer's end. Prefer `getU32Be` for
+/// untrusted offsets.
+public unsafeGetU32Be : Int -> Bytes -> Int
+let unsafeGetU32Be offset b = Prim.bytesGetU32Be b offset
+example: unsafeGetU32Be 0 (fromList [0x12, 0x34, 0x56, 0x78]) = 0x12345678
+example: unsafeGetU32Be 1 (pushU32Be 0x12345678 (pushByte 0 empty)) = 0x12345678
+
+/// The little-endian signed 64-bit value at `offset`, aborting when the eight
+/// bytes would extend past the buffer's end. Prefer `getI64Le` for untrusted
+/// offsets.
+public unsafeGetI64Le : Int -> Bytes -> Int
+let unsafeGetI64Le offset b = Prim.bytesGetI64Le b offset
+example: unsafeGetI64Le 0 (pushI64Le (-1) empty) = -1
+example: unsafeGetI64Le 1 (pushI64Le (-1) (pushByte 0 empty)) = -1
+
+/// The big-endian signed 64-bit value at `offset`, aborting when the eight bytes
+/// would extend past the buffer's end. Prefer `getI64Be` for untrusted offsets.
+public unsafeGetI64Be : Int -> Bytes -> Int
+let unsafeGetI64Be offset b = Prim.bytesGetI64Be b offset
+example: unsafeGetI64Be 0 (pushI64Be (-9223372036854775808) empty) = -9223372036854775808
+example: unsafeGetI64Be 1 (pushI64Be 1 (pushByte 0 empty)) = 1
+
+/// The little-endian IEEE-754 binary32 value at `offset`, widened to `Float`;
+/// aborts when the four bytes would extend past the buffer's end. Prefer
+/// `getF32Le` for untrusted offsets.
+public unsafeGetF32Le : Int -> Bytes -> Float
+let unsafeGetF32Le offset b = Prim.bytesGetF32Le b offset
+example: unsafeGetF32Le 0 (pushF32Le 1.5 empty) = 1.5
+example: unsafeGetF32Le 1 (pushF32Le 1.5 (pushByte 0 empty)) = 1.5
+
+/// The big-endian IEEE-754 binary32 value at `offset`, widened to `Float`;
+/// aborts when the four bytes would extend past the buffer's end. Prefer
+/// `getF32Be` for untrusted offsets.
+public unsafeGetF32Be : Int -> Bytes -> Float
+let unsafeGetF32Be offset b = Prim.bytesGetF32Be b offset
+example: unsafeGetF32Be 0 (pushF32Be 1.5 empty) = 1.5
+
+/// The little-endian IEEE-754 binary64 value at `offset`, aborting when the
+/// eight bytes would extend past the buffer's end. Prefer `getF64Le` for
+/// untrusted offsets.
+public unsafeGetF64Le : Int -> Bytes -> Float
+let unsafeGetF64Le offset b = Prim.bytesGetF64Le b offset
+example: unsafeGetF64Le 0 (pushF64Le 1.5 empty) = 1.5
+
+/// The big-endian IEEE-754 binary64 value at `offset`, aborting when the eight
+/// bytes would extend past the buffer's end. Prefer `getF64Be` for untrusted
+/// offsets.
+public unsafeGetF64Be : Int -> Bytes -> Float
+let unsafeGetF64Be offset b = Prim.bytesGetF64Be b offset
+example: unsafeGetF64Be 0 (pushF64Be 1.5 empty) = 1.5
+example: Float.toBits (unsafeGetF64Be 0 (pushF64Be (-0.0) empty)) = -9223372036854775808
