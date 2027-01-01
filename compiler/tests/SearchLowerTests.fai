@@ -106,7 +106,8 @@ let tests = Test.describe "strict collection consumers" [
     "List.map"
   ]),
   Test.test "a known binary function walks a materialized list" (fun _ -> loops "let div a b = a / b\nlet f xs = List.foldl div 60 xs" 1 []),
-  Test.test "a partial callback on a materialized list keeps its application" (fun _ -> loops "let step k a x = a + k / x\nlet f k xs = List.foldl (step k) 0 xs" 0 [
+  Test.test "an evaluated prefix feeds the ordered loop" (fun _ -> loops "let step k a x = a + k / x\nlet f k xs = List.foldl (step k) 0 xs" 1 []),
+  Test.test "a computed prefix stays at its application" (fun _ -> loops "let step k a x = a + k / x\nlet f k xs = List.foldl (step (1 / k)) 0 xs" 0 [
     "List.foldl",
     "M.step"
   ]),

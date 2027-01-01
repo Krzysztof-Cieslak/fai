@@ -156,6 +156,13 @@ let computedFold xs log =
   let step a x = mark log (10 + x) (10 * a + x)
   List.foldl (mark log 0 step) (mark log 1 0) (mark log 2 xs)
 
+let digit base acc (log, x) = mark log (10 + x) (base * acc + x)
+
+let savedFold xs log =
+  let base = mark log 0 10
+  let item x = (log, mark log x x)
+  List.foldl (digit base) (mark log 1 0) (List.map item (mark log 2 xs))
+
 let foldRight log =
   let add x acc = mark log (10 + x) (10 * acc + x)
   List.foldr (mark log 0 add) (mark log 1 0) [mark log 2 2, mark log 3 3, mark log 4 4]
@@ -507,6 +514,15 @@ let tests = Test.describe "observable evaluation order" [
     4
   ]) 34 [0, 1, 2, 13, 14]),
   Test.test "an empty fold still evaluates a computed step" (observe (computedFold []) 0 [0, 1, 2]),
+  Test.test "a saved argument precedes the seed, complete map and ordered steps" (observe (savedFold [
+    3,
+    4
+  ]) 34 [0, 1, 2, 3, 4, 13, 14]),
+  Test.test "an empty list skips every invocation of the saved callback" (observe (savedFold []) 0 [
+    0,
+    1,
+    2
+  ]),
   Test.test "a right fold reverses only the callback order" (observe foldRight 432 [
     0,
     1,

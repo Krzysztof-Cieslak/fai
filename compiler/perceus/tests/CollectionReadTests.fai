@@ -174,9 +174,31 @@ let foldedBits (seed, xs) =
     Expect.isTrue "retained list values still have their original bits" (List.map Float.toBits xs = words)
   ]
 
+let shifted prefix a word = combine a (Int.xor prefix word)
+
+let shiftedFloat prefix a x =
+  Float.fromBits (shifted (Float.toBits prefix) (Float.toBits a) (Float.toBits x))
+
+let select saved a useSaved = if useSaved then saved else a
+
+let savedBits (prefix, seed, xs) =
+  let words = List.map Float.toBits xs
+  let k = Float.toBits prefix
+  let initial = Float.toBits seed
+  let (expected, _) = reference initial initial (List.map (Int.xor k) words)
+  let flags = List.map (fun word -> word < 0) words
+  let selected = if List.any identity flags then k else initial
+  Expect.all [
+    Expect.equal Int.toString expected (List.foldl (shifted k) initial words),
+    Expect.equal Int.toString expected (Float.toBits (List.foldl (shiftedFloat prefix) seed xs)),
+    Expect.equal Int.toString selected (List.foldl (select k) initial flags),
+    Expect.equal Int.toString selected (Float.toBits (List.foldl (select prefix) seed flags))
+  ]
+
 tests : Test.Suite Test.Context { Env, ProcessHost.Process }
 let tests = Test.describe "direct collection reads" [
   Test.property "ordered list steps preserve full-width Int, Float and generic state" (Test.tuple2 Test.floatAll (Test.list Test.floatAll)) foldedBits,
+  Test.property "a saved fold argument preserves arbitrary bits in scalar and generic steps" (Test.tuple3 Test.floatAll Test.floatAll (Test.list Test.floatAll)) savedBits,
   Test.property "projections and folds follow the original iteration order" (Test.list Test.int) matches,
   Test.property "direct and bound list folds preserve each enumerated value" (Test.list Test.int) enumerated,
   Test.test "full-width integer keys and values survive traversal and return" wide,

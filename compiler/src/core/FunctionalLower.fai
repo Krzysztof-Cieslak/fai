@@ -424,10 +424,17 @@ let ordinaryApplication environment ctx names site head args builder =
 // a sibling. Keep the call unless the signature is pure and scalar.
 // Match the declared accumulator slot: a generic step may forward the
 // original full-width Int or Float box through arbitrarily many visits.
-let step ctx site recipe =
+let lowerLoop ctx names site recipe builder =
+  let emit invokeStep state captures ready =
+    let hooks = {
+      hidden = OffsetEvidence.slots ctx.keys,
+      invoke = invokeStep,
+      read = value ctx names
+    }
+    CollectionLower.lower ctx.typed.body.id site ctx.options state hooks captures recipe ready
   let output = representation ctx site
   match (recipe.source, recipe.consumer) with
-  | (Pipeline.OrderedSpine _ _, Pipeline.Fold (Pipeline.Named _ name) _) ->
+  | (Pipeline.OrderedSpine _ _, Pipeline.Fold ((Pipeline.Named _ name | Pipeline.Partial _ _ name _) as callback) _) ->
     match Dict.get name ctx.typed.targets with
     | Some (FunctionInfo.Function sig) ->
       let nested =
@@ -435,31 +442,36 @@ let step ctx site recipe =
           ctx
         else
           { ctx with helpers = Dict.empty, peel = ScalarPeel.none, wrappers = Dict.empty }
-      let state =
-        match Poly.split 2 sig.scheme with
-        | Some ([acc, _], _, _) -> Anf.rep acc
-        | _ -> Anf.Word
-      (invoke value nested, state)
-    | _ -> (invoke value ctx, Anf.Word)
+      match callback with
+      | Pipeline.Partial at _ _ slot ->
+        // The closure would store its prefix once, before the seed. A
+        // generic prefix can need a box even for a concrete numeric local.
+        // Hidden row offsets precede the three explicit arguments.
+        match List.reverse (shape ctx sig).inputs with
+        | _ :: state :: prefix :: _ ->
+          let (held, next) = Anf.coerce at prefix (argument names slot) builder
+          emit (invoke value nested) state (Dict.insert slot held names) next
+        | _ -> None
+      | _ ->
+        let state =
+          match Poly.split 2 sig.scheme with
+          | Some ([acc, _], _, _) -> Anf.rep acc
+          | _ -> Anf.Word
+        emit (invoke value nested) state names builder
+    | _ -> None
   | (Pipeline.OrderedSpine _ _, _) ->
     // A literal returns a rebuilt pair into a uniform slot. Keep its
     // construction visible so a consumed input can provide the cell.
     match output with
-    | Anf.Raw | Anf.Real | Anf.Word -> (invoke value ctx, output)
-    | _ -> (invoke (fun ctx env -> boundaryValue ctx env Anf.Word) ctx, Anf.Word)
-  | _ -> (invoke value ctx, output)
+    | Anf.Raw | Anf.Real | Anf.Word -> emit (invoke value ctx) output names builder
+    | _ -> emit (invoke (fun ctx env -> boundaryValue ctx env Anf.Word) ctx) Anf.Word names builder
+  | _ -> emit (invoke value ctx) output names builder
 
 applicationBody : Option Pipeline.Loop -> Context -> EnvMap -> Int -> Int -> List Int -> Build -> Int * Build
 let applicationBody loop ctx names site head args builder =
   match loop with
   | Some recipe ->
-    let (invokeStep, output) = step ctx site recipe
-    let hooks = {
-      hidden = OffsetEvidence.slots ctx.keys,
-      invoke = invokeStep,
-      read = value ctx names
-    }
-    match CollectionLower.lower ctx.typed.body.id site ctx.options output hooks names recipe builder with
+    match lowerLoop ctx names site recipe builder with
     | Some lowered -> lowered
     | None -> call ctx names site head args builder
   | None ->

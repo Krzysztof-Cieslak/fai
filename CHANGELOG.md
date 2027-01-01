@@ -60,8 +60,10 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   traversal of `a`.
 - `List.foldl` can run a small lambda directly over a materialized list,
   including steps that perform effects or can fail. Known binary functions
-  also qualify with a scalar accumulator or element. The input still
-  finishes evaluating before the first step.
+  also qualify with a scalar accumulator or element. For `List.foldl (step k)`
+  the loop can pass an already evaluated, resource-free `k` directly to
+  `step` on every visit. The input still finishes evaluating before the
+  first step.
 - Borrowed list and tree scans can decode an `Int` field once per node
   for several comparisons. Full-width integers stay in their original
   boxes and short-circuit tests keep their evaluation order. Tree searches

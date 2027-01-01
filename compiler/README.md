@@ -488,6 +488,14 @@ callback. The private `no-ordered-list-fold` control retains the earlier
 pure and total list loops, literal expansions, range fusion, chunk folds
 and hash scans.
 
+`List.foldl (step k) seed xs` can use a remaining site when `step` takes
+exactly three arguments and `k` is an evaluated local with a known
+resource-free type. The same scalar accumulator or element test applies.
+The loop carries the local from this invocation and calls the existing
+entry with its row offsets, `k`, accumulator and element. If a generic
+parameter needs a box, the caller supplies it once before the seed.
+The private `no-partial-list-fold` control disables just this case.
+
 `ArrayElements` proves integer contents for each array value across a
 bounded set of callers. `no-int-array-drop` retains the final slot scan
 while keeping proven reads and writes. `no-element-ranges` disables both

@@ -42,6 +42,10 @@ CASES = {
                     "-9223372036854775679\n-9223372036854775808\n131\n131\n42\n43\n"
                     "-9223372036854775808\n9221120237041090626\n9223372036854775807\nλ\n507904\n270\n",
                     "no-ordered-list-fold"),
+    "PartialFold": ("prefix\nseed\nsource\n2\n3\n4\n12\n13\n14\n19\nprefix\nseed\nsource\n1\n"
+                    "computed\nseed\nsource\n1\n253952\n9221120237041090626\n-9223372036854775808\n"
+                    "-9223372036854775808\n9223372036854775807\n42\n42\n1\n125\n",
+                    "no-partial-list-fold"),
     "HashEnumerations": ("1343160480\n", "no-hash-list-fold"),
     "MutualReturns": ("4196352\n6294531\n9223372036854775807\n-9223372036854775807\n", "no-return-contexts"),
     "ReturnVisits": ("4097\n9223372036846385152\n9223372036846385151\n-8390656\n4097\n1\n524800\n39\n9\n2\n3\n4\n",
@@ -228,6 +232,23 @@ def controls(name, enabled, disabled):
                 check((APPLICATIONS | {"fai_data_field", "fai_box_float"}).isdisjoint(loops[0]["imports"]),
                       "the generated fold must read compact links and keep the Float accumulator unboxed")
         check(savings >= 32 * 1024, "the fold must avoid a Float result box per step")
+    elif name == "PartialFold":
+        for direct, run in ((True, enabled), (False, disabled)):
+            native = run["native"]
+            fold = native["List.foldl"]["entry"]["name"]
+            check(fold in native["PartialFold.computed"]["imports"],
+                  "a computed prefix must retain its application")
+            iterations = [key for key in native if key.startswith("PartialFold.delayed$loop$")]
+            check(len(iterations) == int(direct) and fold in native["PartialFold.delayed"]["imports"],
+                  "only the current binding can be carried directly; the earlier closure must survive")
+            saved = [unit for key, unit in native.items() if key.startswith("PartialFold.scaled$loop$")]
+            check(len(saved) == int(direct) and (fold in native["PartialFold.scaled"]["imports"]) != direct,
+                  "only the enabled build should pass the saved prefix to a worker")
+            if direct:
+                check(native["PartialFold.shift"]["entry"]["name"] in saved[0]["imports"]
+                      and (APPLICATIONS | {"fai_box_float"}).isdisjoint(saved[0]["imports"]),
+                      "the worker must call the existing entry with raw Float inputs")
+        check(savings >= 32 * 1024, "a saved Float prefix should keep the result in a register")
     elif name == "HashEnumerations":
         def scans(run):
             return {key for key in run["native"] if key.startswith("HashEnumerations.scan$loop$")}
