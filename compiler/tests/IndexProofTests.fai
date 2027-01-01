@@ -228,6 +228,25 @@ let tag shadow expected =
     shadow = shadow
   } (read 8 0 2) 2 (Anf.Native (DataOp.TagInteger expected) [2])
 
+let resultTerms _ =
+  let first = Anf.begin [Anf.Word, Anf.Word]
+  let (index, a) = Anf.add 0 Anf.Raw (Anf.Literal 17) first
+  let (storage, b) = Anf.add 1 Anf.Word (Anf.Native DataOp.Unique [0]) a
+  let (pair, c) = Anf.add 2 Anf.IntState (Anf.Pair index storage) b
+  let shape = { inputs = [Anf.Word, Anf.Word], output = Anf.IntState }
+  match Anf.function (-1) shape [] first.current.params (Anf.finish (Anf.Return pair) c) with
+  | Err reason -> Expect.fail reason
+  | Ok fn ->
+    let evidence = IndexProof.prepare fn
+    Expect.all [
+      Expect.isTrue "direct index" (IndexProof.result evidence false index (-1) = Bounds.Literal 17),
+      Expect.isTrue "direct storage root" (IndexProof.result evidence true storage (-1) = Bounds.Length 0),
+      Expect.isTrue "known index field" (IndexProof.result evidence false pair 0 = Bounds.Literal 17),
+      Expect.isTrue "known array field" (IndexProof.result evidence true pair 1 = Bounds.Length 0),
+      Expect.isTrue "unresolved index" (IndexProof.result evidence false 1 0 = Bounds.Item 1 0),
+      Expect.isTrue "unresolved length" (IndexProof.result evidence true 1 1 = Bounds.ItemLength 1 1)
+    ]
+
 let edit _ =
   let path = Library.key "Array"
   let moduleText =
@@ -251,6 +270,7 @@ let edit _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "index proofs" [
+  Test.test "result positions retain distinct index and length evidence" resultTerms,
   Test.test "the unsigned high 32 bits fit a tagged integer" (fun _ ->
     logical (Some 32) None (Some DataOp.Proven)),
   Test.test "the largest unsigned 62-bit value fits" (fun _ ->

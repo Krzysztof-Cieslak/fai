@@ -19,6 +19,14 @@ let frozen op =
   | Machine.Readonly _ 24 -> true
   | _ -> false
 
+let lengthLoad borrowed code expected =
+  let (_, first) = Flow.begin [Machine.I64]
+  let (size, last) = NativeData.operation borrowed code [0] first
+  match Flow.finish (Flow.close (Machine.Return [size]) last) with
+  | Ok [{ exit = Machine.Return [1], ops = [load], params = [Machine.I64] }] ->
+    Expect.isTrue "one length load with the original ownership evidence" (load = expected)
+  | _ -> Expect.fail "unexpected buffer length instructions"
+
 let checked op =
   match op with
   | Machine.AddOverflow x y -> x = y
@@ -230,6 +238,14 @@ let distinct _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "native array and byte operations" [
+  Test.test "a borrowed array length uses a read-only load" (fun _ ->
+    lengthLoad true DataOp.Length (Machine.Readonly 0 24)),
+  Test.test "an owned array length uses an ordinary load" (fun _ ->
+    lengthLoad false DataOp.Length (Machine.Load Machine.I64 0 24)),
+  Test.test "a borrowed byte length uses a read-only load" (fun _ ->
+    lengthLoad true DataOp.ByteLength (Machine.Readonly 0 24)),
+  Test.test "an owned byte length uses an ordinary load" (fun _ ->
+    lengthLoad false DataOp.ByteLength (Machine.Load Machine.I64 0 24)),
   Test.test "two Int appends share their guard and final length" (fun _ -> grouped 2 1),
   Test.test "four independent slots retain their ordered fallback" (fun _ -> grouped 4 1),
   Test.test "eight slots fit one guarded group" (fun _ -> grouped 8 1),
