@@ -212,11 +212,37 @@
   {
     "module": "PlainData",
     "fault": "Allow one excess type in a product lifetime proof",
-    "before": "remaining = 256,\n    visible = false",
-    "after": "remaining = 257,\n    visible = false",
+    "before": "remaining = 256",
+    "after": "remaining = 257",
     "tests": {
       "OwnedReturnTests": [
         "the aggregate proof stops at its budget"
+      ],
+      "ResourceLayoutTests": [
+        "a unary union spends the same bounded field budget"
+      ]
+    }
+  },
+  {
+    "module": "PlainData",
+    "fault": "Ignore the argument of a union whose constructor stores it",
+    "before": "visit { next with purpose = outer } argument",
+    "after": "Some { next with purpose = outer }",
+    "tests": {
+      "ResourceLayoutTests": [
+        "a stored handle reachable through an alias blocks transfer",
+        "nested wrappers compose in the order they store values"
+      ]
+    }
+  },
+  {
+    "module": "Anf",
+    "fault": "Split a potentially forwarded Result into its tag and payload",
+    "before": "let forwards = Set.member result known.parameterizedResults && List.member result args",
+    "after": "let forwards = false",
+    "tests": {
+      "OwnedReturnTests": [
+        "a forwarded parameter keeps its existing Result cell"
       ]
     }
   },
