@@ -1784,6 +1784,17 @@ server:
   arguments and the absence of spare tokens on every back-edge. Keep ordinary calls
   where the proof fails.
 
+  For wrapping `Int`, the pending computation `a + b * v` composes with
+  `x + k * v` to give `(a + b * x) + (b * k) * v`
+  ([Leijen and Lorenzen, §4.6](https://doi.org/10.1017/S0956796825100117)).
+  Seed a private join with zero and one, omitting the offset for a product.
+  Limit recognition to 64 source nodes, one saturated self-call, evaluated
+  coefficients and pure integer or resource-free list inputs. An immediately
+  named result may occur once. Arguments and the terminal result remain
+  strict even after multiplication by zero. No continuation is copied.
+  A borrowed list cursor must follow the entire raw prefix on each jump.
+  The usual borrowing summary still determines which callers need rebuilding.
+
 - **D100 Interprocedural borrowing.** Propagate borrowing through direct calls,
   including mutually recursive definitions and module boundaries. An unchanged tail
   parameter may stay borrowed; a changing parameter needs an owner covering the

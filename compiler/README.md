@@ -372,6 +372,14 @@ rotations can therefore recycle all of the old nodes.
 `OwnershipVerify` checks ownership counts, loan lifetimes, calling conventions,
 token consumers and outgoing transfers before native emission.
 
+`AffineRecursion` recognizes one recursive result used in an integer
+product, optionally followed by addition. `FunctionalLower` carries the
+pending scale and optional offset through a private join. A zero multiplier
+never skips an iteration. `no-affine-recursion` disables just this rule;
+an ordinary sum can still loop and `ReturnContexts` can still save list
+heads in consumed or copied cells. `BorrowScan` checks the same list cursor
+after all accumulator slots on every incoming edge.
+
 `DirectPrefix` looks for adjacent calls that finish applying a known
 function. The first call saves one or two words. Only the second call can
 use that result, and it must supply exactly the last argument. Once the

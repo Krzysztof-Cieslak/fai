@@ -95,6 +95,11 @@ Searching a three-node tree with full-width values reuses the original
 boxes on hits and releases every returned reference.
 Each retained use of an array prefix requires a copy; its last application
 must update in place.
+`weightedDown` evaluates a million pending integer multiplications and
+additions without allocating. `retainedScores` repeatedly processes the
+same 32 links; `no-affine-recursion` restores the cost of saving each head
+across the recursive call. Full-width chunk coefficients are checked
+against an independent right fold with the original input retained.
 In a list fold where the saved argument also supplies the initial array,
 the first edit must copy and each later edit can reuse its result.
 Separate folds check that a generic callback can keep its original numeric

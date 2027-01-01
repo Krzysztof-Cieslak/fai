@@ -3400,8 +3400,11 @@ Build/run it with `fai run Tasks.fai`; check the laws with `fai test Tasks.fai`.
   top-level* helper with an accumulator (local `let`s cannot recurse). The compiler
   handles memory (Perceus reference counting reuses uniquely-owned cells in place,
   so mapping/updating data you own can allocate nothing).
-  Self-tail calls can loop alongside other recursion. A shape-preserving
-  tree map such as `Node (map f l) (map f r)` can use constant stack
+  Self-tail calls can loop alongside other recursion. A small pure function
+  that returns `x + k * f rest` with already evaluated `Int` coefficients
+  can also run in constant stack space. Multiplication by zero still
+  evaluates the recursive call. See `samples/ChunkScores.fai`.
+  A shape-preserving tree map such as `Node (map f l) (map f r)` can use constant stack
   space outside the callback, reusing nodes for pending branches. Different
   constructors can visit different numbers of children in field order. See
   `samples/BinaryMap.fai` for maps and a binary fold that threads its state

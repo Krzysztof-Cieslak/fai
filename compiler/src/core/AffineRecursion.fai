@@ -1,0 +1,118 @@
+module AffineRecursion
+
+// For one recursive result r, recognize b * r or a + b * r. Only the
+// operators may move across the call. The operands are already values.
+internal type Step = {
+  args : List Int,
+  factor : Int,
+  offset : Option Int,
+  prefix : List Functional.Arm,
+  site : Int
+}
+
+let node body id = Dict.get (FunctionalOptimize.bare body id) body.nodes
+
+internal available : Functional.Body -> Int -> Option Int -> Bool
+let available body id slot =
+  match node body id with
+  | Some (Functional.Constant (Functional.Number _)) -> true
+  | Some (Functional.Local index) -> Some index <> slot
+  | _ -> false
+
+let coefficient body slot id =
+  match node body id with
+  | Some (Functional.Unary "-" child) ->
+    match node body child with
+    | Some (Functional.Constant (Functional.Number _)) -> true
+    | _ -> false
+  | _ -> available body id slot
+
+let layer body slot symbol id =
+  match node body id with
+  | Some (Functional.Binary op x y) ->
+    if op <> symbol then
+      None
+    else if coefficient body slot x then
+      Some (x, y)
+    else if coefficient body slot y then Some (y, x) else None
+  | _ -> None
+
+let call body id =
+  match node body id with
+  | Some (Functional.Application head args) ->
+    if FunctionalOptimize.direct body head = Some body.id && List.length args = List.length body.parameters then
+      Some args
+    else
+      None
+  | _ -> None
+
+let step body site prefix bound result =
+  let slot = Option.map (fun (index, _) -> index) bound
+  let (offset, product) =
+    match layer body slot "+" result with
+    | Some (term, inner) -> (Some term, inner)
+    | None -> (None, result)
+  match layer body slot "*" product with
+  | None -> None
+  | Some (factor, child) ->
+    let args =
+      match bound with
+      | None -> call body child
+      | Some (index, args) ->
+        if node body child = Some (Functional.Local index) then Some args else None
+    Option.map (fun inputs -> {
+      args = inputs,
+      factor = factor,
+      offset = offset,
+      prefix = prefix,
+      site = site
+    }) args
+
+// Follow only return positions. A final binding can give the result
+// a name, but neither coefficient may read that binding a second time.
+let find body site =
+  match Dict.get site body.nodes with
+  | Some (Functional.Alias inner) -> find body inner
+  | Some (Functional.Branch _ yes no) ->
+    match find body yes with
+    | Some found -> Some found
+    | None -> find body no
+  | Some (Functional.Match _ arms) ->
+    let search previous arm = if Option.isSome previous then previous else find body arm.body
+    List.foldl search None arms
+  | Some (Functional.Sequence statements last) ->
+    match List.reverse statements with
+    | { body = rhs, pattern = Functional.Pattern _ (Functional.Bind slot) } :: rest ->
+      match call body rhs with
+      | Some args -> step body site (List.reverse rest) (Some (slot, args)) last
+      | None -> find body last
+    | _ -> find body last
+  | Some (Functional.Binary _ _ _) -> step body site [] None site
+  | _ -> None
+
+// Keep buffer loans, resource lifetimes and higher-order calls outside
+// the private join. No further reference to self can escape or recurse
+// in an argument, a branch condition or an earlier binding.
+let input ty =
+  match ty with
+  | Poly.Apply "List" [item] -> Anf.resourceFree item
+  | _ -> ty = Poly.int
+
+internal analyze : FunctionInfo.Typed -> Option Step
+let analyze typed =
+  let body = typed.body
+  let references _ op count =
+    match op with
+    | Functional.Reference name -> if name = body.id then count + 1 else 2
+    | Functional.Lambda _ _ | Functional.External _ _ | Functional.WriteLine _ -> 2
+    | _ -> count
+  if Dict.size body.nodes > 64 || not (Dict.member body.id typed.targets) then
+    None
+  else
+    match Poly.split typed.signature.arity typed.signature.scheme with
+    | Some (args, effect, result) ->
+      if effect = Poly.pure && result = Poly.int && List.all input args && Dict.foldl references 0 body.nodes = 1 then
+        find body body.root
+      else
+        None
+    | None -> None

@@ -294,6 +294,12 @@ let recursive _ =
   } spine (fun on off ->
     List.any linked on.owned.blocks && not (List.any linked off.owned.blocks) && reduced "f" on off)
 
+let affineRecursion _ =
+  let source = "let f n = if n <= 0 then $ else n + 31 * f (n - 1)"
+  history "no-affine-recursion" { enabled with
+    affineRecursion = false
+  } source (fun on off -> reduced "f" on off && shape on = shape off)
+
 let reuse _ =
   let reset step =
     match step with
@@ -366,6 +372,7 @@ let returns _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "incremental optimization controls" [
+  Test.test "a scaled integer recurrence keeps its direct signature" affineRecursion,
   Test.test "a large Float helper inlines without changing its result registers" aggregate,
   Test.test "an inspect-only list argument can remain with its caller" borrow,
   Test.test "disabling result loans preserves the ordinary borrowed argument and body" borrowedResults,

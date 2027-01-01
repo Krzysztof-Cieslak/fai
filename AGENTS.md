@@ -405,6 +405,11 @@ ABI, including raw Float bits and the callee's argument-borrowing convention.
 An owned self-call result immediately combined with an evaluated `Int` by `+`
 can use an internal loop accumulator. Wrapping integer addition makes this exact;
 argument and effect order stay intact, and Float sums do not use this rewrite.
+For small pure definitions with one self-call, `x + k * f rest` can carry
+an offset and a multiplier as two raw Ints. A product needs only the multiplier.
+Both updates use the previous multiplier, including when it wraps to zero.
+The primitive list scan checks its cursor after either private prefix.
+`no-affine-recursion` preserves the ordinary sum and return-context rules.
 Small scalar-ABI recursive definitions can peel bounded levels of non-tail
 self-calls before ownership insertion. Tiny branching definitions may use up to
 three layers within the same shared copy budget. Mixed tail/non-tail functions

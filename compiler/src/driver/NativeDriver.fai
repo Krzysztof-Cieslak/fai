@@ -67,6 +67,7 @@ let control language mode =
       "no-int-state"
     ]) || List.member mode [
       "default",
+      "no-affine-recursion",
       "no-borrow",
       "no-borrowed-results",
       "no-loops",
@@ -201,6 +202,7 @@ let scalarDb selection =
 
 internal optimizations : Language -> String -> FunctionalOptimize.Options
 let optimizations language selection = {
+  affineRecursion = selection <> "no-affine-recursion",
   aggregateHelpers = language = Program && selection <> "no-aggregate-helpers",
   borrow = selection <> "no-borrow",
   borrowedResults = selection <> "no-borrowed-results",

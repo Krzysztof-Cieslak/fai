@@ -85,7 +85,7 @@ let transition position args state =
 let exit ctx ending state =
   match ending with
   | Anf.Jump target args ->
-    if ctx.header = Some target then transition (ctx.position + 1) args state else None
+    if ctx.header = Some target then transition ctx.position args state else None
   | Anf.Recur args ->
     if ctx.primitive && Option.isNone ctx.header then transition ctx.position args state else None
   | Anf.Link _ _ -> None
@@ -95,22 +95,23 @@ let block ctx previous item =
   let next acc binding = Option.andThen (fun state -> inspect ctx item.exit state binding) acc
   Option.andThen (exit ctx item.exit) (List.foldl next previous item.bindings)
 
-// A wrapping-sum loop adds a leading counter at a private join. The
-// argument vector at that jump is exactly the original parameter vector,
-// following the zero initial accumulator.
-initial : Anf.Function -> Int -> State -> Option (Option Int * State)
+// One or two private raw accumulators precede the original arguments.
+// Check the same cursor position on entry and on every back-edge.
+initial : Anf.Function -> Int -> State -> Option (Option Int * Int * State)
 let initial fn position state =
   match fn.blocks with
-  | { exit = Anf.Jump target (_ :: args) | _ } :: rest ->
-    if args <> fn.arguments then
+  | { exit = Anf.Jump target args | _ } :: rest ->
+    let extra = List.length args - List.length fn.arguments
+    let raw id = Dict.get id fn.repr = Some Anf.Raw
+    if extra < 1 || extra > 2 || List.drop extra args <> fn.arguments || not (List.all raw (List.take extra args)) then
       None
     else
       match List.find (fun b -> b.label.id = target) rest with
       | Some header ->
-        let slot = at (position + 1) header.label.params
-        if slot < 0 then None else Some (Some target, derived state slot)
+        let slot = at (position + extra) header.label.params
+        if slot < 0 then None else Some (Some target, position + extra, derived state slot)
       | _ -> None
-  | _ -> Some (None, state)
+  | _ -> Some (None, position, state)
 
 let cost n block = n + 1 + List.length block.bindings
 
@@ -123,12 +124,12 @@ let analyze fn position primitive tree =
   if root < 0 || List.foldl cost 0 fn.blocks > 256 then
     None
   else
-    match (if tree then Some (None, start) else initial fn position start) with
+    match (if tree then Some (None, position, start) else initial fn position start) with
     | None -> None
-    | Some (header, state) ->
+    | Some (header, slot, state) ->
       let ctx = {
         header = header,
-        position = position,
+        position = slot,
         primitive = primitive,
         projections = fn.projections
       }

@@ -34,6 +34,8 @@ def scalar_answers():
 
 
 CASES = {
+    "AffineScores": ("17\n-3703369752137102833\n-3703369752137102833\n4097\n100000000\n4771183504\n"
+                     "-19\n-1\n5902958103587056519\n1\n0\n11\n12\n146\n", "no-affine-recursion"),
     "BorrowedResults": ("1\n50000\nold7\n9223372036854775807\n0\n-9223372036854775808\nold7\n",
                         "no-borrowed-results"),
     "OrderedDifference": ("predicate\nleft\nright\n5\n6\n9\n20\n20\n8194\n", "no-set-difference-list"),
@@ -194,7 +196,16 @@ def controls(name, enabled, disabled):
     check(enabled["signatures"] == disabled["signatures"] and enabled["locals"] == disabled["locals"],
           f"{name}: control changed inference")
     savings = disabled["counters"]["allocations"] - enabled["counters"]["allocations"]
-    if name == "BorrowedResults":
+    if name == "AffineScores":
+        for symbol in ("chunks", "power", "bound"):
+            code = "AffineScores." + symbol
+            direct, control = (run["native"][code] for run in (enabled, disabled))
+            check(direct["entry"] == control["entry"] and direct["selfCalls"] == 0 and control["selfCalls"] == 1,
+                  f"{code}: expected an unchanged entry and a private loop")
+        check(enabled["native"]["AffineScores.ordered"] == disabled["native"]["AffineScores.ordered"],
+              "a delayed effect must keep its original call")
+        check(savings >= 2 * 4097, "neither retained input scan should need return cells")
+    elif name == "BorrowedResults":
         getter = "BorrowedResults.Store.read"
         probe = "BorrowedResults.Reader.matches"
         keep = "BorrowedResults.Reader.replace"

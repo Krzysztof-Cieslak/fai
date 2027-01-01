@@ -111,6 +111,16 @@ let tests = Test.describe "borrowed list cursors" [
     true
   ]),
   Test.test "an accumulator join keeps the original list loan" (fun _ -> borrowed total [true]),
+  Test.test "the cursor follows both affine accumulators and the fixed argument" (fun _ -> borrowed "let f k xs = match xs with | [] -> 17 | x :: rest -> x + k * f k rest" [
+    false,
+    true
+  ]),
+  Test.test "a product needs only one leading slot" (fun _ -> borrowed "let f xs = match xs with | [] -> 1 | x :: rest -> x * f rest" [
+    true
+  ]),
+  Test.test "a pair of coefficients keeps ownership of the list" (fun _ -> ordinary "let f xs = match xs with | [] -> 17 | (x,k) :: rest -> x + k * f rest" [
+    false
+  ]),
   Test.test "a length scan never observes its element type" (fun _ -> borrowed count [true]),
   Test.test "a short-circuit scan releases only the original root" (fun _ -> borrowed each [true]),
   Test.test "a mutual traversal can forward a list tail" (fun _ -> borrowed pair [true]),
