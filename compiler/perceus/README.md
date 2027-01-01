@@ -73,6 +73,9 @@ before the selected arm and ensure that later patterns reuse the results.
 to another module. Each eighth call fails. Both 9 and 4,097 calls need
 just the original 16-byte reading. The private `no-parameterized-results`
 control restores one outer `Result` cell per call.
+`storedReadings` deliberately stores the result in a singleton array. A
+choice between the local result and the array element must reuse that
+same cell. Each iteration allocates the array and one `Result` cell.
 [CollectionReadTests](tests/CollectionReadTests.fai) compares direct and bound
 hash enumerations against the cost of building the same table. Repeated folds
 retain both tables, then update the dictionary in place. Shared enumerations

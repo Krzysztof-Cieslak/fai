@@ -627,10 +627,13 @@ decision numbers. The compiler in this repository is maintained in Fai.
 
   The direct entry returns the union intact. An already boxed input can
   stay boxed for ordinary reads. Multiple stored uses share a single
-  reconstruction. Up to sixteen outer `Ok` and `Err` arms can test the
-  tag once, retaining source order within each group. A saturated standard
-  `Result.map` or `mapError` can pass through the original words when the
-  layouts agree and its callback replaces a single word. Both operands
+  reconstruction. A matching Result parameter preserves a potential
+  forwarded owner. A local choice can keep registers if each arm supplies
+  them; otherwise it keeps the ordinary Result. Up to sixteen outer `Ok`
+  and `Err` arms can test the tag once, retaining source order within each
+  group. A saturated standard `Result.map` or `mapError` can pass through
+  the original words when the layouts agree and its callback replaces a
+  single word. Both operands
   evaluate first. Removing a construction or call preserves consumption
   of projected parameters, since unrelated siblings can have finalizers.
   `no-parameterized-results` disables the additional return decisions.

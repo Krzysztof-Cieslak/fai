@@ -400,7 +400,11 @@ let returned known options signature args offsets result =
     | IntState -> if direct then IntState else Word
     | Fields _ as pair ->
       if direct && not (List.member result args) && concrete signature.scheme then pair else Word
-    | (Outcome | Split _ _) as group -> if direct && concrete signature.scheme then group else Word
+    | (Outcome | Split _ _) as group ->
+      // A forwarded Result already owns its wrapper. Preserve the cell
+      // when this signature would otherwise gain the new convention.
+      let forwards = Set.member result known.parameterizedResults && List.member result args
+      if direct && not forwards && concrete signature.scheme then group else Word
     | other -> other
 
 internal shapeFor : FunctionInfo.Layouts -> FunctionalOptimize.Options -> FunctionInfo.Signature -> Shape

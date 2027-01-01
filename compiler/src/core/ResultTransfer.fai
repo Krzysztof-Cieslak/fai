@@ -45,18 +45,58 @@ let branches site input tag builder =
 
 // A uniform callback can replace a single owner. On the skipped path the
 // other alternative keeps all its words, including a split product.
-internal compatible : Anf.Rep -> Int -> Bool
-let compatible rep tag =
-  match rep with
-  | Anf.Outcome -> true
-  | Anf.Split ok error -> Anf.payload ok error tag = Anf.Word
-  | _ -> false
+let mapCost = 8
+
+internal compatible : FunctionalOptimize.Options -> Int -> Anf.Rep -> Int -> Bool
+let compatible options budget rep tag =
+  if options.native && options.inline && options.callbacks && options.fusion && budget >= mapCost then
+    match rep with
+    | Anf.Outcome -> true
+    | Anf.Split ok error -> Anf.payload ok error tag = Anf.Word
+    | _ -> false
+  else
+    false
+
+// A local join can carry the common registers when all incoming values
+// supply them. Decoding an existing owner on just one path can otherwise
+// rebuild its wrapper at the next store. Follow at most one standard map.
+internal join : FunctionInfo.Typed -> FunctionalOptimize.Options -> Dict Int Int -> Anf.Builder -> Anf.Rep -> Functional.Op -> Anf.Rep
+let join typed options names builder rep op =
+  let body = typed.body
+  let target name = Dict.get name typed.targets
+  let supplied site =
+    match Dict.get (FunctionalOptimize.bare body site) body.nodes with
+    | Some (Functional.Local slot) -> Dict.get (Dict.getOr (-1) slot names) builder.repr = Some rep
+    | Some (Functional.Application head args) ->
+      match Option.andThen target (FunctionalOptimize.direct body head) with
+      | Some (FunctionInfo.Variant _) ->
+        Anf.layoutFor typed.layouts options (Dict.getOr Poly.unit site typed.types) = rep
+      | Some (FunctionInfo.Function sig) ->
+        sig.arity = List.length args && (Anf.shapeFor typed.layouts options sig).output = rep
+      | _ -> false
+    | _ -> false
+  let incoming site =
+    match Dict.get (FunctionalOptimize.bare body site) body.nodes with
+    | Some (Functional.Application head [_, input]) ->
+      match FunctionalOptimize.direct body head with
+      | Some { binding = (("map" | "mapError") as method), scope = "Result" } ->
+        let tag = if method = "map" then 0 else 1
+        compatible options builder.budget rep tag && supplied input
+      | _ -> supplied site
+    | _ -> supplied site
+  let direct =
+    match op with
+    | Functional.Branch _ yes no -> incoming yes && incoming no
+    | Functional.Match _ arms ->
+      List.length arms <= 16 && List.all (fun arm -> incoming arm.body) arms
+    | _ -> false
+  if direct then rep else Anf.Word
 
 // Both operands have run in order. Invoke the existing callback only on
 // the selected path, with the same uniform argument and result as Result.map.
 internal map : Int -> Anf.Rep -> Int -> Int -> Int -> Anf.Builder -> Int * Anf.Builder
 let map site rep tag callback input builder =
-  let charged = Anf.replacingCall { builder with budget = builder.budget - 8 }
+  let charged = Anf.replacingCall { builder with budget = builder.budget - mapCost }
   let (change, keep, split) = branches site input tag charged
   let (join, a) = Anf.reserve [rep] split
   let pick = if rep = Anf.Outcome then Anf.Payload input else Anf.Unpack input tag
