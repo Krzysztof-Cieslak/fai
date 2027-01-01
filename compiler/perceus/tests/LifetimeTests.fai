@@ -499,6 +499,19 @@ let nextChange rt path temp =
   let result = Cells.nextChange read (Cells.Put 3 9, temp)
   Expect.isTrue "the sibling is gone when the cursor is read" (result = Ok (Cells.Put 3 9, 42))
 
+mappedChange : Bool -> Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let mappedChange success rt path temp =
+  let convert value =
+    let valid = rt.fs.temporaryPath temp = Ok path
+    let key = if success && valid then 1 else 0
+    Cells.Put (42 / key) value
+  let sample = Float.fromBits 0x7ff8000000000001
+  let input = if success then Ok sample else Err 7
+  let actual = Cells.mapChange convert input
+  let gone = exists rt.fs path false
+  let expected = if success then Ok (Cells.Put 42 sample) else Err 7
+  Expect.all [Expect.isTrue "only the selected arm may read the file" (actual = expected), gone]
+
 mappedReading : Int -> Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
 let mappedReading n rt path temp =
   let convert value =
@@ -1695,6 +1708,8 @@ let tests = Test.describe "last use of native resources" [
   Test.test "a file in a dictionary of changes survives to the last tag test" (withOwner heldValue),
   Test.test "an error retains the file used as a hash key through the tag test" (withOwner heldKey),
   Test.test "a returned change releases its sibling before computing the cursor" (withOwner nextChange),
+  Test.test "a map of a boxed Float releases its capture after the callback" (withOwner (mappedChange true)),
+  Test.test "a skipped Float map releases its capture without invoking it" (withOwner (mappedChange false)),
   Test.test "a mapped reading releases its callback's file on return" (withOwner (mappedReading 2)),
   Test.test "a failed reading discards the unused callback's file" (withOwner (mappedReading (-1))),
   Test.test "returning a reading consumes its parent before the next effect" (withOwner (readingSibling false)),

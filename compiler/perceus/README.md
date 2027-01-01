@@ -78,6 +78,9 @@ choice between the local result and the array element must reuse that
 same cell. Each iteration allocates the array and one `Result` cell.
 `checkedChanges` checks both fields of a retained `Change Int Int` across
 the module boundary. Its only allocation is the original 24-byte change.
+`parsedChanges` stores each result of a Float conversion in a singleton
+array. The live result needs one wrapper, including when the conversion
+is skipped. Its input choice adds no temporary wrapper.
 `ownedCounts` updates a single dictionary entry through a `Result` return
 using just the original 48-byte node. `sharedCounts` keeps a snapshot and
 needs exactly one more node. The lifetime suite checks the opposite case:

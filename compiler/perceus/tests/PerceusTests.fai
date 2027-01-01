@@ -28,6 +28,21 @@ let readings ctx = RuntimeStats.bounded "checkedReadings" 9 4097 score (fun _ ->
 
 let changes ctx = RuntimeStats.bounded "checkedChanges" 9 4097 score (fun _ -> cells 1) ctx
 
+let parsedChanges ctx =
+  let answer n =
+    let errors = n / 8
+    n * (n + 1) / 2 + n - errors - 8 * errors * (errors + 1)
+  let cost n stats =
+    // The saved result, array and partial application are always present.
+    // A success also owns one Float box and one change.
+    let successes = n - n / 8
+    Expect.all [
+      count "one stored wrapper per call" (3 * n + 2 * successes) stats.allocations,
+      count "storage including boxed Float values" (104 * n + 56 * successes) stats.allocatedBytes,
+      count "the array stays unique" 0 stats.arrayCopies
+    ]
+  RuntimeStats.bounded "parsedChanges" 9 4097 answer cost ctx
+
 let counts shared ctx =
   let name = if shared then "sharedCounts" else "ownedCounts"
   let expected n = n * (n + 1) / 2
@@ -195,6 +210,7 @@ let tests = Test.describe "native Perceus costs" [
   Test.test "checking a retained reading allocates only the initial reading" readings,
   Test.test "choosing a saved reading keeps the original Result cell" storedReadings,
   Test.test "a checked change needs only the original key and value cell" changes,
+  Test.test "storing a mapped Float change builds one final Result per call" parsedChanges,
   Test.test "a returned dictionary reuses its only node at every edit" (counts false),
   Test.test "a retained dictionary forces exactly one copy across returned edits" (counts true),
   Test.test "both copies of the maximum immediate fit in the pair" (fun ctx ->

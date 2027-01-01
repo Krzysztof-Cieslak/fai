@@ -120,6 +120,18 @@ let changes entry n total =
 
 let checkedChanges n = changes (Cells.Put 1 (n - 1)) n 0
 
+let parsedChanges n total =
+  if n <= 0 then
+    total
+  else
+    let saved = [| Cells.parseChange n |]
+    let next =
+      match Array.unsafeGet 0 saved with
+      | Ok (Cells.Put key value) -> total + key + Float.toBits value
+      | Ok (Cells.Remove _) -> -1
+      | Err code -> total - code
+    parsedChanges (n - 1) next
+
 let updateCounts counts n =
   if n <= 0 then
     Dict.getOr (-1) 1 counts
@@ -301,6 +313,7 @@ let select key =
   | "checkedReadings" -> Some checkedReadings
   | "storedReadings" -> Some storedReadings
   | "checkedChanges" -> Some checkedChanges
+  | "parsedChanges" -> Some (fun n -> parsedChanges n 0)
   | "ownedCounts" -> Some (counts false)
   | "sharedCounts" -> Some (counts true)
   | "duplicate" -> Some duplicate

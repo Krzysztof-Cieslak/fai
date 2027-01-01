@@ -653,6 +653,13 @@ decision numbers. The compiler in this repository is maintained in Fai.
   single word. Both operands
   evaluate first. Removing a construction or call preserves consumption
   of projected parameters, since unrelated siblings can have finalizers.
+  At an actual tag-and-word return, a final map can also read a boxed
+  input whose alternatives have independent resource-free evidence. A
+  fresh constructor can supply the word directly, including a boxed Float.
+  For a two-arm choice the input alone must create the join and both arms.
+  Each arm ends by passing a single new Result to that join and has at most
+  32 bindings. Both arms change together. A stored result of an inlined
+  call keeps its existing cell until a real return requires separate words.
   `no-parameterized-results` disables the additional return decisions.
 
 - Private workspace/example projects declare `[package] publish = false`.

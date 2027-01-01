@@ -127,7 +127,8 @@ CASES = {
                              "mapper\ninput\nsuccess\n42\nmapper\ninput\nerror 41\n"
                              "mapper\ninput\n41\nmapper\ninput\nfailure\nrecovered 42\n"
                              "2\npair:9223372036854775807\nbits\nnone\n9223372036854775807\n"
-                             "λ:9221120237041090561/-9223372036854775808\n6293505\n",
+                             "λ:9221120237041090561/-9223372036854775808\n"
+                             "price:-9223372036854775808\nerror:7\n6293505\n",
                              "no-parameterized-results"),
     "Ranges": ("lo\nhi\n1\n2\n3\n6\n0\n4\n1\n50000\n", "no-fusion"),
     "Recursion": ("46368\n253\n2\n1\n2\n3\n312\n42\n-9223372036854775807\n8\n"

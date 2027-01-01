@@ -473,7 +473,11 @@ parameter or callback result preserves the existing cell. Generic entries,
 borrowing and collection traversal retain their own rules. Compatible `Result.map` and
 `mapError` calls can transfer the same words, invoking the callback only
 on its selected branch. Repeated `Ok` or `Err` arms can share one payload
-projection. The private `no-parameterized-results` control isolates this use.
+projection. A final map can consume a resource-free boxed input at the
+return boundary. A fresh constructor or a pair of fresh branches can
+supply its tag and field directly. Inlining into storage can keep an
+existing result cell. The private `no-parameterized-results` control
+isolates this use.
 First-class boundaries reconstruct the normal values. Resource-bearing results
 stay boxed so later tag-only observations retain the original resource lifetime.
 Variables that occur in effect rows are erased and do not prevent an otherwise
