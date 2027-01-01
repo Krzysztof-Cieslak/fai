@@ -109,6 +109,24 @@ let readings reading n total =
 
 let checkedReadings n = readings (Cells.Measured n) n 0
 
+let score result =
+  match result with
+  | Ok (Cells.Measured value) -> value
+  | Ok Cells.Missing -> 0
+  | Err code -> -code
+
+let savedReadings reading n total =
+  if n <= 0 then
+    total
+  else
+    let result = Cells.checkReading n reading
+    let saved = [| result |]
+    let chosen = if n % 3 = 0 then result else Array.unsafeGet 0 saved
+    let first = score (Array.unsafeGet 0 saved)
+    savedReadings reading (n - 1) (total + first + score chosen)
+
+let storedReadings n = savedReadings (Cells.Measured n) n 0
+
 let duplicate n =
   let x = 4611686018427387903 + n
   Cells.difference (x, x)
@@ -258,6 +276,7 @@ let select key =
   | "lookup" -> Some lookup
   | "checked" -> Some checked
   | "checkedReadings" -> Some checkedReadings
+  | "storedReadings" -> Some storedReadings
   | "duplicate" -> Some duplicate
   | "confined" -> Some confined
   | "escaping" -> Some escaping

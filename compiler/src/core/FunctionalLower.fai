@@ -601,10 +601,12 @@ let saturated ctx names site head name target inputs builder =
   | (Some (code, ordered), _, _, _) -> NativeRule.emit site code ordered builder
   | (None, true, { binding = (("map" | "mapError") as method), scope = "Result" }, [callback, input]) ->
     let tag = if method = "map" then 0 else 1
-    let map =
-      ctx.options.callbacks && ctx.options.fusion && builder.budget >= 8 && Set.member ty ctx.typed.layouts.parameterizedResults
-    let rep = if map then Anf.layoutFor ctx.typed.layouts ctx.options ty else Anf.Word
-    if ResultTransfer.compatible rep tag && Dict.get input builder.repr = Some rep then
+    let rep =
+      if Set.member ty ctx.typed.layouts.parameterizedResults then
+        Anf.layoutFor ctx.typed.layouts ctx.options ty
+      else
+        Anf.Word
+    if ResultTransfer.compatible ctx.options builder.budget rep tag && Dict.get input builder.repr = Some rep then
       ResultTransfer.map site rep tag callback input builder
     else
       direct ctx names site head name target inputs builder
@@ -917,8 +919,13 @@ let joinLayout ctx names site builder =
     | _ -> false
   let rep = representation ctx site
   match (rep, Dict.get site body.nodes) with
-  | (Anf.Outcome, Some (Functional.Branch _ yes no)) | (Anf.Split _ _, Some (Functional.Branch _ yes no)) ->
-    if boxedLocal yes && boxedLocal no then Anf.Word else rep
+  | (Anf.Outcome | Anf.Split _ _, Some op) ->
+    if ResultTransfer.selected ctx.typed site then
+      ResultTransfer.join ctx.typed ctx.options names builder rep op
+    else
+      match op with
+      | Functional.Branch _ yes no -> if boxedLocal yes && boxedLocal no then Anf.Word else rep
+      | _ -> rep
   | _ -> rep
 
 let join ctx names site builder =

@@ -20,11 +20,23 @@ let totals objects bytes copies stats = Expect.all [
 
 let cells n = totals n (cell * n) 0
 
-let readings ctx =
-  let answer n =
-    let errors = n / 8
-    n * (n - errors) - 4 * errors * (errors + 1)
-  RuntimeStats.bounded "checkedReadings" 9 4097 answer (fun _ -> totals 1 16 0) ctx
+let score n =
+  let errors = n / 8
+  n * (n - errors) - 4 * errors * (errors + 1)
+
+let readings ctx = RuntimeStats.bounded "checkedReadings" 9 4097 score (fun _ -> totals 1 16 0) ctx
+
+let storedReadings ctx =
+  // Each iteration stores one outer Result in a singleton array.
+  let perItem = 16 + array 1
+  let cost n stats = Expect.all [
+    count "one retained reading plus two cells per call" (1 + 2 * n) stats.allocations,
+    count "bytes requested" (16 + perItem * n) stats.allocatedBytes,
+    count "the selection does not copy the array" 0 stats.arrayCopies,
+    count "one live reading, result and array" 3 stats.peakLiveObjects,
+    count "peak live storage" (16 + perItem) stats.peakLiveBytes
+  ]
+  RuntimeStats.bounded "storedReadings" 9 4097 (fun n -> 2 * score n) cost ctx
 
 let listMap n ctx =
   let sum = n * (n + 1) / 2
@@ -173,6 +185,7 @@ let tests = Test.describe "native Perceus costs" [
   Test.test "an immediately matched pair needs neither a Result nor a tuple cell" (fun ctx ->
     RuntimeStats.measure ctx "checked" 100 201 (cells 0)),
   Test.test "checking a retained reading allocates only the initial reading" readings,
+  Test.test "choosing a saved reading keeps the original Result cell" storedReadings,
   Test.test "both copies of the maximum immediate fit in the pair" (fun ctx ->
     RuntimeStats.measure ctx "duplicate" 0 0 (cells 1)),
   Test.test "the next integer shares exactly one full-width box between fields" (fun ctx ->

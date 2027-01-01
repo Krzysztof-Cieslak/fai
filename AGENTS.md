@@ -464,8 +464,9 @@ That walk can also follow a transparent union with one value parameter.
 It checks whether any field stores the parameter, then checks the actual
 argument if needed. A phantom parameter contributes no owner. An unresolved
 or recursive application supplies no proof. Only intact nominal payloads
-gain this permission; generic entries, product splitting, borrowing and
-collection traversal retain their own rules. Compatible `Result.map` and
+gain this permission. A matching `Result` parameter preserves the existing
+cell. Generic entries, product splitting, borrowing and collection
+traversal retain their own rules. Compatible `Result.map` and
 `mapError` calls can transfer the same words, invoking the callback only
 on its selected branch. Repeated `Ok` or `Err` arms can share one payload
 projection. The private `no-parameterized-results` control isolates this use.

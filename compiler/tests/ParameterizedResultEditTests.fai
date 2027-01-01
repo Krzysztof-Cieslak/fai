@@ -100,6 +100,18 @@ let stable _ =
     Expect.isTrue "a retained snapshot stays warm" (old.output = first.output && old.trace.runs = [] && old.trace.edges = 0)
   ]
 
+let privateBody _ =
+  let body suffix =
+    put "B" ("module B\npublic make : String -> Result (A.Box String) Int\nlet make s = Ok (A.Value (s ++ \"" ++ suffix ++ "\"))")
+  let first = build safe (body "!" start)
+  let edit = build safe (body "?" first.db)
+  let fresh = build safe (body "?" start)
+  Expect.all [
+    Expect.isTrue "the changed initializer reaches both backends" (unit edit producer <> unit first producer && Option.isSome (unit edit producer)),
+    Expect.isTrue "the consuming module sees the same permission" (reused edit client && unit edit client = unit first client),
+    Expect.isTrue "fresh compilation agrees" (edit.output = fresh.output && unit edit client = unit fresh client)
+  ]
+
 let repair _ =
   let first = build safe start
   let bad = declaration "Unknown"
@@ -129,6 +141,7 @@ let tests = Test.describe "parameterized result edits" [
   Test.test "an alternative can add a finalizer without changing the signature" change,
   Test.test "an opaque alias can hide a new resource across files" alias,
   Test.test "equivalent alternative edits stop before the caller" stable,
+  Test.test "a private producer edit keeps the same caller and worker" privateBody,
   Test.test "a malformed declaration can be repaired with a different layout" repair,
   Test.test "the same two decisions do not grow query storage" churn
 ]

@@ -50,6 +50,25 @@ let generic _ =
   inspect "let f n =\n  let x = A.read n\n  let y = A.send n\n  (x,y,y)" (fun ops _ ->
     conversions ops = (1, 0))
 
+let conditional _ =
+  let source =
+    "let f n =\n  let x = A.read n\n  let saved = [x]\n  let y = if n > 0 then x else A.send n\n  y :: saved"
+  inspect source (fun ops _ -> conversions ops = (1, 0))
+
+let field _ =
+  let source =
+    "type Row = { item : Result (A.Reading Int) Int }\nf : Row -> Int -> List (Result (A.Reading Int) Int)\nlet f row n =\n  let x = A.read n\n  let saved = [x]\n  let y = match n with | 0 -> x | _ -> row.item\n  y :: saved"
+  inspect source (fun ops _ -> conversions ops = (1, 0))
+
+let mixed _ =
+  let source = "let f n =\n  let y = if n > 0 then A.read n else A.send n\n  [y]"
+  inspect source (fun ops _ -> conversions ops = (1, 0))
+
+let both _ =
+  let source =
+    "let f n =\n  let y = if n > 0 then A.read n else A.read (n + 1)\n  match y with | Ok _ -> true | Err _ -> false"
+  inspect source (fun ops _ -> conversions ops = (0, 0))
+
 let grouped _ =
   let source =
     "let f n = match A.read n with | Ok (A.Number 0) -> 1 | Err e -> e | Ok A.Missing -> 2 | Ok (A.Number x) -> x"
@@ -107,6 +126,10 @@ tests : Test.Suite Test.Context { }
 let tests = Test.describe "parameterized result consumers" [
   Test.test "multiple stored uses share one wrapper" shared,
   Test.test "an already boxed generic result stays intact beside a direct call" generic,
+  Test.test "a shared result and a generic call can merge without reconstruction" conditional,
+  Test.test "a match can select a boxed result from storage" field,
+  Test.test "a boxed branch can meet a direct call without decoding its owner" mixed,
+  Test.test "two fresh direct results can meet at the same tag test" both,
   Test.test "interleaved alternatives project once per outer tag" grouped,
   Test.test "an arm limit bounds result grouping" limit,
   Test.test "a whole-result binder preserves the shared continuation" (fun _ ->
