@@ -73,6 +73,9 @@ used as a seed and to array-valued entries must keep their original buffers.
 The `generatedUnits` case compares an empty draw with a large `Test.list`
 draw. A small unchanged element seed isolates the list links: each additional
 item costs one compact cell, including the final reversal.
+`generatedString` limits buffer copies and total requested bytes for a
+44,694-character draw, including the seed and character temporaries.
+`heldStrings` checks the live size of 2,048 completed draws kept together.
 [RebuildTests](tests/RebuildTests.fai) also checks that a descending
 insertion order needs exactly one fresh `Dict` or `Set` node per entry.
 [OrderedUpdateTests](tests/OrderedUpdateTests.fai) checks that enumerating

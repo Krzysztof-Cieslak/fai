@@ -1598,6 +1598,11 @@ Reuse & in-place update:
   to the next iteration. The final reversal reuses the private links.
   This bounds stack use independently of list length while preserving
   element order, size budgets, empty draws and the final seed.
+  `Test.string` carries a growing prefix and the next seed. Each character
+  is drawn once, in order. Appending into the private prefix avoids both
+  a pending frame per character and repeated copying of long suffixes.
+  For more than 16 characters the final join sizes the result to the draw,
+  so a retained collection does not keep every prefix's growth capacity.
 - **D81 `forall` binder types.** Resolve a binder as a local variable and infer
   its type together with the contract body. Default remaining unconstrained type
   variables to `Int` before synthesizing the harness. This gives the generator

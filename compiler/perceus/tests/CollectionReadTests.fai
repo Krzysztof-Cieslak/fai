@@ -10,6 +10,23 @@ let generatedUnits ctx =
       RuntimeStats.count "one private list spine" (24 * length) (full.allocatedBytes - empty.allocatedBytes)
     ]))
 
+let generatedString ctx =
+  let length = 44694
+  RuntimeStats.measure ctx "generatedString" 100000 length (fun stats -> Expect.all [
+    Expect.isTrue "the prefix grows without repeated shared copies" (stats.stringCopies <= 1),
+    Expect.isTrue "no per-character seed boxes or result pairs" (stats.allocations <= 64),
+    Expect.isTrue "geometric growth and one final buffer" (stats.allocatedBytes <= 6 * length),
+    RuntimeStats.count "the output buffer is released" 0 stats.retainedMappedBytes
+  ])
+
+let heldStrings ctx =
+  let n = 2048
+  let live =
+    // Each 34-byte draw fits a 40-byte payload, a header and one list cell.
+    n * (40 + 32 + 24)
+  RuntimeStats.measure ctx "heldStrings" n (34 * n) (fun stats ->
+    Expect.isTrue "only the current draw can have spare growth capacity" (stats.peakLiveBytes <= live + 1024))
+
 let ordered name factor ctx =
   let n = 4097
   RuntimeStats.measure ctx name n (factor * sum n) (fun stats -> Expect.all [
@@ -206,6 +223,8 @@ let savedBits (prefix, seed, xs) =
 tests : Test.Suite Test.Context { Env, ProcessHost.Process }
 let tests = Test.describe "direct collection reads" [
   Test.test "restoring generator order reuses every list link" generatedUnits,
+  Test.test "a generated string grows one prefix" generatedString,
+  Test.test "retained generated strings release their spare capacity" heldStrings,
   Test.property "ordered list steps preserve full-width Int, Float and generic state" (Test.tuple2 Test.floatAll (Test.list Test.floatAll)) foldedBits,
   Test.property "a saved fold argument preserves arbitrary bits in scalar and generic steps" (Test.tuple3 Test.floatAll Test.floatAll (Test.list Test.floatAll)) savedBits,
   Test.property "projections and folds follow the original iteration order" (Test.list Test.int) matches,

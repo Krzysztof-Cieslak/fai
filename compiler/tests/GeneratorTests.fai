@@ -267,6 +267,29 @@ let listAndArray _ =
     Expect.isTrue "arrays preserve the generated order and seed" (Array.toList array = values && next = seed)
   ]
 
+// A raw Float draw preserves all the bits of a single generator step.
+// The list provides an independent traversal of the same draws.
+let stringOrder (n, bits) =
+  let size = Int.and n 127
+  let seed = Float.toBits bits
+  let (words, next) = (Test.list Test.floatAll).gen size seed
+  let pick word =
+    let index = Int.and (Float.toBits word) 0x7FFF_FFFF_FFFF_FFFF % 18
+    String.substring index 1 "abcdefghijklm 0123"
+  let (text, last) = Test.string.gen size seed
+  Expect.all [
+    Expect.equal identity (String.join "" (List.map pick words)) text,
+    Expect.equal Int.toString next last
+  ]
+
+let emptyString _ =
+  let (_, next) = Test.int.gen 0 42
+  Expect.isTrue "only the length draw advances the seed" (Test.string.gen 0 42 = ("", next))
+
+let lastCharacter seed expected last _ =
+  let (text, next) = Test.string.gen 17 seed
+  Expect.all [Expect.equal identity expected text, Expect.equal Int.toString last next]
+
 let divided _ =
   let base = Test.int
   let sized = { base with gen = fun size seed -> (size, seed) }
@@ -280,6 +303,10 @@ let divided _ =
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "property generators" [
   Test.test "an empty list never invokes the element generator" emptyList,
+  Test.test "an empty generated string consumes one draw" emptyString,
+  Test.test "the sixteenth character finishes the short prefix" (lastCharacter 24 "la1a0kdliccce2bb" (-9102032882310693507)),
+  Test.test "the seventeenth character completes a sized result" (lastCharacter 0 "abi mfa3mbcbhd3dg" 2298681937012504954),
+  Test.property "string characters follow seed order" (Test.tuple2 Test.int Test.floatAll) stringOrder,
   Test.test "seeded lists and arrays retain the original draws" listAndArray,
   Test.test "collection generators divide the size among their elements" divided,
   Test.property "list draws thread a custom generator seed in order" (Test.tuple2 Test.int Test.floatAll) listOrder,

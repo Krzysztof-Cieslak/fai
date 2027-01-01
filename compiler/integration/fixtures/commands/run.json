@@ -215,6 +215,19 @@
     "exit": 0,
     "stdout": "459786\n-118329445563586287\n1193680635614548748\n"
   },
+  "large generated strings preserve their seed in native code": {
+    "files": {"Draw.fai": "module Draw\nlet scan bytes i acc = if i >= Bytes.length bytes then acc else scan bytes (i + 1) (31 * acc + Bytes.unsafeGet i bytes)\npublic main : Runtime -> Unit / { Console }\nlet main rt =\n  let (text, next) = Test.string.gen 1000000 42\n  let _ = rt.console.writeLine (Int.toString (String.length text))\n  let _ = rt.console.writeLine (Int.toString next)\n  rt.console.writeLine (Int.toString (scan (Bytes.fromString text) 0 17))\n"},
+    "args": ["build", "Draw.fai"],
+    "execute": true,
+    "exit": 0,
+    "stdout": "459786\n-118329445563586287\n9080001917434431801\n"
+  },
+  "large generated strings preserve their seed in the worker": {
+    "files": {"Draw.fai": "module Draw\nlet scan bytes i acc = if i >= Bytes.length bytes then acc else scan bytes (i + 1) (31 * acc + Bytes.unsafeGet i bytes)\npublic main : Runtime -> Unit / { Console }\nlet main rt =\n  let (text, next) = Test.string.gen 1000000 42\n  let _ = rt.console.writeLine (Int.toString (String.length text))\n  let _ = rt.console.writeLine (Int.toString next)\n  rt.console.writeLine (Int.toString (scan (Bytes.fromString text) 0 17))\n"},
+    "args": ["run", "Draw.fai"],
+    "exit": 0,
+    "stdout": "459786\n-118329445563586287\n9080001917434431801\n"
+  },
   "local function effects are latent through the run bundle": {
     "files": {"Main.fai": "module Main\npublic make : Console -> (String -> Unit / { Console })\nlet make c =\n  let log s = c.writeLine s\n  log\npublic main : Runtime -> Unit / { Console }\nlet main r =\n  let unusedClock u = r.clock.now ()\n  let log = make r.console\n  let _ = r.console.writeLine \"created\"\n  log \"called\"\n"},
     "args": ["run", "Main.fai"],

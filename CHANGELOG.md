@@ -186,6 +186,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `Test.string` now builds large draws in constant stack space with
+  linear copying. The generated characters and final seed are unchanged.
 - Large `Test.list` draws no longer exhaust the native stack while
   building the list. Generated values, element order and the returned
   seed are unchanged. This also covers lists used to generate arrays

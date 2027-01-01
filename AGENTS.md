@@ -1090,6 +1090,9 @@ reusable JIT entry points and worker-thread exits retain ordinary pool cleanup.
 List generators draw in seed order into a private reversed list, then
 restore the order once. They use constant stack space outside the element
 generator. Recursive list fields keep their divided size budget.
+`Test.string` appends each character to a private prefix in seed order.
+The length draw advances the seed even when the generated string is empty.
+Long draws join the final character into a buffer sized for the result.
 Contract generation recognizes Prelude `Option`/`Result` by declaration identity.
 Same-spelled user types use their own constructors and support custom `Arbitrary`
 overrides like other user ADTs.
