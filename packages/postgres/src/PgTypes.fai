@@ -125,21 +125,32 @@ let decode oid wireFormat bytes =
   else if oid = 17 then
     Ok (Sql.Blob bytes)
   else if oid = 20 || oid = 21 || oid = 23 then
-    Result.map Sql.Integer (PgWire.signed (if oid = 20 then 8 else if oid = 21 then 2 else 4) bytes)
+    let width = if oid = 20 then 8 else if oid = 21 then 2 else 4
+    match PgWire.signed width bytes with
+    | Err error -> Err error
+    | Ok value -> Ok (Sql.Integer value)
   else if oid = 26 then
     if Bytes.length bytes = 4 then
-      Result.map Sql.Integer (PgWire.unsigned bytes 0 4)
+      match PgWire.unsigned bytes 0 4 with
+      | Err error -> Err error
+      | Ok value -> Ok (Sql.Integer value)
     else
       Err "invalid OID"
   else if oid = 701 then
-    Result.map (fun bits -> Sql.Real (Float.fromBits bits)) (PgWire.signed 8 bytes)
+    match PgWire.signed 8 bytes with
+    | Err error -> Err error
+    | Ok bits -> Ok (Sql.Real (Float.fromBits bits))
   else if oid = 700 then
     if Bytes.length bytes = 4 then
-      Result.map (fun bits -> Sql.Real (float32 bits)) (PgWire.unsigned bytes 0 4)
+      match PgWire.unsigned bytes 0 4 with
+      | Err error -> Err error
+      | Ok bits -> Ok (Sql.Real (float32 bits))
     else
       Err "invalid float4"
   else if oid = 1082 then
-    Result.map (fun value -> Sql.Date (decodeDate value)) (PgWire.signed 4 bytes)
+    match PgWire.signed 4 bytes with
+    | Err error -> Err error
+    | Ok value -> Ok (Sql.Date (decodeDate value))
   else if oid = 1083 then
     match PgWire.signed 8 bytes with
     | Err error -> Err error
@@ -152,17 +163,25 @@ let decode oid wireFormat bytes =
         else
           Sql.TimeOfDay (LocalTime.fromNanoOfDay (value * 1000))))
   else if oid = 1114 then
-    Result.map (fun value -> Sql.Timestamp (timestamp value)) (PgWire.signed 8 bytes)
+    match PgWire.signed 8 bytes with
+    | Err error -> Err error
+    | Ok value -> Ok (Sql.Timestamp (timestamp value))
   else if oid = 1184 then
-    Result.map (fun value -> Sql.TimestampTz (decodeInstant value)) (PgWire.signed 8 bytes)
+    match PgWire.signed 8 bytes with
+    | Err error -> Err error
+    | Ok value -> Ok (Sql.TimestampTz (decodeInstant value))
   else if oid = 2950 then
-    Result.map Sql.Uuid (Result.mapError (fun _ -> "invalid UUID") (Uuid.fromBytes bytes))
+    match Uuid.fromBytes bytes with
+    | Err _ -> Err "invalid UUID"
+    | Ok value -> Ok (Sql.Uuid value)
   else
     match Bytes.toString bytes with
     | None -> Err "invalid PostgreSQL UTF-8"
     | Some text ->
       if oid = 1700 then
-        Result.map Sql.Decimal (SqlDecimal.parse text)
+        match SqlDecimal.parse text with
+        | Err error -> Err error
+        | Ok value -> Ok (Sql.Decimal value)
       else if oid = 114 || oid = 3802 then
         match Json.parse text with
         | Err _ -> Err "invalid JSON result"
