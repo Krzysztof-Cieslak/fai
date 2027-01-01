@@ -292,6 +292,12 @@ checks the direct target, generic numeric values, row offsets and shared
 inputs. Its 1,024 folds of 32 items must save at least 32,768 allocations
 when the accumulator and saved argument are both concrete Floats.
 
+The [immediate application fixture](../bootstrap/fixtures/qualification/ImmediateCalls.fai)
+uses `no-direct-prefix` to isolate the completion of one partial call by
+the next. The direct entry must save at least one tuple for each of 4,097
+iterations. Both modes check the pipe input before the saved arguments and
+the result of shared, delayed and concurrent calls.
+
 `OptionPath` always has 100 keys and fuel 100; its size axis
 counts queries rather than live data. The cardinality fixtures grow the number
 of distinct keys and complement the fixed-key application loops.

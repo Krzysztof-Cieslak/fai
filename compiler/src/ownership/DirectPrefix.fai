@@ -1,0 +1,92 @@
+module DirectPrefix
+
+// A pipe or an inlined helper can leave a partial immediately followed
+// by its final argument. Keep every argument at its evaluation point.
+// Neither the global nor the partial may have any other use.
+type Plan = { calls : Dict Int Anf.Operator, remove : Set Int }
+
+let single uses id = Dict.get id uses = Some 1
+
+let remember uses known binding =
+  match binding.op with
+  | Anf.GlobalValue name ->
+    if single uses binding.id then Dict.insert binding.id name known else known
+  | _ -> known
+
+// The uniform bridge normally returns one owned word. An Int/state
+// result may bypass reconstruction only at its matching, sole decode.
+let result uses repr output id rest =
+  match (output, rest) with
+  | (Anf.Word, _) -> Some id
+  | (Anf.IntState, { id = decoded, op = Anf.Decode word | _ } :: _) ->
+    if word = id && single uses id && Dict.get decoded repr = Some Anf.IntState then
+      Some decoded
+    else
+      None
+  | _ -> None
+
+let direct def table uses name count id rest =
+  match (Dict.get name def.targets, Dict.get name table) with
+  | (Some (FunctionInfo.Function sig), Some { borrowed, mode = CallFacts.Ordinary, reuse = None, shape }) ->
+    if name <> def.id && sig.arity = count && sig.forcing = Poly.pure && shape.inputs = Anf.words count && List.length borrowed = count && not (List.any identity borrowed) then
+      result uses def.entry.repr shape.output id rest
+    else
+      None
+  | _ -> None
+
+let inspect def table uses globals plan bindings =
+  match bindings with
+  | { id = prefix, op = Anf.Apply target (([_] | [_, _]) as saved) | _ } :: { id, op = Anf.Apply partial [last] | _ } :: rest ->
+    let known = if prefix = partial && single uses prefix then Dict.get target globals else None
+    match known with
+    | Some name ->
+      match direct def table uses name (1 + List.length saved) id rest with
+      | Some out ->
+        let removed = Set.insert target (Set.insert prefix plan.remove)
+        let op = Anf.Direct name (List.append saved [last])
+        let next = {
+          calls = Dict.insert out op plan.calls,
+          remove = if out = id then removed else Set.insert id removed
+        }
+        inspect def table uses globals next rest
+      | None -> inspect def table uses globals plan (List.tail bindings)
+    | None -> inspect def table uses globals plan (List.tail bindings)
+  | _ :: rest -> inspect def table uses globals plan rest
+  | [] -> plan
+
+let rewrite plan block =
+  let keep binding rest =
+    if Set.member binding.id plan.remove then
+      rest
+    else
+      match Dict.get binding.id plan.calls with
+      | Some op -> { binding with op = op } :: rest
+      | None -> binding :: rest
+  { block with bindings = List.foldr keep [] block.bindings }
+
+let possible cell =
+  match cell with
+  | (1, { direct = Escape.Applied 1, forward = [] }) -> true
+  | _ -> false
+
+internal optimize : CallFacts.Table -> ClosureUse.Analysis -> Anf.Definition -> Anf.Definition
+let optimize table analysis def =
+  let fn = def.entry
+  let cells = Dict.getOr Dict.empty fn.id analysis
+  if Dict.isEmpty cells || Option.isSome fn.traversal || Option.isSome def.scan || Dict.size fn.repr > 512 || not (List.any possible (Dict.values cells)) then
+    def
+  else
+    let uses = BooleanFlow.usesWithin 512 fn.blocks
+    let collect plan block =
+      let globals = List.foldl (remember uses) Dict.empty block.bindings
+      if Dict.isEmpty globals then plan else inspect def table uses globals plan block.bindings
+    let empty = { calls = Dict.empty, remove = Set.empty }
+    let plan = if Dict.isEmpty uses then empty else List.foldl collect empty fn.blocks
+    if Dict.isEmpty plan.calls then
+      def
+    else
+      let entry = { fn with
+        blocks = List.map (rewrite plan) fn.blocks,
+        repr = Set.foldl Dict.remove fn.repr plan.remove
+      }
+      { def with entry = entry }

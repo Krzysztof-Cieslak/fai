@@ -158,6 +158,7 @@ let tests = Test.describe "space at fixed state size" [
     248 * n)),
   Test.test "a generic prefix and seed are boxed once per fold" savedFold,
   Test.test "an array shared with the prefix becomes unique again after the first update" aliasFold,
+  Test.test "an immediate pipe returns its counter and state without a tuple" (scalar "immediatePrefix" identity),
   Test.test "a generic named step forwards Float and wide Int seed boxes" forwardFold,
   Test.test "a list callback materializes captured pairs and Results once" captureFold,
   Test.test "a list step shares one full-width Int across three fields" wordFold,

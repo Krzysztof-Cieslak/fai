@@ -64,6 +64,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the loop can pass an already evaluated, resource-free `k` directly to
   `step` on every visit. The input still finishes evaluating before the
   first step.
+- The compiler can complete a partial application exposed by a pipe or
+  forwarding helper with one direct call. It keeps arguments in evaluation
+  order and preserves the release point of borrowed values.
 - Borrowed list and tree scans can decode an `Int` field once per node
   for several comparisons. Full-width integers stay in their original
   boxes and short-circuit tests keep their evaluation order. Tree searches

@@ -46,6 +46,8 @@ CASES = {
                     "computed\nseed\nsource\n1\n253952\n9221120237041090626\n-9223372036854775808\n"
                     "-9223372036854775808\n9223372036854775807\n42\n42\n1\n125\n",
                     "no-partial-list-fold"),
+    "ImmediateCalls": ("input\nfirst\nsecond\nstep\nabλ\nlater\nb\nb,a\n4097\n"
+                       "-9223372036854775808\n9221120237041090626\n", "no-direct-prefix"),
     "HashEnumerations": ("1343160480\n", "no-hash-list-fold"),
     "MutualReturns": ("4196352\n6294531\n9223372036854775807\n-9223372036854775807\n", "no-return-contexts"),
     "ReturnVisits": ("4097\n9223372036846385152\n9223372036846385151\n-8390656\n4097\n1\n524800\n39\n9\n2\n3\n4\n",
@@ -249,6 +251,17 @@ def controls(name, enabled, disabled):
                       and (APPLICATIONS | {"fai_box_float"}).isdisjoint(saved[0]["imports"]),
                       "the worker must call the existing entry with raw Float inputs")
         check(savings >= 32 * 1024, "a saved Float prefix should keep the result in a register")
+    elif name == "ImmediateCalls":
+        for direct, run in ((True, enabled), (False, disabled)):
+            native = run["native"]
+            join = native["ImmediateCalls.join"]["entry"]["name"]
+            check((join in native["ImmediateCalls.order"]["imports"]) == direct,
+                  "the two evaluated arguments should reach the consuming entry in order")
+            advance = native["ImmediateCalls.advance"]["entry"]["name"]
+            imports = native["ImmediateCalls.repeat"]["imports"]
+            check((advance in imports) == direct and APPLICATIONS.isdisjoint(imports) == direct,
+                  "only a completed pipe should return both components by direct call")
+        check(savings >= 4097, "the direct call should avoid a result tuple per iteration")
     elif name == "HashEnumerations":
         def scans(run):
             return {key for key in run["native"] if key.startswith("HashEnumerations.scan$loop$")}

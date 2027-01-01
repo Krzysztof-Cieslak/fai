@@ -252,7 +252,14 @@ let lifted options entries analysis profiles _ fn =
   scheduled (function options entries analysis profiles None Dict.empty sig fn)
 
 internal insertWith : FunctionalOptimize.Options -> CallFacts.Table -> ClosureUse.Analysis -> Escape.Profiles -> Anf.Definition -> Result Owned.Definition String
-let insertWith options ordinary analysis profiles definition =
+let insertWith options ordinary analysis profiles source =
+  // Fix loans and escape requirements before removing any application:
+  // the original calls consume every argument, including resource owners.
+  let definition =
+    if options.callbacks && options.directPrefix then
+      DirectPrefix.optimize ordinary analysis source
+    else
+      source
   let entries = CallFacts.withPartners ordinary
   let calls = entries.calls
   match Dict.get definition.id calls with

@@ -372,6 +372,15 @@ rotations can therefore recycle all of the old nodes.
 `OwnershipVerify` checks ownership counts, loan lifetimes, calling conventions,
 token consumers and outgoing transfers before native emission.
 
+`DirectPrefix` looks for adjacent calls that finish applying a known
+function. The first call saves one or two words. Only the second call can
+use that result, and it must supply exactly the last argument. Once the
+calling conventions are known, a consuming direct entry can accept all
+these owners together. A direct Int/state result also requires an immediate
+decode to the same representation. The analysis counts at most 512 units
+of blocks, bindings and operands per entry. `no-direct-prefix` keeps the
+ordinary applications without changing lowering or borrow inference.
+
 `NativeBatch` emits a direct register entry, a static closure and uniform
 bridge for each named function. Lifted closures are static when capture-free,
 stack-resident when used only as saturated callees in their frame, and

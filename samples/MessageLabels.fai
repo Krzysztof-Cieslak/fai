@@ -1,0 +1,37 @@
+module MessageLabels
+
+let label source text = source ++ ": " ++ text
+
+/// All messages in a batch come from one source. The pipe supplies the
+/// list as the last argument of List.map.
+public batch : String -> List String -> List String
+let batch source messages = messages |> List.map (label source)
+example: batch "oven" ["ready", "done"] = ["oven: ready", "oven: done"]
+example: batch "oven" [] = []
+
+/// Both branches use the same function, with different saved arguments.
+public notification : String -> String -> Bool -> String -> String
+let notification normal urgent important text =
+  let render = if important then label urgent else label normal
+  render text
+example: notification "info" "alert" true "door open" = "alert: door open"
+example: notification "info" "alert" false "door closed" = "info: door closed"
+
+/// Keep one formatter per service. Its local function reads the same
+/// service name for the start and finish of each job.
+public formatter : String -> (String -> String * String)
+let formatter service =
+  fun job ->
+    let describe action = label service action
+    (describe ("start " ++ job), describe ("finish " ++ job))
+example: formatter "build" "α" = ("build: start α", "build: finish α")
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let build = formatter "build"
+  let test = formatter "test"
+  let (start, finish) = build "release"
+  let (first, last) = test "samples"
+  let report = notification "info" "alert"
+  let messages = [start, first, report true "retry", last, finish]
+  rt.console.writeLine (String.join "\n" (batch "runner" messages))

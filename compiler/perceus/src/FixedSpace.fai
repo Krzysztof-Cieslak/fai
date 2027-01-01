@@ -300,6 +300,18 @@ let aliasLoop n xs values =
 
 let aliasFold n = aliasLoop n (List.range 0 32) [| 0 |]
 
+advance : String -> String -> Int * String
+let advance previous next = (1, if previous = next then previous else next)
+
+let advanceLoop n state total =
+  if n <= 0 then
+    total
+  else
+    let (delta, next) = state |> advance state
+    advanceLoop (n - 1) next (total + delta)
+
+let immediatePrefix n = advanceLoop n "fixed" 0
+
 let forward value i = if i = 0 then forward value 1 else value
 
 let forwardLoop n xs wide real =
@@ -443,6 +455,7 @@ let select name =
   | "partialFold" -> Some partialFold
   | "savedFold" -> Some savedFold
   | "aliasFold" -> Some aliasFold
+  | "immediatePrefix" -> Some immediatePrefix
   | "forwardFold" -> Some forwardFold
   | "captureFold" -> Some captureFold
   | "localFold" -> Some localFold

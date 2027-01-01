@@ -160,6 +160,18 @@ retired; IDs are not reused).
   existing direct entry and its borrowing convention. Computed prefixes,
   multiple saved arguments and unknown lifetimes retain normal application.
 
+- Complete adjacent applications after computing loans and escape facts.
+  For `x |> f k`, lowering a direct call too early can propagate a loan
+  through the caller: an argument that should be finalized before the
+  next effect then survives until return. Use only a global with one use,
+  a partial consumed solely by the next application in that block, and
+  an existing direct entry consuming every uniform word. Keep all operand
+  evaluations where they were. A matching immediate decode can take an
+  Int/state pair directly. Other result conversions, reuse parameters,
+  hidden offsets, borrowed arguments and unresolved targets keep their
+  original calls. A body edit that changes a callee's loan changes its
+  convention and invalidates the caller's ownership decision.
+
 - In a recursive group with at most one group call on each path, invocations
   form a chain. Only its terminal invocation can execute regions that neither
   reach a group call nor follow one. The cost and evidence passes use both

@@ -99,6 +99,10 @@ In a list fold where the saved argument also supplies the initial array,
 the first edit must copy and each later edit can reuse its result.
 Separate folds check that a generic callback can keep its original numeric
 boxes and that a concrete Float callback needs none in the loop.
+An immediately completed pipe can return an integer and its state without
+reconstructing a tuple. The lifetime tests also pipe a temporary through
+each position of a borrowing function and check that the file has already
+gone at the next filesystem operation.
 [BufferSpaceTests](tests/BufferSpaceTests.fai) exercises defensive copies,
 boxed builder elements, byte growth, slice lifetimes and mixed size classes.
 Its rolling window of four `Headers` values uses the public constructor.
