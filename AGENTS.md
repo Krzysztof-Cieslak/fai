@@ -339,6 +339,8 @@ A bounded tail loop can carry the tag and owned words of a private union in
 a register group. The incoming value keeps its declared layout. Each new
 state must be constructed for that edge alone, with at least two different
 boxed widths across the edges. Only the loop group has spare Unit slots.
+At least one field must be read so that separating the tag cannot move
+payload release into the cleanup of unused parameters.
 Retained states, unknown alternatives and raw Float fields keep ordinary
 construction. The private `no-loop-fields` control isolates this rewrite.
 An eligible shape-preserving map uses two private loop headers. Each

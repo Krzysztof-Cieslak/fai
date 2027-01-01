@@ -74,11 +74,13 @@ retired; IDs are not reused).
 ## Decision log
 
 - **Storage for changing constructors.** Give a private loop a common
-  payload width only when its first operation reads the state tag, every
-  other state use is a field projection, and each back-edge supplies its
-  own single-use constructor. `LoopFields` checks the represented parameter
-  and every arm, including cases that can arrive only from a caller. It
-  requires at least two different boxed widths, at most eight alternatives
+  payload width only when its first operation reads the state tag, the
+  remaining uses project one or more fields, and each back-edge supplies
+  its own single-use constructor. A tag-only match keeps its original
+  release after the entry's unused arguments. `LoopFields` checks the
+  represented parameter and every arm, including cases that can arrive
+  only from a caller. It requires at least two different boxed widths,
+  at most eight alternatives
   and at most eight uniform words. A declared Float needs a different
   layout. A type parameter always uses the uniform representation.
 

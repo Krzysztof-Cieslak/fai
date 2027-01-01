@@ -222,21 +222,31 @@ let consider def sig root test =
   | None -> fn
   | Some plan ->
     let uses = BooleanFlow.usesWithin 2048 fn.blocks
-    match List.foldl (inspect plan fn uses test.id) (Some Dict.empty) fn.blocks with
-    | Some edges ->
-      let widths = List.map (fun edge -> List.length edge.fields) (Dict.values edges)
-      if Set.size (Set.fromList (List.filter (fun n -> n > 0) widths)) > 1 then
-        build plan edges test fn
-      else
-        fn
-    | None -> fn
+    // If the tag is the sole read, splitting it off would make the
+    // payload an unused parameter. Its release could then precede the
+    // release of another unused argument at entry.
+    if Dict.getOr 0 root uses <= 1 then
+      fn
+    else
+      match List.foldl (inspect plan fn uses test.id) (Some Dict.empty) fn.blocks with
+      | Some edges ->
+        let widths = List.map (fun edge -> List.length edge.fields) (Dict.values edges)
+        if Set.size (Set.fromList (List.filter (fun n -> n > 0) widths)) > 1 then
+          build plan edges test fn
+        else
+          fn
+      | None -> fn
 
 internal optimize : Anf.Definition -> CallFacts.Signature -> Anf.Function
 let optimize def sig =
   let fn = def.entry
   match fn.blocks with
   | { bindings = ({ op = Anf.Tag root (TagLayout.Compact | TagLayout.Mixed) | _ } as test) :: _ | _ } :: _ ->
-    if sig.mode = CallFacts.Ordinary && Option.isNone sig.reuse && Option.isNone def.scan && Option.isNone fn.traversal && List.isEmpty fn.captures && List.length fn.arguments <= 8 && List.member root fn.arguments && Dict.size fn.repr <= 512 && Dict.size def.targets <= 256 && List.any recurs fn.blocks then
+    let ordinary =
+      sig.mode = CallFacts.Ordinary && Option.isNone sig.reuse && Option.isNone def.scan && Option.isNone fn.traversal && List.isEmpty fn.captures
+    let bounded =
+      List.length fn.arguments <= 8 && Dict.size fn.repr <= 512 && Dict.size def.targets <= 256
+    if ordinary && bounded && List.member root fn.arguments && List.any recurs fn.blocks then
       consider def sig root test
     else
       fn

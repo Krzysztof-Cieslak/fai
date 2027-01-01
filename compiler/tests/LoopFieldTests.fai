@@ -128,6 +128,16 @@ let missingTransfer _ =
     Expect.isTrue "every edge supplies both the tag and the owners" (OwnershipVerify.check broken = Err reason && NativeBatch.emit broken = Err reason)
   check (single ++ cycle) inspect
 
+let tagOnly _ =
+  let source =
+    "type State 'a = A 'a | B 'a 'a\nlet f n s unused value = match s with | A _ -> if n <= 0 then value else f (n - 1) (B value value) value value | B _ _ -> f n (A value) value value"
+  let order def other =
+    match def.entry.blocks with
+    | { steps = Owned.Drop unused :: Owned.Eval { op = Anf.Tag root _ | _ } None :: Owned.Drop released :: _ | _ } :: _ ->
+      Expect.isTrue "discard the unused argument before the state payload" (def = other && unused = 2 && root = 1 && released = root)
+    | _ -> Expect.fail "the tag must keep the original payload alive through entry cleanup"
+  check source order
+
 type Payload 'a =
   | Rest 'a
   | Saved 'a 'a Int
@@ -190,6 +200,7 @@ let tests = Test.describe "private constructor fields in a tail loop" [
   Test.test "eight alternatives fit the dispatch budget" (fun _ -> selected 2 (variants 8)),
   Test.test "nine alternatives keep the original dispatch" (fun _ -> unchanged (variants 9)),
   Test.test "equal widths retain ordinary reuse" (fun _ -> unchanged (width 1)),
+  Test.test "a tag-only state retains the entry release order" tagOnly,
   Test.test "public constructors keep their original layout" (fun _ ->
     unchanged ("public " ++ single ++ cycle)),
   Test.test "internal constructors keep their original layout" (fun _ ->
