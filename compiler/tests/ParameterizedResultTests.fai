@@ -1,0 +1,134 @@
+module ParameterizedResultTests
+
+let result = Library.key "Result"
+
+let functions =
+  "module Result\npublic map : ('a -> 'b / 'e) -> Result 'a 'c -> Result 'b 'c / 'e\nlet map f r = match r with | Ok x -> Ok (f x) | Err e -> Err e\npublic mapError : ('a -> 'b / 'e) -> Result 'c 'a -> Result 'c 'b / 'e\nlet mapError f r = match r with | Ok x -> Ok x | Err e -> Err (f e)"
+
+let producer =
+  "module A\npublic type Reading 'a = | Number 'a | Missing\npublic read : Int -> Result (Reading Int) Int\nlet read n = if n < 0 then Err n else Ok (Number n)\npublic send : 'a -> Result (Reading 'a) Int\nlet send v = Ok (Number v)\npublic integer : Int -> Result Int Int\nlet integer n = Ok n\npublic pair : Int -> Result Int (Int * Int)\nlet pair n = if n < 0 then Err (n,n) else Ok n"
+
+let subject = Global.name "M" "f"
+
+let inspect text check =
+  let source key code = FunctionalBackend.put key (Bytes.fromString code)
+  let db =
+    FunctionalBackend.empty 4096 |> source result functions |> source "A" producer |> source "M" ("module M\n" ++ text)
+  let run = FunctionalWorkspace.run ScalarWorkspace.Objects ["A", "M", result] db
+  let (next, code) = FunctionalWorkspace.demand (FunctionalBackend.OwnershipOf subject) run
+  let (_, unit) =
+    FunctionalWorkspace.demand (FunctionalBackend.WorkerUnit NativeTarget.LinuxX64 subject) next
+  match (code, unit, Dict.get "M.f" run.output.objects) with
+  | (FunctionalBackend.Function def, FunctionalBackend.Encoded worker, Some batch) ->
+    let steps = List.concatMap (fun block -> block.steps) def.entry.blocks
+    let eval step =
+      match step with
+      | Owned.Eval binding _ -> [binding]
+      | _ -> []
+    Expect.all [
+      Expect.isTrue text (check (List.concatMap eval steps) steps),
+      Expect.isTrue "the verified schedule and worker agree" (OwnershipVerify.check def = Ok () && worker = MachineJson.jitUnit NativeTarget.LinuxX64 batch)
+    ]
+  | _ ->
+    Expect.fail (text ++ ": " ++ String.join "; " (List.map (fun d ->
+      d.issue.message) run.output.diagnostics))
+
+let conversions bindings =
+  let count (boxes, reads) b =
+    match b.op with
+    | Anf.Encode _ -> (boxes + 1, reads)
+    | Anf.Decode _ -> (boxes, reads + 1)
+    | _ -> (boxes, reads)
+  List.foldl count (0, 0) bindings
+
+let shared _ =
+  let source =
+    "let f n =\n  let x = A.read n\n  let saved = [x]\n  if n > 0 then x :: saved else saved"
+  inspect source (fun ops _ -> conversions ops = (1, 0))
+
+let generic _ =
+  inspect "let f n =\n  let x = A.read n\n  let y = A.send n\n  (x,y,y)" (fun ops _ ->
+    conversions ops = (1, 0))
+
+let grouped _ =
+  let source =
+    "let f n = match A.read n with | Ok (A.Number 0) -> 1 | Err e -> e | Ok A.Missing -> 2 | Ok (A.Number x) -> x"
+  let direct b =
+    match b.op with
+    | Anf.Direct { binding = "read", scope = "A" } _ -> [b.id]
+    | _ -> []
+  let check bindings steps =
+    match List.concatMap direct bindings with
+    | [id] ->
+      let payload b = b.op = Anf.Payload id
+      List.length (List.filter payload bindings) = 2 && not (List.member (Owned.Dup id) steps)
+    | _ -> false
+  inspect source check
+
+let maps bindings =
+  let call b =
+    match b.op with
+    | Anf.Direct { scope = "Result" | _ } _ -> true
+    | _ -> false
+  List.any call bindings
+
+let transfer source = inspect source (fun ops _ -> not (maps ops) && conversions ops = (0, 0))
+
+let ordinary source = inspect source (fun ops _ -> maps ops)
+
+let arm i =
+  let tag = if i % 2 = 0 then "Ok" else "Err"
+  let item = Functional.Pattern i Functional.Any
+  { body = i, pattern = Functional.Pattern i (Functional.Case (Global.name "Prelude" tag) [item]) }
+
+let groupedArms n = ResultTransfer.groups (List.map arm (List.range 0 n))
+
+let limit _ =
+  match groupedArms 16 with
+  | Some (ok, error) ->
+    let ids cases = List.map (fun a -> a.body) cases
+    let expected = [0, 2, 4, 6, 8, 10, 12, 14]
+    Expect.all [
+      Expect.isTrue "order within Ok" (ids ok = expected),
+      Expect.isTrue "order within Err" (ids error = List.map (fun n -> n + 1) expected),
+      Expect.isTrue "keep a larger match intact" (groupedArms 17 = None)
+    ]
+  | None -> Expect.fail "missing groups at the limit"
+
+let fallback pattern =
+  let last = { body = 2, pattern = Functional.Pattern 2 pattern }
+  Expect.isTrue "the original match must keep the entire input" (ResultTransfer.groups [
+    arm 0,
+    arm 1,
+    last
+  ] = None)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "parameterized result consumers" [
+  Test.test "multiple stored uses share one wrapper" shared,
+  Test.test "an already boxed generic result stays intact beside a direct call" generic,
+  Test.test "interleaved alternatives project once per outer tag" grouped,
+  Test.test "an arm limit bounds result grouping" limit,
+  Test.test "a whole-result binder preserves the shared continuation" (fun _ ->
+    fallback (Functional.Bind 2)),
+  Test.test "an outer or-pattern retains the ordinary match" (fun _ ->
+    fallback (Functional.Either [(arm 0).pattern, (arm 1).pattern])),
+  Test.test "a same-spelled local constructor cannot select a Result branch" (fun _ ->
+    fallback (Functional.Case (Global.name "Other" "Ok") [Functional.Pattern 3 Functional.Any])),
+  Test.test "a mapped owner crosses a success callback without a wrapper" (fun _ ->
+    transfer "let f n = Result.map A.Number (A.integer n)"),
+  Test.test "the opposite split error can pass through unchanged" (fun _ ->
+    transfer "let f n = Result.map A.Number (A.pair n)"),
+  Test.test "a locally changed error type keeps the successful payload intact" (fun _ ->
+    transfer "let f n = match Result.mapError (fun _ -> \"no\") (A.read n) with | Ok _ -> true | Err _ -> false"),
+  Test.test "parentheses preserve the local map's type evidence" (fun _ ->
+    transfer "let f n = match (Result.mapError) (fun _ -> \"no\") (A.read n) with | Ok _ -> true | Err _ -> false"),
+  Test.test "a map over an existing boxed input keeps the shared call" (fun _ ->
+    ordinary "f : Result Int Int -> Result (A.Reading Int) Int\nlet f r = Result.map A.Number r"),
+  Test.test "a different payload width retains ordinary mapping" (fun _ ->
+    ordinary "let f n = Result.mapError (fun e -> (e,e)) (A.read n)"),
+  Test.test "a mapped closure can own a resource" (fun _ ->
+    ordinary "let f n = Result.mapError (fun e -> fun _ -> e) (A.read n)"),
+  Test.test "ordinary scalar mapping retains its existing lowering" (fun _ ->
+    ordinary "let f n = Result.map (fun x -> x+1) (A.integer n)")
+]

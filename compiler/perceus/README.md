@@ -55,6 +55,10 @@ closure's incoming record stays live through a borrowing helper. A separate
 call during closure construction has its own lifetime. The byte reader tests
 also check the converse: reading a field must still release an unrelated
 last-use owner before the next callback.
+The reading tests keep a file inside a parameterized union, directly
+and through a closure, until the last tag test. A separate pair of cases
+checks that projecting a reading still releases its sibling file before
+the next effect, including inside a `Result.map` callback.
 
 The [cost tests](tests/PerceusTests.fai) start a fresh [workload](measure/Main.fai)
 for each input. Allocation accounting starts after argument decoding and
@@ -65,6 +69,10 @@ original for a second sum returns 2,600 and allocates 100 cells.
 Matching two small optional integers needs no temporary cells, even when
 the first result is absent. The order tests record both initializers
 before the selected arm and ensure that later patterns reuse the results.
+`checkedReadings` checks a single retained `Reading Int` across calls
+to another module. Each eighth call fails. Both 9 and 4,097 calls need
+just the original 16-byte reading. The private `no-parameterized-results`
+control restores one outer `Result` cell per call.
 [CollectionReadTests](tests/CollectionReadTests.fai) compares direct and bound
 hash enumerations against the cost of building the same table. Repeated folds
 retain both tables, then update the dictionary in place. Shared enumerations

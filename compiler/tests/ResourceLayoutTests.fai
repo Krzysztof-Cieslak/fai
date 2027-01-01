@@ -44,6 +44,47 @@ let boxed text = inspect text Anf.Word
 
 let result ty = "make : " ++ ty ++ " -> Result " ++ ty ++ " String\nlet make x = Ok x"
 
+let envelope fields = "type Envelope 'a = " ++ fields ++ "\n" ++ result "(Envelope String)"
+
+let withCatalog check =
+  let source =
+    "type Box 'a = | Box 'a\ntype Label 'a = | Label String\ntype Action 'a = | Now 'a | Later (Unit -> Int)"
+  let (_, answer) =
+    Query.get (FunctionalBackend.Frontend FunctionalQueries.Catalog) (DataTests.source source)
+  match answer.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Defined table)) -> check table
+  | _ -> Expect.fail "missing declarations"
+
+let eligible table ty =
+  PlainData.eligible (Some table) (Poly.Apply "Prelude.Result" [ty, Poly.atom "String"])
+
+// Compute the expectation from the stored value of each wrapper. A label
+// erases its argument and an action can always retain a closure.
+let nested choices =
+  let wrap (ty, safe) choice =
+    match Int.floorMod choice 6 with
+    | 0 -> (Poly.Apply "M.Label" [ty], true)
+    | 1 -> (Poly.Apply "M.Action" [ty], false)
+    | 2 -> (Poly.Apply "M.Box" [ty], safe)
+    | 3 -> (Poly.Apply "Array" [ty], safe)
+    | 4 -> (Poly.Apply "Prelude.Option" [ty], safe)
+    | _ -> (Poly.Apply "*" [Poly.int, ty], safe)
+  let (ty, safe) = List.foldl wrap (Poly.atom "Bytes", true) (List.take 24 choices)
+  withCatalog (fun table ->
+    Expect.isTrue (Poly.show ty) (eligible table (Poly.Apply "M.Box" [ty]) = safe))
+
+let budget table =
+  let product n = Poly.Apply "*" (List.map (fun _ -> Poly.int) (List.range 0 n))
+  let fits n = eligible table (Poly.Apply "M.Box" [product n])
+  Expect.isTrue "the union, variant, formal and product each spend one unit" (fits 252 && not (fits 253))
+
+let incomplete table =
+  let missing = Dict.remove (Global.name "M" "Later") table.constructors
+  let ty = Poly.Apply "M.Action" [Poly.int]
+  Expect.isTrue "every constructor needs its checked scheme" (not (eligible { table with
+    constructors = missing
+  } ty))
+
 let hidden other =
   "public opaque type T = | Value Int | Hidden " ++ other ++ "\nmake : Int -> Result T String\nlet make x = Ok (Value x)"
 
@@ -66,6 +107,9 @@ let overflow prefix suffix =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "native resource boundaries" [
+  Test.property "nested wrappers compose in the order they store values" (Test.list Test.int) nested,
+  Test.test "a unary union spends the same bounded field budget" (fun _ -> withCatalog budget),
+  Test.test "an incomplete alternative cannot supply a proof" (fun _ -> withCatalog incomplete),
   Test.test "a connection placeholder is opaque to the layout walk" (fun _ ->
     boxed (result "Net.Connection")),
   Test.test "an application Option cannot conceal a reader" (fun _ ->
@@ -81,6 +125,46 @@ let tests = Test.describe "native resource boundaries" [
     boxed "make : Io.Reader -> String * Option Io.Reader\nlet make r = (\"file\", Some r)"),
   Test.test "a callback can own a resource" (fun _ -> boxed (result "(Int -> Int)")),
   Test.test "a generic Result payload stays boxed" (fun _ -> boxed (result "'a")),
+  Test.test "ordinary heap data can be retained by a parameterized payload" (fun _ ->
+    inspect (envelope "| Absent | Data { items : Array (Option 'a), raw : Bytes }") Anf.Outcome),
+  Test.test "a phantom handle has no stored owner" (fun _ ->
+    inspect ("type Tag 'a = | Label String\n" ++ result "(Tag Io.Reader)") Anf.Outcome),
+  Test.test "a nested phantom can discharge an otherwise unsafe argument" (fun _ ->
+    inspect ("type Tag 'a = | Label String\ntype Box 'a = | Box (Tag 'a)\n" ++ result "(Box Io.Reader)") Anf.Outcome),
+  Test.test "a second nested phantom cannot cancel a stored parameter" (fun _ ->
+    boxed ("type Tag 'a = | Label String\ntype Box 'a = | Keep 'a | Discard (Tag 'a)\n" ++ result "(Box Io.Reader)")),
+  Test.test "a nested requirement is checked at the outer substitution" (fun _ ->
+    boxed ("type Inner 'a = | Item (List 'a)\ntype Box 'a = | Box (Inner 'a)\n" ++ result "(Box Io.Reader)")),
+  Test.test "an application with the same name as a Prelude type is inspected" (fun _ ->
+    boxed ("type Option 'a = | Good 'a | Socket Net.Connection\n" ++ result "(Option Int)")),
+  Test.test "a stored handle reachable through an alias blocks transfer" (fun _ ->
+    boxed ("type Stored 'a = List (Option 'a)\ntype Box 'a = | Box (Stored 'a)\n" ++ result "(Box Io.Reader)")),
+  Test.test "a resource in an unused variant blocks the entire application" (fun _ ->
+    boxed "type Choice 'a = | Good 'a | Other Io.Reader\nmake : Int -> Result (Choice Int) String\nlet make n = Ok (Good n)"),
+  Test.test "a parameterized native placeholder is not a phantom type" (fun _ ->
+    boxed (result "(Concurrency.Channel String)")),
+  Test.test "a callback field can capture an external owner even when pure" (fun _ ->
+    boxed (envelope "| Good 'a | Other (Unit -> Int)")),
+  Test.test "an effect argument cannot conceal a stored function" (fun _ ->
+    boxed "type Deferred 'e = | Work (Unit -> String / 'e)\nmake : (Unit -> String) -> Result (Deferred {}) Int\nlet make f = Ok (Work f)"),
+  Test.test "an erased callback effect leaves the concrete payload intact" (fun _ ->
+    inspect "type Box 'a = | Box 'a\nmake : (Unit -> String / 'e) -> Result (Box String) String / 'e\nlet make f = Ok (Box (f ()))" Anf.Outcome),
+  Test.test "a recursive call with a different argument can introduce a reader" (fun _ ->
+    boxed "type Nest 'a = | Leaf 'a | More (Nest Io.Reader)\nmake : Io.Reader -> Result (Nest String) String\nlet make r = Ok (More (Leaf r))"),
+  Test.test "a resource off a mutual recursion cycle still prevents transfer" (fun _ ->
+    boxed ("type A 'a = | ToB (B 'a)\ntype B 'b = | ToA (A 'b) | Data 'b | Hidden Net.Connection\n" ++ result "(A Int)")),
+  Test.test "an opaque parameterized union provides no new evidence" (fun _ ->
+    boxed ("public opaque type Box 'a = | Box 'a\n" ++ result "(Box Int)")),
+  Test.test "an unaudited parameterized recursive group keeps its original layout" (fun _ ->
+    boxed ("type Chain 'a = | Nil | Link 'a (Chain 'a)\n" ++ result "(Chain String)")),
+  Test.test "a second value parameter keeps the conservative proof" (fun _ ->
+    boxed ("type Pair 'a 'b = | Both 'a 'b\n" ++ result "(Pair Int String)")),
+  Test.test "an open row can carry an additional owner" (fun _ ->
+    boxed "type Box 'a = | Wrap 'a\nmake : { n : Int | 'r } -> Result (Box { n : Int | 'r }) String\nlet make row = Ok (Wrap row)"),
+  Test.test "an application nested in a concrete union checks all actual arguments" (fun _ ->
+    boxed ("type Box 'a = | Box 'a\ntype Row = | Text (Box String) | File (Box Io.Reader)\n" ++ result "Row")),
+  Test.test "a checked application nested in a private row stays one owner" (fun _ ->
+    inspect ("type Range 'a = | Finite 'a | Unbounded\ntype Value = | Day (Range LocalDateTime.LocalDateTime) | Label (Range String)\npublic opaque type Row = | Row (Array Value)\n" ++ result "Row") Anf.Outcome),
   Test.test "a callback effect does not change a concrete result layout" (fun _ ->
     inspect "make : (Unit -> String / 'e) -> Result (String * Int) String / 'e\nlet make read = Ok (read (), 1)" (Anf.Split 2 0)),
   Test.test "a transport can forward an effect in a fixed return" (fun _ ->

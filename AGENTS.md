@@ -460,6 +460,15 @@ alternatives outside a recursive cycle. Opaque application unions and audited
 standard values (URLs, calendar values and text pairs) can transfer intact
 after the same checks. Functions, handles and unknown payloads keep their
 original ownership and release positions.
+That walk can also follow a transparent union with one value parameter.
+It checks whether any field stores the parameter, then checks the actual
+argument if needed. A phantom parameter contributes no owner. An unresolved
+or recursive application supplies no proof. Only intact nominal payloads
+gain this permission; generic entries, product splitting, borrowing and
+collection traversal retain their own rules. Compatible `Result.map` and
+`mapError` calls can transfer the same words, invoking the callback only
+on its selected branch. Repeated `Ok` or `Err` arms can share one payload
+projection. The private `no-parameterized-results` control isolates this use.
 First-class boundaries reconstruct the normal values. Resource-bearing results
 stay boxed so later tag-only observations retain the original resource lifetime.
 Variables that occur in effect rows are erased and do not prevent an otherwise

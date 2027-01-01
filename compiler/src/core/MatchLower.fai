@@ -171,7 +171,12 @@ let shared name body =
   Dict.size body.nodes > 512 || Dict.foldl count 0 body.nodes > 1
 
 let stored ctx site name value builder =
-  if Dict.get value builder.repr = Some (Anf.Fields 2) && Anf.collectionPair (Dict.getOr Poly.unit site ctx.typed.types) && shared name ctx.typed.body then
+  let candidate =
+    match Dict.get value builder.repr with
+    | Some (Anf.Fields 2) -> Anf.collectionPair (Dict.getOr Poly.unit site ctx.typed.types)
+    | Some (Anf.Outcome | Anf.Split _ _) -> ResultTransfer.selected ctx.typed site
+    | _ -> false
+  if candidate && shared name ctx.typed.body then
     Anf.coerce site Anf.Word value builder
   else
     (value, builder)

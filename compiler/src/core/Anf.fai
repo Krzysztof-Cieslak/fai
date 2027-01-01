@@ -305,7 +305,8 @@ let layoutFor known options ty =
       representation options.spread ty
   | Poly.Apply "Prelude.Option" [arg] -> if options.niche then optional known.boxed arg else Word
   | Poly.Apply "Prelude.Result" [ok, error] ->
-    if options.results && (Set.member ty known.plain || PlainData.eligible None ty) then
+    let applied = options.parameterizedResults && Set.member ty known.parameterizedResults
+    if options.results && (applied || Set.member ty known.plain || PlainData.eligible None ty) then
       let left = width ok
       let right = width error
       if options.spread && (left > 0 || right > 0) then Split left right else Outcome
@@ -543,8 +544,8 @@ let begin args =
     repr = table
   }
 
-// Borrow inference normally sees a direct call in this block. Replacing
-// it with a reader must preserve the consumption of projected parameters:
+// Borrow inference normally sees a direct call or construction in this
+// block. Removing it must preserve the consumption of projected parameters:
 // an unselected sibling may have an observable finalizer.
 internal replacingCall : Builder -> Builder
 let replacingCall builder = { builder with

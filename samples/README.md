@@ -56,6 +56,12 @@ a constant-stack version for long inputs. Use `fai -C samples query memory
 ReadingColumns.columns --explain` and compare `ReadingColumns.columnsWithAccumulators`.
 The `forall` contracts check that the definitions agree on generated lists.
 
+## Validating input
+
+[`ValidatedReadings.fai`](ValidatedReadings.fai) parses sensor data into
+`Result (Reading Int) String`. A value outside the sensor's range is a valid
+reading. The error case preserves the original malformed text.
+
 ## Package imports
 
 The [`package_imports/`](package_imports/README.md) example demonstrates explicit

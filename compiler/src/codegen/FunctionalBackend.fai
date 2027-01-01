@@ -132,6 +132,7 @@ let settings key input =
       native = opts.native,
       niche = opts.niche,
       orderedListFold = opts.orderedListFold,
+      parameterizedResults = opts.parameterizedResults,
       partialListFold = opts.partialListFold,
       results = opts.results,
       returnContexts = opts.returnContexts,

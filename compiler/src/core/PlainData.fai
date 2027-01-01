@@ -1,13 +1,29 @@
 module PlainData
 
-// Separating a tag from a payload can release the payload at an earlier
-// observation. A hidden alternative may still own a file, socket or closure.
-// Check every alternative and keep values with uncertain lifetimes intact.
+// Traversals and ordinary intact values keep their original restrictions.
+// A Result payload records whether its proof used a unary application.
+// Within that declaration the only question is whether the formal is
+// stored. Failure at any field invalidates the entire proof.
+type Purpose =
+  | Traversal
+  | Intact
+  | Payload
+  | AppliedPayload
+  | Independent
+  | NeedsArgument
+
 type Walk = {
   active : Set String,
   catalog : Option Algebra.Catalog,
-  remaining : Int,
-  visible : Bool
+  purpose : Purpose,
+  remaining : Int
+}
+
+let start catalog purpose = {
+  active = Set.empty,
+  catalog = catalog,
+  purpose = purpose,
+  remaining = 256
 }
 
 let ordinary name = List.member name ["Int", "Float", "Bool", "Char", "String", "Bytes", "Unit"]
@@ -61,6 +77,18 @@ let alternatives table state cases =
           | None -> None
           | Some next -> alternatives table next rest
 
+inspect : Algebra.Catalog -> Walk -> String -> List Algebra.Variant -> Option Walk
+let inspect table state name cases =
+  let cost = List.length cases
+  if cost = 0 || cost > state.remaining then
+    None
+  else
+    let entered = { state with
+      active = Set.insert name state.active,
+      remaining = state.remaining - cost
+    }
+    Option.map (fun next -> { next with active = state.active }) (alternatives table entered cases)
+
 union : Walk -> String -> Option Walk
 let union state name =
   if Set.member name state.active then
@@ -71,18 +99,35 @@ let union state name =
     | Some table ->
       match Dict.get name table.definitions with
       | Some ({ arity = 0, form = Algebra.Union cases | _ } as declaration) ->
-        let cost = List.length cases
-        if cost = 0 || cost > state.remaining || (state.visible && declaration.hidden) || not (inspectable declaration) then
+        if (state.purpose = Traversal && declaration.hidden) || not (inspectable declaration) then
           None
         else
-          let entered = { state with
-            active = Set.insert name state.active,
-            remaining = state.remaining - cost
-          }
-          Option.map (fun next -> { next with
-            active = state.active
-          }) (alternatives table entered cases)
+          inspect table state name cases
       | _ -> None
+
+// A recursive application can change its argument. The enclosing name
+// alone cannot discharge that obligation. Summarize the declaration with
+// its own formal in scope. Restore the outer scope before checking the
+// argument so finite uses such as Box (Box Int) still work.
+application : Walk -> String -> Poly.Ty -> Option Walk
+let application state name argument =
+  match (state.catalog, state.purpose) with
+  | (None, _) | (_, Traversal) | (_, Intact) -> None
+  | (Some table, purpose) ->
+    match Dict.get name table.definitions with
+    | Some { arity = 1, form = Algebra.Union cases, hidden = false | _ } ->
+      // The kind table contains only declarations with effect slots.
+      // This summary is for one value parameter; an arrow can own captures.
+      if Set.member name state.active || Dict.member name table.kinds then
+        None
+      else
+        let outer = if purpose = Payload then AppliedPayload else purpose
+        match inspect table { state with purpose = Independent } name cases with
+        | Some ({ purpose = Independent | _ } as next) -> Some { next with purpose = outer }
+        | Some ({ purpose = NeedsArgument | _ } as next) ->
+          visit { next with purpose = outer } argument
+        | _ -> None
+    | _ -> None
 
 visit : Walk -> Poly.Ty -> Option Walk
 let visit state ty =
@@ -91,14 +136,20 @@ let visit state ty =
   else
     let next = { state with remaining = state.remaining - 1 }
     match ty with
+    | Poly.Parameter 0 ->
+      match state.purpose with
+      | Independent | NeedsArgument -> Some { next with purpose = NeedsArgument }
+      | _ -> None
     | Poly.Apply "List" [item] | Poly.Apply "Array" [item] | Poly.Apply "Prelude.Option" [item] ->
       visit next item
     | Poly.Apply name args ->
       if name = "*" || (FieldRow.record name && not (FieldRow.openRow name)) then
         fields next args
-      else if not (List.isEmpty args) then
-        None
-      else if ordinary name then Some next else union next name
+      else
+        match args with
+        | [] -> if ordinary name then Some next else union next name
+        | [argument] -> application next name argument
+        | _ -> None
     | _ -> None
 
 let uniform ty =
@@ -114,20 +165,42 @@ let uniform ty =
     ] || FieldRow.record name
   | _ -> false
 
-let plainValue catalog field =
-  Option.isSome (visit {
-    active = Set.empty,
-    catalog = catalog,
-    remaining = 256,
-    visible = false
-  } field)
+let plainValue catalog field = Option.isSome (visit (start catalog Intact) field)
+
+// Use the additional proof for a nominal union returned intact. A container
+// or product at the root keeps its existing test. Splitting a forwarded
+// array result can otherwise unpack an already boxed value just to return it.
+let payload catalog ty =
+  let purpose = if Option.isNone catalog || uniform ty then Intact else Payload
+  visit (start catalog purpose) ty
+
+type Decision =
+  | Unproven
+  | Plain
+  | Parameterized
+
+// Separating a tag from a payload can advance the payload's final release.
+// Check both alternatives even if the producer visibly returns just one.
+let resultProof catalog ok error =
+  let raw = Poly.atom "Float"
+  if ok = raw || error = raw then
+    Unproven
+  else
+    match payload catalog ok with
+    | None -> Unproven
+    | Some left ->
+      match payload catalog error with
+      | None -> Unproven
+      | Some right ->
+        if left.purpose = AppliedPayload || right.purpose = AppliedPayload then
+          Parameterized
+        else
+          Plain
 
 internal eligible : Option Algebra.Catalog -> Poly.Ty -> Bool
 let eligible catalog ty =
   match ty with
-  | Poly.Apply "Prelude.Result" [ok, error] ->
-    let raw = Poly.atom "Float"
-    ok <> raw && error <> raw && plainValue catalog ok && plainValue catalog error
+  | Poly.Apply "Prelude.Result" [ok, error] -> resultProof catalog ok error <> Unproven
   | Poly.Apply "*" [a, b] -> uniform a && uniform b && plainValue catalog ty
   | _ -> false
 
@@ -137,6 +210,7 @@ let eligible catalog ty =
 internal opaque type Requests = {
   boxed : List String,
   hashTables : List String,
+  mapped : List Poly.Ty,
   plain : List Poly.Ty,
   rendered : Option Poly.Ty
 }
@@ -171,9 +245,7 @@ let request signature known =
 // constructor reachable from the input, including alternatives outside a
 // recursive cycle. A hidden placeholder may represent a native resource.
 internal traversableUnion : Algebra.Catalog -> String -> Bool
-let traversableUnion table name =
-  let start = { active = Set.empty, catalog = Some table, remaining = 256, visible = true }
-  Option.isSome (union start name)
+let traversableUnion table name = Option.isSome (union (start (Some table) Traversal) name)
 
 let scan facts ty =
   match ty with
@@ -199,6 +271,26 @@ let renderedInput args result =
     | _ -> None
   else
     None
+
+// A map can change just one side of a Result between its producer and a
+// local match. Its declared generic signature cannot supply that type.
+let mappedResults typed requested =
+  let calls method = Dict.member (Global.name "Result" method) typed.targets
+  let add site op results =
+    match op with
+    | Functional.Application head [_, _] ->
+      match FunctionalOptimize.direct typed.body head with
+      | Some { binding = ("map" | "mapError"), scope = "Result" } ->
+        match Dict.get site typed.types with
+        | Some (Poly.Apply "Prelude.Result" _ as ty) ->
+          if Set.member ty requested then results else Set.insert ty results
+        | _ -> results
+      | _ -> results
+    | _ -> results
+  if not (Set.isEmpty requested) && Dict.size typed.body.nodes <= 512 && (calls "map" || calls "mapError") then
+    List.take 16 (Set.toList (Dict.foldl add Set.empty typed.body.nodes))
+  else
+    []
 
 internal requests : FunctionInfo.Typed -> Requests
 let requests typed =
@@ -243,6 +335,7 @@ let requests typed =
   {
     boxed = Set.toList pointers,
     hashTables = tables,
+    mapped = mappedResults typed facts.plain,
     plain = Set.toList plain,
     rendered = rendered
   }
@@ -278,11 +371,23 @@ let resolve table requested =
     | Some { form = Algebra.Union variants | _ } ->
       not (List.isEmpty variants) && List.all (fun c -> not (List.isEmpty c.fields)) variants
     | _ -> false
-  let plain ty =
+  let decide ty =
     match ty with
-    | Poly.Apply name [] -> traversableUnion table name
-    | _ -> eligible (Some table) ty
-  let selected = Set.fromList (List.filter plain requested.plain)
+    | Poly.Apply "Prelude.Result" [ok, error] -> resultProof (Some table) ok error
+    | Poly.Apply name [] -> if traversableUnion table name then Plain else Unproven
+    | _ -> if eligible (Some table) ty then Plain else Unproven
+  let collect ((known, applied) as facts) ty =
+    match decide ty with
+    | Parameterized -> (known, Set.insert ty applied)
+    | Plain -> (Set.insert ty known, applied)
+    | Unproven -> facts
+  let (selected, applied) = List.foldl collect (Set.empty, Set.empty) requested.plain
+  let parameterized =
+    if Set.isEmpty applied || List.isEmpty requested.mapped then
+      applied
+    else
+      let add known ty = if decide ty = Parameterized then Set.insert ty known else known
+      List.foldl add applied requested.mapped
   let inputs =
     match requested.rendered with
     | None -> selected
@@ -290,5 +395,6 @@ let resolve table requested =
   {
     boxed = Set.fromList (List.filter pointer requested.boxed),
     hashTables = List.filter (hashTable table) requested.hashTables,
+    parameterizedResults = parameterized,
     plain = inputs
   }

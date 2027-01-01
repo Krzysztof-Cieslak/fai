@@ -51,6 +51,10 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Direct calls returning values such as `Result (Reading Int) String` can
+  pass the tag and the intact reading in registers. The compiler checks
+  every alternative for possible resource owners. Generic functions still
+  share one implementation. See [ValidatedReadings](samples/ValidatedReadings.fai).
 - A small integer recurrence such as `value + weight * score rest` can
   now run in constant stack space without allocating pending returns,
   even when the input list is shared. The compiler keeps wrapping
