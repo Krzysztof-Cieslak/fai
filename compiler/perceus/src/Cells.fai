@@ -21,6 +21,36 @@ let lookup n = if n = 0 then None else Some (n + 1)
 public checked : Int -> Result (Int * Int) Int
 let checked n = if n = 0 then Err 42 else Ok (n, n + 1)
 
+internal type Reading 'a =
+  | Measured 'a
+  | Missing
+
+// The caller keeps the reading across calls, so the only new cell a
+// boxed return would need is the outer Ok or Err.
+internal checkReading : Int -> Reading Int -> Result (Reading Int) Int
+let checkReading index reading = if index % 8 = 0 then Err index else Ok reading
+
+internal hold : Io.Temporary -> Result (Reading Io.Temporary) String
+let hold file = Ok (Measured file)
+
+internal defer : Io.Temporary -> Result Int (Reading (Unit -> Io.Temporary))
+let defer file = Err (Measured (fun _ -> file))
+
+internal convertReading : (Int -> Reading Int / 'e) -> Int -> Result (Reading Int) Int / 'e
+let convertReading f n = Result.map f (if n < 0 then Err n else Ok n)
+
+internal type Batch = { file : Io.Temporary, reading : Reading Int, value : Int }
+
+// Projecting one member consumes the batch. Its file must be gone by
+// the callback, even when only a tag and an owner cross the return.
+internal selectReading : (Unit -> Bool / 'e) -> Batch -> Result (Reading Int) Int / 'e
+let selectReading ready batch =
+  let reading = batch.reading
+  if ready () then Ok reading else Err 0
+
+internal mapReading : (Int -> Reading Int / 'e) -> Batch -> Result (Reading Int) Int / 'e
+let mapReading f batch = Result.map f (Ok batch.value)
+
 public difference : Int * Int -> Int
 let difference (a, b) = b - a
 

@@ -123,6 +123,11 @@ CASES = {
     "OwnedReturns": ("9223372036854775807\n-9223372036854775808:-9223372036854775808\n"
                      "same\n42:17:17!\nerror:17\n17:17\n17:17\n42\n171717\n"
                      "last\nvalue\n42:value:last\n2100000\n", "no-results"),
+    "ParameterizedResults": ("9223372036854775807\nerror -9223372036854775808\nmissing\ndistinct\nλ\nready\n"
+                             "mapper\ninput\nsuccess\n42\nmapper\ninput\nerror 41\n"
+                             "mapper\ninput\n41\nmapper\ninput\nfailure\nrecovered 42\n"
+                             "2\npair:9223372036854775807\nbits\nnone\n9223372036854775807\n6293505\n",
+                             "no-parameterized-results"),
     "Ranges": ("lo\nhi\n1\n2\n3\n6\n0\n4\n1\n50000\n", "no-fusion"),
     "Recursion": ("46368\n253\n2\n1\n2\n3\n312\n42\n-9223372036854775807\n8\n"
                   "0.125\n3\n2\n1\n0\n1\n2\n", "no-inline"),
@@ -630,6 +635,23 @@ def controls(name, enabled, disabled):
             off = disabled["native"][symbol]["entry"]
             check(on["returns"] == ["i64"] * width and on.get("tail", False) == (width > 2)
                   and off["returns"] == ["i64"], f"{symbol}: missing owned return or control")
+    elif name == "ParameterizedResults":
+        maps = {"Result.map", "Result.mapError"}
+        check(maps.isdisjoint(enabled["native"]) and maps <= disabled["native"].keys(),
+              "compatible maps should transfer the existing Result payload")
+        for run, width in ((enabled, 2), (disabled, 1)):
+            native = run["native"]
+            entry = native["ParameterizedResults.Source.read"]["entry"]
+            check(entry["returns"] == ["i64"] * width
+                  and entry["name"] in native["ParameterizedResults.sum"]["imports"],
+                  "the direct reading and its caller must use the same Result convention")
+            split = native["ParameterizedResults.Source.mapSplit"]["entry"]
+            check(split["returns"] == ["i64"] * (3 if width == 2 else 1),
+                  "mapping the success must preserve the split error")
+            for member in ("send", "choose"):
+                check(native[f"ParameterizedResults.Source.{member}"]["entry"]["returns"] == ["i64"],
+                      f"{member}: a generic or callback-bearing result must stay boxed")
+        check(savings >= 4097, "expected one fewer outer Result per reading")
     elif name == "State":
         on = enabled["native"]["State.make"]["entry"]
         off = disabled["native"]["State.make"]["entry"]

@@ -590,7 +590,7 @@ decision numbers. The compiler in this repository is maintained in Fai.
   proof checks all constructors of every reachable nonparameterized union,
   charging both types and variants to a finite budget. An active recursive
   edge reuses the enclosing obligation; the remaining fields and alternatives
-  still have to pass. Generic and incomplete declarations provide no evidence.
+  still have to pass. Incomplete declarations provide no evidence.
   Opaque application unions use their real Fai fields in the return proof;
   the external native ABI cannot provide a nominal union. Embedded opaque
   placeholders are excluded unless explicitly identified as values: URLs,
@@ -612,6 +612,28 @@ decision numbers. The compiler in this repository is maintained in Fai.
   resource before a later tag-only use. Generic and direct-Float payloads retain
   their established representation. Native foreign entries keep their original
   return transport, avoiding a redundant unpack/repack around host results.
+
+- For a nominal `Result` payload, the layout query can inspect a transparent
+  union with one value parameter. Its fields either store no part of the
+  parameter, require a resource-free argument, or fail the proof. Nested
+  applications compose these requirements. A field that can hold a closure
+  fails even if the closure is pure. An active unary declaration fails too:
+  a recursive occurrence can change the argument. A finished declaration
+  leaves the active set before checking its argument, so `Box (Box Int)`
+  is finite. Fields, alternatives and arguments share the 256-step budget
+  per side. Physical aliases remain private. The cached positive decision
+  names the complete result type. Generic signatures still use their shared
+  entry. The proof grants neither a loan nor permission to split the union.
+
+  The direct entry returns the union intact. An already boxed input can
+  stay boxed for ordinary reads. Multiple stored uses share a single
+  reconstruction. Up to sixteen outer `Ok` and `Err` arms can test the
+  tag once, retaining source order within each group. A saturated standard
+  `Result.map` or `mapError` can pass through the original words when the
+  layouts agree and its callback replaces a single word. Both operands
+  evaluate first. Removing a construction or call preserves consumption
+  of projected parameters, since unrelated siblings can have finalizers.
+  `no-parameterized-results` disables the additional return decisions.
 
 - Private workspace/example projects declare `[package] publish = false`.
   They retain ordinary checking and execution but cannot be release candidates.

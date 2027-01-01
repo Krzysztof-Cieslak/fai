@@ -451,6 +451,50 @@ let tagOnly rt path temp =
   let after = exists rt.fs path false
   Expect.all [before, Expect.isTrue "the payload was never extracted" ok, after]
 
+let heldReading rt path temp =
+  let result = Cells.hold temp
+  let before = exists rt.fs path true
+  let ok =
+    match result with
+    | Ok _ -> true
+    | Err _ -> false
+  let after = exists rt.fs path false
+  Expect.all [before, Expect.isTrue "only the success tag is read" ok, after]
+
+let deferredReading rt path temp =
+  let result = Cells.defer temp
+  let before = exists rt.fs path true
+  let failed =
+    match result with
+    | Ok _ -> false
+    | Err _ -> true
+  let after = exists rt.fs path false
+  Expect.all [before, Expect.isTrue "only the error tag is read" failed, after]
+
+mappedReading : Int -> Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let mappedReading n rt path temp =
+  let convert value =
+    let seen = rt.fs.temporaryPath temp
+    if seen = Ok path then Cells.Measured (42 / (value + 1)) else Cells.Missing
+  let result = Cells.convertReading convert n
+  let after = exists rt.fs path false
+  let expected = if n < 0 then Err n else Ok (Cells.Measured 14)
+  Expect.all [
+    Expect.isTrue "the conversion uses the captured file only on success" (result = expected),
+    after
+  ]
+
+readingSibling : Bool -> Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let readingSibling mapped rt path temp =
+  let gone _ =
+    match rt.fs.metadata path with
+    | Err why -> why.kind = FileSystem.NotFound
+    | Ok _ -> false
+  let convert n = if gone () then Cells.Measured n else Cells.Missing
+  let batch = { file = temp, reading = Cells.Measured 42, value = 42 }
+  let answer = if mapped then Cells.mapReading convert batch else Cells.selectReading gone batch
+  Expect.isTrue "the sibling file was released before the callback" (answer = Ok (Cells.Measured 42))
+
 type Cell =
   | Holding Io.Temporary
   | Vacant
@@ -502,6 +546,28 @@ let receive rt path channel _ =
 
 join : Concurrency -> (Unit -> 'a / 'e) -> Nursery -> 'a / { Concurrency | 'e }
 let join c work scope = c.await (c.spawn scope work)
+
+publishedReading : Test.Context -> Test.Check / { Concurrency }
+let publishedReading ctx =
+  let c = ctx.runtime.concurrency
+  let messages = c.channel 2
+  let high = Option.withDefault 0 (Int.fromString "9223372036854775807")
+  let low = high + 1
+  let first = Cells.checkReading 1 (Cells.Measured high)
+  let second = Cells.checkReading low Cells.Missing
+  let saved = [| first, second |]
+  let _ = c.send messages first
+  let _ = c.send messages second
+  let _ = c.close messages
+  let read _ =
+    match (c.recv messages, c.recv messages) with
+    | (Some (Ok (Cells.Measured n)), Some (Err e)) -> n = high && e = low
+    | _ -> false
+  let seen = c.scope (join c read)
+  Expect.all [
+    Expect.isTrue "both full-width payloads crossed the channel" seen,
+    Expect.isTrue "the sender kept both results" (saved = [| Ok (Cells.Measured high), Err low |])
+  ]
 
 transferred : Runtime -> Path -> Io.Temporary -> Test.Check / { Concurrency, FileSystem }
 let transferred rt path temp =
@@ -1596,6 +1662,13 @@ let tests = Test.describe "last use of native resources" [
   Test.test "cancellation keeps the callback alive through cleanup only" (withOwner cancelled),
   Test.test "a saved partial application releases its prefix on the final call" (withOwner saved),
   Test.test "a tag-only observation holds the complete resource-bearing Result" (withOwner tagOnly),
+  Test.test "a tag-only read keeps a handle stored in a generic field" (withOwner heldReading),
+  Test.test "a discarded generic error keeps its captured handle until the tag test" (withOwner deferredReading),
+  Test.test "a mapped reading releases its callback's file on return" (withOwner (mappedReading 2)),
+  Test.test "a failed reading discards the unused callback's file" (withOwner (mappedReading (-1))),
+  Test.test "returning a reading consumes its parent before the next effect" (withOwner (readingSibling false)),
+  Test.test "mapping a projected field releases its sibling before the callback" (withOwner (readingSibling true)),
+  Test.test "published readings share full-width success and error values" publishedReading,
   Test.test "a duplicated field survives the first consumption only" (withOwner aliased),
   Test.test "the selected reader retains its argument" (withOwner (discard true)),
   Test.test "the non-reading branch releases the unused argument on entry" (withOwner (discard false)),

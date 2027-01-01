@@ -190,8 +190,22 @@ let tests = Test.describe "owned native results" [
     layout "type Tree = | Leaf | Node Tree Tree\nmake : Tree -> Result Tree String\nlet make x = Ok x" Anf.Outcome),
   Test.test "unexamined alternatives may capture a resource" alternative,
   Test.test "hidden fields participate in the proof" alias,
-  Test.test "a generic union is outside the bounded proof" (fun _ ->
-    boxed "type Box 'a = | Box 'a\nmake : Int -> Result (Box Int) String\nlet make x = Ok (Box x)"),
+  Test.test "a concrete application transfers the intact union without a Result cell" (fun _ ->
+    layout "type Box 'a = | Box 'a\nmake : Int -> Result (Box Int) String\nlet make x = Ok (Box x)" Anf.Outcome),
+  Test.test "the same definition at an unknown argument keeps uniform storage" (fun _ ->
+    boxed "type Box 'a = | Box 'a\nmake : 'a -> Result (Box 'a) String\nlet make x = Ok (Box x)"),
+  Test.test "a phantom parameter does not specialize a generic entry" (fun _ ->
+    boxed "type Label 'a = | Label String\nmake : 'a -> Result (Label 'a) Int\nlet make _ = Ok (Label \"x\")"),
+  Test.test "a nested application in the error branch can travel opposite a split product" (fun _ ->
+    layout "type Box 'a = | Box 'a\nmake : String -> Result (Int * String) (Box (Box String))\nlet make s = Err (Box (Box s))" (Anf.Split 2 0)),
+  Test.test "a forwarded array of applications keeps the original Result" (fun _ ->
+    boxed "type Box 'a = | Box 'a\nmake : Array (Box String) -> Result (Array (Box String)) Int\nlet make a = Ok a"),
+  Test.test "the additional proof does not split a new product" (fun _ ->
+    boxed "type Box 'a = | Box 'a\nmake : String -> Result (Box String * Int) Int\nlet make s = Ok (Box s, 1)"),
+  Test.test "a generic Float field still occupies one uniform slot" (fun _ ->
+    layout "type Box 'a = | Box 'a\nmake : Float -> Result (Box Float) String\nlet make x = Ok (Box x)" Anf.Outcome),
+  Test.test "an application inside an ordinary pair does not change the pair convention" (fun _ ->
+    boxed "type Box 'a = | Box 'a\nmake : Int -> String * List (Box Int)\nlet make x = (\"hey\", [Box x])"),
   Test.test "each nullary constructor has a cost" many,
   Test.test "the aggregate proof stops at its budget" budget,
   Test.test "both controls keep the ordinary fallback" control,

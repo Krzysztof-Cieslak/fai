@@ -1,0 +1,37 @@
+module ValidatedReadings
+
+/// A sensor can report that a measurement is outside its range without
+/// inventing a numeric value for it.
+public type Reading 'a =
+  | BelowRange
+  | Measured 'a
+  | AboveRange
+
+/// LOW and HIGH are valid readings. Keep malformed input in the error.
+public parse : String -> Result (Reading Int) String
+let parse text =
+  match text with
+  | "LOW" -> Ok BelowRange
+  | "HIGH" -> Ok AboveRange
+  | _ ->
+    match Int.fromString text with
+    | Some n -> Ok (Measured n)
+    | None -> Err text
+example: parse "LOW" = Ok BelowRange
+example: parse "HIGH" = Ok AboveRange
+example: parse "-12" = Ok (Measured (-12))
+example: parse "12°C" = Err "12°C"
+example: parse "" = Err ""
+forall n: parse (Int.toString n) = Ok (Measured n)
+
+let describe text =
+  match parse text with
+  | Ok BelowRange -> "below range"
+  | Ok (Measured n) -> Int.toString n ++ "°C"
+  | Ok AboveRange -> "above range"
+  | Err input -> "invalid reading: " ++ input
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let readings = ["LOW", "-12", "0", "HIGH", "?"]
+  rt.console.writeLine (String.join ", " (List.map describe readings))

@@ -335,6 +335,12 @@ let results _ =
   let source = "f : Int -> Result (Int * Int) String\nlet f n = Ok (n, n + $)"
   history "no-results" { enabled with results = false } source (layout (Anf.Split 2 0))
 
+let parameterizedResults _ =
+  let source = "type Box 'a = | Box 'a\nf : Int -> Result (Box Int) Int\nlet f n = Ok (Box (n + $))"
+  history "no-parameterized-results" { enabled with
+    parameterizedResults = false
+  } source (layout Anf.Outcome)
+
 let spread _ =
   history "no-spread" { enabled with
     spread = false
@@ -397,6 +403,7 @@ let tests = Test.describe "incremental optimization controls" [
   Test.test "the native pool path keeps the loop's allocation local" native,
   Test.test "an immediate Option payload needs no wrapper" niche,
   Test.test "a pair payload can return with a separate Result tag" results,
+  Test.test "a concrete unary union can travel with a separate Result tag" parameterizedResults,
   Test.test "non-tail results use private contexts without changing the signature" returns,
   Test.test "each consumed list cell can supply the next output cell" reuse,
   Test.test "a shadow proof adds a check only at the proven access" shadow,

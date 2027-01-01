@@ -1,0 +1,134 @@
+module ParameterizedResultEditTests
+
+let producer = Global.name "B" "make"
+
+let client = Global.name "C" "check"
+
+let other = Global.name "C" "other"
+
+let paths = ["A", "B", "C", "H"]
+
+let worker = FunctionalBackend.WorkerUnit NativeTarget.LinuxX64
+
+let put name source = FunctionalBackend.put name (Bytes.fromString source)
+
+let hidden field = put "H" ("module H\npublic opaque type Secret = " ++ field)
+
+let start =
+  let db = hidden "String" (FunctionalBackend.empty 2048)
+  let api =
+    "module B\npublic make : String -> Result (A.Box String) Int\nlet make s = Ok (A.Value s)"
+  let use =
+    "module C\nlet check s = match B.make s with | Ok _ -> true | Err _ -> false\nlet other n = n + 1"
+  put "C" use (put "B" api db)
+
+let build source db =
+  let run = FunctionalWorkspace.run ScalarWorkspace.Objects paths (put "A" source db)
+  let request r id =
+    let (next, _) = FunctionalWorkspace.demand (worker id) r
+    next
+  if List.isEmpty run.output.diagnostics then
+    List.foldl request run [producer, client, other]
+  else
+    run
+
+let unit run id =
+  let (_, reply) = Query.get (worker id) run.db
+  match (reply.result, Dict.get (Global.text id) run.output.objects) with
+  | (Ok (FunctionalBackend.Encoded text), Some batch) ->
+    if MachineJson.jitUnit NativeTarget.LinuxX64 batch = text then Some text else None
+  | _ -> None
+
+let clean source run =
+  let fresh = build source start
+  let same id = Option.isSome (unit run id) && unit run id = unit fresh id
+  run.output = fresh.output && List.all same [producer, client, other]
+
+let shape run =
+  let (_, reply) = Query.get (FunctionalBackend.Convention producer) run.db
+  match reply.result with
+  | Ok (FunctionalBackend.Abi facts) -> Some facts.shape.output
+  | _ -> None
+
+let ran run key = List.member key run.trace.runs
+
+let reused run id =
+  not (ran run (FunctionalBackend.Lower id) || ran run (FunctionalBackend.Object id) || ran run (worker id))
+
+let declaration ty = "module A\npublic type Box 'a = | Value 'a | Other " ++ ty
+
+let safe = declaration "Int"
+
+let resource = declaration "(Unit -> String)"
+
+let change _ =
+  let first = build safe start
+  let edit = build resource first.db
+  let back = build safe edit.db
+  let rebuilt id =
+    ran edit (FunctionalBackend.Object id) && ran edit (worker id) && unit first id <> unit edit id
+  let inference = FunctionalBackend.Frontend (FunctionalQueries.Infer [client])
+  Expect.all [
+    Expect.isTrue "an unused constructor changes both sides of the call" (shape first = Some Anf.Outcome && shape edit = Some Anf.Word && rebuilt producer && rebuilt client),
+    Expect.isTrue "only clients of the changed layout need new code" (reused edit other && not (ran edit inference)),
+    Expect.isTrue "the changed convention agrees with a clean build" (clean resource edit),
+    Expect.isTrue "restoring the field recovers both objects and worker units" (back.output = first.output && clean safe back)
+  ]
+
+let alias _ =
+  let source = declaration "H.Secret"
+  let first = build source start
+  let altered = hidden "(Unit -> String)"
+  let edit = build source (altered first.db)
+  let fresh = build source (altered start)
+  let back = build source (hidden "String" edit.db)
+  Expect.all [
+    Expect.isTrue "the private alias remains nominal in the source signature" (first.output.signatures = edit.output.signatures && shape first = Some Anf.Outcome && shape edit = Some Anf.Word),
+    Expect.isTrue "the physical proof follows the hidden representation" (edit.output = fresh.output && unit edit client = unit fresh client && unit edit client <> unit first client),
+    Expect.isTrue "the original layout and instructions are recovered" (back.output = first.output && clean source back)
+  ]
+
+let stable _ =
+  let first = build safe start
+  let revised = declaration "Bytes"
+  let edit = build revised first.db
+  let moved = build ("// λ\n" ++ revised) edit.db
+  let old = build safe first.db
+  Expect.all [
+    Expect.isTrue "the result convention cuts off an equivalent alternative edit" (shape first = Some Anf.Outcome && clean revised edit && reused edit client && unit first client = unit edit client),
+    Expect.isTrue "moving source positions preserves the emitted program" (reused moved producer && reused moved client && moved.output.objects = first.output.objects),
+    Expect.isTrue "a retained snapshot stays warm" (old.output = first.output && old.trace.runs = [] && old.trace.edges = 0)
+  ]
+
+let repair _ =
+  let first = build safe start
+  let bad = declaration "Unknown"
+  let broken = build bad first.db
+  let repaired = build resource broken.db
+  let restored = build safe repaired.db
+  Expect.all [
+    Expect.isTrue "an invalid alternative cannot leave a callable object" (not (List.isEmpty broken.output.diagnostics) && Dict.isEmpty broken.output.objects && broken.output = (build bad start).output),
+    Expect.isTrue "repair must discard the original permission" (shape repaired = Some Anf.Word && clean resource repaired),
+    Expect.isTrue "revert agrees with the original snapshot" (restored.output = first.output && clean safe restored)
+  ]
+
+let churn _ =
+  let cycle db =
+    let before = build safe db
+    let after = build resource before.db
+    (after.db, shape before = Some Anf.Outcome && shape after = Some Anf.Word)
+  let (first, ok) = cycle start
+  let step (db, valid) _ =
+    let (next, changed) = cycle db
+    (next, valid && changed && Query.retained next = Query.retained first)
+  let (last, valid) = List.foldl step (first, ok) (List.range 0 16)
+  Expect.isTrue "repeated reversals keep a fixed number of cached facts" (valid && clean safe (build safe last))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "parameterized result edits" [
+  Test.test "an alternative can add a finalizer without changing the signature" change,
+  Test.test "an opaque alias can hide a new resource across files" alias,
+  Test.test "equivalent alternative edits stop before the caller" stable,
+  Test.test "a malformed declaration can be repaired with a different layout" repair,
+  Test.test "the same two decisions do not grow query storage" churn
+]

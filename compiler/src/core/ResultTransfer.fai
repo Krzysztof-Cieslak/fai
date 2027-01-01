@@ -1,0 +1,68 @@
+module ResultTransfer
+
+// Restrict the extra lowering to results whose intact union needed a
+// parameterized proof. The ordinary Result and collection rules stand alone.
+internal selected : FunctionInfo.Typed -> Int -> Bool
+let selected typed site =
+  let results = typed.layouts.parameterizedResults
+  not (Set.isEmpty results) && Set.member (Dict.getOr Poly.unit site typed.types) results
+
+// Removing the Result cell must preserve the original consumption of
+// projected arguments. Their unselected siblings may own resources.
+internal construction : FunctionInfo.Typed -> Int -> Anf.Builder -> Anf.Builder
+let construction typed site builder =
+  if selected typed site then Anf.replacingCall builder else builder
+
+// Disjoint outer tags allow one transfer of the payload into each branch.
+// Preserve source order within each tag. A whole-result binder or an outer
+// or-pattern must still see the original input and the remaining arms.
+let separate arm groups =
+  match (arm.pattern, groups) with
+  | (Functional.Pattern _ (Functional.Case { binding = "Ok", scope = "Prelude" } [inner]), Some (ok, error)) ->
+    Some ({ arm with pattern = inner } :: ok, error)
+  | (Functional.Pattern _ (Functional.Case { binding = "Err", scope = "Prelude" } [inner]), Some (ok, error)) ->
+    Some (ok, { arm with pattern = inner } :: error)
+  | _ -> None
+
+internal groups : List Functional.Arm -> Option (List Functional.Arm * List Functional.Arm)
+let groups arms =
+  let count = List.length arms
+  if count < 3 || count > 16 then
+    None
+  else
+    match List.foldr separate (Some ([], [])) arms with
+    | Some (_ :: _, _ :: _) as groups -> groups
+    | _ -> None
+
+internal branches : Int -> Int -> Int -> Anf.Builder -> Anf.Label * Anf.Label * Anf.Builder
+let branches site input tag builder =
+  let (actual, a) = Anf.add site Anf.Raw (Anf.Tag input TagLayout.General) builder
+  let (expected, b) = Anf.add site Anf.Raw (Anf.Literal tag) a
+  let (test, c) = Anf.add site Anf.Word (Anf.Compare "=" actual expected) b
+  let (yes, d) = Anf.reserve [] c
+  let (no, e) = Anf.reserve [] d
+  (yes, no, Anf.branch test yes no e)
+
+// A uniform callback can replace a single owner. On the skipped path the
+// other alternative keeps all its words, including a split product.
+internal compatible : Anf.Rep -> Int -> Bool
+let compatible rep tag =
+  match rep with
+  | Anf.Outcome -> true
+  | Anf.Split ok error -> Anf.payload ok error tag = Anf.Word
+  | _ -> false
+
+// Both operands have run in order. Invoke the existing callback only on
+// the selected path, with the same uniform argument and result as Result.map.
+internal map : Int -> Anf.Rep -> Int -> Int -> Int -> Anf.Builder -> Int * Anf.Builder
+let map site rep tag callback input builder =
+  let charged = Anf.replacingCall { builder with budget = builder.budget - 8 }
+  let (change, keep, split) = branches site input tag charged
+  let (join, a) = Anf.reserve [rep] split
+  let pick = if rep = Anf.Outcome then Anf.Payload input else Anf.Unpack input tag
+  let (word, b) = Anf.add site Anf.Word pick (Anf.enter change a)
+  let (result, c) = Anf.add site Anf.Word (Anf.Apply callback [word]) b
+  let (next, d) = Anf.add site rep (Anf.Tagged tag result) c
+  let e = Anf.jump join [next] d
+  let done = Anf.jump join [input] (Anf.enter keep e)
+  (Option.withDefault (-1) (List.head join.params), Anf.enter join done)

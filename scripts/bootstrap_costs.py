@@ -37,6 +37,7 @@ CONTROLS = {
     "no-native": ("FixedSpaceTests", "a decimal prefix read"),
     "no-options": ("PerceusTests", "a direct present option"),
     "no-ordered-list-fold": ("FixedSpaceTests", "a materialized list fold keeps its Float accumulator"),
+    "no-parameterized-results": ("PerceusTests", "checking a retained reading"),
     "no-partial-list-fold": ("FixedSpaceTests", "a partial fold keeps its scale"),
     "no-results": ("PerceusTests", "an immediately matched pair"),
     "no-reuse": ("PerceusTests", "mapping fifty unique cells"),

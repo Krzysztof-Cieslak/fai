@@ -63,10 +63,13 @@ let variant ctx site ctor args builder =
   match (rep, args) with
   | (Anf.Niche, []) | (Anf.PointerOption, []) -> Anf.add site rep Anf.EmptyOption builder
   | (Anf.Niche, [arg]) | (Anf.PointerOption, [arg]) | (Anf.Outcome, [arg]) ->
-    let (owner, next) = Anf.coerce site Anf.Word arg builder
+    let first =
+      if rep = Anf.Outcome then ResultTransfer.construction ctx.typed site builder else builder
+    let (owner, next) = Anf.coerce site Anf.Word arg first
     Anf.add site rep (Anf.Tagged head.tag owner) next
   | (Anf.Split ok error, [arg]) ->
-    let (owner, next) = Anf.coerce site (Anf.payload ok error head.tag) arg builder
+    let first = ResultTransfer.construction ctx.typed site builder
+    let (owner, next) = Anf.coerce site (Anf.payload ok error head.tag) arg first
     Anf.add site rep (Anf.Tagged head.tag owner) next
   | _ -> cell site head.tag (TagLayout.scalars ctor) args builder
 
@@ -596,6 +599,15 @@ let saturated ctx names site head name target inputs builder =
   let ty = Dict.getOr (Poly.Parameter 0) site ctx.typed.types
   match (NativeRule.select name ty inputs, ctx.options.inline, name, inputs) with
   | (Some (code, ordered), _, _, _) -> NativeRule.emit site code ordered builder
+  | (None, true, { binding = (("map" | "mapError") as method), scope = "Result" }, [callback, input]) ->
+    let tag = if method = "map" then 0 else 1
+    let map =
+      ctx.options.callbacks && ctx.options.fusion && builder.budget >= 8 && Set.member ty ctx.typed.layouts.parameterizedResults
+    let rep = if map then Anf.layoutFor ctx.typed.layouts ctx.options ty else Anf.Word
+    if ResultTransfer.compatible rep tag && Dict.get input builder.repr = Some rep then
+      ResultTransfer.map site rep tag callback input builder
+    else
+      direct ctx names site head name target inputs builder
   | (None, true, { binding = "isEmpty", scope = "Bytes" }, [_]) ->
     let (size, a) = NativeRule.emit site DataOp.ByteLength inputs (Anf.replacingCall builder)
     let (zero, b) = Anf.add site Anf.Raw (Anf.Literal 0) a
@@ -1014,7 +1026,13 @@ let value ctx names site builder =
     | (Some Anf.Word, Anf.Outcome) | (Some Anf.Word, Anf.Split _ _) ->
       match op with
       | Functional.Local _ | Functional.Alias _ | Functional.Branch _ _ _ -> (id, next)
-      | _ -> Anf.coerce site wanted id next
+      | _ ->
+        // A generic or first-class producer has already built its Result.
+        // Leave the cell intact until a direct return requires the lanes.
+        if ResultTransfer.selected ctx.typed site then
+          (id, next)
+        else
+          Anf.coerce site wanted id next
     | _ -> Anf.coerce site wanted id next
 
 // The pending function is v -> offset + scale * v in wrapping Int
@@ -1216,6 +1234,20 @@ let choice ctx names dest input arms builder =
   | Some recipe -> optional ctx names dest input recipe builder
   | None -> ordinaryChoice ctx names dest input arms builder
 
+let matchValue ctx names dest site arg arms builder =
+  let (observed, ready) = MatchLower.observe ctx.typed.targets site arg arms builder
+  cases ctx names dest (Whole arg observed) arms ready
+
+// Repeated Ok/Err patterns otherwise acquire the same owner on each
+// failed inner test. The selected branch consumes the one uniform word.
+let matchResult ctx names dest site arg ok error builder =
+  let branch arms label state =
+    let (word, next) = Anf.project site arg 0 1 (Anf.enter label state)
+    matchValue ctx names dest site word arms next
+  let (yes, no, split) = ResultTransfer.branches site arg 0 builder
+  let done = branch ok yes split
+  branch error no done
+
 ordinaryChoice : Context -> EnvMap -> Destination -> Int -> List Functional.Arm -> Build -> Build
 let ordinaryChoice ctx names dest input arms builder =
   let simplified =
@@ -1255,8 +1287,14 @@ let ordinaryChoice ctx names dest input arms builder =
             else
               value ctx names input builder
           | _ -> value ctx names input builder
-      let (observed, ready) = MatchLower.observe ctx.typed.targets input arg arms next
-      cases ctx names dest (Whole arg observed) arms ready
+      let groups =
+        if ResultTransfer.selected ctx.typed input && Dict.get arg next.repr = Some Anf.Outcome then
+          ResultTransfer.groups arms
+        else
+          None
+      match groups with
+      | Some (ok, error) -> matchResult ctx names dest input arg ok error next
+      | None -> matchValue ctx names dest input arg arms next
 
 recursive : Context -> Int -> Option (List Int)
 let recursive ctx site =

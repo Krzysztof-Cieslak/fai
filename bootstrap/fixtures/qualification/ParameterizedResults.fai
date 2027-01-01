@@ -1,0 +1,116 @@
+module ParameterizedResults
+
+module Source =
+  type Reading 'a =
+    | Number 'a
+    | Missing
+
+  read : Int -> Result (Reading Int) Int
+  let read i = if i = -1 then Ok Missing else if i % 8 = 0 then Err i else Ok (Number i)
+
+  send : 'a -> Result (Reading 'a) String
+  let send value = Ok (Number value)
+
+  type Choice 'a =
+    | Label 'a
+    | Pending (Unit -> String)
+
+  choose : String -> Result (Choice String) Int
+  let choose s = Ok (Label s)
+
+  let mapper label =
+    let _ = stdConsole.writeLine "mapper"
+    fun n ->
+      let _ = stdConsole.writeLine label
+      Number (n + 1)
+
+  let attempt good =
+    let _ = stdConsole.writeLine "input"
+    if good then Ok 41 else Err 41
+
+  let success good = Result.map (mapper "success") (attempt good)
+
+  let failure good = Result.mapError (mapper "failure") (attempt good)
+
+  split : Bool -> Result Int (Int * String)
+  let split good = if good then Ok 2 else Err (9223372036854775807, "pair")
+
+  let mapSplit good = Result.map Number (split good)
+
+  bits : Int -> Result (Reading Float) Int
+  let bits n = Ok (Number (Float.fromBits n))
+
+  optional : Option Int -> Result (Reading (Option Int)) Int
+  let optional n = Ok (Number n)
+
+let sum n total =
+  if n <= 0 then
+    total
+  else
+    match Source.read n with
+    | Ok (Source.Number i) -> sum (n - 1) (total + i)
+    | Ok Source.Missing -> -1
+    | Err i -> sum (n - 1) (total - i)
+
+let call f x = f x
+
+let report result =
+  match result with
+  | Ok (Source.Number n) -> Int.toString n
+  | Ok Source.Missing -> "missing"
+  | Err n -> "error " ++ Int.toString n
+
+let recover good =
+  match Source.failure good with
+  | Err (Source.Number 0) -> "zero"
+  | Ok n -> Int.toString n
+  | Err (Source.Number n) -> "recovered " ++ Int.toString n
+  | Err Source.Missing -> "missing"
+
+let split good =
+  match Source.mapSplit good with
+  | Ok (Source.Number n) -> Int.toString n
+  | Ok Source.Missing -> "bad"
+  | Err (n, label) -> label ++ ":" ++ Int.toString n
+
+let bits word =
+  match Source.bits word with
+  | Ok (Source.Number n) -> Float.toBits n = word
+  | Ok Source.Missing -> false
+  | Err _ -> false
+
+let nested arg =
+  match Source.optional arg with
+  | Ok (Source.Number None) -> "none"
+  | Err _ -> "bad"
+  | Ok (Source.Number (Some n)) -> Int.toString n
+  | Ok Source.Missing -> "bad"
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let print = rt.console.writeLine
+  let first = Source.read 9223372036854775807
+  let second = call Source.read (-9223372036854775808)
+  let saved = [| first, second |]
+  let _ = print (report first)
+  let _ = print (report second)
+  let _ = print (report (Source.read (-1)))
+  let _ = print (if saved = [| second, first |] then "bad" else "distinct")
+  let _ =
+    match Source.send "λ" with
+    | Ok (Source.Number s) -> print s
+    | _ -> print "bad"
+  let _ =
+    match Source.choose "ready" with
+    | Ok (Source.Label s) -> print s
+    | _ -> print "bad"
+  let _ = print (report (Source.success true))
+  let _ = print (report (Source.success false))
+  let _ = print (recover true)
+  let _ = print (recover false)
+  let _ = print (split true)
+  let _ = print (split false)
+  let _ = print (if bits (-9223372036854775808) && bits 0x7ff8000000000001 then "bits" else "bad")
+  let _ = print (nested None)
+  let _ = print (nested (Some 9223372036854775807))
+  print (Int.toString (sum 4097 0))

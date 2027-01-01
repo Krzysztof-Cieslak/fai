@@ -530,6 +530,54 @@ class NativeControls(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "allocation savings"):
             verify.controls("OwnedReturns", enabled, disabled)
 
+    def reading_results(self):
+        def sample(width):
+            name = f"reader{width}"
+            source = "ParameterizedResults.Source."
+            native = {source + "read": {"entry": {"name": name, "returns": ["i64"] * width}},
+                      source + "mapSplit": {"entry": {"returns": ["i64"] * (3 if width == 2 else 1)}},
+                      source + "send": {"entry": {"returns": ["i64"]}},
+                      source + "choose": {"entry": {"returns": ["i64"]}},
+                      "ParameterizedResults.sum": {"imports": [name]}}
+            if width == 1:
+                native.update({"Result.map": {}, "Result.mapError": {}})
+            return {"native": native, "counters": {"allocations": 4100 if width == 1 else 3},
+                    "signatures": "t", "locals": "l"}
+        return sample(2), sample(1)
+
+    def test_concrete_application_removes_outer_result(self):
+        verify.controls("ParameterizedResults", *self.reading_results())
+
+    def test_mapped_results_must_reach_the_selected_branch(self):
+        enabled, disabled = self.reading_results()
+        enabled["native"]["Result.mapError"] = {}
+        with self.assertRaisesRegex(ValueError, "compatible maps"):
+            verify.controls("ParameterizedResults", enabled, disabled)
+
+    def test_an_old_caller_cannot_consume_the_new_result(self):
+        enabled, disabled = self.reading_results()
+        enabled["native"]["ParameterizedResults.sum"]["imports"] = ["reader1"]
+        with self.assertRaisesRegex(ValueError, "caller"):
+            verify.controls("ParameterizedResults", enabled, disabled)
+
+    def test_a_stored_function_prevents_payload_transfer(self):
+        enabled, disabled = self.reading_results()
+        enabled["native"]["ParameterizedResults.Source.choose"]["entry"]["returns"].append("i64")
+        with self.assertRaisesRegex(ValueError, "choose"):
+            verify.controls("ParameterizedResults", enabled, disabled)
+
+    def test_a_mapped_branch_cannot_drop_a_word_of_the_other_payload(self):
+        enabled, disabled = self.reading_results()
+        enabled["native"]["ParameterizedResults.Source.mapSplit"]["entry"]["returns"].pop()
+        with self.assertRaisesRegex(ValueError, "split error"):
+            verify.controls("ParameterizedResults", enabled, disabled)
+
+    def test_reconstructing_the_result_after_every_read_does_not_qualify(self):
+        enabled, disabled = self.reading_results()
+        enabled["counters"]["allocations"] += 1
+        with self.assertRaisesRegex(ValueError, "outer Result"):
+            verify.controls("ParameterizedResults", enabled, disabled)
+
     def test_private_edit_must_change_its_emitted_caller(self):
         baseline = {"output": {"signatures": "t", "objects": {"M.f": {"object": "original"}},
                                "executable": "before"}}

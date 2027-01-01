@@ -98,6 +98,17 @@ let checked n =
   | Ok (x, y) -> x + y
   | Err code -> code
 
+let readings reading n total =
+  if n <= 0 then
+    total
+  else
+    match Cells.checkReading n reading with
+    | Ok (Cells.Measured value) -> readings reading (n - 1) (total + value)
+    | Ok Cells.Missing -> -1
+    | Err code -> readings reading (n - 1) (total - code)
+
+let checkedReadings n = readings (Cells.Measured n) n 0
+
 let duplicate n =
   let x = 4611686018427387903 + n
   Cells.difference (x, x)
@@ -246,6 +257,7 @@ let select key =
   | "nextState" -> Some nextState
   | "lookup" -> Some lookup
   | "checked" -> Some checked
+  | "checkedReadings" -> Some checkedReadings
   | "duplicate" -> Some duplicate
   | "confined" -> Some confined
   | "escaping" -> Some escaping
