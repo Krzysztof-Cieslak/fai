@@ -1,9 +1,9 @@
 # Shared SQL access for Fai
 
-Version **0.1.1** · Requires **Fai 0.1.x or 0.2.x** · [Changelog](changelog.md)
+Version **0.1.2** · Requires **Fai 0.1.x, 0.2.x or 0.3.x** · [Changelog](changelog.md)
 
 ```sh
-fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/sql --as sql --version '^0.1.1'
+fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/sql --as sql --version '^0.1.2'
 ```
 
 `Sql` and `SqlDecode` are a driver-independent source library. SQL text and
