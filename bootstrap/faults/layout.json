@@ -122,10 +122,21 @@
     }
   },
   {
-    "module": "NativeFunction",
+    "module": "LoopFields",
+    "fault": "Separate a tag even when doing so moves the unused payload's release",
+    "before": "if Dict.getOr 0 root uses <= 1 then",
+    "after": "if Dict.getOr 0 root uses < 1 then",
+    "tests": {
+      "LoopFieldTests": [
+        "a tag-only state retains the entry release order"
+      ]
+    }
+  },
+  {
+    "module": "NativeCount",
     "fault": "Release product fields in forward order",
-    "before": "List.foldr action builder (List.take count (lanes reg id))",
-    "after": "List.foldl (fun acc lane -> action lane acc) builder (List.take count (lanes reg id))",
+    "before": "List.foldr NativeOps.drop state words",
+    "after": "List.foldl (fun acc lane -> NativeOps.drop lane acc) state words",
     "tests": {
       "LocalCellTests": [
         "an unobserved group releases all its fields in reverse order"
@@ -135,8 +146,8 @@
   {
     "module": "NativeFields",
     "fault": "Release the unselected components of a transferred product in forward order",
-    "before": "List.foldr keep (registers, builder)",
-    "after": "List.foldl (fun state pair -> keep pair state) (registers, builder)",
+    "before": "List.foldr keep (registers, [])",
+    "after": "List.foldl (fun state pair -> keep pair state) (registers, [])",
     "tests": {
       "LocalCellTests": [
         "reverse-order field release follows the intervening operation"
