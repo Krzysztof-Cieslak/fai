@@ -149,6 +149,7 @@ LocalityTests	test	a loop input may be from an earlier iteration
 LocalityTests	test	collecting sites preserves the owned definition
 LocalityTests	test	deep construction preserves all sites at the depth limit
 LocalityTests	test	the reuse entry and its lifted function each get one report
+LoopFieldTests	test	a tag-only state retains the entry release order
 LowerBoundaryTests	test	only user pipelines reduce to their operations
 LowerBoundaryTests	test	the automatic module keeps its scalar expansion
 MatchLowerTests	test	independent choices have linear lowered size
