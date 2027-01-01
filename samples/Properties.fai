@@ -16,6 +16,13 @@ let mirror xs = List.reverse xs
 example: mirror [1, 2, 3] = [3, 2, 1]
 forall xs: mirror (mirror xs) = xs
 
+/// A generator returns the seed for the next draw. Replaying the same
+/// size and seed reproduces the same values, including their order.
+public draw : Test.Size -> Test.Seed -> List Int * Test.Seed
+let draw size seed = (Test.list Test.int).gen size seed
+example: match draw 7 42 with
+| (items, _) -> items = [-6, -4, 2, 3, -3]
+
 /// Clamp a number up to zero.
 public atLeastZero : Int -> Int
 let atLeastZero n = if n < 0 then 0 else n

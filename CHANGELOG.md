@@ -186,6 +186,10 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Large `Test.list` draws no longer exhaust the native stack while
+  building the list. Generated values, element order and the returned
+  seed are unchanged. This also covers lists used to generate arrays
+  and recursive collection fields.
 - Non-blocking TCP connects on Windows now check `SO_CONNECT_TIME` instead of
   trusting `peer_addr`, avoiding premature `WSAENOTCONN` (`os error 10057`)
   failures on the first send. Reactor registration also publishes the socket

@@ -214,13 +214,14 @@ public unit : Arbitrary Unit
 let unit = { gen = fun size seed -> ((), seed), show = fun u -> "()", shrink = fun u -> [] }
 example: unit.show () = "()"
 
-let buildList elemGen size n seed =
+// Draw in seed order, then reverse the private list once. Each step
+// passes the next seed directly, including the last draw.
+let buildList elemGen size n seed reversed =
   if n <= 0 then
-    ([], seed)
+    (List.reverse reversed, seed)
   else
     let (x, s2) = elemGen size seed
-    let (rest, s3) = buildList elemGen size (n - 1) s2
-    (x :: rest, s3)
+    buildList elemGen size (n - 1) s2 (x :: reversed)
 
 // Shrink a list toward shorter lists (drop the head, empty it) and by shrinking
 // its head element.
@@ -236,7 +237,7 @@ public list : Arbitrary 'a -> Arbitrary (List 'a)
 let list elem =
   let g size seed =
     let (n, s2) = upTo size seed
-    buildList elem.gen size n s2
+    buildList elem.gen size n s2 []
   { gen = g, show = showList elem.show, shrink = shrinkList elem.shrink }
 example: (list int).show [1, 2] = "[1, 2]"
 
@@ -252,7 +253,7 @@ recList : Arbitrary 'a -> Arbitrary (List 'a)
 let recList elem =
   let g size seed =
     let (n, s2) = upTo size seed
-    buildList elem.gen (size / (n + 1)) n s2
+    buildList elem.gen (size / (n + 1)) n s2 []
   { gen = g, show = showList elem.show, shrink = shrinkList elem.shrink }
 
 // Bridge a `List` arbitrary to an `Array` one (generate/shrink the list, convert

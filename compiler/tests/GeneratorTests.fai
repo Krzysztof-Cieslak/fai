@@ -234,8 +234,55 @@ let budget count op =
 
 let ranks = Dict.fromList [(Poly.int, 1), (rose, 3), (Poly.bool, 2)]
 
+// A draw in [-width,width] consumes the same seed and has the same
+// range width as the length draw for a list of size 2 * width.
+let listOrder (n, bits) =
+  let width = Int.and n 63
+  let size = 2 * width
+  let seed = Float.toBits bits
+  let base = Test.int
+  let (draw, first) = base.gen width seed
+  let length = draw + width
+  let next i = first + i * (size + 1)
+  let counter = { base with gen = fun k s -> (s, s + k + 1) }
+  let (values, last) = (Test.list counter).gen size seed
+  Expect.all [
+    Expect.equal (Test.list Test.int).show (List.map next (List.range 0 length)) values,
+    Expect.equal Int.toString (next length) last
+  ]
+
+let emptyList _ =
+  let base = Test.int
+  let unused = { base with gen = fun _ _ -> (1 / 0, 0) }
+  let (_, first) = base.gen 0 42
+  let (values, last) = (Test.list unused).gen 0 42
+  Expect.isTrue "only the length draw advances the seed" (List.isEmpty values && first = last)
+
+let listAndArray _ =
+  let (values, seed) = (Test.list Test.int).gen 7 42
+  let (array, next) = (Test.array Test.int).gen 7 42
+  Expect.all [
+    Expect.equal (Test.list Test.int).show [-6, -4, 2, 3, -3] values,
+    Expect.equal Int.toString (-5382687378899015512) seed,
+    Expect.isTrue "arrays preserve the generated order and seed" (Array.toList array = values && next = seed)
+  ]
+
+let divided _ =
+  let base = Test.int
+  let sized = { base with gen = fun size seed -> (size, seed) }
+  let (_, first) = base.gen 0 42
+  let (items, last) = (Test.vector sized).gen 7 42
+  Expect.all [
+    Expect.equal (Test.list Test.int).show [1, 1, 1, 1, 1] (Vector.toList items),
+    Expect.equal Int.toString first last
+  ]
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "property generators" [
+  Test.test "an empty list never invokes the element generator" emptyList,
+  Test.test "seeded lists and arrays retain the original draws" listAndArray,
+  Test.test "collection generators divide the size among their elements" divided,
+  Test.property "list draws thread a custom generator seed in order" (Test.tuple2 Test.int Test.floatAll) listOrder,
   Test.test "extract the type of a complete generator" element,
   Test.test "reject an open generator record" (badRow true),
   Test.test "reject a renderer returning an integer" (badRow false),
