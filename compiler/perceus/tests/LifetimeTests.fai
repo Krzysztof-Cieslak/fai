@@ -1404,6 +1404,42 @@ type ObservedItem = { file : Io.Temporary, observe : Int -> Int / { FileSystem }
 readItem : Int -> ObservedItem -> Int / { FileSystem }
 let readItem n item = item.observe n
 
+type SuspendedItem = { file : Io.Temporary, observe : Int -> Int / { Concurrency, FileSystem } }
+
+readAfter : Int -> Int -> SuspendedItem -> Int / { Concurrency, FileSystem }
+let readAfter offset n item = item.observe (offset + n)
+
+readSaved : SuspendedItem -> Int -> Int -> Int / { Concurrency, FileSystem }
+let readSaved item n offset = item.observe (offset + n)
+
+// The observer never closes over the file. The record must keep its
+// sibling live until the application returns, even while the task parks.
+prefixWait : Bool -> Runtime -> Path -> Io.Temporary -> Nursery -> Test.Check / { Concurrency, FileSystem }
+let prefixWait saved rt path temp nursery =
+  let c = rt.concurrency
+  let ready = c.channel 1
+  let resume = c.channel 1
+  let worker = c.spawn nursery (waitForReader rt path ready resume)
+  let observe n =
+    let _ = c.send ready ()
+    let _ = c.recv resume
+    match rt.fs.metadata path with
+    | Ok _ -> n
+    | Err _ -> -1
+  let item = { file = temp, observe = observe }
+  let offset = 2
+  let answer =
+    if saved then
+      let xs = [offset]
+      List.foldl (readSaved item) 40 xs
+    else
+      let xs = [item]
+      List.foldl (readAfter offset) 40 xs
+  Expect.all [Expect.equal Int.toString 42 answer, c.await worker, exists rt.fs path false]
+
+suspendedPrefix : Bool -> Runtime -> Path -> Io.Temporary -> Test.Check / { Concurrency, FileSystem }
+let suspendedPrefix saved rt path temp = rt.concurrency.scope (prefixWait saved rt path temp)
+
 // This helper and the small reader together exceed the expansion budget
 // for a named callback. The literal's own lifted body inlines both.
 let adjust n = n + 1 + 2 + 3 + 4 + 5 + 6 + 7
@@ -1428,6 +1464,8 @@ let tests = Test.describe "last use of native resources" [
   Test.test "a shared list keeps its first item through all callbacks" (withOwner (listItems true)),
   Test.test "a list fold releases the old accumulator before the next step" (withOwner listSeed),
   Test.test "the final list callback retains its capture across suspension" (withOwner listSuspended),
+  Test.test "a saved offset preserves a borrowed item through suspension" (withOwner (suspendedPrefix false)),
+  Test.test "a resource in the prefix stays alive through the final suspension" (withOwner (suspendedPrefix true)),
   Test.test "a named list reader borrows its item through the callback" (withOwner (listReader false)),
   Test.test "a literal list reader releases the item at its original projection" (withOwner (listReader true)),
   Test.test "a pending sibling owns its file through the left descent" (withOwner pendingOwner),

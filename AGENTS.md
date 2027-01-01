@@ -548,6 +548,11 @@ the original traversal point, and a named step that can borrow a resource
 keeps its direct entry. A generic step can forward an unchanged numeric
 box. Unresolved callbacks and branching lambdas that could lose cell
 reuse keep the shared fold.
+For `List.foldl (step k) seed xs`, an arity-three function and an
+already evaluated local `k` with a proven resource-free type can use
+the same ordered loop. Existing sites have priority. The loop carries
+this invocation's `k` in the declared argument representation. The
+seed and source keep their own evaluation order and original bindings.
 A fold over `List.concat` can walk the existing chunks without copying a flat
 list spine. A single-use concatenation binding gets the same treatment.
 Materialized `List.concat` walks chunks directly in one constant-stack loop,

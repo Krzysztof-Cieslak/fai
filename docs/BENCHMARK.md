@@ -281,11 +281,16 @@ pairs per key per round, a difference of 393,312 allocations.
 look up one node, visit its neighbors in order, test membership before insertion,
 and prepend each new frontier node. It does not stage every adjacency lookup
 before visitation. The private `no-ordered-list-fold` control isolates the
-known `visit` step over each adjacency list. Both settings keep the partially
-applied `expand g` step over each frontier. At 30,000 nodes this gives 90,000
-calls to `visit` and 30,000 to `expand`. The
+known `visit` step over each adjacency list. `no-partial-list-fold` keeps
+that step optimized and sends `expand g` through the shared fold over each
+frontier. At 30,000 nodes this gives 90,000 calls to `visit` and 30,000 to
+`expand`. The default passes `g` directly in the frontier loop. The
 [ordered fold fixture](../bootstrap/fixtures/qualification/OrderedList.fai)
 also checks strict evaluation and a Float accumulator over a retained list.
+The [partial application fixture](../bootstrap/fixtures/qualification/PartialFold.fai)
+checks the direct target, generic numeric values, row offsets and shared
+inputs. Its 1,024 folds of 32 items must save at least 32,768 allocations
+when the accumulator and saved argument are both concrete Floats.
 
 `OptionPath` always has 100 keys and fuel 100; its size axis
 counts queries rather than live data. The cardinality fixtures grow the number

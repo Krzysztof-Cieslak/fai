@@ -151,6 +151,14 @@ retired; IDs are not reused).
   Limit new sites per definition before requesting remote callback facts.
   A remote step can change from total to trapping without invalidating
   this traversal when its convention and primitive wrapper stay the same.
+  Give these sites priority over partially applied steps. For `step k`,
+  require one local value with a known resource-free type and an arity-three
+  target. A known target alone says nothing about which execution created
+  the closure. Carry the actual local from this invocation in an invariant
+  loop parameter. Adapt it once to the declared parameter representation;
+  the seed and list still read the caller's original bindings. Keep the
+  existing direct entry and its borrowing convention. Computed prefixes,
+  multiple saved arguments and unknown lifetimes retain normal application.
 
 - In a recursive group with at most one group call on each path, invocations
   form a chain. Only its terminal invocation can execute regions that neither

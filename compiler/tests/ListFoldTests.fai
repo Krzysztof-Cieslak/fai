@@ -141,6 +141,91 @@ let capturedOffsets _ =
   inspect (compile source initial) 1 false (fun fn ->
     convention Anf.Raw fn && List.drop 4 fn.shape.inputs = [Anf.Raw, Anf.Raw, Anf.Word])
 
+let shift = "let step k a x = a + k / x\n"
+
+let prefixed source state slots =
+  let check fn =
+    let saved = List.drop 4 fn.arguments
+    let direct op =
+      match (op, fn.arguments) with
+      | (Anf.Direct target args, _ :: _ :: _ :: acc :: _) ->
+        target = Global.name "M" "step" && List.take (List.length saved + 1) args = List.append saved [
+          acc
+        ] && List.length args = List.length saved + 2
+      | _ -> false
+    let carries b =
+      match b.exit with
+      | Anf.Recur args -> List.drop 4 args = saved
+      | _ -> false
+    convention state fn && List.drop 4 fn.shape.inputs = slots && List.any direct (operations fn) && List.any carries fn.blocks
+  inspect (compile source initial) 1 false check
+
+let boxedPrefix _ =
+  let code =
+    "let step k a x = if k = k then a + x else a\nf : Float -> List Int -> Int\nlet f k xs = List.foldl (step k) 0 xs"
+  let box op =
+    match op with
+    | Anf.Box _ -> true
+    | _ -> false
+  let run = compile code initial
+  let (_, reply) = Query.get (FunctionalBackend.Lower name) run.db
+  match reply.result with
+  | Ok (FunctionalBackend.Body def) -> Expect.all [
+    Expect.equal Int.toString 1 (List.length (List.filter box (operations def.entry))),
+    inspect run 1 false (fun fn ->
+      convention Anf.Raw fn && List.drop 4 fn.shape.inputs = [
+        Anf.Word
+      ] && not (List.any box (operations fn)))
+  ]
+  | _ -> Expect.fail "missing generic prefix"
+
+let prefixBudget _ =
+  let fold = "List.foldl (step k) 0 xs"
+  let ordinary = "List.foldl (fun a x -> a / x) 60 xs"
+  let source =
+    shift ++ "let f k xs = " ++ String.join " + " (fold :: List.map (const ordinary) (List.range 0 8))
+  inspect (compile source initial) 8 true (fun fn ->
+    convention Anf.Raw fn && List.length fn.arguments = 4)
+
+let manyPrefixes _ =
+  let fold = "List.foldl (step k) 0 xs"
+  let source =
+    shift ++ "let f k xs = " ++ String.join " + " (List.map (const fold) (List.range 0 9))
+  inspect (compile source initial) 8 true (fun fn ->
+    convention Anf.Raw fn && List.drop 4 fn.shape.inputs = [Anf.Raw])
+
+let prefixOffsets n =
+  let fields = List.map (fun i -> "x.f" ++ Int.toString i) (List.range 0 n)
+  "let step k a x = k + a + " ++ String.join " + " fields ++ "\nlet f k xs = List.foldl (step k) 0 xs"
+
+let prefixEdit _ =
+  let source known value =
+    shift ++ "let other x = x + " ++ value ++ "\nlet f k xs = List.foldl (step " ++ known ++ ") 0 xs"
+  let original = source "k" "1"
+  let unrelated = source "k" "2"
+  let computed = source "(other k)" "2"
+  let bad = source "true" "2"
+  let first = compile original initial
+  let edited = compile unrelated first.db
+  let indirect = compile computed edited.db
+  let failed = compile bad indirect.db
+  let repaired = compile unrelated failed.db
+  let back = compile original repaired.db
+  let warm = compile original back.db
+  let changed key =
+    match key with
+    | FunctionalBackend.Lower id | FunctionalBackend.OwnershipOf id | FunctionalBackend.Object id ->
+      id = name || String.contains id.binding "$loop$"
+    | _ -> false
+  Expect.all [
+    inspect first 1 false (convention Anf.Raw),
+    Expect.isTrue "unrelated bodies leave the caller and its worker cached" (not (List.any changed edited.trace.runs) && edited.output = (compile unrelated initial).output),
+    inspect indirect 0 true (const false),
+    Expect.isTrue "a computed prefix removes the worker" (indirect.output = (compile computed initial).output),
+    Expect.isTrue "an invalid argument cannot retain a stale result" (not (List.isEmpty failed.output.diagnostics) && failed.output = (compile bad initial).output),
+    Expect.isTrue "repair and revert recover the original output" (repaired.output = edited.output && back.output = first.output && warm.trace.runs = [])
+  ]
+
 let pairStep action =
   "f : List Int -> String * List Int\nlet f xs = List.foldl (fun (s, ys) i -> " ++ action ++ ") (\"\", []) xs"
 
@@ -240,6 +325,47 @@ let tests = Test.describe "ordered folds over existing lists" [
   Test.test "a named step on two records keeps the shared fold" (fun _ ->
     retained "type Row = { value : Int }\nstep : Row -> Row -> Row\nlet step a x = { value = a.value / x.value }\nlet f xs = List.foldl step { value = 60 } xs"),
   Test.test "a literal carries both row offsets and the captured record once" capturedOffsets,
+  Test.test "a raw prefix precedes the accumulator in a direct call" (fun _ -> prefixed (shift ++ "let f k xs = List.foldl (step k) 0 xs") Anf.Raw [
+    Anf.Raw
+  ]),
+  Test.test "hidden offsets precede the evaluated prefix" (fun _ -> prefixed "let step k a row = a + k / row.value\nlet f k xs = List.foldl (step k) 0 xs" Anf.Raw [
+    Anf.Raw,
+    Anf.Raw
+  ]),
+  Test.test "a Float prefix and accumulator retain separate registers" (fun _ -> prefixed "step : Float -> Float -> Float -> Float\nlet step k a x = a + k * x\nf : Float -> List Float -> Float\nlet f k xs = List.foldl (step k) 0.0 xs" Anf.Real [
+    Anf.Real
+  ]),
+  Test.test "a generic prefix is boxed before the loop" boxedPrefix,
+  Test.test "a generic step forwards the original numeric seed" (fun _ -> prefixed "let step k a x = if k + x = 0 then a else a\nlet f k xs = List.foldl (step k) 42.0 xs" Anf.Word [
+    Anf.Raw
+  ]),
+  Test.test "a record prefix can be the seed as well" (fun _ -> prefixed "type Row = { value : Int }\nstep : Row -> Row -> Int -> Row\nlet step k a x = if x = 0 then k else a\nlet f k xs = List.foldl (step k) k xs" Anf.Word [
+    Anf.Word
+  ]),
+  Test.test "a prefix with an unknown lifetime stays in the callback" (fun _ ->
+    retained "let step k a x = if k = k then a + x else a\nlet f k xs = List.foldl (step k) 0 xs"),
+  Test.test "a callback saved in the prefix can escape" (fun _ ->
+    retained "let step k a x = a + k x\nlet f k xs = List.foldl (step k) 0 xs"),
+  Test.test "an initializer can compute the callback" (fun _ ->
+    retained "let step = fun k a x -> a + k / x\nlet f k xs = List.foldl (step k) 0 xs"),
+  Test.test "an over-applied prefix keeps the returned function" (fun _ ->
+    retained "let step k a = fun x -> a + k / x\nlet f k xs = List.foldl (step k) 0 xs"),
+  Test.test "an incomplete application can become the accumulator" (fun _ ->
+    retained "let step k a x y = k + a y + x\nlet f k xs = List.foldl (step k) (fun _ -> 0) xs"),
+  Test.test "two saved inputs keep the original application" (fun _ ->
+    retained "let step k m a x = k + m + a + x\nlet f k m xs = List.foldl (step k m) 0 xs"),
+  Test.test "a uniform step cannot add another worker solely for a prefix" (fun _ ->
+    retained "let step k a x = if k then x else a\nf : Bool -> List String -> String\nlet f k xs = List.foldl (step k) \"\" xs"),
+  Test.test "a choice between two bindings of one target keeps its closure" (fun _ ->
+    retained (shift ++ "let f b k m xs = List.foldl (if b then step k else step m) 0 xs")),
+  Test.test "a function parameter with a known arity keeps dynamic dispatch" (fun _ ->
+    retained "let f action k xs = List.foldl (action k) 0 xs"),
+  Test.test "a prefix supports eight inherited row offsets" (fun _ ->
+    prefixed (prefixOffsets 8) Anf.Raw (List.map (const Anf.Raw) (List.range 0 9))),
+  Test.test "a ninth offset retains shared application" (fun _ -> retained (prefixOffsets 9)),
+  Test.test "new prefixes cannot displace direct steps at the site limit" prefixBudget,
+  Test.test "nine partial callbacks use at most eight workers" manyPrefixes,
+  Test.test "changing the prefix and repairing an invalid edit agree with clean builds" prefixEdit,
   Test.test "a straight-line step can recycle the original pair" rebuild,
   Test.test "the back-edge carries a triple with one shared Int word" sharedBox,
   Test.test "branching pair reconstruction keeps its callback boundary" (fun _ ->

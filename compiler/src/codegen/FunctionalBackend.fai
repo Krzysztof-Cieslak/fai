@@ -131,6 +131,7 @@ let settings key input =
       native = opts.native,
       niche = opts.niche,
       orderedListFold = opts.orderedListFold,
+      partialListFold = opts.partialListFold,
       results = opts.results,
       returnContexts = opts.returnContexts,
       setDifferenceList = opts.setDifferenceList,

@@ -236,6 +236,17 @@ let orderedListFold _ =
     loops on = 2 && loops off = 1 && not (generic on) && generic off && List.all (fun id ->
       Dict.get id off.lowered.generated = Dict.get id on.lowered.generated) (Dict.keys off.lowered.generated))
 
+let partialListFold _ =
+  let source =
+    "let step k a x = a + k / x\nlet f k xs = List.foldl (step k) $ xs + List.foldl (fun a x -> a / x) 60 xs"
+  let differs on off =
+    let shared = List.member (Global.name "List" "foldl") (CallFacts.calls off.lowered)
+    shared && loops on = 2 && loops off = 1 && List.all (fun id ->
+      Dict.get id off.lowered.generated = Dict.get id on.lowered.generated) (Dict.keys off.lowered.generated)
+  historyIn ListFoldTests.paths ListFoldTests.initial "no-partial-list-fold" { enabled with
+    partialListFold = false
+  } source differs
+
 let constructors _ =
   let boxed op =
     match op with
@@ -363,6 +374,7 @@ let tests = Test.describe "incremental optimization controls" [
   Test.test "hash enumeration removal leaves ordinary list fold lowering enabled" hashListFold,
   Test.test "ordered set enumeration selects one shared worker" setDifferenceList,
   Test.test "the ordered fold control keeps the total callback loop" orderedListFold,
+  Test.test "the saved prefix control keeps the ordinary ordered fold" partialListFold,
   Test.test "a direct helper expands at its call" inline,
   Test.test "an Int cursor and owned list have a separate return control" intState,
   Test.test "a recursive map links its output spine instead of calling itself" recursive,

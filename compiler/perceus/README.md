@@ -95,6 +95,10 @@ Searching a three-node tree with full-width values reuses the original
 boxes on hits and releases every returned reference.
 Each retained use of an array prefix requires a copy; its last application
 must update in place.
+In a list fold where the saved argument also supplies the initial array,
+the first edit must copy and each later edit can reuse its result.
+Separate folds check that a generic callback can keep its original numeric
+boxes and that a concrete Float callback needs none in the loop.
 [BufferSpaceTests](tests/BufferSpaceTests.fai) exercises defensive copies,
 boxed builder elements, byte growth, slice lifetimes and mixed size classes.
 Its rolling window of four `Headers` values uses the public constructor.
