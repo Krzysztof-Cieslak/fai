@@ -1,13 +1,16 @@
 module FunctionalOptimize
 
 internal type Options = {
+  affineRecursion : Bool,
   aggregateHelpers : Bool,
   borrow : Bool,
+  borrowedResults : Bool,
   bounds : Bool,
   callbacks : Bool,
   collections : Bool,
   constructors : Bool,
   dictionaries : Bool,
+  directPrefix : Bool,
   elementRanges : Bool,
   fusion : Bool,
   hashListFold : Bool,
@@ -19,6 +22,7 @@ internal type Options = {
   native : Bool,
   niche : Bool,
   orderedListFold : Bool,
+  partialListFold : Bool,
   results : Bool,
   returnContexts : Bool,
   reuse : Bool,
@@ -32,13 +36,16 @@ internal type Options = {
 
 internal enabled : Options
 let enabled = {
+  affineRecursion = true,
   aggregateHelpers = true,
   borrow = true,
+  borrowedResults = true,
   bounds = true,
   callbacks = true,
   collections = true,
   constructors = true,
   dictionaries = true,
+  directPrefix = true,
   elementRanges = true,
   fusion = true,
   hashListFold = true,
@@ -50,6 +57,7 @@ let enabled = {
   native = true,
   niche = true,
   orderedListFold = true,
+  partialListFold = true,
   results = true,
   returnContexts = true,
   reuse = true,

@@ -48,6 +48,8 @@ the original file during a retained call and its removal on the last call.
 The nested reader cases observe a file through a sibling path. They check
 the release point on a final projection, during a suspended or cancelled
 call, and when a closure takes an independent reference to the file.
+The array accessor cases check the same boundary across a direct call and
+send one selected field through a channel before releasing the array.
 [ForwardingLifetimeTests](tests/ForwardingLifetimeTests.fai) checks that a
 closure's incoming record stays live through a borrowing helper. A separate
 call during closure construction has its own lifetime. The byte reader tests
@@ -68,6 +70,13 @@ hash enumerations against the cost of building the same table. Repeated folds
 retain both tables, then update the dictionary in place. Shared enumerations
 still pay for their list links and dictionary pairs. Updates to the table
 used as a seed and to array-valued entries must keep their original buffers.
+The `generatedUnits` case compares a singleton draw with a large `Test.list`
+draw. A small unchanged element seed isolates the list links: each additional
+item costs one compact cell, including the final reversal.
+`emptyDraws` bounds the cost of 1,024 zero-size trials through `Test.checkForall`.
+`generatedString` limits buffer copies and total requested bytes for a
+44,694-character draw, including the seed and character temporaries.
+`heldStrings` checks the live size of 2,048 completed draws kept together.
 [RebuildTests](tests/RebuildTests.fai) also checks that a descending
 insertion order needs exactly one fresh `Dict` or `Set` node per entry.
 [OrderedUpdateTests](tests/OrderedUpdateTests.fai) checks that enumerating
@@ -93,6 +102,19 @@ Searching a three-node tree with full-width values reuses the original
 boxes on hits and releases every returned reference.
 Each retained use of an array prefix requires a copy; its last application
 must update in place.
+`weightedDown` evaluates a million pending integer multiplications and
+additions without allocating. `retainedScores` repeatedly processes the
+same 32 links; `no-affine-recursion` restores the cost of saving each head
+across the recursive call. Full-width chunk coefficients are checked
+against an independent right fold with the original input retained.
+In a list fold where the saved argument also supplies the initial array,
+the first edit must copy and each later edit can reuse its result.
+Separate folds check that a generic callback can keep its original numeric
+boxes and that a concrete Float callback needs none in the loop.
+An immediately completed pipe can return an integer and its state without
+reconstructing a tuple. The lifetime tests also pipe a temporary through
+each position of a borrowing function and check that the file has already
+gone at the next filesystem operation.
 [BufferSpaceTests](tests/BufferSpaceTests.fai) exercises defensive copies,
 boxed builder elements, byte growth, slice lifetimes and mixed size classes.
 Its rolling window of four `Headers` values uses the public constructor.
@@ -107,6 +129,11 @@ spare capacity across allocation boundaries; a spawned task updates a
 published array while the caller retains the original.
 The private HTTP request parser and allocator thread-exit behavior have
 separate native integration checks.
+`readExclusive` and `readSnapshot` in [FieldReaderTests](tests/FieldReaderTests.fai)
+read a full-width integer through a direct accessor before overwriting the
+slot. They require zero and one buffer copy respectively. `readTiny` keeps
+one character from a large array across a second reservation; its live peak
+must fit a single array and the small values.
 
 [RuntimeStats](tests/RuntimeStats.fai) requires a single complete
 `fai-object-storage-v1` report. It checks that live objects and bytes return

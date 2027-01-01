@@ -1,22 +1,44 @@
 module ScalarCodeTests
 
-// Inspect the exported function independently from its uniform wrapper.
-// The wrapper still needs the normal conversions for first-class calls.
+// The uniform wrapper still needs the normal conversions for first-class
+// calls. Inspect the exported direct entries independently of it.
+let entries options source check =
+  let db = FunctionalBackend.configure options (DataTests.source source)
+  let output = (FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db).output
+  match (Dict.get "M.f" output.objects, output.diagnostics) with
+  | (Some batch, []) -> check (List.filter (fun fn -> fn.export) batch.functions)
+  | _ ->
+    Expect.fail (source ++ ": " ++ String.join "; " (List.map (fun d ->
+      d.issue.message) output.diagnostics))
+
 internal inspect : String -> (Machine.Function -> Bool) -> Test.Check
 let inspect source check = configured FunctionalOptimize.enabled source check
 
 internal configured : FunctionalOptimize.Options -> String -> (Machine.Function -> Bool) -> Test.Check
 let configured options source check =
-  let db = FunctionalBackend.configure options (DataTests.source source)
-  let output = (FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db).output
-  match Dict.get "M.f" output.objects with
-  | Some batch ->
-    match List.filter (fun fn -> fn.export) batch.functions with
-    | [entry] -> Expect.isTrue source (List.isEmpty output.diagnostics && check entry)
+  let single functions =
+    match functions with
+    | [entry] -> Expect.isTrue source (check entry)
     | _ -> Expect.fail "expected a single native entry"
-  | _ ->
-    Expect.fail (source ++ ": " ++ String.join "; " (List.map (fun d ->
-      d.issue.message) output.diagnostics))
+  entries options source single
+
+// Both entries must read the same slots. Only the ordinary result
+// acquires a reference, including with descriptor-based field access.
+internal fieldAccessor : FunctionalOptimize.Options -> String -> List Int -> Test.Check
+let fieldAccessor options source offsets =
+  let load op =
+    match op with
+    | Machine.Load Machine.I64 _ n -> [n]
+    | _ -> []
+  let reads fn = List.concatMap load (operations fn) = offsets
+  let pair functions =
+    match functions with
+    | [owned, borrowed] ->
+      let expected =
+        if options.native then (["fai_dup"], []) else (["fai_data_field"], ["fai_data_peek"])
+      Expect.isTrue source (reads owned && reads borrowed && (calls owned, calls borrowed) = expected)
+    | _ -> Expect.fail "expected an owning entry and a borrowing entry"
+  entries options source pair
 
 internal operations : Machine.Function -> List Machine.Op
 let operations entry = List.concatMap (fun b -> b.ops) entry.blocks

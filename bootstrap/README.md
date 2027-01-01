@@ -102,6 +102,7 @@ run the suites below, using the same command pattern as above.
 | Can a map move its elements? Can stages interleave? | `SlotTransferTests`, `ProductStoreTests`, `PipelineTests`, `ModuleFusionTests`, `IterationTests` | `MapOwnerTests`, `OrderTests`, `LifetimeTests` |
 | Can a loop omit a bounds, ownership or layout check? | `IndexProofTests`, `ArrayBoundsTests`, `ArrayElementTests`, `NestedArrayTests`, `ArrayUpdateTests`, `BufferLoopTests`, `ArrayLayoutTests`, `NativeArrayTests` | `FixedSpaceTests`, `BufferSpaceTests`, `IntegerBufferTests` |
 | How do arguments, results and fields travel? | `SpreadTests`, `StateLayoutTests`, `SumLayoutTests`, `OwnedReturnTests`, `ConstructorLayoutTests`, `IntegerBoxTests` | `MapOwnerTests`, `RebuildTests`, `PerceusTests` |
+| Can a direct call lend its result without extending the source lifetime? | `BorrowResultTests`, `BorrowResultEditTests`, `BorrowSlotTests`, `ResetTests` | `BorrowedResults`, `FieldReaderTests`, `LifetimeTests` |
 | Can a value or call disappear without losing an effect? | `ConstantTests`, `InlineTests`, `DictionaryChoiceTests`, `DemandedResultTests`, `LocalCellTests`, `NativeLiteralTests` | `OrderTests`, `LifetimeTests` |
 | Can recursion become a constant-stack loop? | `ScalarRecursionTests`, `TailCellTests`, `MutualLoopsTests`, `ScalarLoopTests` | `FixedSpaceTests`, `RebuildTests`, `OrderTests` |
 | Do string, byte and array buffers grow or copy as expected? | `NativeTextTests`, `DecimalSlotTests`, `SliceTests`, `NativeCellTests` | `TextSpaceTests`, `PerceusTests`, `BufferSpaceTests` |

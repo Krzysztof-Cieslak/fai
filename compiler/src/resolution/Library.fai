@@ -61,7 +61,7 @@ let standard = List.append modules [
   item "io" "Stream" "f8acff6d04315c1e1cc4cf05541545001529389b6d355476ba3defa2f28b9490",
   item "primitives" "TextPairs" "10770f1096244df5ed75b6111ebd619bbd45bab93fc0cc0e0a5f9fe37b940ec9",
   item "primitives" "RegexEngine" "513d2604f21b7f749dd413a09427fb582551e475d37c2eb0e84605b9cc67b95f",
-  item "testing" "Test" "27866c6df4e7ad0d558bd1476e4bc8107947d9600e9c9498298a16cd8d7affe7",
+  item "testing" "Test" "1ffb4cff1d73c4085b1e78ccb997e0cb987fe3f206f19f43923a017d01b30268",
   item "testing" "Expect" "67dfd8fe51e3f6489eeab0660721ffbc5d8f6f7a7b3018f439d07f0ba5b09633"
 ]
 

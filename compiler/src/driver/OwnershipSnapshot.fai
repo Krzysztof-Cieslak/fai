@@ -36,12 +36,17 @@ let rep value =
   | Anf.OptionalFields n -> tag "optionalFields" [number n]
 
 signature : CallFacts.Signature -> String
-let signature sig = object [
-  ("arguments", array (List.map rep sig.shape.inputs)),
-  ("result", rep sig.shape.output),
-  ("borrowed", array (List.map bool sig.borrowed)),
-  ("reuse", JsonText.option number sig.reuse)
-]
+let signature sig =
+  let fields = [
+    ("arguments", array (List.map rep sig.shape.inputs)),
+    ("result", rep sig.shape.output),
+    ("borrowed", array (List.map bool sig.borrowed)),
+    ("reuse", JsonText.option number sig.reuse)
+  ]
+  match sig.mode with
+  | CallFacts.WithBorrowedResult i -> object (("offersLoan", number i) :: fields)
+  | CallFacts.BorrowedResult _ i -> object (("borrowedFrom", number i) :: fields)
+  | _ -> object fields
 
 let element value =
   match value with

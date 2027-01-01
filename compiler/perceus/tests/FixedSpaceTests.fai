@@ -32,6 +32,21 @@ let forwardFold =
   ]
   RuntimeStats.bounded "forwardFold" 8 4097 (const 42) inspect
 
+let savedFold =
+  let inspect n stats = Expect.all [
+    Expect.isTrue "only the prefix and seed may need boxes" (stats.allocations <= 32 + 2 * n),
+    count "no heap partial applications" 0 stats.partialAllocations
+  ]
+  RuntimeStats.bounded "savedFold" 8 4097 (const 42) inspect
+
+let aliasFold =
+  let inspect n stats = Expect.all [
+    count "one copy while the prefix holds the original array" n stats.arrayCopies,
+    count "only the input and copies allocate" (33 + n) stats.allocations,
+    count "no heap partial applications" 0 stats.partialAllocations
+  ]
+  RuntimeStats.bounded "aliasFold" 8 4097 (fun n -> n * 32) inspect
+
 let captureFold =
   let inspect n stats =
     Expect.isTrue "at most one pair and one Result with their data per fold" (stats.allocations <= 32 + 7 * n)
@@ -111,6 +126,18 @@ let prefix n = if n % 2 = 0 then 496 else 6490
 
 let swapped n = if n % 2 = 0 then 42 else 24
 
+let ascending i n acc = if i > n then acc % 1000003 else ascending (i + 1) n (i + 31 * acc)
+
+let combine words =
+  let pairs = List.map (fun (x, k) -> (Float.toBits x, Float.toBits k)) words
+  let expected = List.foldr (fun (x, k) tail -> x + k * tail) 17 pairs
+  let actual = FixedSpace.combine pairs
+  Expect.all [
+    Expect.equal Int.toString expected actual,
+    Expect.isTrue "shared coefficients retain all bits" (List.map (fun (x, k) ->
+      (Float.fromBits x, Float.fromBits k)) pairs = words)
+  ]
+
 let comparisons (bits, start, offsets) =
   let fixed = Float.toBits bits
   let xs = List.map (fun n -> fixed + n) offsets
@@ -139,6 +166,11 @@ let tests = Test.describe "space at fixed state size" [
     496 * n)),
   Test.test "a materialized list fold keeps its Float accumulator in a register" (list "floatingFold" (fun n ->
     496 * n)),
+  Test.test "a partial fold keeps its scale and running total in registers" (list "partialFold" (fun n ->
+    248 * n)),
+  Test.test "a generic prefix and seed are boxed once per fold" savedFold,
+  Test.test "an array shared with the prefix becomes unique again after the first update" aliasFold,
+  Test.test "an immediate pipe returns its counter and state without a tuple" (scalar "immediatePrefix" identity),
   Test.test "a generic named step forwards Float and wide Int seed boxes" forwardFold,
   Test.test "a list callback materializes captured pairs and Results once" captureFold,
   Test.test "a list step shares one full-width Int across three fields" wordFold,
@@ -159,6 +191,11 @@ let tests = Test.describe "space at fixed state size" [
     n * (6 + n % 7)) 5 (5 * cell 2)),
   Test.test "replacing a hash entry never grows its table" replacements,
   Test.test "addition carries a million pending terms in one register" (registerLoop "sumDown" triangle),
+  Test.test "a million scaled terms need no recursive frames or boxes" (registerLoop "weightedDown" (fun n ->
+    ascending 1 n 17)),
+  Test.test "repeated scaled scores retain only the shared input" (list "retainedScores" (fun n ->
+    432909 * n)),
+  Test.property "arbitrary full-width weights agree with a right fold" (Test.list (Test.tuple2 Test.floatAll Test.floatAll)) combine,
   Test.test "a decimal prefix read uses frame scratch" (scalar "decimal" (fun n -> 6 * n)),
   Test.test "piped optional parsing keeps both results in registers" (scalar "optionalTokens" (fun n ->
     (n + 2) / 3 * 42)),

@@ -1,0 +1,81 @@
+module BorrowResult
+
+// Follow a returned word back through immutable storage. The field's
+// representation must be known; whether its payload has a finalizer does
+// not matter since the caller must keep the original release schedule.
+let parent fn binding =
+  match binding.op with
+  | Anf.Field base _ _ ->
+    if Dict.member binding.id fn.projections && Dict.get binding.id fn.compactFields = Some ValueShape.Uniform then
+      Some base
+    else
+      None
+  | Anf.Native (DataOp.Get DataOp.Uniform _) [base, _] -> Some base
+  | _ -> None
+
+// A wrapped index can be unboxed in the entry block and forwarded by a
+// jump. Only an integer crosses that edge. No join merges possible owners.
+let scalar fn binding =
+  match binding.op with
+  | Anf.Literal _ | Anf.Tag _ (TagLayout.Constant _) -> true
+  | Anf.Unbox id -> Dict.get id fn.compactFields = Some ValueShape.Integer
+  | Anf.Field _ _ _ -> Dict.get binding.id fn.compactFields = Some ValueShape.Integer
+  | _ -> false
+
+let position args loans root i =
+  match (args, loans) with
+  | (id :: rest, loan :: more) ->
+    if id = root then if loan then Some i else None else position rest more root (i + 1)
+  | _ -> None
+
+let origin fn loans slot depth pending =
+  match pending with
+  | [] -> if depth > 0 then position fn.arguments loans slot 0 else None
+  | binding :: rest ->
+    if slot = binding.id then
+      if depth >= 4 then
+        None
+      else
+        match parent fn binding with
+        | Some root -> origin fn loans root (depth + 1) rest
+        | None -> None
+    else if scalar fn binding then origin fn loans slot depth rest else None
+
+let returned fn loans block =
+  match block.exit with
+  | Anf.Return id -> origin fn loans id 0 (List.reverse block.bindings)
+  | _ -> None
+
+internal source : Anf.Definition -> List Bool -> Option Int
+let source def loans =
+  let fn = def.entry
+  if fn.shape.output <> Anf.Word || Dict.size fn.repr > 16 || Option.isSome def.scan || Option.isSome fn.traversal || not (Dict.isEmpty def.lambdas && Dict.isEmpty def.generated) || Option.isSome (Global.owner def.id) then
+    None
+  else
+    match fn.blocks with
+    | [block] -> returned fn loans block
+    | [{ bindings, exit = Anf.Jump dest [_] | _ }, ({ label = { id, params = [index] } | _ } as block)] ->
+      if dest = id && Dict.get index fn.repr = Some Anf.Raw && List.all (scalar fn) bindings then
+        returned fn loans block
+      else
+        None
+    | _ -> None
+
+// The source of each direct result is a local argument at this call,
+// which can itself be a field of a longer-lived value.
+internal origins : Dict Global.Name Int -> Anf.Function -> Dict Int Int
+let origins lenders fn =
+  if Dict.isEmpty lenders || Dict.size fn.repr > 1024 then
+    Dict.empty
+  else
+    let collect found binding =
+      match binding.op with
+      | Anf.Direct target args ->
+        match Dict.get target lenders with
+        | Some i ->
+          match List.head (List.drop i args) with
+          | Some root -> Dict.insert binding.id root found
+          | None -> found
+        | None -> found
+      | _ -> found
+    List.foldl (fun acc b -> List.foldl collect acc b.bindings) Dict.empty fn.blocks

@@ -1,0 +1,47 @@
+module AffineScores
+
+let score xs =
+  match xs with
+  | [] -> 17
+  | x :: rest -> x + 31 * score rest
+
+let chunks parts =
+  match parts with
+  | [] -> 17
+  | (x, k) :: rest -> x + k * chunks rest
+
+let power n = if n <= 0 then 1 else power (n - 1) * 10
+
+let bound k n =
+  if n <= 0 then
+    17
+  else
+    let tail = bound k (n - 1)
+    tail * k + n
+
+let apply f x = f x
+
+let mark n =
+  let _ = stdConsole.writeLine (Int.toString n)
+  n
+
+// The recursive argument runs on descent. The multiplier is computed
+// after the result and must remain on the return path.
+let ordered n = if n <= 0 then 1 else n + ordered (mark (n - 1)) * mark (n + 10)
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let show n = rt.console.writeLine (Int.toString n)
+  let xs = List.range 0 4097
+  let _ = show (score [])
+  let _ = show (score xs)
+  let _ = show (apply score xs)
+  let _ = show (List.length xs)
+  let _ = show (power 8)
+  let _ = show (apply (bound (-7)) 10)
+  let _ = show (chunks [(2, -3), (7, 0), (1, 4)])
+  let min = -9223372036854775808
+  let max = 9223372036854775807
+  let _ = show (apply chunks [(max, min), (min, max)])
+  let _ = show (chunks (List.map (fun n -> (n, 1 + n % 3)) xs))
+  show (ordered 2)

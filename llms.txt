@@ -1441,6 +1441,11 @@ forall xs: mirror (mirror xs) = xs
   You can supply a custom `Test.Arbitrary` for a type to override it.
   A user type named `Option` or `Result` gets its own constructor-based generator;
   only the actual Prelude types use the built-in wrapper generators.
+- A generated list draws its length first and threads the seed through its
+  elements in order. Recursive list fields divide the remaining size budget
+  among their elements. If the length is zero, only the length draw runs.
+- `Test.string` draws its length first and appends characters in seed order.
+  A zero-size draw still advances the seed once.
 
 ---
 
@@ -2649,6 +2654,11 @@ Expect.equal Int.toString n (identity n))`. Its pure predicate returns a
 supplies `--seed`, `--count` and `--max-size`, shrinks failures, and reports the
 counterexample and reproduction settings with the original assertion details.
 Generation is deferred until execution; listing and skipping do not run it.
+`(Test.list Test.int).gen size seed` returns the items in draw order and
+the seed for the next draw. A positive size can yield `[]`; the returned
+seed still advances. `Test.string.gen size seed` returns a string
+and the next seed. Both builders use constant stack space outside any
+element generator. See `samples/Properties.fai`.
 
 `Test.test name callback` and `Test.describe name children` construct pure suite
 descriptions. `Test.focus suite` narrows a run; `Test.skip reason suite` skips a
@@ -3403,8 +3413,11 @@ Build/run it with `fai run Tasks.fai`; check the laws with `fai test Tasks.fai`.
   top-level* helper with an accumulator (local `let`s cannot recurse). The compiler
   handles memory (Perceus reference counting reuses uniquely-owned cells in place,
   so mapping/updating data you own can allocate nothing).
-  Self-tail calls can loop alongside other recursion. A shape-preserving
-  tree map such as `Node (map f l) (map f r)` can use constant stack
+  Self-tail calls can loop alongside other recursion. A small pure function
+  that returns `x + k * f rest` with already evaluated `Int` coefficients
+  can also run in constant stack space. Multiplication by zero still
+  evaluates the recursive call. See `samples/ChunkScores.fai`.
+  A shape-preserving tree map such as `Node (map f l) (map f r)` can use constant stack
   space outside the callback, reusing nodes for pending branches. Different
   constructors can visit different numbers of children in field order. See
   `samples/BinaryMap.fai` for maps and a binary fold that threads its state

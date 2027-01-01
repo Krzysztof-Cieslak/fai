@@ -34,9 +34,11 @@ let mix z =
   let z2 = Int.xor z1 (Int.shiftRightLogical z1 27) * 0x94D0_49BB_1331_11EB
   Int.xor z2 (Int.shiftRightLogical z2 31)
 
+let advanceSeed seed = seed + goldenGamma
+
 // Advance the seed and produce a pseudo-random 64-bit value.
 let nextInt seed =
-  let s2 = seed + goldenGamma
+  let s2 = advanceSeed seed
   (mix s2, s2)
 
 // Clear the sign bit, giving a non-negative `Int` (avoids overflow on negate).
@@ -187,24 +189,27 @@ let nthOr fallback i xs =
   | [] -> fallback
   | h :: t -> if i <= 0 then h else nthOr fallback (i - 1) t
 
-let pickChar seed =
-  let (r, s2) = nextInt seed
-  (nthOr "a" (nonNeg r % List.length alphabet) alphabet, s2)
+let pickChar seed = nthOr "a" (nonNeg (mix seed) % List.length alphabet) alphabet
 
-let buildString n seed =
+let buildString n seed text =
   if n <= 0 then
-    ("", seed)
+    (text, seed)
   else
-    let (c, s2) = pickChar seed
-    let (rest, s3) = buildString (n - 1) s2
-    (c ++ rest, s3)
+    let next = advanceSeed seed
+    let c = pickChar next
+    // Beyond 16 bytes an append can leave unused capacity in every
+    // retained draw. Join the last character into a right-sized buffer.
+    if n = 1 && String.length text >= 16 then
+      (String.join "" [text, c], next)
+    else
+      buildString (n - 1) next (text ++ c)
 
 /// Generates short strings from a small alphabet, shrinking toward `""`.
 public string : Arbitrary String
 let string =
   let g size seed =
     let (n, s2) = upTo size seed
-    buildString n s2
+    buildString n s2 ""
   let sh s = if String.length s = 0 then [] else [""]
   { gen = g, show = fun s -> "\"" ++ s ++ "\"", shrink = sh }
 example: string.show "hi" = "\"hi\""
@@ -214,13 +219,14 @@ public unit : Arbitrary Unit
 let unit = { gen = fun size seed -> ((), seed), show = fun u -> "()", shrink = fun u -> [] }
 example: unit.show () = "()"
 
-let buildList elemGen size n seed =
+// Draw in seed order, then reverse the private list once. Each step
+// passes the next seed directly, including the last draw.
+let buildList elemGen size n seed reversed =
   if n <= 0 then
-    ([], seed)
+    (List.reverse reversed, seed)
   else
     let (x, s2) = elemGen size seed
-    let (rest, s3) = buildList elemGen size (n - 1) s2
-    (x :: rest, s3)
+    buildList elemGen size (n - 1) s2 (x :: reversed)
 
 // Shrink a list toward shorter lists (drop the head, empty it) and by shrinking
 // its head element.
@@ -236,7 +242,7 @@ public list : Arbitrary 'a -> Arbitrary (List 'a)
 let list elem =
   let g size seed =
     let (n, s2) = upTo size seed
-    buildList elem.gen size n s2
+    if n = 0 then ([], s2) else buildList elem.gen size n s2 []
   { gen = g, show = showList elem.show, shrink = shrinkList elem.shrink }
 example: (list int).show [1, 2] = "[1, 2]"
 
@@ -252,7 +258,7 @@ recList : Arbitrary 'a -> Arbitrary (List 'a)
 let recList elem =
   let g size seed =
     let (n, s2) = upTo size seed
-    buildList elem.gen (size / (n + 1)) n s2
+    if n = 0 then ([], s2) else buildList elem.gen (size / (n + 1)) n s2 []
   { gen = g, show = showList elem.show, shrink = shrinkList elem.shrink }
 
 // Bridge a `List` arbitrary to an `Array` one (generate/shrink the list, convert

@@ -405,6 +405,11 @@ ABI, including raw Float bits and the callee's argument-borrowing convention.
 An owned self-call result immediately combined with an evaluated `Int` by `+`
 can use an internal loop accumulator. Wrapping integer addition makes this exact;
 argument and effect order stay intact, and Float sums do not use this rewrite.
+For small pure definitions with one self-call, `x + k * f rest` can carry
+an offset and a multiplier as two raw Ints. A product needs only the multiplier.
+Both updates use the previous multiplier, including when it wraps to zero.
+The primitive list scan checks its cursor after either private prefix.
+`no-affine-recursion` preserves the ordinary sum and return-context rules.
 Small scalar-ABI recursive definitions can peel bounded levels of non-tail
 self-calls before ownership insertion. Tiny branching definitions may use up to
 three layers within the same shared copy budget. Mixed tail/non-tail functions
@@ -548,6 +553,16 @@ the original traversal point, and a named step that can borrow a resource
 keeps its direct entry. A generic step can forward an unchanged numeric
 box. Unresolved callbacks and branching lambdas that could lose cell
 reuse keep the shared fold.
+For `List.foldl (step k) seed xs`, an arity-three function and an
+already evaluated local `k` with a proven resource-free type can use
+the same ordered loop. Existing sites have priority. The loop carries
+this invocation's `k` in the declared argument representation. The
+seed and source keep their own evaluation order and original bindings.
+When a pipe or inlined helper immediately completes a partial application,
+the compiler can pass one or two saved words and the last argument directly
+to a known consuming entry. This decision follows borrow inference. A
+borrowed argument, extra use or intervening operation keeps the original
+calls. A matching immediate decode may receive an Int/state pair directly.
 A fold over `List.concat` can walk the existing chunks without copying a flat
 list spine. A single-use concatenation binding gets the same treatment.
 Materialized `List.concat` walks chunks directly in one constant-stack loop,
@@ -738,6 +753,12 @@ record or union parameter. The caller must retain the actual argument or a
 proven ancestor through the call. Both entries run through ownership insertion
 and verification. Escaping fields acquire references, and final uses, partial
 applications and first-class calls keep the original entry.
+Direct accessors may also lend a uniform result from one borrowed parameter.
+The convention records its argument position. The caller must already keep
+the source or its ancestor through the last dependent read. A retained ancestor
+rules out a reuse token at that drop. Returning a projected field still acquires
+its own reference. The private `no-borrowed-results` control preserves input
+borrowing and ordinary field and array loans.
 Conditional callbacks and tail traversals can use the same mechanism when
 a same-file closure already retains the argument. Every changing loan must
 advance to a direct uniform field of that same parameter. The original owner
@@ -1066,6 +1087,14 @@ release. Generated native `main` destroys live values and checks leaks normally,
 then leaves its dead recycling-cache mappings for process teardown by the OS;
 reusable JIT entry points and worker-thread exits retain ordinary pool cleanup.
 
+List generators draw in seed order into a private reversed list, then
+restore the order once. They use constant stack space outside the element
+generator. Recursive list fields keep their divided size budget.
+When the length draw yields zero, both generators return the empty
+list and the successor seed immediately, even at a positive size.
+`Test.string` appends each character to a private prefix in seed order.
+The length draw advances the seed even when the generated string is empty.
+Long draws join the final character into a buffer sized for the result.
 Contract generation recognizes Prelude `Option`/`Result` by declaration identity.
 Same-spelled user types use their own constructors and support custom `Arbitrary`
 overrides like other user ADTs.

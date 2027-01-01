@@ -1,0 +1,281 @@
+module BorrowResultTests
+
+let options = FunctionalOptimize.enabled
+
+let root = Global.name "A" "read"
+
+let caller = Global.name "B" "use"
+
+let path = Library.key "Array"
+
+let paths = ["A", "B", path]
+
+let library =
+  "module A\npublic type Node = { kind : String, mark : Int }\npublic type Tree = { nodes : Array Node, other : Array Node }\npublic type Id = | E Int Int\npublic read : Tree -> Id -> Node\nlet read tree id =\n  let i = match id with | E index _ -> index\n  Array.unsafeGet i tree.nodes\n"
+
+let consumer = "module B\nlet use tree id = (A.read tree id).kind = \"x\"\n"
+
+let initial settings body =
+  PipelineTests.initial settings |> FunctionalBackend.put "B" (Bytes.fromString body) |> FunctionalBackend.members paths
+
+let build src db =
+  FunctionalWorkspace.run ScalarWorkspace.Objects paths (FunctionalBackend.put "A" (Bytes.fromString src) db)
+
+let lookup run name =
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf name) run.db
+  match reply.result with
+  | Ok (FunctionalBackend.Function def) -> Some def
+  | _ -> None
+
+let steps fn = List.concatMap (fun b -> b.steps) fn.blocks
+
+let targets fn =
+  let call step =
+    match step with
+    | Owned.Eval { op = Anf.Direct name _ | _ } _ -> [name]
+    | _ -> []
+  List.concatMap call (steps fn)
+
+let withReader text f =
+  let run = build library (initial options text)
+  match (lookup run root, lookup run caller) with
+  | (Some def, Some user) ->
+    match def.alternate with
+    | Some extra -> f def extra user
+    | None -> Expect.fail ("missing alternate: " ++ OwnershipSnapshot.definition def)
+  | _ ->
+    Expect.fail ("unexpected compilation failure: " ++ String.join "; " (List.map (fun d ->
+      d.issue.message) run.output.diagnostics))
+
+let original def = NativeLayout.direct root def.entry.signature
+
+let alternate def = CallFacts.alternateName root def.entry.signature
+
+let twoEntries _ =
+  let check def extra user =
+    match (NativeBatch.emit def, NativeBatch.emit user) with
+    | (Ok batch, Ok calls) ->
+      let normal = (original def).name
+      let other = (NativeLayout.direct (alternate def) extra.signature).name
+      let imports name =
+        match List.find (fun f -> f.signature.name = name) batch.functions with
+        | Some f -> ScalarCodeTests.calls f
+        | None -> []
+      let wrapper = imports (NativeLayout.wrapper root)
+      Expect.all [
+        Expect.isTrue "the index is separate from the lifetime parameter" (def.entry.signature.mode = CallFacts.WithBorrowedResult 0 && extra.signature.mode = CallFacts.BorrowedResult root 0 && def.entry.signature.borrowed = [
+          true,
+          true
+        ]),
+        Expect.isTrue "only the final slot changes ownership" (def.entry.blocks = extra.blocks && Dict.size extra.peeks = 2 && Dict.size def.entry.peeks = 1 && List.all (fun i ->
+          i = 0) (Dict.values extra.peeks)),
+        Expect.isTrue "only the owning entry acquires the node" (List.member "fai_dup" (imports normal) && not (List.member "fai_dup" (imports other))),
+        Expect.isTrue "both entries still check the index" (List.all (fun name ->
+          List.member "fai_array_index_panic" (imports name)) [normal, other]),
+        Expect.isTrue "a function value calls the ordinary entry" (List.member normal wrapper && not (List.member other wrapper)),
+        Expect.isTrue "the caller imports the alternate directly" (List.member other (List.map (fun sig ->
+          sig.name) calls.imports) && targets user.entry = [alternate def]),
+        Expect.isTrue "the result and its projected field borrow the tree" (Dict.size user.entry.peeks = 2 && List.all (fun i ->
+          i = 0) (Dict.values user.entry.peeks))
+      ]
+    | _ -> Expect.fail "alternate or caller failed verification"
+  withReader consumer check
+
+let owning source =
+  withReader ("module B\nlet use tree id = " ++ source) (fun _ _ user ->
+    Expect.isTrue "the direct call returns an owner" (targets user.entry = [
+      root
+    ] && OwnershipVerify.check user = Ok ()))
+
+let escape _ =
+  withReader "module B\nlet use tree id = (A.read tree id).kind" (fun def _ user ->
+    Expect.isTrue "the field escapes with its own reference" (targets user.entry = [
+      alternate def
+    ] && Dict.size user.entry.peeks = 1 && OwnershipVerify.check user = Ok ()))
+
+let mixed _ =
+  withReader "module B\nlet use tree id = if (A.read tree id).kind = \"x\" then A.read tree id else A.read tree id" (fun def _ user ->
+    Expect.isTrue "a retained read and an owned result coexist" (targets user.entry = [
+      alternate def,
+      root,
+      root
+    ] && OwnershipVerify.check user = Ok ()))
+
+let captured _ =
+  withReader "module B\nlet use tree id =\n  let x = A.read tree id\n  (fun _ -> x, tree)" (fun _ _ user ->
+    Expect.isTrue "the closure captures an owner" (targets user.entry = [
+      root
+    ] && OwnershipVerify.check user = Ok ()))
+
+let indirect _ =
+  withReader "module B\nlet use tree id = (A.read, tree, id)" (fun _ _ user ->
+    Expect.isTrue "only the normal closure is available" (List.isEmpty (targets user.entry) && List.any (fun step ->
+      match step with
+      | Owned.Eval { op = Anf.GlobalValue target | _ } _ -> target = root
+      | _ -> false) (steps user.entry)))
+
+let reports _ =
+  let run = build library (initial options consumer)
+  let (_, query) = Query.get (FunctionalBackend.MemoryOf caller) run.db
+  match (lookup run root, lookup run caller, query.result) with
+  | (Some def, Some user, Ok (FunctionalBackend.Memory report)) ->
+    let keys = List.map (fun item -> item.key) (Locality.local def)
+    let bodies = MemoryBody.analyze user [] Set.empty
+    let direct (_, action) =
+      match action with
+      | MemoryCost.Direct key _ _ _ -> [key]
+      | _ -> []
+    let region r = List.concatMap direct r.actions
+    let calls = List.concatMap (fun b -> List.concatMap region b.regions) (Dict.values bodies)
+    Expect.all [
+      Expect.isTrue "locality preserves the two distinct entry points" (keys = [
+        (root, -1),
+        (alternate def, -1)
+      ]),
+      Expect.isTrue "the memory query visits the lending implementation" (calls = [
+        (root, -2)
+      ] && report.cost.total.always.allocation = MemoryCost.AtMost 0)
+    ]
+  | _ -> Expect.fail "missing memory or ownership result"
+
+let corrupt _ =
+  let check def extra user =
+    let wrong = { extra with
+      signature = { extra.signature with mode = CallFacts.BorrowedResult root 1 }
+    }
+    let changed = { def with alternate = Some wrong }
+    let fn = user.entry
+    let missing = { fn with loans = Set.empty, peeks = Dict.empty }
+    let forged = { fn with peeks = Dict.map (fun _ _ -> 1) fn.peeks }
+    Expect.all [
+      Expect.isTrue "a second live parameter does not protect the node" (OwnershipVerify.function def.calls wrong = Err "returned loan does not come from the declared parameter"),
+      Expect.isTrue "the entry and call tables must agree" (Result.isErr (NativeBatch.emit changed)),
+      Expect.isTrue "the alternate cannot be omitted" (Result.isErr (OwnershipVerify.check { def with
+        alternate = None
+      })),
+      Expect.isTrue "the caller must track the returned loan" (Result.isErr (OwnershipVerify.function user.calls missing)),
+      Expect.isTrue "the caller must name the actual source" (Result.isErr (OwnershipVerify.function user.calls forged))
+    ]
+  withReader consumer check
+
+let convention settings src expected =
+  let run = PipelineTests.range settings src
+  let id = Global.name "M" "f"
+  match lookup run id with
+  | None -> Expect.fail ("missing accessor: " ++ src)
+  | Some def ->
+    Expect.isTrue (src ++ "\n" ++ OwnershipSnapshot.definition def) (List.isEmpty run.output.diagnostics && def.entry.signature.mode = expected && Option.isSome def.alternate = (expected <> CallFacts.Ordinary) && OwnershipVerify.check def = Ok () && Result.isOk (NativeBatch.emit def))
+
+let reject src = convention options src CallFacts.Ordinary
+
+// All input arrays can be borrowed. Only the one selected by the
+// accessor determines whether the result can also be borrowed.
+let chosen (width, index, retained) =
+  let n = 2 + Int.and width 3
+  let read = Int.floorMod index n
+  let keep = Int.floorMod retained n
+  let variable i = "xs" ++ Int.toString i
+  let names = List.map variable (List.range 0 n)
+  let parameters = String.join " " names
+  let signature = String.join "" (List.map (fun _ -> "Array String -> ") names)
+  let src =
+    "module A\npublic read : " ++ signature ++ "String\nlet read " ++ parameters ++ " = Array.unsafeGet 0 " ++ variable read
+  let bind name = "  let " ++ name ++ " = [| text |]\n"
+  let body =
+    "module B\nlet use text =\n" ++ String.join "" (List.map bind names) ++ "  let x = A.read " ++ parameters ++ "\n  (x = \"hi\", " ++ variable keep ++ ")"
+  let run = build src (initial options body)
+  match (lookup run root, lookup run caller) with
+  | (Some def, Some user) ->
+    let name = if read = keep then alternate def else root
+    Expect.isTrue "an unrelated surviving array is insufficient" (def.entry.signature.mode = CallFacts.WithBorrowedResult read && targets user.entry = [
+      name
+    ] && OwnershipVerify.check user = Ok ())
+  | _ -> Expect.fail "missing caller or accessor"
+
+let chain depth =
+  let wrap ty _ = "{ child : " ++ ty ++ ", other : String }"
+  let ty = List.foldl wrap "String" (List.range 0 depth)
+  let body = List.foldl (fun s _ -> s ++ ".child") "tree" (List.range 0 depth)
+  "f : " ++ ty ++ " -> String\nlet f tree = " ++ body
+
+let wide count =
+  let name i = "p" ++ Int.toString i
+  let params = List.map name (List.range 0 count)
+  let inputs = String.join "" (List.map (fun _ -> "Page -> ") params)
+  "type Page = { extra : Int, text : String }\nf : " ++ inputs ++ "String\nlet f " ++ String.join " " params ++ " = " ++ name (count - 1) ++ ".text"
+
+let invalidLayout _ =
+  let check def extra _ =
+    let source = extra.original
+    let bad = { extra with original = { source with projections = Dict.empty } }
+    Expect.isTrue "the result cannot borrow from an unproved intermediate field" (OwnershipVerify.function def.calls bad = Err "borrowed slot lacks a live uniform source")
+  withReader consumer check
+
+let rebuilding _ =
+  let source =
+    "module B\nlet use tree id =\n  let node = A.read tree id\n  ({ kind = node.kind, mark = node.mark + 1 }, tree)"
+  let same step =
+    match step with
+    | Owned.Reset _ -> true
+    | _ -> false
+  let check def _ user =
+    let plain = build library (initial { options with borrowedResults = false } source)
+    match lookup plain caller with
+    | Some original ->
+      Expect.isTrue "the tree still holds the slot at the reset" (List.any same (steps original.entry) && not (List.any same (steps user.entry)) && targets user.entry = [
+        alternate def
+      ])
+    | _ -> Expect.fail "missing ordinary caller"
+  withReader source check
+
+let exclusive _ =
+  let source =
+    "module B\nlet use rows id =\n  let node = A.read { nodes = rows, other = rows } id\n  { kind = node.kind, mark = node.mark + 1 }"
+  let check _ _ user =
+    let reset step =
+      match step with
+      | Owned.Reset _ -> true
+      | _ -> false
+    Expect.isTrue "a released parent leaves reusable storage" (targets user.entry = [
+      root
+    ] && List.any reset (steps user.entry))
+  withReader source check
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "borrowing direct results" [
+  Test.test "one borrowed return has a private, checked entry" twoEntries,
+  Test.test "a returned child can leave its borrowed parent" escape,
+  Test.test "owning and borrowing callers keep separate results" mixed,
+  Test.test "the last use of the source keeps ordinary ownership" (fun _ ->
+    owning "(A.read { nodes = tree, other = tree } id).kind = \"x\""),
+  Test.test "returning the whole node transfers an owner" (fun _ ->
+    owning "(A.read tree id, tree)"),
+  Test.test "escaping closures acquire the node" captured,
+  Test.test "a first-class accessor has the original wrapper" indirect,
+  Test.test "locality and memory reports follow the selected entry" reports,
+  Test.property "only the actual source argument can protect the result" (Test.tuple3 Test.int Test.int Test.int) chosen,
+  Test.test "forged origins and missing ownership evidence are rejected" corrupt,
+  Test.test "the verifier checks the layout of every intermediate" invalidLayout,
+  Test.test "a retained source cannot supply a reuse token" rebuilding,
+  Test.test "a last-use source can still supply a reuse token" exclusive,
+  Test.test "a uniform path can have four links" (fun _ ->
+    convention options (chain 4) (CallFacts.WithBorrowedResult 0)),
+  Test.test "a fifth link exceeds the path budget" (fun _ -> reject (chain 5)),
+  Test.test "the sixteenth register can borrow from the last parameter" (fun _ ->
+    convention options (wide 15) (CallFacts.WithBorrowedResult 14)),
+  Test.test "a seventeenth register keeps the owning entry alone" (fun _ -> reject (wide 16)),
+  Test.test "the broad borrowing control disables borrowed returns" (fun _ ->
+    convention { options with borrow = false } (chain 1) CallFacts.Ordinary),
+  Test.test "a whole input is not a descendant" (fun _ -> reject "let f x = x"),
+  Test.test "a freshly allocated source cannot lend a local field" (fun _ ->
+    reject "let f i text = Array.unsafeGet i [| text, text |]"),
+  Test.test "an open record needs dynamic offset evidence" (fun _ -> reject "let f x = x.child"),
+  Test.test "a generic array may have raw floating slots" (fun _ ->
+    reject "let f xs i = Array.unsafeGet i xs"),
+  Test.test "a concrete floating result has no uniform owner" (fun _ ->
+    reject "f : Array Float -> Int -> Float\nlet f xs i = Array.unsafeGet i xs"),
+  Test.test "a raw integer can be backed by a wide box" (fun _ ->
+    reject "f : Array Int -> Int -> Int\nlet f xs i = Array.unsafeGet i xs"),
+  Test.test "effectful reads cannot introduce another entry" (fun _ ->
+    reject "f : (Unit -> Int / 'e) -> Array String -> String / 'e\nlet f next xs = Array.unsafeGet (next ()) xs")
+]

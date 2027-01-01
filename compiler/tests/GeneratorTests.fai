@@ -234,8 +234,94 @@ let budget count op =
 
 let ranks = Dict.fromList [(Poly.int, 1), (rose, 3), (Poly.bool, 2)]
 
+// A draw in [-width,width] consumes the same seed and has the same
+// range width as the length draw for a list of size 2 * width.
+let listOrder (n, bits) =
+  let width = Int.and n 63
+  let size = 2 * width
+  let seed = Float.toBits bits
+  let base = Test.int
+  let (draw, first) = base.gen width seed
+  let length = draw + width
+  let next i = first + i * (size + 1)
+  let counter = { base with gen = fun k s -> (s, s + k + 1) }
+  let (values, last) = (Test.list counter).gen size seed
+  Expect.all [
+    Expect.equal (Test.list Test.int).show (List.map next (List.range 0 length)) values,
+    Expect.equal Int.toString (next length) last
+  ]
+
+let emptyList _ =
+  let base = Test.int
+  let unused = { base with gen = fun _ _ -> (1 / 0, 0) }
+  let (_, first) = base.gen 0 42
+  let (values, last) = (Test.list unused).gen 0 42
+  Expect.isTrue "only the length draw advances the seed" (List.isEmpty values && first = last)
+
+let zeroLength _ =
+  let base = Test.int
+  let unused = { base with gen = fun _ _ -> (1 / 0, 0) }
+  let (items, afterList) = (Test.list unused).gen 4 42
+  let (vector, afterVector) = (Test.vector unused).gen 4 42
+  Expect.all [
+    Expect.isTrue "a positive budget can still draw no items" (List.isEmpty items && Vector.isEmpty vector),
+    Expect.equal Int.toString (-7046029254386353089) afterList,
+    Expect.equal Int.toString afterList afterVector
+  ]
+
+let listAndArray _ =
+  let (values, seed) = (Test.list Test.int).gen 7 42
+  let (array, next) = (Test.array Test.int).gen 7 42
+  Expect.all [
+    Expect.equal (Test.list Test.int).show [-6, -4, 2, 3, -3] values,
+    Expect.equal Int.toString (-5382687378899015512) seed,
+    Expect.isTrue "arrays preserve the generated order and seed" (Array.toList array = values && next = seed)
+  ]
+
+// A raw Float draw preserves all the bits of a single generator step.
+// The list provides an independent traversal of the same draws.
+let stringOrder (n, bits) =
+  let size = Int.and n 127
+  let seed = Float.toBits bits
+  let (words, next) = (Test.list Test.floatAll).gen size seed
+  let pick word =
+    let index = Int.and (Float.toBits word) 0x7FFF_FFFF_FFFF_FFFF % 18
+    String.substring index 1 "abcdefghijklm 0123"
+  let (text, last) = Test.string.gen size seed
+  Expect.all [
+    Expect.equal identity (String.join "" (List.map pick words)) text,
+    Expect.equal Int.toString next last
+  ]
+
+let emptyString _ =
+  let (_, next) = Test.int.gen 0 42
+  Expect.isTrue "only the length draw advances the seed" (Test.string.gen 0 42 = ("", next))
+
+let lastCharacter seed expected last _ =
+  let (text, next) = Test.string.gen 17 seed
+  Expect.all [Expect.equal identity expected text, Expect.equal Int.toString last next]
+
+let divided _ =
+  let base = Test.int
+  let sized = { base with gen = fun size seed -> (size, seed) }
+  let (_, first) = base.gen 0 42
+  let (items, last) = (Test.vector sized).gen 7 42
+  Expect.all [
+    Expect.equal (Test.list Test.int).show [1, 1, 1, 1, 1] (Vector.toList items),
+    Expect.equal Int.toString first last
+  ]
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "property generators" [
+  Test.test "an empty list never invokes the element generator" emptyList,
+  Test.test "a zero length at a positive size keeps the successor seed" zeroLength,
+  Test.test "an empty generated string consumes one draw" emptyString,
+  Test.test "the sixteenth character finishes the short prefix" (lastCharacter 24 "la1a0kdliccce2bb" (-9102032882310693507)),
+  Test.test "the seventeenth character completes a sized result" (lastCharacter 0 "abi mfa3mbcbhd3dg" 2298681937012504954),
+  Test.property "string characters follow seed order" (Test.tuple2 Test.int Test.floatAll) stringOrder,
+  Test.test "seeded lists and arrays retain the original draws" listAndArray,
+  Test.test "collection generators divide the size among their elements" divided,
+  Test.property "list draws thread a custom generator seed in order" (Test.tuple2 Test.int Test.floatAll) listOrder,
   Test.test "extract the type of a complete generator" element,
   Test.test "reject an open generator record" (badRow true),
   Test.test "reject a renderer returning an integer" (badRow false),

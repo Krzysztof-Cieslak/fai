@@ -1,0 +1,63 @@
+module PartialFold
+
+let log label value =
+  let _ = stdConsole.writeLine label
+  value
+
+let emit x = log (Int.toString x) x
+
+let add k a x = a + k * (emit (10 + x) - 10)
+
+let ordered xs =
+  let k = log "prefix" 2
+  List.foldl (add k) (log "seed" 1) (List.map emit (log "source" xs))
+
+let computed xs = List.foldl (add (log "computed" 2)) (log "seed" 1) (log "source" xs)
+
+let shift k a x = a + k * Int.toFloat x
+
+let scaled n k xs a =
+  if n = 0 then Float.toInt a else scaled (n - 1) k xs (List.foldl (shift k) a xs)
+
+let choose k a i = if i = 0 then k else a
+
+let bits k xs = Float.toBits (List.foldl (choose k) 1.0 xs)
+
+let wide k xs = List.foldl (choose k) 9223372036854775807 xs
+
+let count k a row = a + k * row.value
+
+let fields k xs = List.foldl (count k) 0 xs
+
+let replace original a x = Array.unsafeSet 0 (Array.unsafeGet 0 original + x) a
+
+let shared data xs = Array.unsafeGet 0 (List.foldl (replace data) data xs)
+
+// The prior closure has the same target as this iteration's step, but
+// holds the preceding value of n.
+let delayed n prior xs =
+  let saved = List.foldl prior 0 xs
+  if n = 0 then
+    saved
+  else
+    let current = List.foldl (choose n) 0 xs
+    if current = n && saved = n + 1 then delayed (n - 1) (choose n) xs else -1
+
+public main : Runtime -> Unit / { Concurrency, Console }
+let main rt =
+  let show x = rt.console.writeLine (Int.toString x)
+  let xs = [2, 3, 4]
+  let _ = show (ordered xs)
+  let _ = show (ordered [])
+  let _ = show (computed [])
+  let _ = show (scaled 1024 0.5 (List.range 0 32) 0.0)
+  let _ = show (bits (Float.fromBits 0x7ff8000000000042) [0, 1])
+  let _ = show (bits (-0.0) [1, 0])
+  let _ = show (wide (-9223372036854775808) [0])
+  let _ = show (wide 3 [])
+  let _ = show (fields 2 [{ id = 1, value = 21 }])
+  let _ = show (fields 3 [{ value = 14, z = "λ" }])
+  let _ = show (delayed 10 (choose 11) [0])
+  let data = [| 38 |]
+  let (a, b) = Async.parallel2 rt.concurrency (fun _ -> shared data xs) (fun _ -> shared data [7])
+  show (a + b + Array.unsafeGet 0 data)

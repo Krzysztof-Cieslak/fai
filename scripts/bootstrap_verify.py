@@ -34,12 +34,22 @@ def scalar_answers():
 
 
 CASES = {
+    "AffineScores": ("17\n-3703369752137102833\n-3703369752137102833\n4097\n100000000\n4771183504\n"
+                     "-19\n-1\n5902958103587056519\n1\n0\n11\n12\n146\n", "no-affine-recursion"),
+    "BorrowedResults": ("1\n50000\nold7\n9223372036854775807\n0\n-9223372036854775808\nold7\n",
+                        "no-borrowed-results"),
     "OrderedDifference": ("predicate\nleft\nright\n5\n6\n9\n20\n20\n8194\n", "no-set-difference-list"),
     "OrderedList": ("seed\nsource\n2\n3\n4\n12\n13\n14\n1344\nseed\nsource\n0\n"
                     "callback\nseed\nsource\n0\ncallback\nseed\nsource\n12\n13\n14\n1344\n"
                     "-9223372036854775679\n-9223372036854775808\n131\n131\n42\n43\n"
                     "-9223372036854775808\n9221120237041090626\n9223372036854775807\nλ\n507904\n270\n",
                     "no-ordered-list-fold"),
+    "PartialFold": ("prefix\nseed\nsource\n2\n3\n4\n12\n13\n14\n19\nprefix\nseed\nsource\n1\n"
+                    "computed\nseed\nsource\n1\n253952\n9221120237041090626\n-9223372036854775808\n"
+                    "-9223372036854775808\n9223372036854775807\n42\n42\n1\n125\n",
+                    "no-partial-list-fold"),
+    "ImmediateCalls": ("input\nfirst\nsecond\nstep\nabλ\nlater\nb\nb,a\n4097\n"
+                       "-9223372036854775808\n9221120237041090626\n", "no-direct-prefix"),
     "HashEnumerations": ("1343160480\n", "no-hash-list-fold"),
     "MutualReturns": ("4196352\n6294531\n9223372036854775807\n-9223372036854775807\n", "no-return-contexts"),
     "ReturnVisits": ("4097\n9223372036846385152\n9223372036846385151\n-8390656\n4097\n1\n524800\n39\n9\n2\n3\n4\n",
@@ -186,7 +196,31 @@ def controls(name, enabled, disabled):
     check(enabled["signatures"] == disabled["signatures"] and enabled["locals"] == disabled["locals"],
           f"{name}: control changed inference")
     savings = disabled["counters"]["allocations"] - enabled["counters"]["allocations"]
-    if name == "OrderedDifference":
+    if name == "AffineScores":
+        for symbol in ("chunks", "power", "bound"):
+            code = "AffineScores." + symbol
+            direct, control = (run["native"][code] for run in (enabled, disabled))
+            check(direct["entry"] == control["entry"] and direct["selfCalls"] == 0 and control["selfCalls"] == 1,
+                  f"{code}: expected an unchanged entry and a private loop")
+        check(enabled["native"]["AffineScores.ordered"] == disabled["native"]["AffineScores.ordered"],
+              "a delayed effect must keep its original call")
+        check(savings >= 2 * 4097, "neither retained input scan should need return cells")
+    elif name == "BorrowedResults":
+        getter = "BorrowedResults.Store.read"
+        probe = "BorrowedResults.Reader.matches"
+        keep = "BorrowedResults.Reader.replace"
+        normal = disabled["native"][getter]["entry"]["name"]
+        for case, lent in ((enabled, True), (disabled, False)):
+            code = case["native"]
+            check(code[getter]["entry"]["name"] == normal and normal in code[keep]["imports"],
+                  "a result used after replacement must use the ordinary entry")
+            check((normal not in code[probe]["imports"]) == lent
+                  and code[probe]["dupCalls"] == (0 if lent else 1)
+                  and code[probe]["dropCalls"] == (0 if lent else 2),
+                  "the reader must borrow both the result and its field only when enabled")
+        check(savings == 0 and enabled["counters"]["arrayCopies"] == disabled["counters"]["arrayCopies"],
+              "borrowing an accessor result changed allocation or update behavior")
+    elif name == "OrderedDifference":
         ordinary = {"Set.difference", "Set.toList"}
         check(ordinary.isdisjoint(enabled["native"]) and ordinary <= disabled["native"].keys()
               and "Set.differenceList" in enabled["native"] and "Set.differenceList" not in disabled["native"],
@@ -211,6 +245,34 @@ def controls(name, enabled, disabled):
                 check((APPLICATIONS | {"fai_data_field", "fai_box_float"}).isdisjoint(loops[0]["imports"]),
                       "the generated fold must read compact links and keep the Float accumulator unboxed")
         check(savings >= 32 * 1024, "the fold must avoid a Float result box per step")
+    elif name == "PartialFold":
+        for direct, run in ((True, enabled), (False, disabled)):
+            native = run["native"]
+            fold = native["List.foldl"]["entry"]["name"]
+            check(fold in native["PartialFold.computed"]["imports"],
+                  "a computed prefix must retain its application")
+            iterations = [key for key in native if key.startswith("PartialFold.delayed$loop$")]
+            check(len(iterations) == int(direct) and fold in native["PartialFold.delayed"]["imports"],
+                  "only the current binding can be carried directly; the earlier closure must survive")
+            saved = [unit for key, unit in native.items() if key.startswith("PartialFold.scaled$loop$")]
+            check(len(saved) == int(direct) and (fold in native["PartialFold.scaled"]["imports"]) != direct,
+                  "only the enabled build should pass the saved prefix to a worker")
+            if direct:
+                check(native["PartialFold.shift"]["entry"]["name"] in saved[0]["imports"]
+                      and (APPLICATIONS | {"fai_box_float"}).isdisjoint(saved[0]["imports"]),
+                      "the worker must call the existing entry with raw Float inputs")
+        check(savings >= 32 * 1024, "a saved Float prefix should keep the result in a register")
+    elif name == "ImmediateCalls":
+        for direct, run in ((True, enabled), (False, disabled)):
+            native = run["native"]
+            join = native["ImmediateCalls.join"]["entry"]["name"]
+            check((join in native["ImmediateCalls.order"]["imports"]) == direct,
+                  "the two evaluated arguments should reach the consuming entry in order")
+            advance = native["ImmediateCalls.advance"]["entry"]["name"]
+            imports = native["ImmediateCalls.repeat"]["imports"]
+            check((advance in imports) == direct and APPLICATIONS.isdisjoint(imports) == direct,
+                  "only a completed pipe should return both components by direct call")
+        check(savings >= 4097, "the direct call should avoid a result tuple per iteration")
     elif name == "HashEnumerations":
         def scans(run):
             return {key for key in run["native"] if key.startswith("HashEnumerations.scan$loop$")}

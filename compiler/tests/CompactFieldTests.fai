@@ -17,13 +17,11 @@ let limit tag width expected =
 
 let nested _ =
   let text = "f : { a : { i : Float, text : String }, b : Char } -> String\nlet f x = x.a.text"
-  let check fn = direct fn && List.any (offset 8) (loads fn) && List.any (offset 16) (loads fn)
-  ScalarCodeTests.inspect text check
+  ScalarCodeTests.fieldAccessor FunctionalOptimize.enabled text [8, 16]
 
 let acquired _ =
   let text = "type Box = | Box String Float\nlet f (Box s _) = s"
-  ScalarCodeTests.inspect text (fun fn ->
-    direct fn && times "fai_dup" fn = 1 && List.any (offset 8) (loads fn))
+  ScalarCodeTests.fieldAccessor FunctionalOptimize.enabled text [8]
 
 let readInteger _ =
   let text =

@@ -46,6 +46,16 @@ The canonical layout keeps generated and handwritten code consistent for review.
 temporary-file scenario, and explicit skipping. Run it with `fai test
 samples/NamedTests.fai`; use `--list` for discovery without running callbacks.
 
+## Recursive traversals
+
+[`ChunkScores.fai`](ChunkScores.fai) scores a sequence in one piece or
+combines independently prepared chunks. [`ReadingColumns.fai`](ReadingColumns.fai)
+builds two lists together, while [`EventRouting.fai`](EventRouting.fai) adds
+each item to just one result. Both show a direct recursive definition and
+a constant-stack version for long inputs. Use `fai -C samples query memory
+ReadingColumns.columns --explain` and compare `ReadingColumns.columnsWithAccumulators`.
+The `forall` contracts check that the definitions agree on generated lists.
+
 ## Package imports
 
 The [`package_imports/`](package_imports/README.md) example demonstrates explicit

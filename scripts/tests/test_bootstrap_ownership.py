@@ -1292,6 +1292,61 @@ class BackendTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "escaped its lifetime"):
             ownership.project(self.entry, {})
 
+    def return_slot(self):
+        self.lend()
+        self.entry["signature"].update(borrowed=[True], borrowedFrom=0)
+        self.entry["loans"].insert(0, 0)
+        self.block.update(steps=self.block["steps"][:3], exit=["return", 3])
+
+    def test_a_result_loan_returns_no_additional_owner(self):
+        self.return_slot()
+        result = ownership.project(self.entry, {})
+        self.assertEqual(result["blocks"][0]["paths"], [{"transfers": [0, 2, 3], "drops": []}])
+
+    def test_a_different_live_parameter_cannot_protect_the_return(self):
+        self.return_slot()
+        self.entry["signature"].update(arguments=["word", "word"], borrowed=[True, True], borrowedFrom=1)
+        self.entry["parameters"].append(1)
+        self.entry["loans"].append(1)
+        self.block["params"].append(1)
+        with self.assertRaisesRegex(ValueError, "wrong owner"):
+            ownership.project(self.entry, {})
+
+    def result_call(self):
+        self.lend()
+        self.block["steps"][1][3:5] = [["call", ["M", "read$borrowed1"]], [4, 0]]
+        layout = dict(arguments=["int", "word"], borrowed=[False, True], result="word", reuse=None)
+        return {("M", "read"): dict(layout, offersLoan=1), ("M", "read$borrowed1"): dict(layout, borrowedFrom=1)}
+
+    def test_returned_slot_follows_the_designated_argument(self):
+        calls = self.result_call()
+        projected = ownership.project(self.entry, calls)
+        self.assertEqual(projected["blocks"][0]["paths"], [{"transfers": [1, 2, 3], "drops": []}])
+
+    def test_a_result_call_cannot_create_an_untracked_owner(self):
+        calls = self.result_call()
+        self.entry.update(loans=[], peeks=[])
+        with self.assertRaisesRegex(ValueError, "tracked loan"):
+            ownership.project(self.entry, calls)
+
+    def test_a_result_call_checks_its_partner(self):
+        calls = self.result_call()
+        del calls["M", "read"]
+        with self.assertRaisesRegex(ValueError, "disagrees with the ordinary call"):
+            ownership.project(self.entry, calls)
+
+    def test_borrowed_symbol_cannot_be_a_function_value(self):
+        calls = self.result_call()
+        self.block["steps"][1][3][0] = "global"
+        with self.assertRaisesRegex(ValueError, "tracked loan"):
+            ownership.project(self.entry, calls)
+
+    def test_a_result_call_requires_a_lent_parameter(self):
+        calls = self.result_call()
+        calls["M", "read$borrowed1"]["borrowed"][1] = False
+        with self.assertRaisesRegex(ValueError, "invalid borrowed result source"):
+            ownership.project(self.entry, calls)
+
     def test_a_nested_field_needs_its_own_layout_evidence(self):
         self.lend()
         self.entry["projections"] = []

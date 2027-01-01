@@ -114,6 +114,7 @@ let settings key input =
     | _ -> defaults
   if key = Lowering then
     Query.Done (Options { defaults with
+      affineRecursion = opts.affineRecursion,
       aggregateHelpers = opts.aggregateHelpers,
       bounds = opts.bounds,
       callbacks = opts.callbacks,
@@ -131,6 +132,7 @@ let settings key input =
       native = opts.native,
       niche = opts.niche,
       orderedListFold = opts.orderedListFold,
+      partialListFold = opts.partialListFold,
       results = opts.results,
       returnContexts = opts.returnContexts,
       setDifferenceList = opts.setDifferenceList,
@@ -140,7 +142,9 @@ let settings key input =
   else
     Query.Done (Options { defaults with
       borrow = opts.borrow,
+      borrowedResults = opts.borrowedResults,
       callbacks = opts.callbacks,
+      directPrefix = opts.directPrefix,
       native = opts.native,
       reuse = opts.reuse,
       stack = opts.stack,
@@ -810,7 +814,10 @@ let access id result options =
 let singleEntry id sig index result =
   match result with
   | Definitions [only] ->
-    if only = id then Query.Done (Abi { sig with retained = Some index }) else Query.Done (Abi sig)
+    if only = id then
+      Query.Done (Abi { sig with mode = CallFacts.RetainedInput index })
+    else
+      Query.Done (Abi sig)
   | Definitions _ -> Query.Done (Abi sig)
   | _ -> Query.Done result
 
@@ -855,7 +862,7 @@ let chooseEntry controls definition answer =
   match answer with
   | Borrowed loans ->
     let sig = CallFacts.signature controls definition loans
-    if Option.isSome sig.reuse then
+    if Option.isSome sig.reuse || sig.mode <> CallFacts.Ordinary then
       Query.Done (Abi sig)
     else
       match RetainedCall.candidate definition loans with

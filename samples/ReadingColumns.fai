@@ -1,0 +1,35 @@
+module ReadingColumns
+
+/// Split time-stamped measurements into two aligned columns. Several
+/// sensors can report at the same time, so repeated times matter.
+/// This version waits for both columns before adding the current row.
+public columns : List (Int * Int) -> List Int * List Int
+let columns readings =
+  match readings with
+  | [] -> ([], [])
+  | (time, value) :: rest ->
+    let (times, values) = columns rest
+    (time :: times, value :: values)
+example: columns [] = ([], [])
+example: columns [(2, 8), (2, 5), (7, 4)] = ([2, 2, 7], [8, 5, 4])
+forall rows: match columns rows with
+| (times, values) -> List.length times = List.length values && List.zip times values = rows
+
+collect : List (Int * Int) -> List Int -> List Int -> List Int * List Int
+let collect rows times values =
+  match rows with
+  | [] -> (List.reverse times, List.reverse values)
+  | (time, value) :: rest -> collect rest (time :: times) (value :: values)
+
+/// For long inputs, carry both columns in reverse order. This uses constant
+/// stack space and the final reversals can reuse the private list links.
+public columnsWithAccumulators : List (Int * Int) -> List Int * List Int
+let columnsWithAccumulators rows = collect rows [] []
+forall rows: columnsWithAccumulators rows = columns rows
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let (times, values) = columnsWithAccumulators [(2, 8), (2, 5), (7, 4)]
+  let row xs = String.join ", " (List.map Int.toString xs)
+  let _ = rt.console.writeLine ("Times: " ++ row times)
+  rt.console.writeLine ("Readings: " ++ row values)

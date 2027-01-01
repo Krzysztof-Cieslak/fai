@@ -1,9 +1,9 @@
 # Encoding
 
-Version **0.1.1** · Requires **Fai 0.1.x or 0.2.x** · [Changelog](changelog.md)
+Version **0.1.2** · Requires **Fai 0.1.x, 0.2.x or 0.3.x** · [Changelog](changelog.md)
 
 ```sh
-fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/encoding --as encoding --version '^0.1.1'
+fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/encoding --as encoding --version '^0.1.2'
 ```
 
 Pure Fai binary-to-ASCII codecs following [RFC 4648](https://www.rfc-editor.org/rfc/rfc4648).

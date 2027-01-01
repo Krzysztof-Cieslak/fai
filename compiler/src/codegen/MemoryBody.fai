@@ -310,7 +310,10 @@ let body def partners jumps inputs fn =
 internal analyze : Owned.Definition -> List Poly.Ty -> Set Global.Name -> MemoryCost.Definition
 let analyze def inputs jumps =
   let partner key sig known =
-    if Option.isSome sig.retained then Dict.insert (RetainedCall.name key) key known else known
+    match sig.mode with
+    | CallFacts.RetainedInput _ | CallFacts.WithBorrowedResult _ ->
+      Dict.insert (CallFacts.alternateName key sig) key known
+    | _ -> known
   let partners = Dict.foldl partner Dict.empty def.calls
   let entry = body def partners jumps inputs def.entry
   let lifted = Dict.map (fun _ fn -> body def partners Set.empty [] fn) def.lambdas

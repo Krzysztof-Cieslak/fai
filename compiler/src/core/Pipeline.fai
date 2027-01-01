@@ -40,7 +40,7 @@ internal type Consumer =
 
 internal type Loop = { consumer : Consumer, source : Source, stages : List Stage }
 
-// Reserve sites in expression order, before asking about any remote bodies.
+// Reserve sites before asking about any remote bodies.
 // An ordered consumer does not need a proof about its callback.
 internal type Plan = { ordered : Set Int, totals : Set Global.Name }
 
@@ -270,27 +270,36 @@ let orderedCallback typed action =
     | _ -> false
   | _ -> false
 
-// The budget covers the entire definition, including sites in different
-// branches. Let literal lists keep their own expansion rules.
-let reserve typed site op sites =
+// Direct steps have first claim on the definition's budget, even when a
+// saved argument occurs earlier. Literal lists keep their own expansion.
+let reserve options typed site op sites =
   match op with
   | Functional.Application _ [_, _, _] ->
-    if Set.size sites >= 8 then
+    if Set.size sites.direct >= 8 then
       sites
     else
       match application typed site with
       | Some ("List", "foldl", [action, _, source]) ->
         match node typed.body source with
         | Some (Functional.ListValue _) -> sites
-        | _ -> if orderedCallback typed action then Set.insert site sites else sites
+        | _ ->
+          if options.orderedListFold && orderedCallback typed action then
+            { sites with direct = Set.insert site sites.direct }
+          else if options.partialListFold && List.length sites.saved < 8 && Option.isSome (partial typed 3 savedInput action) && scalarOperand typed action then
+            { sites with saved = site :: sites.saved }
+          else
+            sites
       | _ -> sites
   | _ -> sites
 
 internal orderedSites : FunctionalOptimize.Options -> FunctionInfo.Typed -> Set Int
 let orderedSites options typed =
-  let enabled = options.orderedListFold && options.callbacks && options.collections && options.loops
+  let enabled = options.callbacks && options.collections && options.loops
   if enabled && Dict.member (Global.name "List" "foldl") typed.targets && Dict.size typed.body.nodes <= 1024 && List.length (OffsetEvidence.keys typed.signature.scheme) <= 8 then
-    Dict.foldl (reserve typed) Set.empty typed.body.nodes
+    let sites =
+      Dict.foldl (reserve options typed) { direct = Set.empty, saved = [] } typed.body.nodes
+    let add acc site = if Set.size acc < 8 then Set.insert site acc else acc
+    List.foldl add sites.direct (List.reverse sites.saved)
   else
     Set.empty
 
@@ -406,17 +415,17 @@ let builder ctx site name f source =
 // A known function partially applied to an already evaluated local can
 // take it in a loop slot. The loop also carries the caller's row offsets,
 // so the direct call can supply ordinary record evidence.
-let partial ctx arity accepts callback =
-  let body = ctx.typed.body
+let partial typed arity accepts callback =
+  let body = typed.body
   match node body callback with
   | Some (Functional.Application head [arg]) ->
     match (FunctionalOptimize.direct body head, node body arg) with
     | (Some target, Some (Functional.Local slot)) ->
-      match Dict.get target ctx.typed.targets with
-      | Some (FunctionInfo.Function sig) ->
-        if sig.arity = arity && sig.forcing = Poly.pure && accepts (typeAt ctx arg) then
-          let source = FunctionalOptimize.bare body head
-          match OffsetEvidence.arguments sig.scheme (typeAt ctx source) with
+      let source = FunctionalOptimize.bare body head
+      match (Dict.get target typed.targets, Dict.get arg typed.types, Dict.get source typed.types) with
+      | (Some (FunctionInfo.Function sig), Some input, Some actual) ->
+        if sig.arity = arity && sig.forcing = Poly.pure && accepts input then
+          match OffsetEvidence.arguments sig.scheme actual with
           | Some evidence ->
             if List.length evidence <= 8 then Some (Partial callback source target slot) else None
           | None -> None
@@ -604,7 +613,7 @@ let orderedFold ctx site f initial source =
   let supported =
     match f with
     | Literal _ fn -> List.length fn.captures <= 8
-    | Named _ _ -> true
+    | Named _ _ | Partial _ _ _ _ -> true
     | _ -> false
   if supported && Set.member site ctx.plan.ordered then
     Some {
@@ -622,13 +631,19 @@ let fold ctx site scope callback initial source =
     let grouped = foldSource ctx callback initial source
     match (grouped, resolve ctx 2 callback) with
     | (Some (HashSlots _ _ as slots), None) ->
-      let saved = if ctx.options.callbacks then partial ctx 3 savedInput callback else None
+      let saved = if ctx.options.callbacks then partial ctx.typed 3 savedInput callback else None
       Some {
         consumer = Fold (Option.withDefault (Indirect callback) saved) initial,
         source = slots,
         stages = []
       }
     | (Some lists, Some f) -> Some { consumer = Fold f initial, source = lists, stages = [] }
+    | (None, None) ->
+      if ctx.options.partialListFold && Set.member site ctx.plan.ordered then
+        Option.andThen (fun f ->
+          orderedFold ctx site f initial source) (partial ctx.typed 3 savedInput callback)
+      else
+        None
     | (None, Some f) ->
       let fused = if pure ctx 2 callback then listFold ctx (Fold f initial) f source else None
       match fused with
@@ -679,7 +694,10 @@ let identify ctx site =
         | Some f -> builder ctx site name f source
         | None ->
           let saved =
-            if name = "map" && ctx.options.callbacks then partial ctx 2 scalar callback else None
+            if name = "map" && ctx.options.callbacks then
+              partial ctx.typed 2 scalar callback
+            else
+              None
           match saved with
           | Some f -> builder ctx site name f source
           | None -> indirectMap ctx site name callback source

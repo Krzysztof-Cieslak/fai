@@ -285,7 +285,7 @@ let emit definition =
         let other = { definition with
           alternate = None,
           entry = alternate,
-          id = RetainedCall.name definition.id
+          id = CallFacts.alternateName definition.id definition.entry.signature
         }
         match NativeFunction.emit other alternate with
         | Err why -> Err why

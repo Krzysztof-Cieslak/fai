@@ -18,7 +18,7 @@ let withToken id width source =
   } (Some (Owned.Recycled source))
 
 let assign steps =
-  let sizes = Reset.candidates Dict.empty Set.empty Set.empty steps
+  let sizes = Reset.candidates Dict.empty Dict.empty Set.empty Set.empty steps
   Reset.insert Dict.empty sizes steps
 
 let same steps =
@@ -117,7 +117,7 @@ let aliased _ =
 let ancestor _ =
   let steps = [field 1 2 2, Owned.Drop 1, build 3 2]
   let links = Dict.fromList [(1, 7), (7, 8)]
-  let result = Reset.candidates links Set.empty (Set.singleton 8) steps
+  let result = Reset.candidates links Dict.empty Set.empty (Set.singleton 8) steps
   Expect.isTrue "a retained grandparent keeps the projected cell shared" (Dict.isEmpty result)
 
 let array _ =
@@ -141,8 +141,8 @@ let array _ =
   }
   let links = Reset.parents fn
   let steps = [field 2 3 2, Owned.Drop 2, build 4 2]
-  let loan = Reset.candidates links (Set.singleton 0) Set.empty steps
-  let transferred = Reset.candidates links Set.empty Set.empty steps
+  let loan = Reset.candidates links Dict.empty (Set.singleton 0) Set.empty steps
+  let transferred = Reset.candidates links Dict.empty Set.empty Set.empty steps
   Expect.isTrue "the array may still own its element" (Dict.isEmpty loan && transferred = Dict.singleton 2 2)
 
 let branch _ =
@@ -270,8 +270,17 @@ let mixedEdit _ =
     List.any recur def.entry.blocks && List.any nested (allSteps def)
   history (source "a") (source "b") (fun a b -> mixed a && mixed b)
 
+let resultDepth depth =
+  let links = Dict.fromList (List.map (fun i -> (i, i + 1)) (List.range 1 depth))
+  let steps = [field 0 40 2, Owned.Drop 0, build 41 2]
+  Reset.candidates links (Dict.singleton 0 1) Set.empty (Set.singleton depth) steps
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "select reusable storage" [
+  Test.test "a live ancestor at the last search step excludes a result reset" (fun _ ->
+    Expect.isTrue "the storage must be shared" (Dict.isEmpty (resultDepth 32))),
+  Test.test "an unproved accessor path keeps its original reset" (fun _ ->
+    Expect.isTrue "the budget cannot take away reuse" (resultDepth 33 = Dict.singleton 0 2)),
   Test.test "either returned register can receive the old link until a snapshot retains it" packedEdit,
   Test.test "a constructor width edit updates the reused cell past a short prefix" widthEdit,
   Test.test "mixed tail and ordinary recursion recheck the edited String transfer" mixedEdit,

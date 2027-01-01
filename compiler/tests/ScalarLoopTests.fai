@@ -87,8 +87,10 @@ let tests = Test.describe "scalar loop transitions" [
     returns "let f n = if n <= 0 then 0 else if n % 2 = 0 then f (n - 1) else n + f (n - 1)" 3),
   Test.test "keep floating addition ordered" (fun _ ->
     ordinary "let f n = if n <= 0 then 0.0 else 0.25 + f (n - 1)"),
-  Test.test "retain work after the self-call" (fun _ ->
-    ordinary "let f n = if n <= 0 then 0 else n + (f (n - 1) * 2)"),
+  Test.test "scale a recursive result before adding the current term" (fun _ ->
+    returns "let f n = if n <= 0 then 0 else n + (f (n - 1) * 2)" 2),
+  Test.test "retain division after the self-call" (fun _ ->
+    ordinary "let f n = if n <= 0 then 0 else n + (f (n - 1) / 2)"),
   Test.test "retain subtraction" (fun _ ->
     ordinary "let f n = if n <= 0 then 0 else n - f (n - 1)"),
   Test.test "guard an increasing transition" (fun _ -> fixed stable 2),

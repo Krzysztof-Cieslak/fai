@@ -24,12 +24,15 @@ let binding uses b = List.foldl count uses (Anf.inputs b.op)
 let scan uses block =
   List.foldl count (List.foldl binding uses block.bindings) (Anf.operands block.exit)
 
-internal uses : List Anf.Block -> Dict Int Int
-let uses blocks =
+internal usesWithin : Int -> List Anf.Block -> Dict Int Int
+let usesWithin limit blocks =
   let operands total b = total + 1 + List.length (Anf.inputs b.op)
   let cost total block =
     List.foldl operands (total + 1 + List.length (Anf.operands block.exit)) block.bindings
-  if List.foldl cost 0 blocks > 8192 then Dict.empty else List.foldl scan Dict.empty blocks
+  if List.foldl cost 0 blocks > limit then Dict.empty else List.foldl scan Dict.empty blocks
+
+internal uses : List Anf.Block -> Dict Int Int
+let uses blocks = usesWithin 8192 blocks
 
 let immediate block =
   match (block.label.params, block.exit, block.steps) with

@@ -214,7 +214,7 @@ let producer definition ops name slots =
   let empty seen (i, id) =
     if Dict.get id ops = Some (Anf.Immediate 1) then Set.insert i seen else seen
   match Dict.get name definition.calls with
-  | Some { retained = None | _ } ->
+  | Some { mode = CallFacts.Ordinary | _ } ->
     if list then
       MemoryCost.Produced { empty = List.foldl empty Set.empty (indexed slots), name = name }
     else
@@ -297,7 +297,7 @@ let spineResult name fn ops args escaped copied =
       | Some tail ->
         match Dict.get tail ops with
         | Some (Anf.Direct target _) ->
-          target = name && Option.isNone fn.signature.retained && free tail
+          target = name && fn.signature.mode = CallFacts.Ordinary && free tail
         | _ -> empty tail
   if List.isEmpty returns || not (List.all valid fn.blocks) then
     MemoryCost.Unproven

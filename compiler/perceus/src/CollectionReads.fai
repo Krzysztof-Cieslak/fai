@@ -103,9 +103,35 @@ let repeatReads n table set acc =
 
 let repeated n = repeatReads n (hashed 32 HashDict.empty) (elements 32 HashSet.empty) 0
 
+// The length draw advances this seed to 1. Unit draws leave it there,
+// isolating list construction from allocation for wide seed boxes.
+let generatedUnits size =
+  let (items, seed) = (Test.list Test.unit).gen size 7046029254386353132
+  if seed = 1 then List.length items else -1
+
+let emptyDraws n =
+  match Test.checkForall 42 n 0 (Test.list Test.int) List.isEmpty with
+  | Test.Passed -> n
+  | Test.Failed _ -> -1
+
+let generatedString size =
+  let (text, _) = Test.string.gen size 42
+  String.length text
+
+let holdStrings n texts =
+  if n <= 0 then
+    List.foldl (fun total text -> total + String.length text) 0 texts
+  else
+    let (text, _) = Test.string.gen 100 42
+    holdStrings (n - 1) (text :: texts)
+
 internal select : String -> Option (Int -> Int)
 let select name =
   match name with
+  | "generatedUnits" -> Some generatedUnits
+  | "emptyDraws" -> Some emptyDraws
+  | "generatedString" -> Some generatedString
+  | "heldStrings" -> Some (fun n -> holdStrings n [])
   | "orderedKeys" -> Some (fun n -> List.sum (Dict.keys (ordered n Dict.empty)))
   | "orderedValues" -> Some (fun n -> List.sum (Dict.values (ordered n Dict.empty)))
   | "hashTable" -> Some (fun n -> HashDict.size (hashed n HashDict.empty))

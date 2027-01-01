@@ -151,6 +151,26 @@ retired; IDs are not reused).
   Limit new sites per definition before requesting remote callback facts.
   A remote step can change from total to trapping without invalidating
   this traversal when its convention and primitive wrapper stay the same.
+  Give these sites priority over partially applied steps. For `step k`,
+  require one local value with a known resource-free type and an arity-three
+  target. A known target alone says nothing about which execution created
+  the closure. Carry the actual local from this invocation in an invariant
+  loop parameter. Adapt it once to the declared parameter representation;
+  the seed and list still read the caller's original bindings. Keep the
+  existing direct entry and its borrowing convention. Computed prefixes,
+  multiple saved arguments and unknown lifetimes retain normal application.
+
+- Complete adjacent applications after computing loans and escape facts.
+  For `x |> f k`, lowering a direct call too early can propagate a loan
+  through the caller: an argument that should be finalized before the
+  next effect then survives until return. Use only a global with one use,
+  a partial consumed solely by the next application in that block, and
+  an existing direct entry consuming every uniform word. Keep all operand
+  evaluations where they were. A matching immediate decode can take an
+  Int/state pair directly. Other result conversions, reuse parameters,
+  hidden offsets, borrowed arguments and unresolved targets keep their
+  original calls. A body edit that changes a callee's loan changes its
+  convention and invalidates the caller's ownership decision.
 
 - In a recursive group with at most one group call on each path, invocations
   form a chain. Only its terminal invocation can execute regions that neither
@@ -1573,6 +1593,18 @@ Reuse & in-place update:
   (not dogfooded; loses user-extensibility) and a generic `TypeRep`+`Dyn` Fai
   interpreter (a `Dyn` universal value cannot be coerced to a binder's real static
   type without dependent types).
+  For `Test.list` and recursive list fields, each generator call receives
+  the previous result's seed. Pass the seed and a reversed list directly
+  to the next iteration. The final reversal reuses the private links.
+  This bounds stack use independently of list length while preserving
+  element order, size budgets, empty draws and the final seed.
+  A zero length returns immediately. Even at a positive size, the length
+  draw can select an empty list and advance the seed exactly once.
+  `Test.string` carries a growing prefix and the next seed. Each character
+  is drawn once, in order. Appending into the private prefix avoids both
+  a pending frame per character and repeated copying of long suffixes.
+  For more than 16 characters the final join sizes the result to the draw,
+  so a retained collection does not keep every prefix's growth capacity.
 - **D81 `forall` binder types.** Resolve a binder as a local variable and infer
   its type together with the contract body. Default remaining unconstrained type
   variables to `Int` before synthesizing the harness. This gives the generator
@@ -1764,6 +1796,17 @@ server:
   arguments and the absence of spare tokens on every back-edge. Keep ordinary calls
   where the proof fails.
 
+  For wrapping `Int`, the pending computation `a + b * v` composes with
+  `x + k * v` to give `(a + b * x) + (b * k) * v`
+  ([Leijen and Lorenzen, §4.6](https://doi.org/10.1017/S0956796825100117)).
+  Seed a private join with zero and one, omitting the offset for a product.
+  Limit recognition to 64 source nodes, one saturated self-call, evaluated
+  coefficients and pure integer or resource-free list inputs. An immediately
+  named result may occur once. Arguments and the terminal result remain
+  strict even after multiplication by zero. No continuation is copied.
+  A borrowed list cursor must follow the entire raw prefix on each jump.
+  The usual borrowing summary still determines which callers need rebuilding.
+
 - **D100 Interprocedural borrowing.** Propagate borrowing through direct calls,
   including mutually recursive definitions and module boundaries. An unchanged tail
   parameter may stay borrowed; a changing parameter needs an owner covering the
@@ -1774,6 +1817,16 @@ server:
   part of the calling convention. The ordinary entry remains responsible for
   last uses: projecting a field can release a native resource in a sibling
   before a subsequent effect. First-class calls keep that same entry.
+  A pure accessor can offer a private entry returning a uniform word
+  borrowed from one input. A path of up to four field or array loads
+  establishes the origin. A wrapped integer index can be unpacked before
+  a single jump. The parameter index determines the private symbol; the
+  path remains local to the callee. The caller checks the original release
+  schedule through every dependent use, including transfers by other
+  operands of a call. Live ancestors can exclude impossible resets, but a
+  call does not establish a structural recursion edge. The verifier checks
+  the returned word against the promised parameter and the caller's loan
+  against its actual argument. Partial and first-class calls return owners.
   For conditional callbacks and tail traversals, require a lowered same-file
   closure that retains the input before emitting a second entry. A captured
   array can own a uniform element and its projected fields. A changing

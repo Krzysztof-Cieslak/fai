@@ -1,9 +1,9 @@
 # Managed native processes
 
-Version **0.1.1** · Requires **Fai 0.1.x or 0.2.x** · [Changelog](changelog.md)
+Version **0.1.2** · Requires **Fai 0.1.x, 0.2.x or 0.3.x** · [Changelog](changelog.md)
 
 ```sh
-fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/process --as process --version '^0.1.1'
+fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/process --as process --version '^0.1.2'
 ```
 
 `process` supplies pure command builders and scoped native execution. Add

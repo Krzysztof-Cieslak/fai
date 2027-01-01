@@ -372,6 +372,23 @@ rotations can therefore recycle all of the old nodes.
 `OwnershipVerify` checks ownership counts, loan lifetimes, calling conventions,
 token consumers and outgoing transfers before native emission.
 
+`AffineRecursion` recognizes one recursive result used in an integer
+product, optionally followed by addition. `FunctionalLower` carries the
+pending scale and optional offset through a private join. A zero multiplier
+never skips an iteration. `no-affine-recursion` disables just this rule;
+an ordinary sum can still loop and `ReturnContexts` can still save list
+heads in consumed or copied cells. `BorrowScan` checks the same list cursor
+after all accumulator slots on every incoming edge.
+
+`DirectPrefix` looks for adjacent calls that finish applying a known
+function. The first call saves one or two words. Only the second call can
+use that result, and it must supply exactly the last argument. Once the
+calling conventions are known, a consuming direct entry can accept all
+these owners together. A direct Int/state result also requires an immediate
+decode to the same representation. The analysis counts at most 512 units
+of blocks, bindings and operands per entry. `no-direct-prefix` keeps the
+ordinary applications without changing lowering or borrow inference.
+
 `NativeBatch` emits a direct register entry, a static closure and uniform
 bridge for each named function. Lifted closures are static when capture-free,
 stack-resident when used only as saturated callees in their frame, and
@@ -487,6 +504,14 @@ A branching literal that might lose a reuse opportunity keeps its lifted
 callback. The private `no-ordered-list-fold` control retains the earlier
 pure and total list loops, literal expansions, range fusion, chunk folds
 and hash scans.
+
+`List.foldl (step k) seed xs` can use a remaining site when `step` takes
+exactly three arguments and `k` is an evaluated local with a known
+resource-free type. The same scalar accumulator or element test applies.
+The loop carries the local from this invocation and calls the existing
+entry with its row offsets, `k`, accumulator and element. If a generic
+parameter needs a box, the caller supplies it once before the seed.
+The private `no-partial-list-fold` control disables just this case.
 
 `ArrayElements` proves integer contents for each array value across a
 bounded set of callers. `no-int-array-drop` retains the final slot scan

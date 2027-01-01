@@ -21,11 +21,13 @@ import compiler
 # Each fragment must select exactly one source declaration. All expected
 # answers and numerical budgets belong to the Fai tests.
 CONTROLS = {
+    "no-affine-recursion": ("FixedSpaceTests", "repeated scaled scores retain only the shared input"),
     "no-aggregate-helpers": ("FixedSpaceTests", "an immediately deconstructed optional pair"),
     "no-callbacks": ("PerceusTests", "a Float array map and fold"),
     "no-collections": ("PerceusTests", "a unique map moves each record"),
     "no-constructors": ("PerceusTests", "the next integer shares"),
     "no-dictionaries": ("PerceusTests", "a selected method uses the captured amount"),
+    "no-direct-prefix": ("FixedSpaceTests", "an immediate pipe returns its counter and state"),
     "no-fusion": ("PerceusTests", "a fused array sum"),
     "no-hash-list-fold": ("CollectionReadTests", "fold a dictionary enumeration without pairs or links"),
     "no-inline": ("RebuildTests", "sorted Dict insertion and rotations"),
@@ -35,6 +37,7 @@ CONTROLS = {
     "no-native": ("FixedSpaceTests", "a decimal prefix read"),
     "no-options": ("PerceusTests", "a direct present option"),
     "no-ordered-list-fold": ("FixedSpaceTests", "a materialized list fold keeps its Float accumulator"),
+    "no-partial-list-fold": ("FixedSpaceTests", "a partial fold keeps its scale"),
     "no-results": ("PerceusTests", "an immediately matched pair"),
     "no-reuse": ("PerceusTests", "mapping fifty unique cells"),
     "no-set-difference-list": ("OrderedUpdateTests", "enumerating equal sets needs no intermediate cells"),

@@ -123,6 +123,14 @@ class SnapshotTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "header"):
             self.inspect(self.start.replace(b"entry", b"other") + self.line)
 
+    def test_a_callers_result_origin_must_match_the_linked_definition(self):
+        self.expected["M.g"] = {"instructions": "callee"}
+        data = self.start.replace(b'"count":1', b'"count":2') + self.line + b'{"name":"M.g"}\n'
+        with patch.object(rebuild, "validate_core", side_effect=[
+                {"moving": False, "lenders": {"M.g": 0}}, {"moving": False, "offersLoan": 1}]):
+            with self.assertRaisesRegex(ValueError, "origin differs"):
+                rebuild.inspect_snapshot(io.BytesIO(data), self.expected)
+
 
 class RetainedEntryTests(unittest.TestCase):
     def setUp(self):
@@ -167,6 +175,35 @@ class RetainedEntryTests(unittest.TestCase):
     def test_a_reuse_parameter_cannot_also_be_borrowed(self):
         self.loan["reuse"] = self.ordinary["reuse"] = 2
         with self.assertRaisesRegex(ValueError, "inconsistent retained call shape"):
+            self.read()
+
+    def result_entry(self):
+        self.ordinary.update(borrowed=[True, False], offersLoan=0)
+        self.loan.update(borrowedFrom=0)
+        self.calls["M", "read$borrowed0"] = self.calls.pop(("M", "read$retained"))
+        for fn in ("entry", "alternate"):
+            self.owned[fn].update(blocks=[{"exit": ["return", 2]}], parameters=[0, 1])
+
+    def test_result_entry_preserves_parameters_and_releases(self):
+        self.result_entry()
+        self.assertIs(self.read(), self.owned["alternate"])
+
+    def test_result_entry_cannot_move_a_release(self):
+        self.result_entry()
+        self.owned["alternate"]["blocks"][0]["steps"] = [["drop", 1]]
+        with self.assertRaisesRegex(ValueError, "changed the computation"):
+            self.read()
+
+    def test_promised_result_entry_must_be_present(self):
+        self.result_entry()
+        del self.owned["alternate"]
+        with self.assertRaisesRegex(ValueError, "missing or inconsistent result entry"):
+            self.read()
+
+    def test_result_entry_cannot_replace_the_ordinary_return(self):
+        self.result_entry()
+        self.ordinary["borrowedFrom"] = 0
+        with self.assertRaisesRegex(ValueError, "ordinary entry must return an owner"):
             self.read()
 
 

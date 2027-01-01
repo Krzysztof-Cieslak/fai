@@ -127,6 +127,27 @@ let replacements n = replace n (HashDict.singleton 0 0)
 
 let sumDown n = if n <= 0 then 0 else n + sumDown (n - 1)
 
+let weighted n = if n <= 0 then 17 else n + 31 * weighted (n - 1)
+
+// Keep the final uniform result immediate while the carried terms wrap.
+let weightedDown n = weighted n % 1000003
+
+let score xs =
+  match xs with
+  | [] -> 17
+  | x :: rest -> x + 31 * score rest
+
+let scoreLoop n xs total =
+  if n <= 0 then total else scoreLoop (n - 1) xs (total + score xs % 1000003)
+
+let retainedScores n = scoreLoop n (List.range 0 32) 0
+
+internal combine : List (Int * Int) -> Int
+let combine chunks =
+  match chunks with
+  | [] -> 17
+  | (x, k) :: rest -> x + k * combine rest
+
 let digits n total =
   if n <= 0 then
     total
@@ -272,6 +293,46 @@ let floatingLoop n xs total =
 
 let floatingFold n = floatingLoop n (List.range 0 32) 0.0
 
+let scaled factor acc x = acc + factor * Int.toFloat x
+
+let partialLoop n xs factor total =
+  if n <= 0 then
+    Float.toInt total
+  else
+    partialLoop (n - 1) xs factor (List.foldl (scaled factor) total xs)
+
+let partialFold n = partialLoop n (List.range 0 32) 0.5 0.0
+
+let choose saved acc x = if x = 31 then saved else acc
+
+let savedLoop n xs value =
+  if n <= 0 then Float.toInt value else savedLoop (n - 1) xs (List.foldl (choose value) 0.0 xs)
+
+let savedFold n = savedLoop n (List.range 0 32) 42.0
+
+let addOriginal original values x = Array.unsafeSet 0 (Array.unsafeGet 0 original + x) values
+
+let aliasLoop n xs values =
+  if n <= 0 then
+    Array.unsafeGet 0 values
+  else
+    let next = List.foldl (addOriginal values) values xs
+    aliasLoop (n - 1) xs (Array.unsafeSet 0 (Array.unsafeGet 0 next + 1) next)
+
+let aliasFold n = aliasLoop n (List.range 0 32) [| 0 |]
+
+advance : String -> String -> Int * String
+let advance previous next = (1, if previous = next then previous else next)
+
+let advanceLoop n state total =
+  if n <= 0 then
+    total
+  else
+    let (delta, next) = state |> advance state
+    advanceLoop (n - 1) next (total + delta)
+
+let immediatePrefix n = advanceLoop n "fixed" 0
+
 let forward value i = if i = 0 then forward value 1 else value
 
 let forwardLoop n xs wide real =
@@ -395,6 +456,8 @@ let select name =
   | "chunks" -> Some chunks
   | "replacements" -> Some replacements
   | "sumDown" -> Some sumDown
+  | "weightedDown" -> Some weightedDown
+  | "retainedScores" -> Some retainedScores
   | "decimal" -> Some decimal
   | "searches" -> Some searches
   | "wideResults" -> Some wideResults
@@ -412,6 +475,10 @@ let select name =
   | "wideHeads" -> Some wideHeads
   | "literals" -> Some literals
   | "floatingFold" -> Some floatingFold
+  | "partialFold" -> Some partialFold
+  | "savedFold" -> Some savedFold
+  | "aliasFold" -> Some aliasFold
+  | "immediatePrefix" -> Some immediatePrefix
   | "forwardFold" -> Some forwardFold
   | "captureFold" -> Some captureFold
   | "localFold" -> Some localFold

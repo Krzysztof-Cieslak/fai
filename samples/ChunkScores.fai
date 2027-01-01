@@ -1,0 +1,34 @@
+module ChunkScores
+
+/// Each item has 31 times the weight of the preceding item. Int arithmetic
+/// wraps, so a long input still has a single machine-word score.
+public score : List Int -> Int
+let score xs =
+  match xs with
+  | [] -> 17
+  | x :: rest -> x + 31 * score rest
+example: score [] = 17
+example: score [1, 2, 3] = 509393
+forall xs: score xs = List.foldr (fun x tail -> x + 31 * tail) 17 xs
+
+/// A chunk contributes its own score with seed zero, and a multiplier
+/// for everything that follows it. Empty chunks leave the score alone.
+public summarize : List Int -> Int * Int
+let summarize xs = List.foldl (fun (value, weight) x -> (value + weight * x, weight * 31)) (0, 1) xs
+example: summarize [1, 2] = (63, 961)
+example: summarize [] = (0, 1)
+
+/// Combine independently scored chunks in their original order.
+public combine : List (Int * Int) -> Int
+let combine chunks =
+  match chunks with
+  | [] -> 17
+  | (value, weight) :: rest -> value + weight * combine rest
+example: combine [summarize [1, 2], summarize [], summarize [3]] = score [1, 2, 3]
+forall chunks: combine (List.map summarize chunks) = score (List.concat chunks)
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let lines = ["red\n", "green\n", "blue\n"]
+  let parts = List.map (fun line -> summarize (Bytes.toList (Bytes.fromString line))) lines
+  rt.console.writeLine (Int.toString (combine parts))

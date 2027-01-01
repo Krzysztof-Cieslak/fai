@@ -50,6 +50,23 @@
     "stderr": "fai runtime error: array index out of bounds\n",
     "trap": true
   },
+  "a zero multiplier still evaluates recursive arguments in native code": {
+    "files": {"Main.fai": "module Main\nlet f n = if n <= 0 then 17 else n + 0 * f (1 / (n - 1))\npublic main : Runtime -> Unit / { Console }\nlet main r = r.console.writeLine (Int.toString (f 1))\n"},
+    "args": ["build", "Main.fai"],
+    "execute": true,
+    "exit": 134,
+    "stdout": "",
+    "stderr": "fai runtime error: integer division by zero\n",
+    "trap": true
+  },
+  "a zero multiplier still evaluates recursive arguments in the worker": {
+    "files": {"Main.fai": "module Main\nlet f n = if n <= 0 then 17 else n + 0 * f (1 / (n - 1))\npublic main : Runtime -> Unit / { Console }\nlet main r = r.console.writeLine (Int.toString (f 1))\n"},
+    "args": ["run", "Main.fai"],
+    "exit": 134,
+    "stdout": "",
+    "stderr": "fai runtime error: integer division by zero\n",
+    "trap": true
+  },
   "an invalid integer update evaluates its value first in native code": {
     "files": {"Main.fai": "module Main\npublic main : Runtime -> Unit / { Console }\nlet main r =\n  let xs = Array.range 0 3\n  let item = const 7 (r.console.writeLine \"value\")\n  let ys = Array.unsafeSet 3 item xs\n  r.console.writeLine (Int.toString (Array.sum ys))\n"},
     "args": ["build", "Main.fai"],
@@ -147,6 +164,19 @@
     "stderr": "fai runtime error: integer division by zero\n",
     "trap": true
   },
+  "deep scaled recursion runs in constant stack via aot": {
+    "files": {"Deep.fai": "module Deep\nlet f n = if n <= 0 then 17 else n + 31 * f (n - 1)\nlet combine xs = match xs with | [] -> 17 | (x,k) :: rest -> x + k * combine rest\nlet apply g x = g x\npublic main : Runtime -> Unit / { Console }\nlet main rt =\n  let _ = rt.console.writeLine (Int.toString (apply f 1000000))\n  let xs = List.map (fun i -> (i, i % 3 * 2 - 1)) (List.range 0 200000)\n  rt.console.writeLine (Int.toString (combine xs))\n"},
+    "args": ["build", "Deep.fai"],
+    "exit": 0,
+    "execute": true,
+    "stdout": "-5311679895463215823\n72940104559168897\n"
+  },
+  "deep scaled recursion runs in constant stack via jit": {
+    "files": {"Deep.fai": "module Deep\nlet f n = if n <= 0 then 17 else n + 31 * f (n - 1)\nlet combine xs = match xs with | [] -> 17 | (x,k) :: rest -> x + k * combine rest\nlet apply g x = g x\npublic main : Runtime -> Unit / { Console }\nlet main rt =\n  let _ = rt.console.writeLine (Int.toString (apply f 1000000))\n  let xs = List.map (fun i -> (i, i % 3 * 2 - 1)) (List.range 0 200000)\n  rt.console.writeLine (Int.toString (combine xs))\n"},
+    "args": ["run", "Deep.fai"],
+    "exit": 0,
+    "stdout": "-5311679895463215823\n72940104559168897\n"
+  },
   "deep tail recursion runs in constant stack via aot": {
     "files": {"Deep.fai": "module Deep\n\nlet build k = if k <= 0 then [] else k :: build (k - 1)\n\nlet inc xs =\n  match xs with\n  | [] -> []\n  | x :: r -> (x + 1) :: inc r\n\nlet sumAcc acc xs =\n  match xs with\n  | [] -> acc\n  | x :: r -> sumAcc (acc + x) r\n\npublic main : Runtime -> Unit / { Console }\nlet main rt = rt.console.writeLine (Int.toString (sumAcc 0 (inc (build 1000000))))\n"},
     "args": ["build", "Deep.fai"],
@@ -171,6 +201,32 @@
     "args": ["run", "Main.fai"],
     "exit": 0,
     "stdout": "ok\n"
+  },
+  "large generated lists preserve their seed in native code": {
+    "files": {"Draw.fai": "module Draw\npublic main : Runtime -> Unit / { Console }\nlet main rt =\n  let (items, next) = (Test.list Test.int).gen 1000000 42\n  let _ = rt.console.writeLine (Int.toString (List.length items))\n  let _ = rt.console.writeLine (Int.toString next)\n  rt.console.writeLine (Int.toString (List.foldl (fun acc x -> 31 * acc + x) 17 items + next))\n"},
+    "args": ["build", "Draw.fai"],
+    "execute": true,
+    "exit": 0,
+    "stdout": "459786\n-118329445563586287\n1193680635614548748\n"
+  },
+  "large generated lists preserve their seed in the worker": {
+    "files": {"Draw.fai": "module Draw\npublic main : Runtime -> Unit / { Console }\nlet main rt =\n  let (items, next) = (Test.list Test.int).gen 1000000 42\n  let _ = rt.console.writeLine (Int.toString (List.length items))\n  let _ = rt.console.writeLine (Int.toString next)\n  rt.console.writeLine (Int.toString (List.foldl (fun acc x -> 31 * acc + x) 17 items + next))\n"},
+    "args": ["run", "Draw.fai"],
+    "exit": 0,
+    "stdout": "459786\n-118329445563586287\n1193680635614548748\n"
+  },
+  "large generated strings preserve their seed in native code": {
+    "files": {"Draw.fai": "module Draw\nlet scan bytes i acc = if i >= Bytes.length bytes then acc else scan bytes (i + 1) (31 * acc + Bytes.unsafeGet i bytes)\npublic main : Runtime -> Unit / { Console }\nlet main rt =\n  let (text, next) = Test.string.gen 1000000 42\n  let _ = rt.console.writeLine (Int.toString (String.length text))\n  let _ = rt.console.writeLine (Int.toString next)\n  rt.console.writeLine (Int.toString (scan (Bytes.fromString text) 0 17))\n"},
+    "args": ["build", "Draw.fai"],
+    "execute": true,
+    "exit": 0,
+    "stdout": "459786\n-118329445563586287\n9080001917434431801\n"
+  },
+  "large generated strings preserve their seed in the worker": {
+    "files": {"Draw.fai": "module Draw\nlet scan bytes i acc = if i >= Bytes.length bytes then acc else scan bytes (i + 1) (31 * acc + Bytes.unsafeGet i bytes)\npublic main : Runtime -> Unit / { Console }\nlet main rt =\n  let (text, next) = Test.string.gen 1000000 42\n  let _ = rt.console.writeLine (Int.toString (String.length text))\n  let _ = rt.console.writeLine (Int.toString next)\n  rt.console.writeLine (Int.toString (scan (Bytes.fromString text) 0 17))\n"},
+    "args": ["run", "Draw.fai"],
+    "exit": 0,
+    "stdout": "459786\n-118329445563586287\n9080001917434431801\n"
   },
   "local function effects are latent through the run bundle": {
     "files": {"Main.fai": "module Main\npublic make : Console -> (String -> Unit / { Console })\nlet make c =\n  let log s = c.writeLine s\n  log\npublic main : Runtime -> Unit / { Console }\nlet main r =\n  let unusedClock u = r.clock.now ()\n  let log = make r.console\n  let _ = r.console.writeLine \"created\"\n  log \"called\"\n"},

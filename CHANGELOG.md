@@ -51,6 +51,15 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- A small integer recurrence such as `value + weight * score rest` can
+  now run in constant stack space without allocating pending returns,
+  even when the input list is shared. The compiler keeps wrapping
+  arithmetic and still evaluates the rest when the weight is zero.
+  See [ChunkScores](samples/ChunkScores.fai).
+- Direct accessors can lend a field or array element to a caller that
+  keeps the source alive through the last read. This avoids temporary
+  reference counts during name resolution. Escaping results and first-class
+  calls keep their own references.
 - Native collection tests now measure branching updates and reuse after
   releasing snapshots. They distinguish repeated hash table growth from
   defensive copies and check that `HashDict.updateOr` avoids resizing on a hit.
@@ -63,8 +72,15 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   traversal of `a`.
 - `List.foldl` can run a small lambda directly over a materialized list,
   including steps that perform effects or can fail. Known binary functions
-  also qualify with a scalar accumulator or element. The input still
-  finishes evaluating before the first step.
+  also qualify with a scalar accumulator or element. For `List.foldl (step k)`
+  the loop can pass an already evaluated, resource-free `k` directly to
+  `step` on every visit. The input still finishes evaluating before the
+  first step.
+- The compiler can complete a partial application exposed by a pipe or
+  forwarding helper with one direct call. It keeps arguments in evaluation
+  order and preserves the release point of borrowed values.
+- Array bounds analysis and native buffer length generation avoid building
+  temporary callbacks when choosing between two operations.
 - Borrowed list and tree scans can decode an `Int` field once per node
   for several comparisons. Full-width integers stay in their original
   boxes and short-circuit tests keep their evaluation order. Tree searches
@@ -177,6 +193,13 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `Test.string` now builds large draws in constant stack space with
+  linear copying. The generated characters and final seed are unchanged.
+- Large `Test.list` draws no longer exhaust the native stack while
+  building the list. Generated values, element order and the returned
+  seed are unchanged. This also covers lists used to generate arrays
+  and recursive collection fields. Empty draws return directly after
+  the length step.
 - Non-blocking TCP connects on Windows now check `SO_CONNECT_TIME` instead of
   trusting `peer_addr`, avoiding premature `WSAENOTCONN` (`os error 10057`)
   failures on the first send. Reactor registration also publishes the socket

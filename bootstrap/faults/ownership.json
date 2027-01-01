@@ -247,8 +247,8 @@
   {
     "module": "Reset",
     "fault": "Ignore a surviving parent when the projected child has no later use",
-    "before": "Dict.member id sizes && retained links live id 32",
-    "after": "Dict.member id sizes && retained links live id 32 && Set.member id live",
+    "before": "Dict.member id sizes && retained links results live id 32 true",
+    "after": "Dict.member id sizes && retained links results live id 32 true && Set.member id live",
     "tests": {
       "ResetTests": [
         "a live parent blocks recycling its child",
@@ -260,11 +260,33 @@
   {
     "module": "Reset",
     "fault": "Treat the projection itself as proof that the parent survives",
-    "before": "Set.member root live || retained links live root (fuel - 1)",
-    "after": "Dict.member id links || retained links live root (fuel - 1)",
+    "before": "Set.member root live || retained links results live root (fuel - 1) projections",
+    "after": "Dict.member id links || retained links results live root (fuel - 1) projections",
     "tests": {
       "ResetTests": [
         "a dead parent leaves the projected cell eligible"
+      ]
+    }
+  },
+  {
+    "module": "Reset",
+    "fault": "Forget which live input holds the result of an accessor",
+    "before": "Set.member root live || retained links results live root (fuel - 1) false",
+    "after": "false",
+    "tests": {
+      "BorrowResultTests": [
+        "a retained source cannot supply a reuse token"
+      ]
+    }
+  },
+  {
+    "module": "OwnershipVerify",
+    "fault": "Allow a returned loan from any surviving input",
+    "before": "lender sig i && Dict.get id ctx.fn.peeks = List.head (List.drop i ctx.fn.original.arguments)",
+    "after": "lender sig i && Dict.member id ctx.fn.peeks",
+    "tests": {
+      "BorrowResultTests": [
+        "forged origins and missing ownership evidence are rejected"
       ]
     }
   },

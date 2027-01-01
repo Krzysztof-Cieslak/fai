@@ -1,8 +1,17 @@
 module CallFacts
 
+// The first three describe ordinary entries, which always return owners.
+// Only a separately named direct entry can return a loan. Its index names
+// the parameter keeping that result alive, independent of the path inside it.
+internal type Mode =
+  | Ordinary
+  | RetainedInput Int
+  | WithBorrowedResult Int
+  | BorrowedResult Global.Name Int
+
 internal type Signature = {
   borrowed : List Bool,
-  retained : Option Int,
+  mode : Mode,
   reuse : Option Int,
   shape : Anf.Shape
 }
@@ -398,24 +407,45 @@ let signature options definition loans =
       reuse definition.id options.staticData fn
     else
       None
-  { borrowed = borrowed, retained = None, reuse = token, shape = fn.shape }
+  let mode =
+    if options.borrow && options.borrowedResults && Option.isNone token then
+      match BorrowResult.source definition borrowed with
+      | Some index -> WithBorrowedResult index
+      | None -> Ordinary
+    else
+      Ordinary
+  { borrowed = borrowed, mode = mode, reuse = token, shape = fn.shape }
 
-internal partner : Signature -> Option Signature
-let partner sig =
-  match sig.retained with
-  | None -> None
-  | Some position ->
+internal alternateName : Global.Name -> Signature -> Global.Name
+let alternateName id sig =
+  match sig.mode with
+  | WithBorrowedResult i -> Global.name id.scope (id.binding ++ "$borrowed" ++ Int.toString i)
+  | _ -> RetainedCall.name id
+
+internal partner : Global.Name -> Signature -> Option Signature
+let partner id sig =
+  match sig.mode with
+  | WithBorrowedResult i -> Some { sig with mode = BorrowedResult id i }
+  | RetainedInput position ->
     let indices = List.range 0 (List.length sig.borrowed)
     let mask = List.map (fun (i, loan) -> loan || i = position) (List.zip indices sig.borrowed)
-    Some { sig with borrowed = mask, retained = None }
+    Some { sig with borrowed = mask, mode = Ordinary }
+  | _ -> None
 
-internal withPartners : Table -> Table
+internal type Entries = { calls : Table, lenders : Dict Global.Name Int }
+
+internal withPartners : Table -> Entries
 let withPartners calls =
   let add key sig result =
-    match partner sig with
+    match partner key sig with
     | None -> result
-    | Some other -> Dict.insert (RetainedCall.name key) other result
-  Dict.foldl add calls calls
+    | Some other ->
+      let lenders =
+        match sig.mode with
+        | WithBorrowedResult i -> Dict.insert key i result.lenders
+        | _ -> result.lenders
+      { calls = Dict.insert (alternateName key sig) other result.calls, lenders = lenders }
+  Dict.foldl add { calls = calls, lenders = Dict.empty } calls
 
 // A raw scalar has no projection or borrowing primitive. A loan on that
 // representation therefore proves that its register is entirely unused.

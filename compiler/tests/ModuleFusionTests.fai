@@ -139,6 +139,22 @@ let orderedFold _ =
     Expect.isTrue "restoring totality preserves the generated loop" (cached back && back.output = first.output)
   ]
 
+let savedArgument _ =
+  let load body =
+    compile enabled ("public step : Int -> Int -> Int -> Int\nlet step " ++ body) "\n  let k = 2\n  List.foldl (Helper.step k) 0 xs"
+  let before = "k a x = k + a + x"
+  let after = "k a x = k + a / x"
+  let first = load before initial
+  let edit = load after first.db
+  let changed = load "k = fun a x -> k + a / x" edit.db
+  let back = load before changed.db
+  Expect.all [
+    Expect.isTrue "a saved input needs no remote body proof" (valid first && direct first && not (List.member proof first.trace.runs)),
+    Expect.isTrue "a callback edit stops before its consumer" (direct edit && cached edit && onlyCaller first = onlyCaller edit && edit.output = (load after initial).output),
+    Expect.isTrue "a factory with the same type must still run" (valid changed && not (direct changed) && contains changed (Global.name "List" "foldl") && changed.output = (load "k = fun a x -> k + a / x" initial).output),
+    Expect.isTrue "reverting the arity restores the loop" (back.output = first.output)
+  ]
+
 let initializer _ =
   let load body =
     compile enabled ("public step : Int -> Int -> Int\nlet step " ++ body) "List.foldl Helper.step 60 xs"
@@ -204,6 +220,7 @@ let tests = Test.describe "cross-module pipeline dependencies" [
   Test.test "a predicate can filter directly into a sum" (fun _ ->
     stage "public step : Int -> Bool\nlet step x = x < 4" "List.sum (List.filter Helper.step xs)"),
   Test.test "a scalar fold ignores changes to a remote callback's totality" orderedFold,
+  Test.test "a partial callback depends on its arity and direct convention" savedArgument,
   Test.test "an arity edit restores the callback's forcing point" initializer,
   Test.test "a recognized wrapper still reduces after fusion" wrapper,
   Test.test "a recursive callback is not proven total" (fun _ ->

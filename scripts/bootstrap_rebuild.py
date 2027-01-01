@@ -188,11 +188,22 @@ def retained_entry(name, owned, calls):
     scope, ident = owned["id"]
     other = calls.get((scope, ident + "$retained"))
     additional = owned.get("alternate")
+    shape = owned["entry"]["signature"]
+    check("borrowedFrom" not in shape, f"{name}: ordinary entry must return an owner")
+    if "offersLoan" in shape:
+        key = (scope, f'{ident}$borrowed{shape["offersLoan"]}')
+        check(other is None and additional is not None and not owned["lambdas"] and "$loop$" not in name
+              and "borrowedFrom" in additional["signature"] and calls.get(key) == additional["signature"]
+              and calls.get((scope, ident)) == shape, f"{name}: missing or inconsistent result entry")
+        ownership.check_result_entry(key, additional["signature"], calls)
+        check(additional["blocks"] == owned["entry"]["blocks"]
+              and additional["parameters"] == owned["entry"]["parameters"],
+              f"{name}: result entry changed the computation")
+        return additional
     check((other is None) == (additional is None), f"{name}: missing or unexpected retained entry")
     if additional is None:
         return None
     check("$loop$" not in name and not owned["lambdas"], f"{name}: unexpected additional entry")
-    shape = owned["entry"]["signature"]
     variant = additional["signature"]
     check(calls.get((scope, ident)) == shape and other == variant
           and dict(shape, borrowed=variant["borrowed"]) == variant
@@ -223,6 +234,14 @@ def validate_core(name, row, expected):
         ownership.check_parameters(physical, owned["entry"])
     functions = [owned["entry"], *(fn for _, fn in owned["lambdas"])]
     calls = {tuple(key): value for key, value in owned["calls"]}
+    check(all("borrowedFrom" not in fn["signature"] for fn in functions),
+          f"{name}: ordinary or lifted entry returned a loan")
+    for key, sig in calls.items():
+        if "borrowedFrom" in sig:
+            ownership.check_result_entry(key, sig, calls)
+        elif "offersLoan" in sig:
+            check((key[0], f'{key[1]}$borrowed{sig["offersLoan"]}') in calls,
+                  f"{name}: missing result entry in call table")
     projections = [ownership.project(fn, calls) for fn in functions]
     check(all(not fn["counts"] for fn in functions[1:]),
           f"{name}: a uniform lifted entry inherited its parent's physical type")
@@ -233,6 +252,8 @@ def validate_core(name, row, expected):
         ownership.check_parameters(physical, additional)
         projections.append(ownership.project(additional, calls))
     return {"typed": digest(typed), "owned": digest(owned),
+            "offersLoan": shape.get("offersLoan"),
+            "lenders": {".".join(key): sig["offersLoan"] for key, sig in calls.items() if "offersLoan" in sig},
             "moving": bool(ownership.slot_operations(owned["entry"])),
             "privateArrays": sorted(ownership.exclusive_calls(owned["entry"])),
             "representations": digest([owned["entry"]["registers"], owned["entry"]["counts"],
@@ -262,6 +283,9 @@ def inspect_snapshot(stream, expected):
         records[name] = validate_core(name, row, expected)
     check(list(records) == sorted(set(expected) - {"$launcher"}), "incomplete or unordered snapshot")
     for name, record in records.items():
+        for target, index in record.get("lenders", {}).items():
+            check(target in records and records[target].get("offersLoan") == index,
+                  f"{name}: borrowed result origin differs from {target}")
         if record["moving"]:
             owner, delimiter, _ = name.rpartition("$loop$")
             check(delimiter and name in records[owner]["privateArrays"],
