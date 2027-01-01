@@ -1,0 +1,38 @@
+module EventRouting
+
+/// Keep the readings and the error messages in arrival order. Each
+/// event contributes to exactly one output.
+public route : List (Result Int String) -> List Int * List String
+let route events =
+  match events with
+  | [] -> ([], [])
+  | Ok value :: rest ->
+    let (values, errors) = route rest
+    (value :: values, errors)
+  | Err message :: rest ->
+    let (values, errors) = route rest
+    (values, message :: errors)
+example: route [] = ([], [])
+example: route [Ok 8, Err "offline", Ok 5, Err "busy"] = ([8, 5], ["offline", "busy"])
+forall events: match route events with
+| (values, errors) ->
+  List.map Ok values = List.filter Result.isOk events && List.map Err errors = List.filter Result.isErr events
+
+collect : List (Result Int String) -> List Int -> List String -> List Int * List String
+let collect events values errors =
+  match events with
+  | [] -> (List.reverse values, List.reverse errors)
+  | Ok value :: rest -> collect rest (value :: values) errors
+  | Err message :: rest -> collect rest values (message :: errors)
+
+/// The tail-recursive version extends one reversed list at a time.
+/// It uses constant stack space even for a long run of failures.
+public routeWithAccumulators : List (Result Int String) -> List Int * List String
+let routeWithAccumulators events = collect events [] []
+forall events: routeWithAccumulators events = route events
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let (values, errors) = routeWithAccumulators [Ok 8, Err "offline", Ok 5, Err "busy"]
+  let _ = rt.console.writeLine ("Total: " ++ Int.toString (List.sum values))
+  rt.console.writeLine ("Errors: " ++ String.join ", " errors)

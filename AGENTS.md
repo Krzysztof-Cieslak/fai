@@ -1087,6 +1087,9 @@ release. Generated native `main` destroys live values and checks leaks normally,
 then leaves its dead recycling-cache mappings for process teardown by the OS;
 reusable JIT entry points and worker-thread exits retain ordinary pool cleanup.
 
+List generators draw in seed order into a private reversed list, then
+restore the order once. They use constant stack space outside the element
+generator. Recursive list fields keep their divided size budget.
 Contract generation recognizes Prelude `Option`/`Result` by declaration identity.
 Same-spelled user types use their own constructors and support custom `Arbitrary`
 overrides like other user ADTs.

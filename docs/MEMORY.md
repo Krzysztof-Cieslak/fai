@@ -1593,6 +1593,11 @@ Reuse & in-place update:
   (not dogfooded; loses user-extensibility) and a generic `TypeRep`+`Dyn` Fai
   interpreter (a `Dyn` universal value cannot be coerced to a binder's real static
   type without dependent types).
+  For `Test.list` and recursive list fields, each generator call receives
+  the previous result's seed. Pass the seed and a reversed list directly
+  to the next iteration. The final reversal reuses the private links.
+  This bounds stack use independently of list length while preserving
+  element order, size budgets, empty draws and the final seed.
 - **D81 `forall` binder types.** Resolve a binder as a local variable and infer
   its type together with the contract body. Default remaining unconstrained type
   variables to `Int` before synthesizing the harness. This gives the generator

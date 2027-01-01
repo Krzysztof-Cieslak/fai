@@ -2,6 +2,14 @@ module CollectionReadTests
 
 let sum n = n * (n + 1) / 2
 
+let generatedUnits ctx =
+  let length = 68915
+  RuntimeStats.measure ctx "generatedUnits" 0 0 (fun empty ->
+    RuntimeStats.measure ctx "generatedUnits" 1000000 length (fun full -> Expect.all [
+      RuntimeStats.count "one cell per generated element" length (full.allocations - empty.allocations),
+      RuntimeStats.count "one private list spine" (24 * length) (full.allocatedBytes - empty.allocatedBytes)
+    ]))
+
 let ordered name factor ctx =
   let n = 4097
   RuntimeStats.measure ctx name n (factor * sum n) (fun stats -> Expect.all [
@@ -197,6 +205,7 @@ let savedBits (prefix, seed, xs) =
 
 tests : Test.Suite Test.Context { Env, ProcessHost.Process }
 let tests = Test.describe "direct collection reads" [
+  Test.test "restoring generator order reuses every list link" generatedUnits,
   Test.property "ordered list steps preserve full-width Int, Float and generic state" (Test.tuple2 Test.floatAll (Test.list Test.floatAll)) foldedBits,
   Test.property "a saved fold argument preserves arbitrary bits in scalar and generic steps" (Test.tuple3 Test.floatAll Test.floatAll (Test.list Test.floatAll)) savedBits,
   Test.property "projections and folds follow the original iteration order" (Test.list Test.int) matches,
