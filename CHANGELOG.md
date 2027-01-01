@@ -67,6 +67,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The compiler can complete a partial application exposed by a pipe or
   forwarding helper with one direct call. It keeps arguments in evaluation
   order and preserves the release point of borrowed values.
+- Array bounds analysis and native buffer length generation avoid building
+  temporary callbacks when choosing between two operations.
 - Borrowed list and tree scans can decode an `Int` field once per node
   for several comparisons. Full-width integers stay in their original
   boxes and short-circuit tests keep their evaluation order. Tree searches

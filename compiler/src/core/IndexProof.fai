@@ -29,12 +29,11 @@ let field e id position = List.head (List.drop position (Dict.getOr [] id e.fiel
 
 internal result : Evidence -> Bool -> Int -> Int -> Bounds.Term
 let result e array id position =
-  let term = if array then length e else index e
   if position < 0 then
-    term id
+    if array then length e id else index e id
   else
     match field e id position with
-    | Some value -> term value
+    | Some value -> if array then length e value else index e value
     | None -> if array then Bounds.ItemLength id position else Bounds.Item id position
 
 remember : Evidence -> Int -> Bounds.Term -> Evidence

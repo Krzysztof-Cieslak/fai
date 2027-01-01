@@ -6,8 +6,11 @@ let test kind a b = Flow.emit Machine.I8 (Machine.Bin kind a b)
 
 let load base offset = Flow.emit Machine.I64 (Machine.Load Machine.I64 base offset)
 
-let length borrowed buffer =
-  if borrowed then Flow.emit Machine.I64 (Machine.Readonly buffer 24) else load buffer 24
+let length borrowed buffer builder =
+  Flow.emit Machine.I64 (if borrowed then
+    Machine.Readonly buffer 24
+  else
+    Machine.Load Machine.I64 buffer 24) builder
 
 let first label = Option.withDefault (-1) (List.head label.params)
 
