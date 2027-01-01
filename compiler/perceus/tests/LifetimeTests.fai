@@ -491,6 +491,7 @@ let heldKey rt path temp =
   let after = exists rt.fs path false
   Expect.all [before, Expect.isTrue "stored key" failed, after]
 
+nextChange : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
 let nextChange rt path temp =
   let read _ =
     match rt.fs.metadata path with
