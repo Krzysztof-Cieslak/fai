@@ -4,11 +4,16 @@ let sum n = n * (n + 1) / 2
 
 let generatedUnits ctx =
   let length = 68915
-  RuntimeStats.measure ctx "generatedUnits" 0 0 (fun empty ->
+  RuntimeStats.measure ctx "generatedUnits" 1 1 (fun one ->
     RuntimeStats.measure ctx "generatedUnits" 1000000 length (fun full -> Expect.all [
-      RuntimeStats.count "one cell per generated element" length (full.allocations - empty.allocations),
-      RuntimeStats.count "one private list spine" (24 * length) (full.allocatedBytes - empty.allocatedBytes)
+      RuntimeStats.count "one cell per additional element" (length - 1) (full.allocations - one.allocations),
+      RuntimeStats.count "one private list spine" (24 * (length - 1)) (full.allocatedBytes - one.allocatedBytes)
     ]))
+
+let emptyDraws ctx =
+  let trials = 1024
+  RuntimeStats.measure ctx "emptyDraws" trials trials (fun stats ->
+    Expect.isTrue "empty draws use only the length result and seed storage" (stats.allocations <= 3 * trials + 32))
 
 let generatedString ctx =
   let length = 44694
@@ -223,6 +228,7 @@ let savedBits (prefix, seed, xs) =
 tests : Test.Suite Test.Context { Env, ProcessHost.Process }
 let tests = Test.describe "direct collection reads" [
   Test.test "restoring generator order reuses every list link" generatedUnits,
+  Test.test "empty draws return directly to the property runner" emptyDraws,
   Test.test "a generated string grows one prefix" generatedString,
   Test.test "retained generated strings release their spare capacity" heldStrings,
   Test.property "ordered list steps preserve full-width Int, Float and generic state" (Test.tuple2 Test.floatAll (Test.list Test.floatAll)) foldedBits,

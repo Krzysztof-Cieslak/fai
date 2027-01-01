@@ -1090,6 +1090,8 @@ reusable JIT entry points and worker-thread exits retain ordinary pool cleanup.
 List generators draw in seed order into a private reversed list, then
 restore the order once. They use constant stack space outside the element
 generator. Recursive list fields keep their divided size budget.
+When the length draw yields zero, both generators return the empty
+list and the successor seed immediately, even at a positive size.
 `Test.string` appends each character to a private prefix in seed order.
 The length draw advances the seed even when the generated string is empty.
 Long draws join the final character into a buffer sized for the result.

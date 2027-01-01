@@ -258,6 +258,17 @@ let emptyList _ =
   let (values, last) = (Test.list unused).gen 0 42
   Expect.isTrue "only the length draw advances the seed" (List.isEmpty values && first = last)
 
+let zeroLength _ =
+  let base = Test.int
+  let unused = { base with gen = fun _ _ -> (1 / 0, 0) }
+  let (items, afterList) = (Test.list unused).gen 4 42
+  let (vector, afterVector) = (Test.vector unused).gen 4 42
+  Expect.all [
+    Expect.isTrue "a positive budget can still draw no items" (List.isEmpty items && Vector.isEmpty vector),
+    Expect.equal Int.toString (-7046029254386353089) afterList,
+    Expect.equal Int.toString afterList afterVector
+  ]
+
 let listAndArray _ =
   let (values, seed) = (Test.list Test.int).gen 7 42
   let (array, next) = (Test.array Test.int).gen 7 42
@@ -303,6 +314,7 @@ let divided _ =
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "property generators" [
   Test.test "an empty list never invokes the element generator" emptyList,
+  Test.test "a zero length at a positive size keeps the successor seed" zeroLength,
   Test.test "an empty generated string consumes one draw" emptyString,
   Test.test "the sixteenth character finishes the short prefix" (lastCharacter 24 "la1a0kdliccce2bb" (-9102032882310693507)),
   Test.test "the seventeenth character completes a sized result" (lastCharacter 0 "abi mfa3mbcbhd3dg" 2298681937012504954),
