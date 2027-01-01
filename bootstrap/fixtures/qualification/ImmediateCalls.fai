@@ -1,0 +1,51 @@
+module ImmediateCalls
+
+let mark label value =
+  let _ = stdConsole.writeLine label
+  value
+
+let join a b c =
+  let _ = stdConsole.writeLine "step"
+  a ++ b ++ c
+
+let order a b c = mark "input" c |> join (mark "first" a) (mark "second" b)
+
+let choose a b = if a = b then a else b
+
+let later a b =
+  let f = choose a
+  let input = mark "later" b
+  f input
+
+let shared a b =
+  let f = choose a
+  [f b, f a]
+
+let change a b c = if a = b then c else if a = c then b else a
+
+let forward a b = change a b
+
+let wrap a b c = forward a b c
+
+advance : String -> String -> Int * String
+let advance a b = (1, if a = b then a else b)
+
+let repeat n state sum =
+  if n = 0 then
+    sum
+  else
+    let (delta, next) = state |> advance state
+    repeat (n - 1) next (sum + delta)
+
+public main : Runtime -> Unit / { Concurrency, Console }
+let main rt =
+  let write = rt.console.writeLine
+  let _ = write (order "a" "b" "λ")
+  let _ = write (later "a" "b")
+  let _ = write (String.join "," (shared "a" "b"))
+  let _ = write (Int.toString (repeat 4097 "state" 0))
+  let word = -9223372036854775808
+  let nan = Float.fromBits 0x7ff8000000000042
+  let (a, b) = Async.parallel2 rt.concurrency (fun _ -> wrap 0 0 word) (fun _ -> wrap 0.0 0.0 nan)
+  let _ = write (Int.toString a)
+  write (Int.toString (Float.toBits b))

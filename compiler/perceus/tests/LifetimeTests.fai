@@ -1440,6 +1440,50 @@ let prefixWait saved rt path temp nursery =
 suspendedPrefix : Bool -> Runtime -> Path -> Io.Temporary -> Test.Check / { Concurrency, FileSystem }
 let suspendedPrefix saved rt path temp = rt.concurrency.scope (prefixWait saved rt path temp)
 
+let firstOnly a _ = a
+
+let lastOnly _ b = b
+
+// Lifting a callee's loan to the enclosing function would leave the
+// caller's temporary alive through the following filesystem observation.
+pipeInput : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let pipeInput rt path temp =
+  let value = temp |> firstOnly "input"
+  Expect.all [Expect.equal identity "input" value, exists rt.fs path false]
+
+pipePrefix : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let pipePrefix rt path temp =
+  let value = "prefix" |> lastOnly temp
+  Expect.all [Expect.equal identity "prefix" value, exists rt.fs path false]
+
+type Labelled = { item : SuspendedItem, text : String }
+
+stamp : Labelled -> String -> Labelled / { Concurrency, FileSystem }
+let stamp saved suffix =
+  let seen = saved.item.observe 42
+  { saved with text = if seen = 42 then saved.text ++ suffix else "expired" }
+
+let pipeWorker saved suffix _ = (suffix |> stamp saved).text
+
+publishedPipe : Runtime -> Path -> Io.Temporary -> Test.Check / { Concurrency, FileSystem }
+let publishedPipe rt path temp =
+  let c = rt.concurrency
+  let ready = c.channel 1
+  let resume = c.channel 1
+  let read n =
+    let _ = c.send ready ()
+    let _ = c.recv resume
+    match rt.fs.metadata path with
+    | Ok _ -> n
+    | Err _ -> -1
+  let item = { file = temp, observe = read }
+  let work = pipeWorker { item = item, text = "kept" } "!"
+  let session nursery =
+    let child = c.spawn nursery work
+    let kept = waitForReader rt path ready resume ()
+    Expect.all [kept, Expect.equal identity "kept!" (c.await child)]
+  c.scope session
+
 // This helper and the small reader together exceed the expansion budget
 // for a named callback. The literal's own lifted body inlines both.
 let adjust n = n + 1 + 2 + 3 + 4 + 5 + 6 + 7
@@ -1466,6 +1510,9 @@ let tests = Test.describe "last use of native resources" [
   Test.test "the final list callback retains its capture across suspension" (withOwner listSuspended),
   Test.test "a saved offset preserves a borrowed item through suspension" (withOwner (suspendedPrefix false)),
   Test.test "a resource in the prefix stays alive through the final suspension" (withOwner (suspendedPrefix true)),
+  Test.test "a borrowed pipe input is released before the next effect" (withOwner pipeInput),
+  Test.test "a borrowed pipe prefix is released before the next effect" (withOwner pipePrefix),
+  Test.test "a published pipe keeps its saved owner through suspension" (withOwner publishedPipe),
   Test.test "a named list reader borrows its item through the callback" (withOwner (listReader false)),
   Test.test "a literal list reader releases the item at its original projection" (withOwner (listReader true)),
   Test.test "a pending sibling owns its file through the left descent" (withOwner pendingOwner),

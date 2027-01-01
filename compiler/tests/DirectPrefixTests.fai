@@ -1,0 +1,174 @@
+module DirectPrefixTests
+
+let prelude = Library.key "Prelude"
+
+internal paths : List String
+let paths = ["M", prelude]
+
+internal initial : FunctionalBackend.Database
+let initial =
+  let source = "module Prelude\npublic (|>) : 'a -> ('a -> 'b / 'e) -> 'b / 'e\nlet (|>) x f = f x"
+  FunctionalBackend.put prelude (Bytes.fromString source) (FunctionalBackend.empty 4096)
+
+let put path text db =
+  FunctionalBackend.put path (Bytes.fromString ("module " ++ path ++ "\n" ++ text)) db
+
+let target = Global.name "M" "f"
+
+let ops fn = List.concatMap (fun block -> List.map (fun b -> b.op) block.bindings) fn.blocks
+
+let dynamic op =
+  match op with
+  | Anf.Apply _ _ | Anf.ApplyBorrowed _ _ -> true
+  | _ -> false
+
+let readBody run =
+  let (_, answer) = Query.get (FunctionalBackend.OwnershipOf target) run.db
+  match answer.result with
+  | Ok (FunctionalBackend.Function def) ->
+    if OwnershipVerify.check def = Ok () then Some def.entry.original else None
+  | _ -> None
+
+let inspect text check =
+  let run = FunctionalWorkspace.run ScalarWorkspace.Objects paths (put "M" text initial)
+  let (_, reply) = Query.get (FunctionalBackend.Lower target) run.db
+  match (reply.result, readBody run, Dict.get "M.f" run.output.objects) with
+  | (Ok (FunctionalBackend.Body def), Some body, Some { functions = entry :: _ | _ }) -> Expect.all [
+    Expect.isTrue "the lowered input still describes the original application" (List.any dynamic (ops def.entry)),
+    Expect.isTrue text (List.isEmpty run.output.diagnostics && check body (ScalarCodeTests.calls entry))
+  ]
+  | _ ->
+    Expect.fail (text ++ ": " ++ String.join "; " (List.map (fun d ->
+      d.issue.message) run.output.diagnostics))
+
+let exact source expected =
+  let check body calls =
+    let direct op =
+      match op with
+      | Anf.Direct name args -> name = Global.name "M" "step" && args = expected body.arguments
+      | _ -> false
+    List.any direct (ops body) && not (List.any dynamic (ops body)) && not (List.any ScalarCodeTests.runtimeApply calls)
+  inspect source check
+
+let ordinary source = inspect source (fun body _ -> List.any dynamic (ops body))
+
+let step = "let step a b = if a = b then a else b\n"
+
+let pair = "step : String -> String -> Int * String\nlet step a b = (1, if a = b then a else b)\n"
+
+let pairResult _ =
+  let source = pair ++ "let f a b =\n  let (i, s) = b |> step a\n  (i + 1, s)"
+  let direct body calls =
+    let result binding =
+      match binding.op with
+      | Anf.Direct name args ->
+        name = Global.name "M" "step" && args = body.arguments && Dict.get binding.id body.repr = Some Anf.IntState
+      | _ -> false
+    List.any (fun b ->
+      List.any result b.bindings) body.blocks && not (List.any ScalarCodeTests.runtimeApply calls)
+  inspect source direct
+
+let storedPair _ =
+  let packed body _ =
+    let bindings = List.concatMap (fun block -> block.bindings) body.blocks
+    let returned binding =
+      match binding.op with
+      | Anf.Direct name _ ->
+        name = Global.name "M" "step" && Dict.get binding.id body.repr = Some Anf.IntState && List.member (Anf.Encode binding.id) (ops body)
+      | _ -> false
+    List.any returned bindings && not (List.any dynamic (ops body))
+  inspect (pair ++ "let f a b = [b |> step a]") packed
+
+let oversize _ =
+  let items = String.join ", " (List.map (const "a") (List.range 0 513))
+  ordinary (step ++ "let f a b = (b |> step a, [" ++ items ++ "])")
+
+let limit _ =
+  let block n = {
+    bindings = [{ id = 1, op = Anf.Apply 0 (List.range 2 (n + 2)), origin = 0 }],
+    exit = Anf.Return 1,
+    label = { id = 0, params = [] }
+  }
+  let uses n = BooleanFlow.usesWithin 512 [block n]
+  Expect.all [
+    Expect.isTrue "a block, binding, head, 508 arguments and return fit" (Dict.get 1 (uses 508) = Some 1),
+    Expect.isTrue "a larger block yields no single-use evidence" (Dict.isEmpty (uses 509))
+  ]
+
+let chain _ =
+  let direct op =
+    match op with
+    | Anf.Direct name _ -> name = Global.name "M" "step"
+    | _ -> false
+  inspect (step ++ "let f a b c = b |> step a |> step c") (fun body calls ->
+    List.length (List.filter direct (ops body)) = 2 && not (List.any ScalarCodeTests.runtimeApply calls))
+
+let convention _ =
+  let compile body db =
+    let text = "public step : 'a -> 'a -> 'a\nlet step a b = " ++ body
+    let provider = put "Steps" text db
+    FunctionalWorkspace.run ScalarWorkspace.Objects ("Steps" :: paths) (put "M" "let f a b = b |> Steps.step a" provider)
+  let direct run =
+    match readBody run with
+    | Some fn -> not (List.any dynamic (ops fn))
+    | None -> false
+  let original = "if a = b then a else b"
+  let edited = "if a = b then b else a"
+  let first = compile original initial
+  let changed = compile edited first.db
+  let borrowed = compile "a" changed.db
+  let invalid = compile "unknown" borrowed.db
+  let back = compile original invalid.db
+  let same = compile original back.db
+  let ownership = FunctionalBackend.OwnershipOf target
+  Expect.all [
+    Expect.isTrue "an ordinary target can consume both words" (direct first),
+    Expect.isTrue "an unchanged convention cuts off the caller" (direct changed && not (List.member ownership changed.trace.runs) && changed.output = (compile edited initial).output),
+    Expect.isTrue "a newly borrowed argument restores the bridge" (not (direct borrowed) && List.member ownership borrowed.trace.runs && not (List.member (FunctionalBackend.Lower target) borrowed.trace.runs) && borrowed.output = (compile "a" initial).output),
+    Expect.isTrue "a broken provider clears the stale output" (not (List.isEmpty invalid.output.diagnostics) && invalid.output = (compile "unknown" initial).output),
+    Expect.isTrue "repair and unchanged demand preserve the first result" (back.output = first.output && same.trace.runs = [] && same.trace.edges = 0)
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "completing a known partial application" [
+  Test.test "a pipe appends its evaluated input to the saved argument" (fun _ ->
+    exact (step ++ "let f a b = b |> step a") identity),
+  Test.test "an inlined forwarding helper exposes two saved arguments in order" (fun _ ->
+    exact "let step a b c = if c = a then b else if b = c then a else c\nlet forward a b = step a b\nlet f a b c = forward a b c" identity),
+  Test.test "a saved argument may alias the final input" (fun _ ->
+    exact (step ++ "let f x = x |> step x") (fun args -> List.append args args)),
+  Test.test "each step in a pipe chain can be completed independently" chain,
+  Test.test "an immediate pair decode becomes a direct Int and state result" pairResult,
+  Test.test "a shared partial can be applied twice" (fun _ ->
+    ordinary (step ++ "let f a b =\n  let p = step a\n  (p b, p a)")),
+  Test.test "an escaping partial stays live after its first application" (fun _ ->
+    ordinary (step ++ "let f a b =\n  let p = step a\n  (p b, p)")),
+  Test.test "a computed suffix stays between the two applications" (fun _ ->
+    ordinary (step ++ "let f a b g =\n  let p = step a\n  p (g b)")),
+  Test.test "an earlier call can select a different target" (fun _ ->
+    ordinary "let f choose a b =\n  let p = choose a\n  p b"),
+  Test.test "a branch may supply a different binding of the same target" (fun _ ->
+    ordinary (step ++ "let f flag a b c =\n  let p = if flag then step a else step b\n  p c")),
+  Test.test "a function-valued initializer still runs" (fun _ ->
+    ordinary "let step = fun a b -> if a = b then a else b\nlet f a b = b |> step a"),
+  Test.test "an over-application retains the returned function" (fun _ ->
+    ordinary "let step a = fun b -> if a = b then a else b\nlet f a b = b |> step a"),
+  Test.test "an incomplete call retains its last parameter" (fun _ ->
+    ordinary "let step a b c = if a = c then b else c\nlet f a b = b |> step a"),
+  Test.test "three saved arguments exceed the limit" (fun _ ->
+    ordinary "let step a b c d = if a = b then a else if b = c then b else if c = d then c else d\nlet f a b c d = d |> step a b c"),
+  Test.test "a borrowed input retains the original release point" (fun _ ->
+    ordinary "let step a _ = a\nlet f a b = b |> step a"),
+  Test.test "a borrowed prefix retains the original release point" (fun _ ->
+    ordinary "let step _ b = b\nlet f a b = b |> step a"),
+  Test.test "a raw Int convention keeps the first-class bridge" (fun _ ->
+    ordinary "let step a b = a + b\nlet f a b = b |> step a"),
+  Test.test "hidden row offsets do not count as saved values" (fun _ ->
+    ordinary "let step a b = if a.key then b else a\nlet f a b = b |> step a"),
+  Test.test "an entry with reuse storage keeps its existing convention" (fun _ ->
+    ordinary "let step a b = [a, b]\nlet f a b = b |> step a"),
+  Test.test "a cursor and state regain their tuple at a list boundary" storedPair,
+  Test.test "the use-count budget includes every operand and exit" limit,
+  Test.test "a large caller keeps its shared application" oversize,
+  Test.test "edits to a remote parameter loan invalidate only the dependent stages" convention
+]

@@ -553,6 +553,11 @@ already evaluated local `k` with a proven resource-free type can use
 the same ordered loop. Existing sites have priority. The loop carries
 this invocation's `k` in the declared argument representation. The
 seed and source keep their own evaluation order and original bindings.
+When a pipe or inlined helper immediately completes a partial application,
+the compiler can pass one or two saved words and the last argument directly
+to a known consuming entry. This decision follows borrow inference. A
+borrowed argument, extra use or intervening operation keeps the original
+calls. A matching immediate decode may receive an Int/state pair directly.
 A fold over `List.concat` can walk the existing chunks without copying a flat
 list spine. A single-use concatenation binding gets the same treatment.
 Materialized `List.concat` walks chunks directly in one constant-stack loop,
