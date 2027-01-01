@@ -1,6 +1,7 @@
 module FunctionalOptimize
 
 internal type Options = {
+  affineRecursion : Bool,
   aggregateHelpers : Bool,
   borrow : Bool,
   borrowedResults : Bool,
@@ -35,6 +36,7 @@ internal type Options = {
 
 internal enabled : Options
 let enabled = {
+  affineRecursion = true,
   aggregateHelpers = true,
   borrow = true,
   borrowedResults = true,

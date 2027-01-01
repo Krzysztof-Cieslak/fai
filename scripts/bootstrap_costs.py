@@ -21,6 +21,7 @@ import compiler
 # Each fragment must select exactly one source declaration. All expected
 # answers and numerical budgets belong to the Fai tests.
 CONTROLS = {
+    "no-affine-recursion": ("FixedSpaceTests", "repeated scaled scores retain only the shared input"),
     "no-aggregate-helpers": ("FixedSpaceTests", "an immediately deconstructed optional pair"),
     "no-callbacks": ("PerceusTests", "a Float array map and fold"),
     "no-collections": ("PerceusTests", "a unique map moves each record"),

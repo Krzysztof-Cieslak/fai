@@ -127,6 +127,27 @@ let replacements n = replace n (HashDict.singleton 0 0)
 
 let sumDown n = if n <= 0 then 0 else n + sumDown (n - 1)
 
+let weighted n = if n <= 0 then 17 else n + 31 * weighted (n - 1)
+
+// Keep the final uniform result immediate while the carried terms wrap.
+let weightedDown n = weighted n % 1000003
+
+let score xs =
+  match xs with
+  | [] -> 17
+  | x :: rest -> x + 31 * score rest
+
+let scoreLoop n xs total =
+  if n <= 0 then total else scoreLoop (n - 1) xs (total + score xs % 1000003)
+
+let retainedScores n = scoreLoop n (List.range 0 32) 0
+
+internal combine : List (Int * Int) -> Int
+let combine chunks =
+  match chunks with
+  | [] -> 17
+  | (x, k) :: rest -> x + k * combine rest
+
 let digits n total =
   if n <= 0 then
     total
@@ -435,6 +456,8 @@ let select name =
   | "chunks" -> Some chunks
   | "replacements" -> Some replacements
   | "sumDown" -> Some sumDown
+  | "weightedDown" -> Some weightedDown
+  | "retainedScores" -> Some retainedScores
   | "decimal" -> Some decimal
   | "searches" -> Some searches
   | "wideResults" -> Some wideResults

@@ -1,0 +1,181 @@
+module AffineRecursionTests
+
+let name = Global.name "M" "f"
+
+let enabled = FunctionalOptimize.enabled
+
+let disabled = { enabled with affineRecursion = false }
+
+let score = "let f xs = match xs with | [] -> 17 | x :: rest -> x + 31 * f rest"
+
+let chunks = "let f xs = match xs with | [] -> 17 | (x,k) :: rest -> x + k * f rest"
+
+let scalar body = "let f n = if n <= 0 then 17 else " ++ body
+
+let inspect options text =
+  let db = FunctionalBackend.configure options (DataTests.source text)
+  let (next, body) = Query.get (FunctionalBackend.OwnershipOf name) db
+  let (_, cost) = Query.get (FunctionalBackend.MemoryOf name) next
+  match (body.result, cost.result) with
+  | (Ok (FunctionalBackend.Function fn), Ok (FunctionalBackend.Memory report)) ->
+    if OwnershipVerify.check fn = Ok () && Result.isOk (NativeBatch.emit fn) then
+      Some (fn.entry, report.cost.total.always)
+    else
+      None
+  | _ -> None
+
+let unchanged text =
+  match inspect disabled text with
+  | Some expected -> Expect.isTrue text (inspect enabled text = Some expected)
+  | None -> Expect.fail text
+
+let header fn seeds =
+  match fn.blocks with
+  | { bindings, exit = Anf.Jump dest args | _ } :: first :: rest ->
+    let extra = List.length seeds
+    let initial = Dict.fromList (List.map (fun binding -> (binding.id, binding.op)) bindings)
+    let seed (id, n) = Dict.get id initial = Some (Anf.Literal n)
+    let jump block =
+      match block.exit with
+      | Anf.Jump target _ -> target = dest
+      | _ -> false
+    let raw id = Dict.get id fn.repr = Some Anf.Raw
+    let identity = List.length bindings = extra && List.all seed (List.zip args seeds)
+    let params = first.label.params
+    let prefix =
+      List.length params = extra + List.length fn.arguments && List.all raw (List.take extra params)
+    first.label.id = dest && identity && prefix && List.drop extra args = fn.arguments && List.length (List.filter jump rest) = 1
+  | _ -> false
+
+let selected text seeds =
+  match (inspect enabled text, inspect disabled text) with
+  | (Some (on, cost), Some (off, _)) ->
+    let self item =
+      match item.op with
+      | Anf.Direct id _ -> id = name
+      | _ -> false
+    let body = on.original
+    let size fn = List.foldl (fun n b -> n + 1 + List.length b.bindings) 0 fn.blocks
+    Expect.all [
+      Expect.isTrue "private raw parameters and identity seeds" (header body seeds),
+      Expect.isTrue "no residual calls or saved returns" (Option.isNone body.traversal && not (List.any (fun b ->
+        List.any self b.bindings) body.blocks)),
+      Expect.isTrue "constant stack and no temporary cells or boxes" (cost.stack = MemoryCost.Constant && cost.allocation = MemoryCost.AtMost 0),
+      Expect.isTrue "unchanged callable shape" (on.signature.shape = off.signature.shape && List.length body.arguments = List.length off.original.arguments),
+      Expect.isTrue "bounded extra work for the entry and each return" (size body <= size off.original + 4 + 2 * List.length body.blocks)
+    ]
+  | _ -> Expect.fail text
+
+let affine text = selected text [0, 1]
+
+let limit base =
+  let terms = List.map (const "n") (List.range 0 25)
+  "let f n = if n <= 0 then " ++ base (String.join " + " terms) ++ " else n + 31 * f (n - 1)"
+
+let loans _ =
+  let empty = FunctionalBackend.empty 4096
+  let compile op db =
+    let code =
+      "module M\npublic f : List Int -> Int\nlet f xs = match xs with | [] -> 17 | x :: rest -> x + (f rest " ++ op ++ " 31)"
+    let caller = Bytes.fromString "module N\nlet keep xs = (M.f xs, xs)\nlet other n = n + 1"
+    let next =
+      FunctionalBackend.put "M" (Bytes.fromString code) (FunctionalBackend.put "N" caller db)
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M", "N"] next
+  let first = compile "*" empty
+  let changed = compile "/" first.db
+  let restored = compile "*" changed.db
+  let signature run =
+    let (_, reply) = Query.get (FunctionalBackend.Borrow name) run.db
+    reply.result
+  let ran binding =
+    List.member (FunctionalBackend.Object (Global.name "N" binding)) changed.trace.runs
+  Expect.all [
+    Expect.isTrue "the primitive scan borrows only when the raw join is available" (signature first = Ok (FunctionalBackend.Borrowed [
+      true
+    ]) && signature changed = Ok (FunctionalBackend.Borrowed [false])),
+    Expect.isTrue "a change of loan reaches the consuming caller only" (ran "keep" && not (ran "other") && Dict.get "N.keep" first.output.objects <> Dict.get "N.keep" changed.output.objects),
+    Expect.isTrue "clean and incremental calls agree" (List.isEmpty changed.output.diagnostics && changed.output = (compile "/" empty).output && restored.output = first.output)
+  ]
+
+let edited _ =
+  let initial = FunctionalBackend.empty 4096
+  let put file source db =
+    FunctionalBackend.put file (Bytes.fromString ("module " ++ file ++ "\n" ++ source)) db
+  let compile op db =
+    let provider = "public f : Int -> Int\n" ++ scalar ("n + (f (n - 1) " ++ op ++ " 31)")
+    let caller = put "N" "let use n = M.f n\nlet other x = x + 1" db
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M", "N"] (put "M" provider caller)
+  let first = compile "*" initial
+  let changed = compile "/" first.db
+  let broken = compile "" changed.db
+  let repaired = compile "/" broken.db
+  let restored = compile "*" repaired.db
+  let warm = compile "*" restored.db
+  let reused binding =
+    let id = Global.name "N" binding
+    let key = Global.text id
+    Dict.member key first.output.objects && Dict.get key first.output.objects = Dict.get key changed.output.objects && not (List.member (FunctionalBackend.Object id) changed.trace.runs)
+  Expect.all [
+    Expect.isTrue "one operator changes only the private loop" (List.isEmpty first.output.diagnostics && List.isEmpty changed.output.diagnostics && first.output.objects <> changed.output.objects && reused "use" && reused "other"),
+    Expect.isTrue "withdrawal agrees with fresh compilation" (changed.output = (compile "/" initial).output),
+    Expect.isTrue "an invalid body cannot keep the previous result" (not (List.isEmpty broken.output.diagnostics) && broken.output = (compile "" initial).output),
+    Expect.isTrue "repair and revert restore the corresponding objects" (repaired.output = changed.output && restored.output = first.output),
+    Expect.isTrue "an unchanged read runs no queries" (List.isEmpty warm.trace.runs && warm.trace.edges = 0)
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "affine integer recursion" [
+  Test.test "the constant weight replaces a list return context" (fun _ -> affine score),
+  Test.test "negative literals preserve their sign" (fun _ ->
+    affine (scalar "n + (-3) * f (n - 1)")),
+  Test.test "a list product has a single raw loop parameter" (fun _ -> selected "let f xs = match xs with | [] -> 1 | x :: rest -> x * f rest" [
+    1
+  ]),
+  Test.test "both chunk coefficients survive a single descent" (fun _ -> affine chunks),
+  Test.test "multiplication needs only its identity and weight" (fun _ -> selected (scalar "n * f (n - 1)") [
+    1
+  ]),
+  Test.test "evaluated operands may follow the result" (fun _ ->
+    affine (scalar "f (n - 1) * 3 + n")),
+  Test.test "a local result follows its ordered prefix" (fun _ ->
+    affine (scalar "\n  let k = 0 - n\n  let r = f (n - 1)\n  k * r + n")),
+  Test.test "each base branch applies the incoming state" (fun _ ->
+    affine "let f n = if n < 0 then 0 else if n = 0 then 1 else n + 3 * f (n-1)"),
+  Test.test "zero weight still visits the next argument" (fun _ ->
+    affine (scalar "n + 0 * f (1 / (n-1))")),
+  Test.test "the old sum rule remains independent" (fun _ -> unchanged (scalar "n + f (n - 1)")),
+  Test.test "a repeated subtotal cannot become a coefficient" (fun _ ->
+    unchanged (scalar "\n  let r = f (n-1)\n  r + 3 * r")),
+  Test.test "a negated result is not a literal" (fun _ ->
+    unchanged (scalar "\n  let r = f (n-1)\n  n + (-r) * r")),
+  Test.test "a recursive binding must be the last statement" (fun _ ->
+    unchanged (scalar "\n  let r = f (n-1)\n  let k = 31\n  n + k * r")),
+  Test.test "a second recursive branch keeps its current path" (fun _ ->
+    unchanged (scalar "if n = 1 then f 0 else n + 31 * f (n-1)")),
+  Test.test "a list whose elements have unresolved lifetimes keeps its release order" (fun _ ->
+    unchanged "let f xs = match xs with | [] -> 1 | _ :: rest -> 2 * f rest"),
+  Test.test "a squared subtotal cannot become a factor" (fun _ ->
+    unchanged (scalar "\n  let r = f (n-1)\n  n + r * r")),
+  Test.test "a second recursive argument keeps its own frame" (fun _ ->
+    unchanged (scalar "n + 2 * f (f (n - 1))")),
+  Test.test "branching recursion keeps its original lowering" (fun _ ->
+    unchanged (scalar "f (n - 1) * f (n - 2)")),
+  Test.test "a delayed divisor never moves to descent" (fun _ ->
+    unchanged (scalar "n + f (n - 1) * (100 / n)")),
+  Test.test "a later force may fail" (fun _ ->
+    unchanged ("let scale = 1 / 0\n" ++ scalar "n + f (n - 1) * scale")),
+  Test.test "effects can observe the result order" (fun _ ->
+    unchanged ("foreign \"observe\" observe : Int -> Int / { Clock }\n" ++ scalar "f (n - 1) * observe n")),
+  Test.test "a callback can own resources" (fun _ ->
+    unchanged "let f g n = if n <= 0 then g n else n + 2 * f g (n - 1)"),
+  Test.test "Float operations keep their grouping" (fun _ ->
+    unchanged "let f n = if n <= 0 then 0.0 else 0.1 + 3.0 * f (n - 1)"),
+  Test.test "an additional operator exceeds the supported context" (fun _ ->
+    unchanged (scalar "n + 2 * (3 * f (n-1))")),
+  Test.test "64 nodes fit the recognition budget" (fun _ ->
+    affine (limit (fun s -> "(" ++ s ++ ")"))),
+  Test.test "65 nodes retain their existing lowering" (fun _ ->
+    unchanged (limit (fun s -> "((" ++ s ++ "))"))),
+  Test.test "losing a list loan updates the immediate caller" loans,
+  Test.test "changing the arithmetic operator preserves unrelated objects" edited
+]

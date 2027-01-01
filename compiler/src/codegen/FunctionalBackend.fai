@@ -114,6 +114,7 @@ let settings key input =
     | _ -> defaults
   if key = Lowering then
     Query.Done (Options { defaults with
+      affineRecursion = opts.affineRecursion,
       aggregateHelpers = opts.aggregateHelpers,
       bounds = opts.bounds,
       callbacks = opts.callbacks,

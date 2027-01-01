@@ -22,6 +22,7 @@ type Context = {
 type Destination =
   | Finish
   | Sum Anf.Label Int
+  | Scaled Anf.Label (Option Int) Int AffineRecursion.Step
   | Yield Anf.Label Anf.Rep
 
 type EnvMap = MatchLower.Locals
@@ -1016,6 +1017,14 @@ let value ctx names site builder =
       | _ -> Anf.coerce site wanted id next
     | _ -> Anf.coerce site wanted id next
 
+// The pending function is v -> offset + scale * v in wrapping Int
+// arithmetic. A product alone never needs an offset register.
+let scaled site offset scale input builder =
+  let (product, next) = Anf.add site Anf.Raw (Anf.Arithmetic "*" scale input) builder
+  match offset with
+  | None -> (product, next)
+  | Some n -> Anf.add site Anf.Raw (Anf.Arithmetic "+" n product) next
+
 deliver : Context -> Destination -> Int -> Int -> Build -> Build
 let deliver ctx destination site result builder =
   match destination with
@@ -1025,6 +1034,10 @@ let deliver ctx destination site result builder =
   | Sum _ total ->
     let (raw, ready) = Anf.coerce site Anf.Raw result builder
     let (answer, next) = Anf.add site Anf.Raw (Anf.Arithmetic "+" total raw) ready
+    Anf.finish (Anf.Return answer) next
+  | Scaled _ offset scale _ ->
+    let (raw, ready) = Anf.coerce site Anf.Raw result builder
+    let (answer, next) = scaled site offset scale raw ready
     Anf.finish (Anf.Return answer) next
   | Yield label rep ->
     let (joined, next) = Anf.coerce site rep result builder
@@ -1271,19 +1284,11 @@ let nextState ctx names site args builder =
   let (raw, first) = carried ctx names inputs args [] builder
   Anf.adapt site ctx.shape.inputs (List.append offsets raw) first
 
-// A literal or an existing Int binding has no work that can be observed
-// after the recursive call. Never move a force, an application or a trap.
-let available body id slot =
-  match Dict.get (FunctionalOptimize.bare body id) body.nodes with
-  | Some (Functional.Constant (Functional.Number _)) -> true
-  | Some (Functional.Local index) -> Some index <> slot
-  | _ -> false
-
 let contribution ctx left right =
   match recursive ctx right with
   | Some args -> Some (left, args)
   | None ->
-    if available ctx.typed.body right None then
+    if AffineRecursion.available ctx.typed.body right None then
       Option.map (fun args -> (right, args)) (recursive ctx left)
     else
       None
@@ -1293,9 +1298,9 @@ let localSum body slot tail =
     Dict.get (FunctionalOptimize.bare body id) body.nodes = Some (Functional.Local slot)
   match Dict.get (FunctionalOptimize.bare body tail) body.nodes with
   | Some (Functional.Binary "+" a b) ->
-    if local a && available body b (Some slot) then
+    if local a && AffineRecursion.available body b (Some slot) then
       Some b
-    else if local b && available body a (Some slot) then Some a else None
+    else if local b && AffineRecursion.available body a (Some slot) then Some a else None
   | _ -> None
 
 // An explicit binding can name the recursive result exactly once. The
@@ -1320,15 +1325,35 @@ let accumulates ctx site =
   | Some (Functional.Binary "+" left right) -> Option.isSome (contribution ctx left right)
   | _ -> false
 
-// The extra argument belongs to a private loop header. Initial calls and
-// first-class bridges keep the original signature and enter with zero.
+// Only the private header gains arguments. Initial calls and first-class
+// bridges keep the original signature and start with the identity.
 let start ctx args root builder =
-  if ctx.self && ctx.options.loops && ctx.shape.output = Anf.Raw && List.length ctx.shape.inputs < 256 && accumulates ctx root then
+  if not (ctx.self && ctx.options.loops && ctx.shape.output = Anf.Raw && List.length ctx.shape.inputs < 256) then
+    (Finish, args, builder)
+  else if accumulates ctx root then
     let (zero, a) = Anf.literal root (Functional.Number 0) builder
     let (loop, b) = Anf.reserve (Anf.Raw :: ctx.shape.inputs) a
     let next = Anf.enter loop (Anf.jump loop (zero :: args) b)
     let total = Option.withDefault (-1) (List.head loop.params)
     (Sum loop total, List.tail loop.params, next)
+  else if ctx.options.affineRecursion && List.length ctx.shape.inputs <= 254 then
+    match AffineRecursion.analyze ctx.typed with
+    | None -> (Finish, args, builder)
+    | Some step ->
+      let (offset, a) =
+        match step.offset with
+        | None -> ([], builder)
+        | Some _ ->
+          let (zero, ready) = Anf.literal root (Functional.Number 0) builder
+          ([zero], ready)
+      let (one, b) = Anf.literal root (Functional.Number 1) a
+      let extra = if List.isEmpty offset then [Anf.Raw] else [Anf.Raw, Anf.Raw]
+      let (loop, c) = Anf.reserve (List.append extra ctx.shape.inputs) b
+      let next = Anf.enter loop (Anf.jump loop (List.append offset (one :: args)) c)
+      match (step.offset, loop.params) with
+      | (None, scale :: inputs) -> (Scaled loop None scale step, inputs, next)
+      | (Some _, offset :: scale :: inputs) -> (Scaled loop (Some offset) scale step, inputs, next)
+      | _ -> (Finish, args, builder)
   else
     (Finish, args, builder)
 
@@ -1337,6 +1362,22 @@ let sumStep ctx names loop total site input args builder =
   let (inputs, b) = nextState ctx names site args a
   let (updated, c) = Anf.add site Anf.Raw (Anf.Arithmetic "+" total term) b
   Anf.jump loop (updated :: inputs) c
+
+// Compose with a + b * v using the incoming scale in both updates.
+// Even a zero scale must enter the next iteration and evaluate the base.
+let scaledStep ctx names loop offset scale step builder =
+  let (locals, a) = bindings ctx names step.prefix builder
+  let (terms, b) =
+    match step.offset with
+    | None -> ([], a)
+    | Some id ->
+      let (term, ready) = value ctx locals id a
+      let (updated, next) = scaled step.site offset scale term ready
+      ([updated], next)
+  let (factor, c) = value ctx locals step.factor b
+  let (inputs, d) = nextState ctx locals step.site step.args c
+  let (weight, e) = Anf.add step.site Anf.Raw (Anf.Arithmetic "*" scale factor) d
+  Anf.jump loop (List.append terms (weight :: inputs)) e
 
 // Prefixes run outside in, followed by the recursive arguments. Only
 // proven total suffixes move ahead of recursion. Finish their control flow
@@ -1380,22 +1421,35 @@ let into ctx names dest site builder =
   | Some (Functional.Sequence statements last) ->
     let combined =
       match dest with
-      | Sum _ _ -> boundSum ctx statements last
+      | Sum loop total ->
+        match boundSum ctx statements last with
+        | Some (prefix, term, args) ->
+          let (extended, next) = bindings ctx names prefix builder
+          Some (sumStep ctx extended loop total site term args next)
+        | None -> None
+      | Scaled loop offset scale step ->
+        if step.site = site then
+          Some (scaledStep ctx names loop offset scale step builder)
+        else
+          None
       | _ -> None
-    match (dest, combined) with
-    | (Sum loop total, Some (prefix, term, args)) ->
-      let (extended, next) = bindings ctx names prefix builder
-      sumStep ctx extended loop total site term args next
-    | _ ->
+    match combined with
+    | Some result -> result
+    | None ->
       let (extended, next) = bindings ctx names statements builder
       into ctx extended dest last next
   | Some (Functional.Match input arms) -> choice ctx names dest input arms builder
-  | Some (Functional.Binary "+" left right) ->
+  | Some (Functional.Binary (("+" | "*") as op) left right) ->
     match dest with
     | Sum loop total ->
-      match contribution ctx left right with
+      match (if op = "+" then contribution ctx left right else None) with
       | Some (term, args) -> sumStep ctx names loop total site term args builder
       | None -> ordinary ctx names dest site builder
+    | Scaled loop offset scale step ->
+      if step.site = site then
+        scaledStep ctx names loop offset scale step builder
+      else
+        ordinary ctx names dest site builder
     | _ -> ordinary ctx names dest site builder
   | _ ->
     match (dest, recursive ctx site) with
