@@ -20,6 +20,7 @@ forall xs: mirror (mirror xs) = xs
 /// size and seed reproduces the same values, including their order.
 public draw : Test.Size -> Test.Seed -> List Int * Test.Seed
 let draw size seed = (Test.list Test.int).gen size seed
+example: draw 4 42 = ([], -7046029254386353089)
 example: match draw 7 42 with
 | (items, _) -> items = [-6, -4, 2, 3, -3]
 

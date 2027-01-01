@@ -242,7 +242,7 @@ public list : Arbitrary 'a -> Arbitrary (List 'a)
 let list elem =
   let g size seed =
     let (n, s2) = upTo size seed
-    buildList elem.gen size n s2 []
+    if n = 0 then ([], s2) else buildList elem.gen size n s2 []
   { gen = g, show = showList elem.show, shrink = shrinkList elem.shrink }
 example: (list int).show [1, 2] = "[1, 2]"
 
@@ -258,7 +258,7 @@ recList : Arbitrary 'a -> Arbitrary (List 'a)
 let recList elem =
   let g size seed =
     let (n, s2) = upTo size seed
-    buildList elem.gen (size / (n + 1)) n s2 []
+    if n = 0 then ([], s2) else buildList elem.gen (size / (n + 1)) n s2 []
   { gen = g, show = showList elem.show, shrink = shrinkList elem.shrink }
 
 // Bridge a `List` arbitrary to an `Array` one (generate/shrink the list, convert

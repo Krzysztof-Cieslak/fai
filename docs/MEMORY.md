@@ -1598,6 +1598,8 @@ Reuse & in-place update:
   to the next iteration. The final reversal reuses the private links.
   This bounds stack use independently of list length while preserving
   element order, size budgets, empty draws and the final seed.
+  A zero length returns immediately. Even at a positive size, the length
+  draw can select an empty list and advance the seed exactly once.
   `Test.string` carries a growing prefix and the next seed. Each character
   is drawn once, in order. Appending into the private prefix avoids both
   a pending frame per character and repeated copying of long suffixes.

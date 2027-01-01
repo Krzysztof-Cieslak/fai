@@ -70,9 +70,10 @@ hash enumerations against the cost of building the same table. Repeated folds
 retain both tables, then update the dictionary in place. Shared enumerations
 still pay for their list links and dictionary pairs. Updates to the table
 used as a seed and to array-valued entries must keep their original buffers.
-The `generatedUnits` case compares an empty draw with a large `Test.list`
+The `generatedUnits` case compares a singleton draw with a large `Test.list`
 draw. A small unchanged element seed isolates the list links: each additional
 item costs one compact cell, including the final reversal.
+`emptyDraws` bounds the cost of 1,024 zero-size trials through `Test.checkForall`.
 `generatedString` limits buffer copies and total requested bytes for a
 44,694-character draw, including the seed and character temporaries.
 `heldStrings` checks the live size of 2,048 completed draws kept together.
