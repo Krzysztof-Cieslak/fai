@@ -1,20 +1,20 @@
 module PlainData
 
 // Traversals and ordinary intact values keep their original restrictions.
-// A Result payload records whether its proof used a unary application.
-// Within that declaration the only question is whether the formal is
-// stored. Failure at any field invalidates the entire proof.
+// A Result payload records whether its proof used a type application.
+// Within a declaration, collect the positions of the stored parameters.
+// Failure at any field invalidates the entire proof.
 type Purpose =
   | Traversal
   | Intact
   | Payload
   | AppliedPayload
-  | Independent
-  | NeedsArgument
+  | Formals String Int (Set Int)
 
 type Walk = {
   active : Set String,
   catalog : Option Algebra.Catalog,
+  dictionaries : Bool,
   purpose : Purpose,
   remaining : Int
 }
@@ -22,6 +22,7 @@ type Walk = {
 let start catalog purpose = {
   active = Set.empty,
   catalog = catalog,
+  dictionaries = false,
   purpose = purpose,
   remaining = 256
 }
@@ -105,27 +106,57 @@ let union state name =
           inspect table state name cases
       | _ -> None
 
-// A recursive application can change its argument. The enclosing name
-// alone cannot discharge that obligation. Summarize the declaration with
-// its own formal in scope. Restore the outer scope before checking the
-// argument so finite uses such as Box (Box Int) still work.
-application : Walk -> String -> Poly.Ty -> Option Walk
-let application state name argument =
+// Substitute only the required arguments, once each, in the caller's scope.
+// A phantom argument can itself name a resource or an unknown representation.
+arguments : Walk -> Set Int -> Int -> List Poly.Ty -> Option Walk
+let arguments state needed index args =
+  match args with
+  | [] -> Some state
+  | ty :: rest ->
+    if Set.member index needed then
+      match visit state ty with
+      | None -> None
+      | Some next -> arguments next needed (index + 1) rest
+    else
+      arguments state needed (index + 1) rest
+
+// A recursive field with the same formals adds no new obligations. The
+// indices are local to a declaration, so the owner must agree as well.
+let unchanged index args =
+  match args with
+  | [] -> true
+  | Poly.Parameter id :: rest -> id = index && unchanged (index + 1) rest
+  | _ -> false
+
+application : Walk -> String -> List Poly.Ty -> Option Walk
+let application state name args =
   match (state.catalog, state.purpose) with
   | (None, _) | (_, Traversal) | (_, Intact) -> None
   | (Some table, purpose) ->
     match Dict.get name table.definitions with
-    | Some { arity = 1, form = Algebra.Union cases, hidden = false | _ } ->
-      // The kind table contains only declarations with effect slots.
-      // This summary is for one value parameter; an arrow can own captures.
-      if Set.member name state.active || Dict.member name table.kinds then
+    | Some { arity, form = Algebra.Union cases, hidden, id | _ } ->
+      // The dictionaries are Fai data. Follow every private constructor,
+      // including the slots of a hash table. Never infer that a native
+      // handle is phantom from its placeholder declaration.
+      let dictionary =
+        state.dictionaries && arity = 2 && id.scope = id.binding && (id.scope = "Dict" || id.scope = "HashDict")
+      let extra =
+        // The application already spent one unit. Charge each additional
+        // parameter position, including phantom positions, to the same walk.
+        arity - 1
+      let next = { state with remaining = state.remaining - extra }
+      if (hidden && not dictionary) || next.remaining < 0 || List.length args <> arity || Dict.member name table.kinds then
         None
+      else if Set.member name state.active then
+        match purpose with
+        | Formals owner _ _ -> if owner = name && unchanged 0 args then Some next else None
+        | _ -> None
       else
         let outer = if purpose = Payload then AppliedPayload else purpose
-        match inspect table { state with purpose = Independent } name cases with
-        | Some ({ purpose = Independent | _ } as next) -> Some { next with purpose = outer }
-        | Some ({ purpose = NeedsArgument | _ } as next) ->
-          visit { next with purpose = outer } argument
+        let inner = { next with purpose = Formals name arity Set.empty }
+        match inspect table inner name cases with
+        | Some ({ purpose = Formals _ _ needed | _ } as checked) ->
+          arguments { checked with purpose = outer } needed 0 args
         | _ -> None
     | _ -> None
 
@@ -136,9 +167,13 @@ let visit state ty =
   else
     let next = { state with remaining = state.remaining - 1 }
     match ty with
-    | Poly.Parameter 0 ->
+    | Poly.Parameter id ->
       match state.purpose with
-      | Independent | NeedsArgument -> Some { next with purpose = NeedsArgument }
+      | Formals owner arity needed ->
+        if id >= 0 && id < arity then
+          Some { next with purpose = Formals owner arity (Set.insert id needed) }
+        else
+          None
       | _ -> None
     | Poly.Apply "List" [item] | Poly.Apply "Array" [item] | Poly.Apply "Prelude.Option" [item] ->
       visit next item
@@ -148,8 +183,7 @@ let visit state ty =
       else
         match args with
         | [] -> if ordinary name then Some next else union next name
-        | [argument] -> application next name argument
-        | _ -> None
+        | _ -> application next name args
     | _ -> None
 
 let uniform ty =
@@ -167,12 +201,53 @@ let uniform ty =
 
 let plainValue catalog field = Option.isSome (visit (start catalog Intact) field)
 
-// Use the additional proof for a nominal union returned intact. A container
-// or product at the root keeps its existing test. Splitting a forwarded
-// array result can otherwise unpack an already boxed value just to return it.
-let payload catalog ty =
-  let purpose = if Option.isNone catalog || uniform ty then Intact else Payload
-  visit (start catalog purpose) ty
+// The zero width means an intact payload. A direct Float field has a
+// scalar slot and cannot travel in the uniform owner group.
+let width ty =
+  match ty with
+  | Poly.Apply name fields ->
+    let product = name = "*" || (FieldRow.record name && not (FieldRow.openRow name))
+    let n = List.length fields
+    if product && n >= 2 && n <= 7 && not (List.member (Poly.atom "Float") fields) then n else 0
+  | _ -> 0
+
+// A tuple of scalar and nominal values can transfer each intact owner.
+// Records and containers that often forward an existing value retain the
+// original proof, including when they are components of a tuple.
+let separate ty =
+  let slot field =
+    match field with
+    | Poly.Apply _ [] -> true
+    | Poly.Apply _ _ -> not (uniform field)
+    | _ -> false
+  match ty with
+  | Poly.Apply "*" parts -> width ty > 0 && List.all slot parts
+  | _ -> false
+
+let wideRecord ty =
+  match ty with
+  | Poly.Apply name _ -> FieldRow.record name && width ty > 3
+  | _ -> false
+
+// A parser can forward its error record through several calls while the
+// other path produces a fresh value and cursor. Keep that record intact.
+internal resultWidth : Bool -> Poly.Ty -> Poly.Ty -> Int
+let resultWidth applied ty other =
+  if applied && wideRecord ty && separate other then 0 else width ty
+
+// Unpacking a wide error record opposite a single dictionary owner can
+// rebuild that record at every forwarding boundary. A decomposed tuple
+// also saves its own cell on each successful call.
+let payload catalog ty other =
+  if Option.isNone catalog then
+    visit (start catalog Intact) ty
+  else
+    let tuple = separate ty
+    if not tuple && uniform ty then
+      visit (start catalog Intact) ty
+    else
+      let tables = tuple || not (wideRecord other)
+      visit { (start catalog Payload) with dictionaries = tables } ty
 
 type Decision =
   | Unproven
@@ -186,10 +261,10 @@ let resultProof catalog ok error =
   if ok = raw || error = raw then
     Unproven
   else
-    match payload catalog ok with
+    match payload catalog ok error with
     | None -> Unproven
     | Some left ->
-      match payload catalog error with
+      match payload catalog error ok with
       | None -> Unproven
       | Some right ->
         if left.purpose = AppliedPayload || right.purpose = AppliedPayload then

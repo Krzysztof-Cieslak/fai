@@ -535,6 +535,8 @@ class NativeControls(unittest.TestCase):
             name = f"reader{width}"
             source = "ParameterizedResults.Source."
             native = {source + "read": {"entry": {"name": name, "returns": ["i64"] * width}},
+                      source + "select": {"entry": {"name": "select", "returns": ["i64"] * width}},
+                      "ParameterizedResults.indexed": {"imports": ["select"]},
                       source + "mapSplit": {"entry": {"returns": ["i64"] * (3 if width == 2 else 1)}},
                       source + "send": {"entry": {"returns": ["i64"]}},
                       source + "choose": {"entry": {"returns": ["i64"]}},
@@ -558,6 +560,12 @@ class NativeControls(unittest.TestCase):
         enabled, disabled = self.reading_results()
         enabled["native"]["ParameterizedResults.sum"]["imports"] = ["reader1"]
         with self.assertRaisesRegex(ValueError, "caller"):
+            verify.controls("ParameterizedResults", enabled, disabled)
+
+    def test_recursive_index_must_lose_only_the_outer_result(self):
+        enabled, disabled = self.reading_results()
+        enabled["native"]["ParameterizedResults.Source.select"]["entry"]["returns"].pop()
+        with self.assertRaisesRegex(ValueError, "recursive index"):
             verify.controls("ParameterizedResults", enabled, disabled)
 
     def test_a_stored_function_prevents_payload_transfer(self):

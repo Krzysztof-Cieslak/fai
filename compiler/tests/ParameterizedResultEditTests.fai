@@ -39,10 +39,38 @@ let unit run id =
     if MachineJson.jitUnit NativeTarget.LinuxX64 batch = text then Some text else None
   | _ -> None
 
-let clean source run =
-  let fresh = build source start
+let cleanIn project source run =
+  let fresh = build source project
   let same id = Option.isSome (unit run id) && unit run id = unit fresh id
   run.output = fresh.output && List.all same [producer, client, other]
+
+let clean source run = cleanIn start source run
+
+// Neither the producer's signature nor the type of its selected constructor
+// changes. Only the positions required by a nested alternative can change.
+let remap _ =
+  let api =
+    "module B\npublic make : String -> Result (A.Entry String (Unit -> String)) Int\nlet make s = Ok (A.Value s)"
+  let project = put "B" api start
+  let definition field =
+    "module A\npublic type Select 'k 'v = | Choice " ++ field ++ "\npublic type Entry 'a 'b = | Value 'a | Other (Select 'b 'a)"
+  let safe = definition "'v"
+  let changed = definition "'k"
+  let first = build safe project
+  let edit = build changed first.db
+  let restored = build safe edit.db
+  let equivalent = build (definition "(Option 'v)") restored.db
+  let invalid = build (definition "'unknown") equivalent.db
+  let repaired = build changed invalid.db
+  let same = cleanIn project
+  Expect.all [
+    Expect.isTrue "the stored position moved to a closure" (shape first = Some Anf.Outcome && shape edit = Some Anf.Word && unit first producer <> unit edit producer && unit first client <> unit edit client && same changed edit),
+    Expect.isTrue "unrelated code stays warm" (reused edit other),
+    Expect.isTrue "the original objects are recovered" (restored.output = first.output && same safe restored),
+    Expect.isTrue "equivalent field storage cuts off before both clients" (reused equivalent producer && reused equivalent client && equivalent.output.objects = first.output.objects),
+    Expect.isTrue "the invalid revision cannot publish a stale answer" (not (List.isEmpty invalid.output.diagnostics) && Dict.isEmpty invalid.output.objects && invalid.output = (build (definition "'unknown") project).output),
+    Expect.isTrue "repair rechecks both clients" (repaired.output = edit.output && same changed repaired)
+  ]
 
 let shape run =
   let (_, reply) = Query.get (FunctionalBackend.Convention producer) run.db
@@ -138,6 +166,7 @@ let churn _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "parameterized result edits" [
+  Test.test "changing a nested parameter position rechecks the producer and client" remap,
   Test.test "an alternative can add a finalizer without changing the signature" change,
   Test.test "an opaque alias can hide a new resource across files" alias,
   Test.test "equivalent alternative edits stop before the caller" stable,

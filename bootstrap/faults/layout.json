@@ -226,8 +226,8 @@
   {
     "module": "PlainData",
     "fault": "Ignore the argument of a union whose constructor stores it",
-    "before": "visit { next with purpose = outer } argument",
-    "after": "Some { next with purpose = outer }",
+    "before": "if Set.member index needed then",
+    "after": "if false then",
     "tests": {
       "ResourceLayoutTests": [
         "a stored handle reachable through an alias blocks transfer",
@@ -236,12 +236,36 @@
     }
   },
   {
+    "module": "PlainData",
+    "fault": "Check the first stored type parameter only",
+    "before": "if Set.member index needed then",
+    "after": "if index = 0 && Set.member index needed then",
+    "tests": {
+      "ResourceLayoutTests": [
+        "a second alternative alone can store the second argument",
+        "nested projections require exactly their stored parameters"
+      ]
+    }
+  },
+  {
+    "module": "PlainData",
+    "fault": "Treat a recursive application with permuted parameters as unchanged",
+    "before": "owner = name && unchanged 0 args",
+    "after": "owner = name",
+    "tests": {
+      "ResourceLayoutTests": [
+        "recursive parameter permutations cannot hide a reader"
+      ]
+    }
+  },
+  {
     "module": "Anf",
     "fault": "Split a potentially forwarded Result into its tag and payload",
-    "before": "let forwards = Set.member result known.parameterizedResults && List.member result args",
+    "before": "let forwards = Set.member result known.parameterizedResults && List.any (supplies result) args",
     "after": "let forwards = false",
     "tests": {
       "OwnedReturnTests": [
+        "a forwarded callback result keeps its existing cell",
         "a forwarded parameter keeps its existing Result cell"
       ]
     }

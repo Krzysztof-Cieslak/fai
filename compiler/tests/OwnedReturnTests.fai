@@ -194,6 +194,20 @@ let tests = Test.describe "owned native results" [
     layout "type Box 'a = | Box 'a\nmake : Int -> Result (Box Int) String\nlet make x = Ok (Box x)" Anf.Outcome),
   Test.test "a forwarded parameter keeps its existing Result cell" (fun _ ->
     boxed "type Box 'a = | Box 'a\nmake : Bool -> Result (Box Int) String -> Result (Box Int) String\nlet make use old = if use then old else Err \"missing\""),
+  Test.test "a forwarded callback result keeps its existing cell" (fun _ ->
+    boxed "type Edit 'k 'v = | Set 'k 'v\nmake : (Int -> String -> Result (Edit Int String) String / 'e) -> Int -> Result (Edit Int String) String / 'e\nlet make f k = f k \"item\""),
+  Test.test "an unrelated callback result leaves the direct return available" (fun _ ->
+    layout "type Edit 'k 'v = | Set 'k 'v\nmake : (Int -> String / 'e) -> Int -> Result (Edit Int String) String / 'e\nlet make f k = Ok (Set k (f k))" Anf.Outcome),
+  Test.test "the second argument of a nested Result also needs a lifetime proof" (fun _ ->
+    boxed "make : Int -> Result (Result Int (Unit -> Int)) Int\nlet make n = Ok (Ok n)"),
+  Test.test "a nested Result keeps the inner tag in its own cell" (fun _ ->
+    layout "make : Int -> Result (Result Int String) String\nlet make n = Ok (Ok n)" Anf.Outcome),
+  Test.test "a phantom key does not specialize a shared definition" (fun _ ->
+    boxed "type Item 'k 'v = | Item 'v\nmake : 'key -> Result (Item 'key String) String\nlet make _ = Ok (Item \"item\")"),
+  Test.test "a newly constructed wide error opposite a unary union still splits" (fun _ ->
+    layout "type Item 'v = | Item 'v\nmake : Int -> Result (Item String) (Int * Int * Int * Int)\nlet make n = Err (n,n,n,n)" (Anf.Split 0 4)),
+  Test.test "a two-parameter application beside a wide error uses the same convention" (fun _ ->
+    layout "type Item 'k 'v = | Item 'k 'v\nmake : Int -> Result (Item String Int) (Int * Int * Int * Int)\nlet make n = Err (n,n,n,n)" (Anf.Split 0 4)),
   Test.test "an ordinary monomorphic Result keeps its established convention" (fun _ ->
     layout "make : Bool -> Result Int Int -> Result Int Int\nlet make use old = if use then old else Err 0" Anf.Outcome),
   Test.test "the same definition at an unknown argument keeps uniform storage" (fun _ ->
@@ -204,8 +218,30 @@ let tests = Test.describe "owned native results" [
     layout "type Box 'a = | Box 'a\nmake : String -> Result (Int * String) (Box (Box String))\nlet make s = Err (Box (Box s))" (Anf.Split 2 0)),
   Test.test "a forwarded array of applications keeps the original Result" (fun _ ->
     boxed "type Box 'a = | Box 'a\nmake : Array (Box String) -> Result (Array (Box String)) Int\nlet make a = Ok a"),
-  Test.test "the additional proof does not split a new product" (fun _ ->
-    boxed "type Box 'a = | Box 'a\nmake : String -> Result (Box String * Int) Int\nlet make s = Ok (Box s, 1)"),
+  Test.test "a parsed value and cursor transfer as two owners" (fun _ ->
+    layout "type Box 'a = | Box 'a\nmake : String -> Result (Box String * Int) Int\nlet make s = Ok (Box s, 1)" (Anf.Split 2 0)),
+  Test.test "both union components of a returned tuple can transfer intact" (fun _ ->
+    layout "type Slot 'k 'v = | Entry 'k 'v\nmake : Int -> Result (Slot String Int * Slot Int String * Int) String\nlet make n = Ok (Entry \"a\" n,Entry n \"b\",n)" (Anf.Split 3 0)),
+  Test.test "a parser can transfer the value and position while forwarding a wide issue" (fun _ ->
+    layout "type Token 'k 'v = | Token 'k 'v\ntype Issue = { code : Int, line : Int, column : Int, message : String }\nmake : Int -> Result (Token String Int * Int) Issue\nlet make n = Ok (Token \"id\" n,n+1)" (Anf.Split 2 0)),
+  Test.test "a wide record stays intact on the success side too" (fun _ ->
+    layout "type Token 'k 'v = | Token 'k 'v\ntype Info = { a : Int, b : Int, c : Int, d : Int }\nmake : Int -> Result Info (Token String Int * Int)\nlet make n = Err (Token \"id\" n,n+1)" (Anf.Split 0 2)),
+  Test.test "a small record still splits opposite a tuple with an applied field" (fun _ ->
+    layout "type Token 'k 'v = | Token 'k 'v\ntype Info = { a : Int, b : Int, c : Int }\nmake : Int -> Result Info (Token String Int * Int)\nlet make n = Ok {a=n,b=n,c=n}" (Anf.Split 3 2)),
+  Test.test "an error tuple can contain the offending entry" (fun _ ->
+    layout "type Slot 'k 'v = | Entry 'k 'v\nmake : Int -> Result String (Int * Slot Int String)\nlet make n = Err (n,Entry n \"error\")" (Anf.Split 0 2)),
+  Test.test "an aggregate slot can hide a captured owner" (fun _ ->
+    boxed "type Slot 'k 'v = | Entry 'k 'v\nmake : Int -> Result (Slot Int (Unit -> Int) * Int) String\nlet make n = Ok (Entry n (fun _ -> n),n)"),
+  Test.test "a record containing an applied union keeps the original layout" (fun _ ->
+    boxed "type Slot 'k 'v = | Entry 'k 'v\nmake : Int -> Result { k : Int, v : Slot Int String } Int\nlet make n = Ok { k = n, v = Entry n \"item\" }"),
+  Test.test "an array component keeps a returned tuple boxed" (fun _ ->
+    boxed "type Box 'a = | Box 'a\nmake : Array Int -> Result (Box String * Array Int) Int\nlet make a = Ok (Box \"x\",a)"),
+  Test.test "a nested record cannot gain the additional tuple evidence" (fun _ ->
+    boxed "type Box 'a = | Box 'a\nmake : Int -> Result ({ item : Box Int } * Int) Int\nlet make n = Ok ({item=Box n},n)"),
+  Test.test "a raw float beside a union cannot be split into uniform words" (fun _ ->
+    boxed "type Box 'a = | Box 'a\nmake : Float -> Result (Box Float * Float) Int\nlet make n = Ok (Box n,n)"),
+  Test.test "a tuple with eight owners cannot fit beside the tag" (fun _ ->
+    boxed "type Box 'a = | Box 'a\nmake : Int -> Result (Box Int * Int * Int * Int * Int * Int * Int * Int) String\nlet make n = Ok (Box n,n,n,n,n,n,n,n)"),
   Test.test "a generic Float field still occupies one uniform slot" (fun _ ->
     layout "type Box 'a = | Box 'a\nmake : Float -> Result (Box Float) String\nlet make x = Ok (Box x)" Anf.Outcome),
   Test.test "an application inside an ordinary pair does not change the pair convention" (fun _ ->

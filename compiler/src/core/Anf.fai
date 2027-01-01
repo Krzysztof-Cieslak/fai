@@ -250,16 +250,6 @@ let resourceFree ty =
 internal plainSlot : Poly.Ty -> Bool
 let plainSlot ty = ty = Poly.atom "Float" || resourceFree ty
 
-// The zero width means an intact payload. A direct Float field has a
-// scalar slot and cannot travel in the uniform owner group.
-let width ty =
-  match ty with
-  | Poly.Apply name fields ->
-    let product = name = "*" || (FieldRow.record name && not (FieldRow.openRow name))
-    let n = List.length fields
-    if product && n >= 2 && n <= 7 && not (List.member (Poly.atom "Float") fields) then n else 0
-  | _ -> 0
-
 internal niche : Rep -> Bool
 let niche rep = rep = Niche || rep = PointerOption
 
@@ -307,8 +297,8 @@ let layoutFor known options ty =
   | Poly.Apply "Prelude.Result" [ok, error] ->
     let applied = options.parameterizedResults && Set.member ty known.parameterizedResults
     if options.results && (applied || Set.member ty known.plain || PlainData.eligible None ty) then
-      let left = width ok
-      let right = width error
+      let left = PlainData.resultWidth applied ok error
+      let right = PlainData.resultWidth applied error ok
       if options.spread && (left > 0 || right > 0) then Split left right else Outcome
     else
       Word
@@ -390,6 +380,13 @@ let collectionPair ty =
   | Poly.Apply "*" [a, b] -> a = b && not (List.isEmpty (elements a))
   | _ -> false
 
+// A callback returns through the uniform entry. Forwarding its result can
+// keep the same cell, just like forwarding a parameter of the result type.
+let supplies result ty =
+  match ty with
+  | Poly.Apply "->" [_, _, output] -> supplies result output
+  | _ -> ty = result
+
 returned : FunctionInfo.Layouts -> FunctionalOptimize.Options -> FunctionInfo.Signature -> List Poly.Ty -> List Rep -> Poly.Ty -> Rep
 let returned known options signature args offsets result =
   let direct = signature.arity > 0 && List.isEmpty offsets
@@ -401,9 +398,7 @@ let returned known options signature args offsets result =
     | Fields _ as pair ->
       if direct && not (List.member result args) && concrete signature.scheme then pair else Word
     | (Outcome | Split _ _) as group ->
-      // A forwarded Result already owns its wrapper. Preserve the cell
-      // when this signature would otherwise gain the new convention.
-      let forwards = Set.member result known.parameterizedResults && List.member result args
+      let forwards = Set.member result known.parameterizedResults && List.any (supplies result) args
       if direct && not forwards && concrete signature.scheme then group else Word
     | other -> other
 

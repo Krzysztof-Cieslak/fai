@@ -62,6 +62,11 @@ The `forall` contracts check that the definitions agree on generated lists.
 `Result (Reading Int) String`. A value outside the sensor's range is a valid
 reading. The error case preserves the original malformed text.
 
+[`StockUpdates.fai`](StockUpdates.fai) parses `name=count` lines into a
+two-parameter `Change` union. `tea=0` keeps the item with zero stock;
+`tea=` removes it. Applying the changes returns a dictionary or the first
+malformed line.
+
 ## Package imports
 
 The [`package_imports/`](package_imports/README.md) example demonstrates explicit

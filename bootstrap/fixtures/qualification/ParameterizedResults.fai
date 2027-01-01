@@ -43,6 +43,14 @@ module Source =
   optional : Option Int -> Result (Reading (Option Int)) Int
   let optional n = Ok (Number n)
 
+  type Index 'key 'value =
+    | Empty
+    | Branch (Index 'key 'value) 'key 'value (Index 'key 'value)
+
+  select : Bool -> Index String Float -> Result (Index String Float) (Dict String Int)
+  let select found index =
+    if found then Ok index else Err (Dict.singleton "missing" (-9223372036854775808))
+
 let sum n total =
   if n <= 0 then
     total
@@ -86,6 +94,18 @@ let nested arg =
   | Ok (Source.Number (Some n)) -> Int.toString n
   | Ok Source.Missing -> "bad"
 
+let indexed bits =
+  let tree = Source.Branch Source.Empty "λ" (Float.fromBits bits) Source.Empty
+  let read result =
+    match result with
+    | Ok (Source.Branch _ label value _) -> label ++ ":" ++ Int.toString (Float.toBits value)
+    | Ok Source.Empty -> "empty"
+    | Err missing -> Int.toString (Dict.getOr 0 "missing" missing)
+  let direct = Source.select true tree
+  let indirect = call (Source.select true) tree
+  let other = Source.select false tree
+  if direct = indirect then read direct ++ "/" ++ read other else "different"
+
 public main : Runtime -> Unit / { Console }
 let main rt =
   let print = rt.console.writeLine
@@ -113,4 +133,5 @@ let main rt =
   let _ = print (if bits (-9223372036854775808) && bits 0x7ff8000000000001 then "bits" else "bad")
   let _ = print (nested None)
   let _ = print (nested (Some 9223372036854775807))
+  let _ = print (indexed 0x7ff8000000000001)
   print (Int.toString (sum 4097 0))

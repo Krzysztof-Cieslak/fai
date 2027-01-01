@@ -26,6 +26,14 @@ let score n =
 
 let readings ctx = RuntimeStats.bounded "checkedReadings" 9 4097 score (fun _ -> totals 1 16 0) ctx
 
+let changes ctx = RuntimeStats.bounded "checkedChanges" 9 4097 score (fun _ -> cells 1) ctx
+
+let counts shared ctx =
+  let name = if shared then "sharedCounts" else "ownedCounts"
+  let expected n = n * (n + 1) / 2
+  let nodes = if shared then 2 else 1
+  RuntimeStats.bounded name 9 4097 expected (fun _ -> totals nodes (48 * nodes) 0) ctx
+
 let storedReadings ctx =
   // Each iteration stores one outer Result in a singleton array.
   let perItem = 16 + array 1
@@ -186,6 +194,9 @@ let tests = Test.describe "native Perceus costs" [
     RuntimeStats.measure ctx "checked" 100 201 (cells 0)),
   Test.test "checking a retained reading allocates only the initial reading" readings,
   Test.test "choosing a saved reading keeps the original Result cell" storedReadings,
+  Test.test "a checked change needs only the original key and value cell" changes,
+  Test.test "a returned dictionary reuses its only node at every edit" (counts false),
+  Test.test "a retained dictionary forces exactly one copy across returned edits" (counts true),
   Test.test "both copies of the maximum immediate fit in the pair" (fun ctx ->
     RuntimeStats.measure ctx "duplicate" 0 0 (cells 1)),
   Test.test "the next integer shares exactly one full-width box between fields" (fun ctx ->

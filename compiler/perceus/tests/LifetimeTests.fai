@@ -471,6 +471,34 @@ let deferredReading rt path temp =
   let after = exists rt.fs path false
   Expect.all [before, Expect.isTrue "only the error tag is read" failed, after]
 
+let heldValue rt path temp =
+  let result = Cells.heldValue temp
+  let before = exists rt.fs path true
+  let accepted =
+    match result with
+    | Ok _ -> true
+    | Err _ -> false
+  let after = exists rt.fs path false
+  Expect.all [before, Expect.isTrue "stored change" accepted, after]
+
+let heldKey rt path temp =
+  let result = Cells.heldKey temp
+  let before = exists rt.fs path true
+  let failed =
+    match result with
+    | Err _ -> true
+    | Ok _ -> false
+  let after = exists rt.fs path false
+  Expect.all [before, Expect.isTrue "stored key" failed, after]
+
+let nextChange rt path temp =
+  let read _ =
+    match rt.fs.metadata path with
+    | Err why -> if why.kind = FileSystem.NotFound then 42 else -1
+    | Ok _ -> 0
+  let result = Cells.nextChange read (Cells.Put 3 9, temp)
+  Expect.isTrue "the sibling is gone when the cursor is read" (result = Ok (Cells.Put 3 9, 42))
+
 mappedReading : Int -> Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
 let mappedReading n rt path temp =
   let convert value =
@@ -1664,6 +1692,9 @@ let tests = Test.describe "last use of native resources" [
   Test.test "a tag-only observation holds the complete resource-bearing Result" (withOwner tagOnly),
   Test.test "a tag-only read keeps a handle stored in a generic field" (withOwner heldReading),
   Test.test "a discarded generic error keeps its captured handle until the tag test" (withOwner deferredReading),
+  Test.test "a file in a dictionary of changes survives to the last tag test" (withOwner heldValue),
+  Test.test "an error retains the file used as a hash key through the tag test" (withOwner heldKey),
+  Test.test "a returned change releases its sibling before computing the cursor" (withOwner nextChange),
   Test.test "a mapped reading releases its callback's file on return" (withOwner (mappedReading 2)),
   Test.test "a failed reading discards the unused callback's file" (withOwner (mappedReading (-1))),
   Test.test "returning a reading consumes its parent before the next effect" (withOwner (readingSibling false)),

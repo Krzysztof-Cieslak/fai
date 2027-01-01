@@ -3446,7 +3446,10 @@ Build/run it with `fai run Tasks.fai`; check the laws with `fai test Tasks.fai`.
   rebuilding a boxed tuple at first-class boundaries.
 - **Return ordinary `Result` values from helpers.** Eligible monomorphic,
   resource-free direct returns can pass a tag and payload components without
-  temporary Result/tuple cells. First-class and resource-bearing results retain
+  temporary Result/tuple cells. For example, `samples/StockUpdates.fai`
+  returns `Result (Change String Int) String` from its parser. The compiler
+  checks both stored types and keeps the change itself intact.
+  First-class and resource-bearing results retain
   their ordinary value semantics; no source-level calling convention is needed.
 - **Use ordinary local tuples and records.** The compiler can remove a private
   container used only through its fields or tag, including matching constructor

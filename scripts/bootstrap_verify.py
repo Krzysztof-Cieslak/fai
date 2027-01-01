@@ -126,7 +126,8 @@ CASES = {
     "ParameterizedResults": ("9223372036854775807\nerror -9223372036854775808\nmissing\ndistinct\nλ\nready\n"
                              "mapper\ninput\nsuccess\n42\nmapper\ninput\nerror 41\n"
                              "mapper\ninput\n41\nmapper\ninput\nfailure\nrecovered 42\n"
-                             "2\npair:9223372036854775807\nbits\nnone\n9223372036854775807\n6293505\n",
+                             "2\npair:9223372036854775807\nbits\nnone\n9223372036854775807\n"
+                             "λ:9221120237041090561/-9223372036854775808\n6293505\n",
                              "no-parameterized-results"),
     "Ranges": ("lo\nhi\n1\n2\n3\n6\n0\n4\n1\n50000\n", "no-fusion"),
     "Recursion": ("46368\n253\n2\n1\n2\n3\n312\n42\n-9223372036854775807\n8\n"
@@ -645,6 +646,10 @@ def controls(name, enabled, disabled):
             check(entry["returns"] == ["i64"] * width
                   and entry["name"] in native["ParameterizedResults.sum"]["imports"],
                   "the direct reading and its caller must use the same Result convention")
+            tree = native["ParameterizedResults.Source.select"]["entry"]
+            check(tree["returns"] == ["i64"] * width
+                  and tree["name"] in native["ParameterizedResults.indexed"]["imports"],
+                  "the recursive index and dictionary must travel intact with their tag")
             split = native["ParameterizedResults.Source.mapSplit"]["entry"]
             check(split["returns"] == ["i64"] * (3 if width == 2 else 1),
                   "mapping the success must preserve the split error")

@@ -341,6 +341,13 @@ let parameterizedResults _ =
     parameterizedResults = false
   } source (layout Anf.Outcome)
 
+let recursiveResult _ =
+  let source =
+    "type Tree 'k 'v = | Leaf 'v | Branch 'k (Tree 'k 'v)\nf : Int -> Result (Tree String Int) Int\nlet f n = Ok (Branch \"key\" (Leaf (n + $)))"
+  history "no-parameterized-results" { enabled with
+    parameterizedResults = false
+  } source (layout Anf.Outcome)
+
 let spread _ =
   history "no-spread" { enabled with
     spread = false
@@ -404,6 +411,7 @@ let tests = Test.describe "incremental optimization controls" [
   Test.test "an immediate Option payload needs no wrapper" niche,
   Test.test "a pair payload can return with a separate Result tag" results,
   Test.test "a concrete unary union can travel with a separate Result tag" parameterizedResults,
+  Test.test "the same control restores a boxed recursive application" recursiveResult,
   Test.test "non-tail results use private contexts without changing the signature" returns,
   Test.test "each consumed list cell can supply the next output cell" reuse,
   Test.test "a shadow proof adds a check only at the proven access" shadow,

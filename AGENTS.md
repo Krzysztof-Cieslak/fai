@@ -460,13 +460,17 @@ alternatives outside a recursive cycle. Opaque application unions and audited
 standard values (URLs, calendar values and text pairs) can transfer intact
 after the same checks. Functions, handles and unknown payloads keep their
 original ownership and release positions.
-That walk can also follow a transparent union with one value parameter.
-It checks whether any field stores the parameter, then checks the actual
-argument if needed. A phantom parameter contributes no owner. An unresolved
-or recursive application supplies no proof. Only intact nominal payloads
-gain this permission. A matching `Result` parameter preserves the existing
-cell. Generic entries, product splitting, borrowing and collection
-traversal retain their own rules. Compatible `Result.map` and
+That walk can follow transparent unions with several value parameters.
+It collects the parameter positions stored by any alternative, then checks
+each required argument in the outer scope. A phantom contributes no owner.
+Direct recursion can repeat the same parameters in order. Changing arguments
+or unresolved cycles supply no proof. The standard `Dict` and `HashDict`
+use the same field checks, including private slots. A small returned tuple
+of scalar and nominal values can transfer the union and a cursor separately.
+A wide record on the other side stays intact. A single dictionary owner
+opposite such a record keeps the boxed result. A matching `Result`
+parameter or callback result preserves the existing cell. Generic entries,
+borrowing and collection traversal retain their own rules. Compatible `Result.map` and
 `mapError` calls can transfer the same words, invoking the callback only
 on its selected branch. Repeated `Ok` or `Err` arms can share one payload
 projection. The private `no-parameterized-results` control isolates this use.
