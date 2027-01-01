@@ -235,7 +235,7 @@ let inlineBody ctx site helper args builder =
   let (locals, first) =
     MatchLower.parameters (matching inline) Dict.empty helper.body.parameters args charged
   let (result, last) = returnedValue inline locals helper.body.root first
-  resume builder (Anf.coerce helper.body.root inline.shape.output result last)
+  resume builder (ResultTransfer.inlineResult helper inline.shape.output result last)
 
 direct : Context -> EnvMap -> Int -> Int -> Global.Name -> FunctionInfo.Target -> List Int -> Build -> Int * Build
 let direct ctx names site reference name target args builder =
@@ -1069,11 +1069,28 @@ let deliver ctx destination site result builder =
     Anf.jump label [joined] next
 
 // A pair delivered into a uniform slot can reuse a matching input cell.
-// Expose that construction before ownership analysis, preserving the order
-// of all statements and fields. Other layouts retain their conversions.
+// A map delivered directly to a register return can consume a plain
+// boxed input. Keep callback and input evaluation in their source order.
 boundaryValue : Context -> EnvMap -> Anf.Rep -> Int -> Build -> Int * Build
 let boundaryValue ctx names wanted site builder =
   match (wanted, Dict.get site ctx.typed.body.nodes) with
+  | (Anf.Outcome, Some (Functional.Application head [fn, input])) ->
+    let mapped =
+      if not ctx.options.native || not ctx.options.inline || Option.isSome builder.inlinedAt then
+        None
+      else
+        ResultTransfer.terminal ctx.typed site head input
+    match mapped with
+    | None -> value ctx names site builder
+    | Some (name, target, tag) ->
+      let (callback, a) = value ctx names fn builder
+      let (source, b) = value ctx names input a
+      if Dict.get source b.repr = Some Anf.Word && ResultTransfer.compatible ctx.options (b.budget - 1) wanted tag then
+        let (decoded, c) = ResultTransfer.decode a input source b
+        ResultTransfer.map site wanted tag callback decoded { c with budget = c.budget - 1 }
+      else
+        let bare = FunctionalOptimize.bare ctx.typed.body head
+        saturated ctx names site bare name target [callback, source] b
   | (Anf.OptionalFields _, Some (Functional.Reference { binding = "None", scope = "Prelude" })) ->
     Anf.add site wanted Anf.EmptyOption builder
   | (Anf.OptionalFields n, Some (Functional.Application head [arg])) ->

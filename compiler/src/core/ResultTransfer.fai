@@ -13,6 +13,18 @@ internal construction : FunctionInfo.Typed -> Int -> Anf.Builder -> Anf.Builder
 let construction typed site builder =
   if selected typed site then Anf.replacingCall builder else builder
 
+// An inlined helper has no physical return boundary. Leave a boxed call
+// result available for storage; an actual register return still decodes it.
+internal inlineResult : FunctionInfo.Typed -> Anf.Rep -> Int -> Anf.Builder -> Int * Anf.Builder
+let inlineResult typed output result builder =
+  let root = typed.body.root
+  let boxed =
+    match (output, builder.bindings) with
+    | (Anf.Outcome, { id, op = Anf.Direct _ _ | _ } :: _) ->
+      id = result && selected typed root && Dict.get id builder.repr = Some Anf.Word
+    | _ -> false
+  if boxed then (result, builder) else Anf.coerce root output result builder
+
 // Disjoint outer tags allow one transfer of the payload into each branch.
 // Preserve source order within each tag. A whole-result binder or an outer
 // or-pattern must still see the original input and the remaining arms.
@@ -56,6 +68,91 @@ let compatible options budget rep tag =
     | _ -> false
   else
     false
+
+// A final map can consume an existing boxed input, including the result
+// of a Float parser. Check the input independently of the output: the
+// callback can change a resource-bearing value to plain data.
+internal terminal : FunctionInfo.Typed -> Int -> Int -> Int -> Option (Global.Name * FunctionInfo.Target * Int)
+let terminal typed site head input =
+  if selected typed site then
+    match FunctionalOptimize.direct typed.body head with
+    | Some ({ binding = (("map" | "mapError") as method), scope = "Result" } as name) ->
+      match (Dict.get name typed.targets, Dict.get input typed.types) with
+      | (Some (FunctionInfo.Function { arity = 2 | _ } as target), Some (Poly.Apply "Prelude.Result" [ok, error])) ->
+        if Anf.plainSlot ok && Anf.plainSlot error then
+          Some (name, target, if method = "map" then 0 else 1)
+        else
+          None
+      | _ -> None
+    | _ -> None
+  else
+    None
+
+// Only the last binding of a freshly evaluated Result is eligible. The
+// tag and field stay at the original construction site in the same block.
+fresh : Int -> Int -> Anf.Binding -> Anf.Builder -> Option (Anf.Binding * Anf.Builder)
+let fresh label value item builder =
+  match item.op with
+  | Anf.Make tag [field] ->
+    if item.id = value && (tag = 0 || tag = 1) && Dict.get field builder.repr = Some Anf.Word then
+      Some ({ item with
+        op = Anf.Tagged tag field
+      }, { builder with
+        replacedCalls = Set.insert label builder.replacedCalls,
+        repr = Dict.insert value Anf.Outcome builder.repr
+      })
+    else
+      None
+  | _ -> None
+
+edge : Int -> Anf.Block -> Anf.Builder -> Option (Anf.Block * Anf.Builder)
+let edge join block builder =
+  match block.exit with
+  | Anf.Jump target [value] ->
+    if target <> join || not (List.isEmpty (List.drop 32 block.bindings)) then
+      None
+    else
+      match List.reverse block.bindings with
+      | item :: rest ->
+        match fresh block.label.id value item builder with
+        | Some (changed, next) ->
+          Some ({ block with bindings = List.reverse (changed :: rest) }, next)
+        | None -> None
+      | [] -> None
+  | _ -> None
+
+// A simple choice reserves exactly three labels: the join, then its two
+// arms. No older block can target the fresh join. Require both arms to
+// transfer a complete payload before changing the join's representation.
+internal decode : Anf.Builder -> Int -> Int -> Anf.Builder -> Int * Anf.Builder
+let decode before site source builder =
+  let ordinary _ = Anf.coerce site Anf.Outcome source builder
+  match (builder.bindings, builder.current.params, builder.closed) with
+  | (item :: rest, _, _) ->
+    if source < before.next then
+      ordinary ()
+    else
+      match fresh builder.current.id source item builder with
+      | Some (changed, next) -> (source, { next with bindings = changed :: rest })
+      | None -> ordinary ()
+  | ([], [item], right :: left :: ({ exit = Anf.Branch _ yes no | _ } :: _ as rest)) ->
+    let first = before.labels
+    let joined = builder.labels = first + 3 && builder.current.id = first && item = source
+    let arms = yes = left.label.id && no = right.label.id && yes = first + 1 && no = first + 2
+    if joined && arms then
+      match edge first left builder with
+      | Some (a, next) ->
+        match edge first right next with
+        | Some (b, last) ->
+          (source, { last with
+            closed = b :: a :: rest,
+            repr = Dict.insert source Anf.Outcome last.repr
+          })
+        | _ -> ordinary ()
+      | _ -> ordinary ()
+    else
+      ordinary ()
+  | _ -> ordinary ()
 
 // A local join can carry the common registers when all incoming values
 // supply them. Decoding an existing owner on just one path can otherwise

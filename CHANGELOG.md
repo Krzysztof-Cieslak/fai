@@ -54,8 +54,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Direct calls returning `Result` can pass a tag and an intact union in
   registers, including unions with several type parameters and recursive
   fields with unchanged arguments. The compiler checks all alternatives
-  for resource owners, including dictionary keys and values. A forwarded
-  result can keep its existing cell. Generic functions still share one
+  for resource owners, including dictionary keys and values. A final
+  `Result.map` or `Result.mapError` can use the same return path. A forwarded
+  or stored result can keep its existing cell. Generic functions still share one
   implementation. See [ValidatedReadings](samples/ValidatedReadings.fai)
   and [StockUpdates](samples/StockUpdates.fai).
 - A small integer recurrence such as `value + weight * score rest` can

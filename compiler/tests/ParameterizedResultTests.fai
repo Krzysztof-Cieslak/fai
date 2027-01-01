@@ -95,6 +95,48 @@ let transfer source = inspect source (fun ops _ -> not (maps ops) && conversions
 
 let ordinary source = inspect source (fun ops _ -> maps ops)
 
+let boxedMap source = inspect source (fun ops _ -> not (maps ops) && conversions ops = (0, 1))
+
+let change = "type Change 'k 'v = | Put 'k 'v | Remove 'k\n"
+
+let parsed = "parse : Bool -> Result Float Int\nlet parse b = if b then Ok 3.5 else Err 7\n"
+
+let inlineStorage _ =
+  let helper =
+    "read : Bool -> Result (Change Int Float) Int\nlet read b = Result.map (Put 1) (parse b)\n"
+  inspect (change ++ parsed ++ helper ++ "let f b = [read b]") (fun ops _ ->
+    maps ops && conversions ops = (0, 0))
+
+let untouched _ =
+  let source =
+    "f : Result Float Int -> List (Result (Change Int Float) Int)\nlet f r = [Result.map (Put 1) r]"
+  inspect (change ++ source) (fun ops _ -> maps ops && conversions ops = (0, 0))
+
+// Both arms produce fresh cells, but the second one can exceed the limit
+// after the first one has been checked. Failure must keep both cells.
+let choiceWidth count expected =
+  let initial = Anf.begin [Anf.Word]
+  let (join, a) = Anf.reserve [Anf.Word] initial
+  let (yes, b) = Anf.reserve [] a
+  let (no, c) = Anf.reserve [] b
+  let pad state _ =
+    let (_, next) = Anf.add 0 Anf.Word (Anf.Immediate 1) state
+    next
+  let arm tag label size state =
+    let ready = List.foldl pad (Anf.enter label state) (List.range 1 size)
+    let (cell, next) = Anf.add 0 Anf.Word (Anf.Make tag [0]) ready
+    Anf.jump join [cell] next
+  let left = arm 0 yes 1 (Anf.branch 0 yes no c)
+  let before = Anf.enter join (arm 1 no count left)
+  let source = Option.withDefault (-1) (List.head join.params)
+  let (id, after) = ResultTransfer.decode initial 0 source before
+  let unchanged = before.closed = after.closed && Set.isEmpty after.replacedCalls
+  let replaced = Set.toList after.replacedCalls = [yes.id, no.id]
+  Expect.isTrue "join and arm layouts change together" (Dict.get id after.repr = Some Anf.Outcome && (if expected then
+    id = source && replaced
+  else
+    id <> source && unchanged))
+
 let arm i =
   let tag = if i % 2 = 0 then "Ok" else "Err"
   let item = Functional.Pattern i Functional.Any
@@ -146,8 +188,27 @@ let tests = Test.describe "parameterized result consumers" [
     transfer "let f n = match Result.mapError (fun _ -> \"no\") (A.read n) with | Ok _ -> true | Err _ -> false"),
   Test.test "parentheses preserve the local map's type evidence" (fun _ ->
     transfer "let f n = match (Result.mapError) (fun _ -> \"no\") (A.read n) with | Ok _ -> true | Err _ -> false"),
-  Test.test "a map over an existing boxed input keeps the shared call" (fun _ ->
-    ordinary "f : Result Int Int -> Result (A.Reading Int) Int\nlet f r = Result.map A.Number r"),
+  Test.test "a returned map reads a plain boxed input once" (fun _ ->
+    boxedMap "f : Result Int Int -> Result (A.Reading Int) Int\nlet f r = Result.map A.Number r"),
+  Test.test "a returned error map reads a boxed Float on the selected path" (fun _ ->
+    boxedMap (change ++ "f : Result Int Float -> Result Int (Change Int Float)\nlet f r = Result.mapError (Put 1) r")),
+  Test.test "a mapped Float choice passes its tag and payload to the callback branch" (fun _ ->
+    transfer (change ++ parsed ++ "let f b = Result.map (Put 1) (parse b)")),
+  Test.test "the map can consume a freshly constructed Float result directly" (fun _ ->
+    transfer (change ++ "f : Float -> Result (Change Int Float) Int\nlet f n = Result.map (Put 1) (Ok n)")),
+  Test.test "a fresh choice in the argument can produce either error tag" (fun _ ->
+    transfer (change ++ "f : Bool -> Result Int (Change Int Float)\nlet f b = Result.mapError (Put 1) (if b then Ok 1 else Err 3.5)")),
+  Test.test "a mapped arm fits at thirty-two bindings" (fun _ -> choiceWidth 32 true),
+  Test.test "one oversized mapped arm leaves both original constructors" (fun _ ->
+    choiceWidth 33 false),
+  Test.test "a boxed alternative prevents rewriting a fresh sibling branch" (fun _ ->
+    boxedMap (change ++ "f : Bool -> Result Float Int -> Result (Change Int Float) Int\nlet f b old = Result.map (Put 1) (if b then old else Err 3)")),
+  Test.test "a result choice evaluated before the map stays available to aliases" (fun _ ->
+    boxedMap (change ++ parsed ++ "let f b =\n  let r = parse b\n  let get n = if r = Err 7 then Remove 0 else Put 1 n\n  Result.map get r")),
+  Test.test "a callback-bearing input retains the ordinary map" (fun _ ->
+    ordinary (change ++ "f : Result (Unit -> Int) Int -> Result (Change Int Int) Int\nlet f r = Result.map (fun run -> Put 1 (run ())) r")),
+  Test.test "a stored map retains the original boxed call" untouched,
+  Test.test "inlining a map into storage avoids a decode and rebox" inlineStorage,
   Test.test "a different payload width retains ordinary mapping" (fun _ ->
     ordinary "let f n = Result.mapError (fun e -> (e,e)) (A.read n)"),
   Test.test "a mapped closure can own a resource" (fun _ ->

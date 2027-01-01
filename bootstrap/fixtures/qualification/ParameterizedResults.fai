@@ -51,6 +51,9 @@ module Source =
   let select found index =
     if found then Ok index else Err (Dict.singleton "missing" (-9223372036854775808))
 
+  fromResult : Result Float Int -> Result (Index String Float) Int
+  let fromResult result = Result.map (fun value -> Branch Empty "price" value Empty) result
+
 let sum n total =
   if n <= 0 then
     total
@@ -106,6 +109,12 @@ let indexed bits =
   let other = Source.select false tree
   if direct = indirect then read direct ++ "/" ++ read other else "different"
 
+let mappedIndex input =
+  match Source.fromResult input with
+  | Ok (Source.Branch _ name price _) -> name ++ ":" ++ Int.toString (Float.toBits price)
+  | Ok Source.Empty -> "empty"
+  | Err index -> "error:" ++ Int.toString index
+
 public main : Runtime -> Unit / { Console }
 let main rt =
   let print = rt.console.writeLine
@@ -134,4 +143,6 @@ let main rt =
   let _ = print (nested None)
   let _ = print (nested (Some 9223372036854775807))
   let _ = print (indexed 0x7ff8000000000001)
+  let _ = print (mappedIndex (Ok (Float.fromBits 0x8000000000000000)))
+  let _ = print (mappedIndex (Err 7))
   print (Int.toString (sum 4097 0))

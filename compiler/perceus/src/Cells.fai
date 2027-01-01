@@ -50,6 +50,12 @@ let heldKey file = Err (HashDict.singleton file "pending")
 internal nextChange : (Unit -> Int / 'e) -> (Change Int Int * Io.Temporary) -> Result (Change Int Int * Int) Int / 'e
 let nextChange read (change, _) = Ok (change, read ())
 
+internal mapChange : (Float -> Change Int Float / 'e) -> Result Float Int -> Result (Change Int Float) Int / 'e
+let mapChange convert raw = Result.map convert raw
+
+internal parseChange : Int -> Result (Change Int Float) Int
+let parseChange n = Result.map (Put 1) (if n % 8 = 0 then Err n else Ok (Float.fromBits n))
+
 internal hold : Io.Temporary -> Result (Reading Io.Temporary) String
 let hold file = Ok (Measured file)
 
