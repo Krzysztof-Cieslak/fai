@@ -30,6 +30,26 @@ internal type Reading 'a =
 internal checkReading : Int -> Reading Int -> Result (Reading Int) Int
 let checkReading index reading = if index % 8 = 0 then Err index else Ok reading
 
+internal type Change 'k 'v =
+  | Put 'k 'v
+  | Remove 'k
+
+internal checkChange : Int -> Change Int Int -> Result (Change Int Int) Int
+let checkChange index change = if index % 8 = 0 then Err index else Ok change
+
+internal updateCount : Int -> Dict Int Int -> Result (Dict Int Int) Int
+let updateCount n counts =
+  if n < 0 then Err n else Ok (Dict.insert 1 (n + Dict.getOr 0 1 counts) counts)
+
+internal heldValue : Io.Temporary -> Result (Dict Int (Change Int Io.Temporary)) String
+let heldValue file = Ok (Dict.singleton 1 (Put 2 file))
+
+internal heldKey : Io.Temporary -> Result Int (HashDict Io.Temporary String)
+let heldKey file = Err (HashDict.singleton file "pending")
+
+internal nextChange : (Unit -> Int / 'e) -> (Change Int Int * Io.Temporary) -> Result (Change Int Int * Int) Int / 'e
+let nextChange read (change, _) = Ok (change, read ())
+
 internal hold : Io.Temporary -> Result (Reading Io.Temporary) String
 let hold file = Ok (Measured file)
 

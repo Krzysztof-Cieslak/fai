@@ -6,6 +6,8 @@ let modules = [
   ("Io", "public opaque type Reader = | ReaderCell Int"),
   ("Net", "public opaque type Connection = | ConnectionCell Int"),
   ("Concurrency", "public opaque type Channel 'a = | ChannelCell Int"),
+  ("Dict", "public opaque type Dict 'k 'v = | Empty | Node (Dict 'k 'v) 'k 'v (Dict 'k 'v)"),
+  ("HashDict", "public opaque type HashDict 'k 'v = | HD Int (Array (Slot 'k 'v))\ntype Slot 'k 'v = | Empty | Full 'k 'v"),
   ("TextPairs", "internal opaque type Table = | Storage Int"),
   ("Headers", "public opaque type Headers = TextPairs.Table"),
   ("Url", "public opaque type Url = | PathReference String Bool String (Option String) | MkUrl { host : Option String, port : Option Int, path : String }"),
@@ -21,10 +23,28 @@ let key item =
   let (owner, _) = item
   Library.key owner
 
+let files = "M" :: List.map key modules
+
 let prepare text =
   let db = FunctionalBackend.packages Dict.empty (DataTests.source text)
-  let files = "M" :: List.map key modules
   FunctionalWorkspace.run ScalarWorkspace.Objects files (List.foldl insert db modules)
+
+let storageChange _ =
+  let code =
+    "make : HashDict String Int -> Result (HashDict String Int) String\nlet make table = Ok table"
+  let before = prepare code
+  let changed =
+    "public opaque type HashDict 'k 'v = | HD Int (Array (Slot 'k 'v))\ntype Slot 'k 'v = | Empty | Full 'k 'v | Held Io.Reader"
+  let run db =
+    FunctionalWorkspace.run ScalarWorkspace.Objects files (insert db ("HashDict", changed))
+  let after = run before.db
+  let initial = FunctionalBackend.packages Dict.empty (DataTests.source code)
+  let fresh = run (List.foldl insert initial modules)
+  let width state =
+    match Dict.get "M.make" state.output.objects with
+    | Some { functions = entry :: _ | _ } -> List.length entry.signature.returns
+    | _ -> 0
+  Expect.isTrue "an extra slot alternative invalidates the dictionary proof" (width before = 2 && width after = 1 && fresh.output = after.output && List.isEmpty after.output.diagnostics)
 
 let inspect text expected =
   let result = prepare text
@@ -46,14 +66,15 @@ let result ty = "make : " ++ ty ++ " -> Result " ++ ty ++ " String\nlet make x =
 
 let envelope fields = "type Envelope 'a = " ++ fields ++ "\n" ++ result "(Envelope String)"
 
-let withCatalog check =
-  let source =
-    "type Box 'a = | Box 'a\ntype Label 'a = | Label String\ntype Action 'a = | Now 'a | Later (Unit -> Int)"
+let declarations source check =
   let (_, answer) =
     Query.get (FunctionalBackend.Frontend FunctionalQueries.Catalog) (DataTests.source source)
   match answer.result with
   | Ok (FunctionalBackend.Semantic (FunctionalQueries.Defined table)) -> check table
   | _ -> Expect.fail "missing declarations"
+
+let withCatalog check =
+  declarations "type Box 'a = | Box 'a\ntype Label 'a = | Label String\ntype Action 'a = | Now 'a | Later (Unit -> Int)" check
 
 let eligible table ty =
   PlainData.eligible (Some table) (Poly.Apply "Prelude.Result" [ty, Poly.atom "String"])
@@ -77,6 +98,53 @@ let budget table =
   let product n = Poly.Apply "*" (List.map (fun _ -> Poly.int) (List.range 0 n))
   let fits n = eligible table (Poly.Apply "M.Box" [product n])
   Expect.isTrue "the union, variant, formal and product each spend one unit" (fits 252 && not (fits 253))
+
+// Compare a composition of projections with a model that follows just the
+// stored values. Reversing the arguments switches which one can be erased.
+let projections choices =
+  let source =
+    "type First 'a 'b = | First 'a\ntype Second 'a 'b = | Second 'b\ntype Both 'a 'b = | This 'a | That 'b\ntype Flip 'a 'b = | Flip (First 'b 'a)"
+  let capture = Poly.arrow Poly.unit Poly.pure Poly.int
+  let step (ty, safe) choice =
+    let apply name x y = Poly.Apply ("M." ++ name) [x, y]
+    match Int.floorMod choice 8 with
+    | 0 -> (apply "First" ty capture, safe)
+    | 1 -> (apply "First" Poly.int ty, true)
+    | 2 -> (apply "Second" ty capture, false)
+    | 3 -> (apply "Second" capture ty, safe)
+    | 4 -> (apply "Both" ty Poly.int, safe)
+    | 5 -> (apply "Both" Poly.int ty, safe)
+    | 6 -> (apply "Flip" ty capture, false)
+    | _ -> (apply "Flip" capture ty, safe)
+  let (ty, safe) = List.foldl step (Poly.int, true) (List.take 20 choices)
+  declarations source (fun table -> Expect.isTrue (Poly.show ty) (eligible table ty = safe))
+
+let repeated _ =
+  let product n = Poly.Apply "*" (List.map (fun _ -> Poly.int) (List.range 0 n))
+  let pair n = Poly.Apply "M.Pair" [Poly.int, product n]
+  declarations "type Pair 'a 'b = | Pair 'b 'a 'b" (
+    fun table ->
+      // Two positions, one alternative, three fields and two actual roots.
+      Expect.isTrue "the second argument is checked only once" (eligible table (pair 248) && not (eligible table (pair 249)))
+  )
+
+let wide _ =
+  let name i = "'p" ++ Int.toString i
+  let source = "type Wide " ++ String.join " " (List.map name (List.range 0 65)) ++ " = | Last 'p64"
+  let unsafe = Poly.arrow Poly.int Poly.pure Poly.int
+  let wide a b = Poly.Apply "M.Wide" (List.append (List.map (fun _ -> a) (List.range 0 64)) [b])
+  declarations source (fun table ->
+    Expect.isTrue "the last obligation is distinct from the first" (eligible table (wide unsafe Poly.int) && not (eligible table (wide Poly.int unsafe))))
+
+let invalidArguments _ =
+  let check table =
+    let refused args = not (eligible table (Poly.Apply "M.First" args))
+    Expect.all [
+      Expect.isTrue "no omitted phantom argument" (refused [Poly.int]),
+      Expect.isTrue "no extra argument" (refused [Poly.int, Poly.int, Poly.int]),
+      Expect.isTrue "no stored solver variable" (refused [Poly.Shared (Poly.Id 3), Poly.int])
+    ]
+  declarations "type First 'a 'b = | First 'a" check
 
 let incomplete table =
   let missing = Dict.remove (Global.name "M" "Later") table.constructors
@@ -108,7 +176,11 @@ let overflow prefix suffix =
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "native resource boundaries" [
   Test.property "nested wrappers compose in the order they store values" (Test.list Test.int) nested,
+  Test.property "nested projections require exactly their stored parameters" (Test.list Test.int) projections,
   Test.test "a unary union spends the same bounded field budget" (fun _ -> withCatalog budget),
+  Test.test "a repeated second parameter shares one actual type check" repeated,
+  Test.test "parameter positions extend past a machine word" wide,
+  Test.test "an incomplete application cannot supply a proof" invalidArguments,
   Test.test "an incomplete alternative cannot supply a proof" (fun _ -> withCatalog incomplete),
   Test.test "a connection placeholder is opaque to the layout walk" (fun _ ->
     boxed (result "Net.Connection")),
@@ -155,10 +227,51 @@ let tests = Test.describe "native resource boundaries" [
     boxed ("type A 'a = | ToB (B 'a)\ntype B 'b = | ToA (A 'b) | Data 'b | Hidden Net.Connection\n" ++ result "(A Int)")),
   Test.test "an opaque parameterized union provides no new evidence" (fun _ ->
     boxed ("public opaque type Box 'a = | Box 'a\n" ++ result "(Box Int)")),
-  Test.test "an unaudited parameterized recursive group keeps its original layout" (fun _ ->
-    boxed ("type Chain 'a = | Nil | Link 'a (Chain 'a)\n" ++ result "(Chain String)")),
-  Test.test "a second value parameter keeps the conservative proof" (fun _ ->
-    boxed ("type Pair 'a 'b = | Both 'a 'b\n" ++ result "(Pair Int String)")),
+  Test.test "a recursive field can repeat its own formal" (fun _ ->
+    inspect ("type Chain 'a = | Nil | Link 'a (Chain 'a)\n" ++ result "(Chain String)") Anf.Outcome),
+  Test.test "a concrete two-parameter union stays intact beside its tag" (fun _ ->
+    inspect ("type Pair 'a 'b = | Both 'a 'b\n" ++ result "(Pair Int String)") Anf.Outcome),
+  Test.test "a second alternative alone can store the second argument" (fun _ ->
+    boxed ("type Either 'a 'b = | Left 'a | Right 'b\n" ++ result "(Either String Io.Reader)")),
+  Test.test "a third formal can hide a channel behind an alias" (fun _ ->
+    boxed ("type Fields 'a 'b = { x : 'b, y : List 'a }\ntype Change 'a 'b 'c = | Put 'a (Fields 'c 'b)\n" ++ result "(Change Int Float (Concurrency.Channel Int))")),
+  Test.test "formal positions are local to the enclosing declaration" (fun _ ->
+    inspect ("type Value 'key 'data = | Stored 'data\ntype Swap 'key 'data 'tag = | Entry (Value 'tag 'key) 'data\n" ++ result "(Swap String Bytes Io.Reader)") Anf.Outcome),
+  Test.test "a completed multi-parameter union can be an actual argument" (fun _ ->
+    inspect ("type Pair 'a 'b = | Both 'a 'b\n" ++ result "(Pair (Pair Float Int) (Pair String Bytes))") Anf.Outcome),
+  Test.test "a recursive field alone does not store a phantom" (fun _ ->
+    inspect ("type Tree 'k 'v = | Leaf 'v | Fork (Tree 'k 'v) (Tree 'k 'v)\n" ++ result "(Tree Io.Reader Float)") Anf.Outcome),
+  Test.test "a field following a recursive edge can still own a file" (fun _ ->
+    boxed ("type Tree 'k 'v = | Leaf | Fork (Tree 'k 'v) 'k 'v\n" ++ result "(Tree Int Io.Reader)")),
+  Test.test "recursive parameter permutations cannot hide a reader" (fun _ ->
+    boxed ("type Tree 'k 'v = | Leaf 'k | Fork (Tree 'v 'k)\n" ++ result "(Tree Int Io.Reader)")),
+  Test.test "matching argument indices in another declaration do not close a cycle" (fun _ ->
+    boxed ("type A 'a 'b = | Leaf 'a | ToB (B 'b 'a)\ntype B 'x 'y = | ToA (A 'x 'y)\n" ++ result "(A String Net.Connection)")),
+  Test.test "an effect formal still disqualifies the enclosing declaration" (fun _ ->
+    boxed ("type Job 'a 'e = | Value 'a | Run (Unit -> 'a / 'e)\n" ++ result "(Job Int {})")),
+  Test.test "an opaque two-parameter application still requires an audit" (fun _ ->
+    boxed ("public opaque type Pair 'a 'b = | Both 'a 'b\n" ++ result "(Pair Int String)")),
+  Test.test "the ordered dictionary checks recursive key and value storage" (fun _ ->
+    inspect (result "(Dict String (Array Int))") Anf.Outcome),
+  Test.test "a returned syntax node and dictionary can share a result with the tag" (fun _ ->
+    inspect "type Node = | Name String | Count Int\nmake : Node -> Dict String Int -> Result (Node * Dict String Int) String\nlet make node table = Ok (node,table)" (Anf.Split 2 0)),
+  Test.test "an intact dictionary opposite a wide error record keeps the original cell" (fun _ ->
+    boxed "type Error = { a : Int, b : String, c : Int, d : String }\nmake : Dict String Int -> Result (Dict String Int) Error\nlet make table = Ok table"),
+  Test.test "a small error record can still return opposite a dictionary" (fun _ ->
+    inspect "type Error = { a : Int, b : String, c : Int }\nmake : Dict String Int -> Result (Dict String Int) Error\nlet make table = Ok table" (Anf.Split 0 3)),
+  Test.test "a dictionary key can own a socket" (fun _ ->
+    boxed (result "(Dict Net.Connection String)")),
+  Test.test "an application key can erase its file argument" (fun _ ->
+    inspect ("type Key 'tag 'v = | Key 'v\n" ++ result "(Dict (Key Io.Reader Int) String)") Anf.Outcome),
+  Test.test "a dictionary value can retain a callback" (fun _ ->
+    boxed (result "(Dict String (Unit -> Int))")),
+  Test.test "a hash table follows the occupied slot through its array" (fun _ ->
+    inspect (result "(HashDict String (Dict Int String))") Anf.Outcome),
+  Test.test "a dictionary audit still checks the private slot declaration" storageChange,
+  Test.test "an occupied hash slot can own a reader" (fun _ ->
+    boxed (result "(HashDict String (Option Io.Reader))")),
+  Test.test "an opaque namesake cannot use a standard dictionary audit" (fun _ ->
+    boxed ("public opaque type Dict 'a 'b = | Both 'a 'b\n" ++ result "(Dict Int String)")),
   Test.test "an open row can carry an additional owner" (fun _ ->
     boxed "type Box 'a = | Wrap 'a\nmake : { n : Int | 'r } -> Result (Box { n : Int | 'r }) String\nlet make row = Ok (Wrap row)"),
   Test.test "an application nested in a concrete union checks all actual arguments" (fun _ ->

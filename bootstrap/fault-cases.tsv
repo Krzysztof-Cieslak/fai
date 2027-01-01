@@ -214,6 +214,7 @@ OffsetEvidenceTests	test	order tail variables by first appearance
 OffsetEvidenceTests	test	sort labels lexically within a tail
 OpacityTests	test	a hidden layout edit preserves inference of an unsigned client
 OpacityTests	test	the opaque name survives while its constructor stays hidden
+OwnedReturnTests	test	a forwarded callback result keeps its existing cell
 OwnedReturnTests	test	a forwarded parameter keeps its existing Result cell
 OwnedReturnTests	test	the aggregate proof stops at its budget
 OwnershipEditTests	test	a byte span edit keeps caller inference and owned code cached
@@ -274,9 +275,12 @@ ResetTests	test	different alternatives are checked at each projection
 ResetTests	test	equally wide alternatives both reuse the source
 ResetTests	test	exhausted local search keeps the drop
 ResetTests	test	the incompatible branch frees its incoming token
+ResourceLayoutTests	test	a second alternative alone can store the second argument
 ResourceLayoutTests	test	a stored handle reachable through an alias blocks transfer
 ResourceLayoutTests	test	a unary union spends the same bounded field budget
+ResourceLayoutTests	property	nested projections require exactly their stored parameters
 ResourceLayoutTests	property	nested wrappers compose in the order they store values
+ResourceLayoutTests	test	recursive parameter permutations cannot hide a reader
 ReusableContextTests	test	a second child keeps the callback alive
 ReusableContextTests	test	a second entrance cannot bypass a map tag check
 ReusableContextTests	test	a sibling consumes exactly one pending visit

@@ -613,22 +613,39 @@ decision numbers. The compiler in this repository is maintained in Fai.
   their established representation. Native foreign entries keep their original
   return transport, avoiding a redundant unpack/repack around host results.
 
-- For a nominal `Result` payload, the layout query can inspect a transparent
-  union with one value parameter. Its fields either store no part of the
-  parameter, require a resource-free argument, or fail the proof. Nested
-  applications compose these requirements. A field that can hold a closure
-  fails even if the closure is pure. An active unary declaration fails too:
-  a recursive occurrence can change the argument. A finished declaration
-  leaves the active set before checking its argument, so `Box (Box Int)`
-  is finite. Fields, alternatives and arguments share the 256-step budget
-  per side. Physical aliases remain private. The cached positive decision
-  names the complete result type. Generic signatures still use their shared
-  entry. The proof grants neither a loan nor permission to split the union.
+- The layout query collects the positions of value parameters stored in any
+  alternative of a transparent union. A nested application checks each
+  required argument once, in the enclosing declaration's scope. A phantom
+  argument can name a file. A stored function can own one through a capture,
+  even when the function is pure. The standard `Dict` and `HashDict` have
+  ordinary Fai storage and can use the same check, including every private
+  alternative and occupied slot. Other opaque parameterized unions and
+  declarations with effect parameters supply no proof.
+
+  A recursive field of the same declaration with its own parameters in
+  order repeats the same obligation. Every other field and alternative
+  still needs checking. Changing arguments or crossing a cycle through
+  another parameterized declaration stops the proof. A completed declaration
+  leaves the active set before checking its arguments, so `Box (Box Int)`
+  is finite. Each side gets 256 steps for types, alternatives and parameter
+  positions. Physical aliases stay private. Only the decision for a complete
+  result type enters the layout cache. Generic signatures still use their
+  shared entry. The proof grants neither a loan nor permission to split the union.
+
+  A returned tuple of two through seven scalar or nominal fields can use
+  this proof for each intact union. Direct Float fields, nested products
+  and containers retain the previous eligibility test. In a newly eligible
+  tuple return, a record of four through seven uniform fields on the other
+  side travels intact. This lets a parser transfer its value and cursor
+  while forwarding errors without unpacking the record at each call.
+  Opposite such a record, an intact union alone cannot use the additional
+  dictionary evidence: the record reconstruction cost can exceed the
+  savings from removing just one wrapper.
 
   The direct entry returns the union intact. An already boxed input can
   stay boxed for ordinary reads. Multiple stored uses share a single
-  reconstruction. A matching Result parameter preserves a potential
-  forwarded owner. A local choice can keep registers if each arm supplies
+  reconstruction. A matching Result parameter or callback result preserves
+  a potential forwarded owner. A local choice can keep registers if each arm supplies
   them; otherwise it keeps the ordinary Result. Up to sixteen outer `Ok`
   and `Err` arms can test the tag once, retaining source order within each
   group. A saturated standard `Result.map` or `mapError` can pass through

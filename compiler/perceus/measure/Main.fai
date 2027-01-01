@@ -109,6 +109,29 @@ let readings reading n total =
 
 let checkedReadings n = readings (Cells.Measured n) n 0
 
+let changes entry n total =
+  if n <= 0 then
+    total
+  else
+    match Cells.checkChange n entry with
+    | Ok (Cells.Put key value) -> changes entry (n - 1) (total + key + value)
+    | Ok (Cells.Remove _) -> -1
+    | Err code -> changes entry (n - 1) (total - code)
+
+let checkedChanges n = changes (Cells.Put 1 (n - 1)) n 0
+
+let updateCounts counts n =
+  if n <= 0 then
+    Dict.getOr (-1) 1 counts
+  else
+    match Cells.updateCount n counts with
+    | Ok next -> updateCounts next (n - 1)
+    | Err _ -> -1
+
+let counts shared n =
+  let start = Dict.singleton 1 n
+  if shared then updateCounts start n - Dict.getOr 0 1 start else updateCounts start n - n
+
 let score result =
   match result with
   | Ok (Cells.Measured value) -> value
@@ -277,6 +300,9 @@ let select key =
   | "checked" -> Some checked
   | "checkedReadings" -> Some checkedReadings
   | "storedReadings" -> Some storedReadings
+  | "checkedChanges" -> Some checkedChanges
+  | "ownedCounts" -> Some (counts false)
+  | "sharedCounts" -> Some (counts true)
   | "duplicate" -> Some duplicate
   | "confined" -> Some confined
   | "escaping" -> Some escaping

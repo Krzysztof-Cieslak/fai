@@ -1,0 +1,52 @@
+module StockUpdates
+
+/// Removing a key is different from setting its count to zero.
+public type Change 'key 'value =
+  | Put 'key 'value
+  | Remove 'key
+
+/// An empty value removes the item. Counts use one to nine decimal digits.
+public parse : String -> Result (Change String Int) String
+let parse line =
+  match String.splitOnce "=" line with
+  | Some (key, text) ->
+    if key = "" then
+      Err line
+    else if text = "" then
+      Ok (Remove key)
+    else if String.length text > 9 || String.take 1 text = "-" then
+      Err line
+    else
+      match Int.fromString text with
+      | Some count -> Ok (Put key count)
+      | None -> Err line
+  | None -> Err line
+example: parse "tea=0" = Ok (Put "tea" 0)
+example: parse "café=" = Ok (Remove "café")
+example: parse "tea=999999999" = Ok (Put "tea" 999999999)
+example: parse "tea=-1" = Err "tea=-1"
+example: parse "tea=1000000000" = Err "tea=1000000000"
+example: parse "=1" = Err "=1"
+example: parse "tea" = Err "tea"
+example: parse "tea=1=2" = Err "tea=1=2"
+
+/// Process changes in order and report the first malformed line.
+public apply : List String -> Dict String Int -> Result (Dict String Int) String
+let apply lines stock =
+  match lines with
+  | [] -> Ok stock
+  | line :: rest ->
+    match parse line with
+    | Ok (Put key count) -> apply rest (Dict.insert key count stock)
+    | Ok (Remove key) -> apply rest (Dict.remove key stock)
+    | Err bad -> Err bad
+example: apply ["tea=3", "coffee=0", "tea="] Dict.empty = Ok (Dict.singleton "coffee" 0)
+example: apply ["tea=3", "bad", "=1"] Dict.empty = Err "bad"
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  match apply ["tea=3", "coffee=9", "tea=", "café=2"] Dict.empty with
+  | Ok stock ->
+    let show (key, count) = key ++ ": " ++ Int.toString count
+    rt.console.writeLine (String.join ", " (List.map show (Dict.toList stock)))
+  | Err bad -> rt.console.writeLine ("Invalid update: " ++ bad)

@@ -76,6 +76,13 @@ control restores one outer `Result` cell per call.
 `storedReadings` deliberately stores the result in a singleton array. A
 choice between the local result and the array element must reuse that
 same cell. Each iteration allocates the array and one `Result` cell.
+`checkedChanges` checks both fields of a retained `Change Int Int` across
+the module boundary. Its only allocation is the original 24-byte change.
+`ownedCounts` updates a single dictionary entry through a `Result` return
+using just the original 48-byte node. `sharedCounts` keeps a snapshot and
+needs exactly one more node. The lifetime suite checks the opposite case:
+a file stored inside a change or used as a hash key must survive until the
+last observation of the result tag.
 [CollectionReadTests](tests/CollectionReadTests.fai) compares direct and bound
 hash enumerations against the cost of building the same table. Repeated folds
 retain both tables, then update the dictionary in place. Shared enumerations
