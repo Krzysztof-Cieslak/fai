@@ -456,15 +456,22 @@ let decodeRow columns fields index values =
     Sql.row (metadata columns) values
   else
     let column = Array.unsafeGet index columns
-    let decoded =
-      match Array.unsafeGet index fields with
-      | None -> Ok Sql.Null
-      | Some bytes ->
-        Result.mapError (fun error ->
-          Sql.atColumn index (failure Sql.DecodeFailure "decode" error)) (PgTypes.decode column.oid (PgTypes.format column.oid) bytes)
-    match decoded with
-    | Err error -> Err error
-    | Ok value -> decodeRow columns fields (index + 1) (Array.push value values)
+    match Array.unsafeGet index fields with
+    | None -> decodeRow columns fields (index + 1) (Array.push Sql.Null values)
+    | Some bytes ->
+      match PgTypes.decode column.oid (PgTypes.format column.oid) bytes with
+      | Err error -> Err (Sql.atColumn index (failure Sql.DecodeFailure "decode" error))
+      | Ok value -> decodeRow columns fields (index + 1) (Array.push value values)
+example: match decodeRow [| { format = 1, name = "flag", oid = 16 } |] [| None |] 0 Array.empty with
+| Ok row -> Sql.values row = [| Sql.Null |]
+| Err _ -> false
+example: decodeRow [|
+  { format = 1, name = "a", oid = 16 },
+  { format = 1, name = "b", oid = 23 }
+|] [|
+  None,
+  Some Bytes.empty
+|] 0 Array.empty = Err (Sql.atColumn 1 (Sql.error Sql.DecodeFailure "decode" "invalid integer width"))
 
 nextAction : Handle -> Int -> Int -> State -> Result (State * Result (Option Sql.Row) Sql.Error) Sql.Error / { Net, Tls }
 let nextAction handle transaction id state =

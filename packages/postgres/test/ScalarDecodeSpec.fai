@@ -1,0 +1,45 @@
+module ScalarDecodeSpec
+
+import sql.Sql
+import sql.SqlDecimal
+
+let integer n =
+  Expect.isTrue "signed bigint" (PgTypes.decode 20 1 (PgWire.int64 n) = Ok (Sql.Integer n))
+
+let floating bits =
+  match PgTypes.decode 701 1 (PgWire.int64 bits) with
+  | Ok (Sql.Real value) -> Expect.equal Int.toString bits (Float.toBits value)
+  | _ -> Expect.fail "expected a binary64 value"
+
+let numeric _ =
+  let text = "-12345678901234567890.000012300"
+  match PgTypes.decode 1700 0 (Bytes.fromString text) with
+  | Ok (Sql.Decimal value) -> Expect.equal identity text (SqlDecimal.toString value)
+  | _ -> Expect.fail "expected an exact decimal"
+
+let failure oid format bytes message =
+  Expect.isTrue message (PgTypes.decode oid format bytes = Err message)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "PostgreSQL scalar decoding" [
+  Test.property "bigint retains every bit" Test.int integer,
+  Test.property "float8 retains every bit" Test.int floating,
+  Test.test "smallint sign extends a negative word" (fun _ ->
+    Expect.isTrue "minimum smallint" (PgTypes.decode 21 1 (PgWire.int16 (-32768)) = Ok (Sql.Integer (-32768)))),
+  Test.test "OID uses unsigned 32-bit arithmetic" (fun _ ->
+    Expect.isTrue "maximum OID" (PgTypes.decode 26 1 (PgWire.int32 (-1)) = Ok (Sql.Integer 4294967295))),
+  Test.test "a timestamp just before the PostgreSQL epoch crosses midnight" (fun _ ->
+    Expect.isTrue "negative microsecond" (PgTypes.decode 1114 1 (PgWire.int64 (-1)) = Ok (Sql.Timestamp (Sql.Finite (LocalDateTime.of (LocalDate.fromEpochDay 10956) (LocalTime.fromNanoOfDay 86399999999000)))))),
+  Test.test "numeric retains spelling and scale" numeric,
+  Test.test "a malformed numeric keeps the decimal error" (fun _ ->
+    failure 1700 0 (Bytes.fromString "1.2.3") "invalid SQL decimal"),
+  Test.test "integer rejects a short word" (fun _ ->
+    failure 23 1 (PgWire.int16 12) "invalid integer width"),
+  Test.test "a malformed OID keeps its own error" (fun _ -> failure 26 1 Bytes.empty "invalid OID"),
+  Test.test "float4 rejects an extra word" (fun _ ->
+    failure 700 1 (PgWire.int64 0) "invalid float4"),
+  Test.test "a malformed UUID keeps its own error" (fun _ ->
+    failure 2950 1 (PgWire.int32 1) "invalid UUID"),
+  Test.test "format is checked before payload length" (fun _ ->
+    failure 1184 0 Bytes.empty "unexpected PostgreSQL value format")
+]
