@@ -18,7 +18,7 @@ let modules = [
   item "primitives" "Float" "e1d0224afa6820b5e649cb9d5658be57f96a94d4d30f331699fb3870c941c0b3",
   item "primitives" "Char" "6f79db4c6de9bb75ccc922c2ffc68a8b62ff4e75d47120e50854e941b79fc8b7",
   item "primitives" "String" "f850dfe10a0998618160f8a2345a1ef1bb2094b95cb5518cfc124b372521b244",
-  item "primitives" "Bytes" "778df7f4e6d8b08633a8a8bb99308d54c1108545c44fd9a4d43bd6fa53f74bec",
+  item "primitives" "Bytes" "95cef6afa62b4db301963b4f71d2ee0df9eb2d43af212d6766222f2f63da4c41",
   item "core" "Option" "36903c92852777289b9d1b63104b5e420db7baa662ab2388e1df4e2d82692f1d",
   item "core" "Result" "bf03aa31040d099921da565d2c971034710ce0492218c14086ae6bd06d18941c"
 ]

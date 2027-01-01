@@ -59,7 +59,9 @@ example: findIn 9 8 empty (fromList [0, 1, 2]) = Some 3
 
 /// `a` followed by `b`. A uniquely owned left buffer can append in place; growth
 /// doubles its capacity. Shared inputs retain their original contents. An empty
-/// operand returns the other buffer directly.
+/// right operand returns `a` directly; an empty left operand with no reserved
+/// capacity (or a shared one) returns `b`, while a unique empty `withCapacity`
+/// buffer receives `b` in place.
 public concat : Bytes -> Bytes -> Bytes
 let concat a b = Prim.bytesConcat a b
 example: concat (fromList [1, 2]) (fromList [3, 4]) = fromList [1, 2, 3, 4]

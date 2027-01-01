@@ -55,8 +55,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   or raw UTF-8 bytes; `get*`/`unsafeGet*` for `U16`, `U32`, `I64`, `F32` and
   `F64` in both byte orders read unaligned offsets while borrowing the buffer,
   with checked variants returning `None` for negative or truncated windows.
-  Typed calls use raw integer and floating-point registers without intermediate
-  allocations.
+  Direct, fully applied writes with sufficient unique capacity and direct reads
+  producing raw scalars use raw integer and floating-point registers without
+  intermediate allocations; piped calls can still box computed Float arguments.
 
 ### Changed
 

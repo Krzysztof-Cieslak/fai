@@ -3718,8 +3718,11 @@ server:
     and an empty String append leaves it untouched. Appends use an inline
     static copy for stack windows and borrow the visible bytes of a String or
     its substring view. A shared or full buffer copies into a fresh allocation
-    with geometric unique growth. Typed pushes and fixed-width reads use raw
-    integer or Float registers; binary32 conversion rounds ties to even and
+    with geometric unique growth. Direct, fully applied pushes with sufficient
+    unique capacity and direct fixed-width reads returning raw scalars use raw
+    integer or Float registers without intermediate allocations; piped calls can
+    still go through partial applications and box computed Float arguments.
+    Binary32 conversion rounds ties to even and
     binary64 preserves all bits, including NaN payloads. Readers accept any
     byte alignment, return zero-extended unsigned widths and signed 64-bit
     values, and abort on truncated or negative windows. Checked readers perform

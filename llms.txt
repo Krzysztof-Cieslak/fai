@@ -2149,7 +2149,9 @@ An empty operand returns the other value. Inputs remain immutable values.
 Spare growth capacity stays below the 16 KiB independent-mapping boundary while
 the required complete allocation fits there; later growth resumes normal
 doubling sizes. Genuinely large buffers still release their mappings on final drop.
-Empty buffers share immortal storage. Appending and converting preserve aliases.
+`Bytes.empty` (and a nonpositive `withCapacity`) shares immortal storage, while a
+positive `withCapacity` allocates a fresh, unique empty buffer that keeps its
+reservation through its first append. Appending and converting preserve aliases.
 `concatMany` collects ordered chunks into one checked final allocation; a sole
 nonempty chunk can transfer directly without a copy.
 `slice` transfers the input for a clamped full-width range and copies partial

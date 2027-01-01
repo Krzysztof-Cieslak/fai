@@ -149,9 +149,11 @@ and release the box held by only one of them. Short prefixes exercise
 spare capacity across allocation boundaries; a spawned task updates a
 published array while the caller retains the original.
 [ByteBufferTests](tests/ByteBufferTests.fai) checks preallocated binary byte
-builders: a loop writing every field width allocates only its reserved buffer,
-a retained snapshot stays intact when a later append copies, and a loop reading
-mixed fields with the unchecked readers allocates no objects.
+builders: a direct loop writing every field width allocates only its reserved
+buffer, a piped `Bytes.pushF64Le` loop reuses the buffer in place while boxing
+each computed `Float`, a retained snapshot stays intact when a later append
+copies, and a direct loop reading mixed fields with the unchecked readers
+allocates no objects.
 The private HTTP request parser and allocator thread-exit behavior have
 separate native integration checks.
 `readExclusive` and `readSnapshot` in [FieldReaderTests](tests/FieldReaderTests.fai)

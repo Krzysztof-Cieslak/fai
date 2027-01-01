@@ -288,8 +288,9 @@ or None; an empty separator splits at the start. HTTP and URL parsing use this
 without building full split lists. `Int.fromString` scans ASCII bytes directly,
 retaining optional-minus syntax and wrapping decimal overflow.
 Unchanged ASCII lowercasing, trimming and full-width split pieces reuse their
-input String. Unicode casing and whitespace rules remain intact. Empty Bytes
-share an immortal buffer; appending preserves its empty value. Decimal integer
+input String. Unicode casing and whitespace rules remain intact. `Bytes.empty`
+shares an immortal buffer (appending preserves its empty value), while a positive
+`Bytes.withCapacity` allocates a fresh unique buffer. Decimal integer
 formatting uses bounded stack scratch before constructing its final String.
 
 ```fai
@@ -2319,9 +2320,10 @@ including a substring view. Fixed-width readers (`get*` and `unsafeGet*` for
 unaligned byte offsets and borrow their buffer without an intermediate
 allocation. The checked `get*` forms evaluate an overflow-safe span test in
 Fai and return `None` when the window is truncated or the offset is negative;
-the unchecked forms abort with the byte-index diagnostic. Native lowering
-passes the buffer, offset and scalar values in raw integer and floating-point
-registers, so a typed read stays in registers.
+the unchecked forms abort with the byte-index diagnostic. Direct, fully applied calls pass the buffer, offset and scalar values in raw
+integer and floating-point registers, so direct reads returning raw scalars stay
+in registers and direct writes into sufficient unique capacity avoid
+intermediate allocations; piped calls can still go through partial applications.
 `Bytes.find needle bytes` returns the first byte offset of a complete pattern.
 `Bytes.findIn start end needle bytes` restricts it to the clamped `[start, end)`
 range and still returns an absolute offset. An empty pattern matches the start;

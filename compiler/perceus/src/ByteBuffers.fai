@@ -17,6 +17,19 @@ let builder n =
   let reserved = Bytes.withCapacity (n * 28)
   Bytes.length (fill 0 n reserved)
 
+// Piped binary64 appends still reuse the unique buffer in place, while each
+// piped call goes through FunctionalLower.pipe and boxes its computed Float.
+let fillPiped i count buffer =
+  if i >= count then
+    buffer
+  else
+    let next = buffer |> Bytes.pushF64Le (Int.toFloat i + 0.25)
+    fillPiped (i + 1) count next
+
+let piped n =
+  let reserved = Bytes.withCapacity (n * 8)
+  Bytes.length (fillPiped 0 n reserved)
+
 // Retain one snapshot while a second append copies it into a fresh buffer.
 let snapshot n =
   let base = Bytes.pushU32Le 0x11223344 (Bytes.withCapacity 8)
@@ -53,6 +66,7 @@ internal select : String -> Option (Int -> Int)
 let select key =
   match key with
   | "byteBuilder" -> Some builder
+  | "bytePiped" -> Some piped
   | "byteSnapshot" -> Some snapshot
   | "byteReads" -> Some reads
   | _ -> None
