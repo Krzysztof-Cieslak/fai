@@ -1,0 +1,243 @@
+module LoopFields
+
+// Keep the ordinary calling convention. Inside a tail loop, a freshly
+// constructed state can travel as a tag and a fixed number of owned
+// words. The tag is the original discriminator, so all pattern tests
+// (including nested patterns and fallthroughs) stay in the body.
+type Layout = { arms : List Algebra.Alternative, index : Int, root : Int, width : Int }
+
+let at i args = Option.withDefault (-1) (List.head (List.drop i args))
+
+// Match the represented parameter type by declaration identity. Even
+// alternatives never constructed in the loop can arrive from a caller.
+// A generic parameter occupies a uniform word; a declared Float does not.
+let family targets name =
+  let find _ target seen =
+    match target with
+    | FunctionInfo.Variant ctor ->
+      if ctor.visibility = Ast.Private && List.isEmpty seen then
+        match Poly.split ctor.head.count ctor.scheme with
+        | Some (_, _, Poly.Apply result _) -> if result = name then ctor.family else seen
+        | _ -> seen
+      else
+        seen
+    | _ -> seen
+  let arms = Dict.foldl find [] targets
+  let valid (tag, arm) =
+    match Dict.get arm.name targets with
+    | Some (FunctionInfo.Variant ctor) ->
+      ctor.visibility = Ast.Private && not ctor.hidden && ctor.head = arm && arm.tag = tag && arm.count >= 0 && arm.count <= 8 && TagLayout.scalars ctor = 0
+    | _ -> false
+  if List.length (List.take 9 arms) <= 8 && List.all valid (List.zip (List.range 0 (List.length arms)) arms) then
+    arms
+  else
+    []
+
+let layout def sig root =
+  let args = def.entry.arguments
+  let index = List.length (List.takeWhile (fun id -> id <> root) args)
+  match Dict.get def.id def.targets with
+  | Some (FunctionInfo.Function target) ->
+    if target.arity <> List.length args || List.head (List.drop index sig.borrowed) <> Some false then
+      None
+    else
+      match Poly.split target.arity target.scheme with
+      | Some (inputs, _, _) ->
+        match List.head (List.drop index inputs) with
+        | Some (Poly.Apply name _) ->
+          let arms = family def.targets name
+          let largest n arm = if arm.count > n then arm.count else n
+          let width = List.foldl largest 0 arms
+          if List.any (fun arm -> arm.count > 0 && arm.count < width) arms then
+            Some { arms = arms, index = index, root = root, width = width }
+          else
+            None
+        | _ -> None
+      | _ -> None
+  | _ -> None
+
+type Edge = { fields : List Int, tag : Int }
+
+let constructor op =
+  match op with
+  | Anf.Make tag fields -> Some { fields = fields, tag = tag }
+  | Anf.Immediate n -> if n > 0 && n % 2 = 1 then Some { fields = [], tag = n / 2 } else None
+  | _ -> None
+
+// Every incoming state is built in its own predecessor and has one
+// use. In particular, saving the old state in a snapshot, passing it to
+// a helper or using it as a field of the next state prevents the rewrite.
+let inspect plan fn uses test previous block =
+  let word id = Dict.get id fn.repr = Some Anf.Word
+  let safe binding =
+    match binding.op with
+    | Anf.Field base i n ->
+      base <> plan.root || (i >= 0 && i < n && n <= plan.width && word binding.id)
+    | op -> binding.id = test || not (List.member plan.root (Anf.inputs op))
+  match previous with
+  | None -> None
+  | Some edges ->
+    if List.member plan.root (Anf.operands block.exit) || not (List.all safe block.bindings) || List.member 0 (Anf.targets block.exit) then
+      None
+    else
+      match block.exit with
+      | Anf.Link _ _ -> None
+      | Anf.Recur args ->
+        let item = at plan.index args
+        let binding = List.find (fun b -> b.id = item) block.bindings
+        match Option.andThen (fun b -> constructor b.op) binding with
+        | Some edge ->
+          let count = List.length edge.fields
+          let matches arm = arm.tag = edge.tag && arm.count = count
+          if Dict.get item uses = Some 1 && word item && List.all word edge.fields && List.any matches plan.arms then
+            Some (Dict.insert item edge edges)
+          else
+            None
+        | None -> None
+      | _ -> previous
+
+// Initialize every spare word with Unit. A group has the usual product
+// ownership rules: projections acquire references and release visits the
+// remaining slots in reverse order. No padding enters a user value.
+let pack width site fields builder =
+  let n = List.length fields
+  if n = width then
+    (Anf.Pack fields, builder)
+  else
+    let (unit, next) = Anf.add site Anf.Word (Anf.Immediate 1) builder
+    let padding = List.map (fun _ -> unit) (List.range n width)
+    (Anf.Pack (List.append fields padding), next)
+
+let append binding builder = { builder with bindings = binding :: builder.bindings }
+
+let rewrite plan edges test builder binding =
+  if binding.id = test then
+    builder
+  else
+    match Dict.get binding.id edges with
+    | Some edge ->
+      let (op, next) = pack plan.width binding.origin edge.fields builder
+      append { binding with
+        op = op
+      } { next with repr = Dict.insert binding.id (Anf.Fields plan.width) next.repr }
+    | None ->
+      match binding.op with
+      | Anf.Field base i _ ->
+        if base = plan.root then
+          append { binding with
+            op = Anf.Part base i
+          } { builder with
+            compactFields = Dict.remove binding.id builder.compactFields,
+            projections = Dict.remove binding.id builder.projections
+          }
+        else
+          append binding builder
+      | _ -> append binding builder
+
+let body plan edges test header builder block =
+  let label = if block.label.id = 0 then header else block.label
+  let next = List.foldl (rewrite plan edges test.id) (Anf.enter label builder) block.bindings
+  match block.exit with
+  | Anf.Recur args ->
+    match Dict.get (at plan.index args) edges with
+    | Some edge ->
+      let (tag, ready) = Anf.add test.origin Anf.Raw (Anf.Literal edge.tag) next
+      Anf.jump header (tag :: args) ready
+    | None -> Anf.fail "missing loop constructor" next
+  | _ -> Anf.finish block.exit next
+
+// Load exactly the declared fields under the incoming tag. Complete
+// groups use the existing checked transfer; shared and permanent inputs
+// keep their original contents. A caller's other loans remain live for
+// the whole call. A jump acquires a local owner for each at entry.
+let enter plan header site args tag arm builder =
+  let root = at plan.index args
+  let project (fields, current) index =
+    let (id, next) = Anf.add site Anf.Word (Anf.Field root index arm.count) current
+    (id :: fields, { next with
+      compactFields = Dict.insert id ValueShape.Uniform next.compactFields,
+      projections = Dict.insert id false next.projections
+    })
+  let (fields, a) = List.foldl project ([], builder) (List.range 0 arm.count)
+  let (op, b) = pack plan.width site (List.reverse fields) a
+  let (group, c) = Anf.add site (Anf.Fields plan.width) op b
+  Anf.jump header (tag :: List.map (fun id -> if id = root then group else id) args) c
+
+let dispatch plan header site args tag arms builder =
+  match arms with
+  | [] -> Anf.fail "empty constructor family" builder
+  | [arm] -> enter plan header site args tag arm builder
+  | arm :: rest ->
+    let (value, a) = Anf.add site Anf.Raw (Anf.Literal arm.tag) builder
+    let (test, b) = Anf.add site Anf.Word (Anf.Compare "=" value tag) a
+    let (yes, c) = Anf.reserve [] b
+    let (no, d) = Anf.reserve [] c
+    let e = enter plan header site args tag arm (Anf.enter yes (Anf.branch test yes no d))
+    dispatch plan header site args tag rest (Anf.enter no e)
+
+// The new entry has fresh arguments. The previous entry parameters and
+// discriminator become the loop header, preserving all existing body IDs.
+build : Layout -> Dict Int Edge -> Anf.Binding -> Anf.Function -> Anf.Function
+let build plan edges test fn =
+  let higher n i = if i >= n then i + 1 else n
+  let start = Anf.begin []
+  let supply = { start with
+    compactFields = fn.compactFields,
+    labels = List.foldl (fun n b -> higher n b.label.id) 1 fn.blocks,
+    next = Dict.foldl (fun id _ n -> higher n id) 0 fn.repr,
+    projections = fn.projections,
+    repr = Dict.insert plan.root (Anf.Fields plan.width) fn.repr
+  }
+  let (entry, a) = Anf.reserve fn.shape.inputs supply
+  let header = { id = entry.id, params = test.id :: fn.arguments }
+  let root = at plan.index entry.params
+  let op = Anf.Tag root (TagLayout.classify plan.arms)
+  let (tag, b) = Anf.add test.origin Anf.Raw op (Anf.enter { entry with id = 0 } a)
+  let c = dispatch plan header test.origin entry.params tag plan.arms b
+  let done = List.foldl (body plan edges test header) c fn.blocks
+  let move counts (arg, id) =
+    match Dict.get arg fn.counts with
+    | None -> counts
+    | Some shape -> Dict.insert id shape counts
+  if List.isEmpty done.errors then
+    { fn with
+      arguments = entry.params,
+      blocks = List.reverse done.closed,
+      compactFields = done.compactFields,
+      counts = List.foldl move Dict.empty (List.zip fn.arguments entry.params),
+      projections = done.projections,
+      repr = done.repr
+    }
+  else
+    fn
+
+let recurs block =
+  match block.exit with
+  | Anf.Recur _ -> true
+  | _ -> false
+
+let consider def sig root test =
+  let fn = def.entry
+  match layout def sig root with
+  | None -> fn
+  | Some plan ->
+    let uses = BooleanFlow.usesWithin 2048 fn.blocks
+    match List.foldl (inspect plan fn uses test.id) (Some Dict.empty) fn.blocks with
+    | Some edges ->
+      let widths = List.map (fun edge -> List.length edge.fields) (Dict.values edges)
+      if Set.size (Set.fromList (List.filter (fun n -> n > 0) widths)) > 1 then
+        build plan edges test fn
+      else
+        fn
+    | None -> fn
+
+internal optimize : Anf.Definition -> CallFacts.Signature -> Anf.Function
+let optimize def sig =
+  let fn = def.entry
+  match fn.blocks with
+  | { bindings = ({ op = Anf.Tag root (TagLayout.Compact | TagLayout.Mixed) | _ } as test) :: _ | _ } :: _ ->
+    if sig.mode = CallFacts.Ordinary && Option.isNone sig.reuse && Option.isNone def.scan && Option.isNone fn.traversal && List.isEmpty fn.captures && List.length fn.arguments <= 8 && List.member root fn.arguments && Dict.size fn.repr <= 512 && Dict.size def.targets <= 256 && List.any recurs fn.blocks then
+      consider def sig root test
+    else
+      fn
+  | _ -> fn

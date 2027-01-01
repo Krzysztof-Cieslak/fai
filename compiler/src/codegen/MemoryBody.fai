@@ -247,11 +247,24 @@ let regions ctx =
     let visit key = Option.withDefault [] (Option.map (block ctx) (Dict.get key blocks))
     let links key = List.map component (Dict.getOr [] key graph)
     let next = Set.fromList (List.concatMap links group)
+    let repeats = Set.member id next
+    let actions = List.concatMap visit group
+    let carried key =
+      // A constructor loop enters through ordinary projections. Its
+      // private header is below the entry, and its back-edges are jumps.
+      match Dict.get key blocks with
+      | Some b -> List.any (NativeFields.carried ctx.fn.original) b.label.params
+      | None -> false
+    let privateLoop =
+      repeats && not (List.member 0 group) && Option.isNone ctx.fn.original.traversal && List.any carried group
     {
-      actions = List.concatMap visit group,
+      actions = if privateLoop then
+        List.append (located (-1) (notice MemoryCost.TailLoop)) actions
+      else
+        actions,
       id = id,
       next = Set.toList (Set.remove id next),
-      repeats = Set.member id next
+      repeats = repeats
     }
   {
     entry = component 0,

@@ -38,6 +38,8 @@ CASES = {
                      "-19\n-1\n5902958103587056519\n1\n0\n11\n12\n146\n", "no-affine-recursion"),
     "BorrowedResults": ("1\n50000\nold7\n9223372036854775807\n0\n-9223372036854775808\nold7\n",
                         "no-borrowed-results"),
+    "ChangingState": ("left\nright\nnext\nagain\nλ\ndone\n150\n-9223372036854775808\n"
+                      "9221120237041090626\n-9223372036854775808\n", "no-loop-fields"),
     "OrderedDifference": ("predicate\nleft\nright\n5\n6\n9\n20\n20\n8194\n", "no-set-difference-list"),
     "OrderedList": ("seed\nsource\n2\n3\n4\n12\n13\n14\n1344\nseed\nsource\n0\n"
                     "callback\nseed\nsource\n0\ncallback\nseed\nsource\n12\n13\n14\n1344\n"
@@ -227,6 +229,18 @@ def controls(name, enabled, disabled):
                   "the reader must borrow both the result and its field only when enabled")
         check(savings == 0 and enabled["counters"]["arrayCopies"] == disabled["counters"]["arrayCopies"],
               "borrowing an accessor result changed allocation or update behavior")
+    elif name == "ChangingState":
+        make = {"fai_make_compact1", "fai_make_compact3"}
+        for symbol in ("step", "ordered"):
+            key = f"ChangingState.{symbol}"
+            body, control = (run["native"][key] for run in (enabled, disabled))
+            check(body["entry"] == control["entry"] and body["selfCalls"] == control["selfCalls"] == 0,
+                  f"{key}: expected a private loop with an unchanged calling convention")
+            check("fai_take_fields" in body["imports"] and make.isdisjoint(body["imports"])
+                  and make <= set(control["imports"]), f"{key}: expected only the initial field transfer")
+        check(enabled["objects"]["ChangingState.save"] == disabled["objects"]["ChangingState.save"],
+              "retaining the old state must preserve the ordinary constructor")
+        check(savings >= 2 * 4097 + 8192 + 8193, "a loop transition still built a state cell")
     elif name == "OrderedDifference":
         ordinary = {"Set.difference", "Set.toList"}
         check(ordinary.isdisjoint(enabled["native"]) and ordinary <= disabled["native"].keys()

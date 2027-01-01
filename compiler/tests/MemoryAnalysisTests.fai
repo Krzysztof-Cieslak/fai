@@ -39,6 +39,12 @@ let noLoop _ =
   inspect (FunctionalBackend.configure controls (DataTests.source reverse)) (fun report ->
     report.cost.total.always.stack = MemoryCost.MayGrow && has MemoryCost.RecursiveCall report)
 
+let loopFields _ =
+  let text =
+    "type T = A Bool | B Bool Bool\nlet f n s = match s with | A x -> if n <= 0 then x else f (n - 1) (B x x) | B x _ -> f n (A x)"
+  source text (fun report ->
+    has MemoryCost.TailLoop report && report.cost.total.always.stack = MemoryCost.Constant && report.cost.total.always.cells = zero)
+
 let called op =
   "let walk op xs = match xs with | [] -> [] | x :: rest -> op x :: walk op rest\nlet f xs = walk " ++ op ++ " xs"
 
@@ -404,6 +410,7 @@ let tests = Test.describe "memory bounds and evidence" [
       has (MemoryCost.UniqueCell 0 16 MemoryCost.Root) report && has (MemoryCost.UniqueCell 0 24 MemoryCost.Root) report && report.cost.total.unique.allocation = zero)),
   Test.test "disable reuse independently of loops" noReuse,
   Test.test "disable loops independently of reuse" noLoop,
+  Test.test "a private state header retains tail-loop evidence with no fresh cells" loopFields,
   Test.test "compare edits and recovery against clean analyses" edits,
   Test.test "source movement preserves cost summaries" cutoff,
   Test.test "unchanged helper cost leaves its callers warm" precise,

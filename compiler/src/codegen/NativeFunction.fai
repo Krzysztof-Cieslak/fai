@@ -370,8 +370,11 @@ let account ctx reg duplicate builder id =
             | Some shape -> NativeCount.discard ctx.permanent shape (slot reg id) builder
             | None -> NativeOps.drop (slot reg id) builder
     else
-      let action = if duplicate then NativeOps.dup else NativeOps.drop
-      List.foldr action builder (List.take count (lanes reg id))
+      let words = List.take count (lanes reg id)
+      if duplicate then
+        List.foldr NativeOps.dup builder words
+      else
+        NativeCount.releaseGroup (NativeFields.carried ctx.fn.original id) words builder
 
 representation : State -> Int -> Int * State
 let representation state array =
@@ -470,7 +473,10 @@ let steps ctx state remaining =
         match NativeFields.components ctx.fn owner remaining with
         | Some selected ->
           let values = lanes state.registers owner
-          let (reg, next) = NativeFields.transferParts selected values state.registers state.builder
+          let check =
+            Dict.size selected.fields < List.length values && NativeFields.carried fn owner
+          let (reg, next) =
+            NativeFields.transferParts check selected values state.registers state.builder
           steps ctx { state with builder = next, registers = reg } selected.rest
         | None -> steps ctx (step ctx state first) rest
       | (Owned.Eval { id, op = Anf.Unbox from | _ } None, Owned.Drop released :: tail) ->

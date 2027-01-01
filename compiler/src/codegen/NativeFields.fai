@@ -54,17 +54,30 @@ let forwarded fn =
     let counts = BooleanFlow.uses fn.original.blocks
     Set.filter (fun id -> Dict.get id counts = Some 1) selected
 
-// Drop unselected components in reverse layout order at the original
-// release. Equal values in different slots still have independent owners.
-internal transferParts : Parts -> List Int -> Dict Int (List Int) -> Flow.Builder -> Dict Int (List Int) * Flow.Builder
-let transferParts selected values registers builder =
+// Look for a group carried beside a raw tag. The initial dispatch has
+// at most eight arms. This only selects a low-bit test; the decision to
+// omit any releases still depends on the actual words.
+internal carried : Anf.Function -> Int -> Bool
+let carried fn owner =
+  let parameter block =
+    match block.label.params with
+    | tag :: (_ :: _ as slots) -> Dict.get tag fn.repr = Some Anf.Raw && List.member owner slots
+    | _ -> false
+  match Dict.get owner fn.repr with
+  | Some (Anf.Fields _) -> List.any parameter (List.take 16 fn.blocks)
+  | _ -> false
+
+internal transferParts : Bool -> Parts -> List Int -> Dict Int (List Int) -> Flow.Builder -> Dict Int (List Int) * Flow.Builder
+let transferParts check selected values registers builder =
   let keep pair state =
     let (index, word) = pair
-    let (reg, next) = state
+    let (reg, unused) = state
     match Dict.get index selected.fields with
-    | Some id -> (Dict.insert id [word] reg, next)
-    | None -> (reg, NativeOps.drop word next)
-  List.foldr keep (registers, builder) (List.zip (List.range 0 (List.length values)) values)
+    | Some id -> (Dict.insert id [word] reg, unused)
+    | None -> (reg, word :: unused)
+  let (reg, unused) =
+    List.foldr keep (registers, []) (List.zip (List.range 0 (List.length values)) values)
+  (reg, NativeCount.releaseGroup check unused builder)
 
 collect : Int -> Int -> Int -> List Int -> List Owned.Step -> Option Group
 let collect root width index fields steps =

@@ -146,6 +146,7 @@ let settings key input =
       borrowedResults = opts.borrowedResults,
       callbacks = opts.callbacks,
       directPrefix = opts.directPrefix,
+      loopFields = opts.loopFields && opts.constructors && opts.spread && opts.loops,
       native = opts.native,
       reuse = opts.reuse,
       stack = opts.stack,

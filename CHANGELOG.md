@@ -51,6 +51,10 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- A tail-recursive function that switches between differently sized
+  constructors of a private union can carry the tag and fields in registers.
+  This avoids rebuilding a heap cell on every switch. Stored values,
+  including snapshots of earlier states, keep their original size.
 - Direct calls returning `Result` can pass a tag and an intact union in
   registers, including unions with several type parameters and recursive
   fields with unchanged arguments. The compiler checks all alternatives

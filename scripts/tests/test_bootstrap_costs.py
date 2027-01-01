@@ -111,6 +111,44 @@ class CostControls(unittest.TestCase):
 
 
 class NativeControls(unittest.TestCase):
+    def changing_state(self):
+        native = {f"ChangingState.{key}": {"entry": key, "imports": ["fai_take_fields"], "selfCalls": 0}
+                  for key in ("step", "ordered")}
+        enabled = {"native": native, "objects": {"ChangingState.save": "kept"},
+                   "signatures": "t", "locals": "l", "counters": {"allocations": 1}}
+        disabled = deepcopy(enabled)
+        disabled["counters"]["allocations"] += 2 * 4097 + 8192 + 8193
+        for entry in disabled["native"].values():
+            entry["imports"].extend(["fai_make_compact1", "fai_make_compact3"])
+        return enabled, disabled
+
+    def test_a_loop_can_carry_a_private_union(self):
+        verify.controls("ChangingState", *self.changing_state())
+
+    def test_a_changed_entry_fails_the_private_loop_control(self):
+        enabled, disabled = self.changing_state()
+        enabled["native"]["ChangingState.step"]["entry"] = "other"
+        with self.assertRaisesRegex(ValueError, "calling convention"):
+            verify.controls("ChangingState", enabled, disabled)
+
+    def test_a_surviving_cell_fails_the_private_loop_control(self):
+        enabled, disabled = self.changing_state()
+        enabled["native"]["ChangingState.ordered"]["imports"].append("fai_make_compact3")
+        with self.assertRaisesRegex(ValueError, "initial field transfer"):
+            verify.controls("ChangingState", enabled, disabled)
+
+    def test_a_changed_snapshot_fails_the_private_loop_control(self):
+        enabled, disabled = self.changing_state()
+        enabled["objects"]["ChangingState.save"] = "changed"
+        with self.assertRaisesRegex(ValueError, "retaining the old state"):
+            verify.controls("ChangingState", enabled, disabled)
+
+    def test_too_few_saved_cells_fail_the_private_loop_control(self):
+        enabled, disabled = self.changing_state()
+        enabled["counters"]["allocations"] += 1
+        with self.assertRaisesRegex(ValueError, "still built a state cell"):
+            verify.controls("ChangingState", enabled, disabled)
+
     def result_reader(self):
         native = {"BorrowedResults.Store.read": {"entry": {"name": "get"}},
                   "BorrowedResults.Reader.matches": {"imports": ["loan"], "dupCalls": 0, "dropCalls": 0},

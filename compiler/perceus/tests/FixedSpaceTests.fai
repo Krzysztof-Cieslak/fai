@@ -151,6 +151,8 @@ let comparisons (bits, start, offsets) =
 
 tests : Test.Suite Test.Context { Env, ProcessHost.Process }
 let tests = Test.describe "space at fixed state size" [
+  Test.test "alternating constructors need only the incoming cell" (fixed "alternating" identity 1 (cell 1)),
+  Test.test "a retained initial state keeps its full-width integer" (fixed "savedReading" identity 2 (cell 1 + 32)),
   Test.test "row offsets preserve an open record through repeated updates" (fixed "openRecord" (fun n ->
     5 + 3 * n) 1 (cell 3)),
   Test.test "integer record maps retain the buffer and all sixteen cells" (records "points" (fun n ->
