@@ -1,0 +1,26 @@
+module StreamSnapshots
+
+/// Save a position in a pure sequence. Two readers can start at the
+/// same position and ask for different amounts of work.
+public preview : Int -> Stream 'a { } -> Result (List 'a * List 'a) String
+let preview n source =
+  match Stream.uncons source with
+  | Err error -> Err error
+  | Ok None -> Ok ([], [])
+  | Ok (Some (_, rest)) ->
+    match Stream.toList (Stream.take n rest) with
+    | Err error -> Err error
+    | Ok short -> Result.map (fun all -> (short, all)) (Stream.toList rest)
+example: preview 2 (Stream.range 1 6) = Ok ([2, 3], [2, 3, 4, 5])
+example: preview 3 Stream.empty = Ok ([], [])
+forall xs: preview 3 (Stream.fromArray (Array.fromList xs)) = Ok (List.take 3 (List.tail xs), List.tail xs)
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let original = Stream.map (fun i -> i * i) (Stream.range 0 8)
+  let show xs = String.join ", " (List.map Int.toString xs)
+  match preview 3 original with
+  | Err message -> rt.console.writeError message
+  | Ok (first, rest) ->
+    let _ = rt.console.writeLine (show first)
+    rt.console.writeLine (show rest)

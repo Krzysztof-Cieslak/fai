@@ -11,7 +11,14 @@ type State = {
   tokens : Dict Owned.Token Int
 }
 
-type Context = { blocks : Dict Int Owned.Block, fn : Owned.Function, ownership : Owned.Context }
+type Context = {
+  blocks : Dict Int Owned.Block,
+  fn : Owned.Function,
+  lambdas : Dict Int Owned.Function,
+  ownership : Owned.Context,
+  sites : Dict Int Anf.Operator,
+  suspensions : Dict Global.Name Int
+}
 
 let failure state text =
   if Option.isSome state.error then state else { state with error = Some text }
@@ -139,6 +146,40 @@ let callResult ctx target args id sig =
     | _ -> false
   | _ -> not (Dict.member id ctx.fn.peeks)
 
+let suspension name target known =
+  match target with
+  | FunctionInfo.Variant ctor ->
+    if ctor.suspended && ctor.head.name = name && Suspension.accepts ctor then
+      Dict.insert name ctor.head.tag known
+    else
+      known
+  | _ -> known
+
+// A scheduler may borrow the callee but must keep the exact entry and
+// environment chosen by lowering. Both the state and its Unit argument
+// are uniform words; swapping them would otherwise balance the counts.
+let sites suspensions fn =
+  let record known b =
+    match b.op with
+    | Anf.Suspend _ _ _ _ | Anf.OpenSuspension _ _ | Anf.Resume _ _ _ _ ->
+      Dict.insert b.id b.op known
+    | _ -> known
+  let block known b = List.foldl record known b.bindings
+  if Dict.isEmpty suspensions then Dict.empty else List.foldl block Dict.empty fn.blocks
+
+let agrees ctx binding =
+  let source = Dict.get binding.id ctx.sites
+  match binding.op with
+  | Anf.Resume name borrowed owner arg ->
+    match source with
+    | Some (Anf.Resume target false action input) ->
+      let lent =
+        borrowed && Set.member owner ctx.fn.loans && Dict.get action ctx.sites = Some (Anf.OpenSuspension name owner)
+      name = target && arg = input && (owner = action || lent)
+    | _ -> false
+  | Anf.OpenSuspension _ _ | Anf.Suspend _ _ _ _ -> source = Some binding.op
+  | _ -> Option.isNone source
+
 validCall : Context -> Anf.Binding -> Bool
 let validCall ctx binding =
   let table = ctx.fn.original.repr
@@ -233,6 +274,19 @@ let validCall ctx binding =
     List.length args = List.length (DataOp.borrowed code) && reps table args = List.map Some sig.inputs && Dict.get binding.id table = Some sig.output
   | Anf.Apply callee args | Anf.ApplyBorrowed callee args ->
     word callee && List.all word args && word binding.id
+  | Anf.Suspend name tag index fields ->
+    match Dict.get index ctx.lambdas with
+    | Some body ->
+      let n = List.length fields
+      Dict.get name ctx.suspensions = Some tag && body.original.id = index && index >= 0 && body.original.shape = {
+        inputs = [Anf.Word],
+        output = Anf.Word
+      } && List.length body.original.captures = n && Suspension.fits n && List.all word fields && word binding.id
+    | None -> false
+  | Anf.OpenSuspension name owner ->
+    Dict.member name ctx.suspensions && word owner && word binding.id
+  | Anf.Resume name _ owner arg ->
+    Dict.member name ctx.suspensions && word owner && word arg && word binding.id
   | Anf.GlobalValue target ->
     match Dict.get target ctx.ownership.calls with
     | Some { mode = CallFacts.BorrowedResult _ _ | _ } -> false
@@ -318,7 +372,7 @@ let execute ctx source state step =
       failure state "borrowed cursor is not a tail of its owner"
     else if not (validPeek ctx state binding) then
       failure state "borrowed slot lacks a live uniform source"
-    else if not (validCall ctx binding) then
+    else if not (validCall ctx binding) || (not (Dict.isEmpty ctx.suspensions) && not (agrees ctx binding)) then
       failure state "invalid argument or result representation"
     else if not (payloadRead ctx.fn.blocks source binding.op) then
       failure state "nested payload read lacks a dominating boxed alternative"
@@ -586,18 +640,23 @@ let validEntry fn label =
   captures && order && source.shape = fn.signature.shape && reps source.repr source.arguments = List.map Some source.shape.inputs
 
 internal function : CallFacts.Table -> Owned.Function -> Result Unit String
-let function calls fn =
+let function calls fn = checkFunction Dict.empty Dict.empty calls fn
+
+let checkFunction suspensions lambdas calls fn =
   let table = Dict.fromList (List.map (fun b -> (b.label.id, b)) fn.blocks)
   let ctx = {
     blocks = table,
     fn = fn,
+    lambdas = lambdas,
     ownership = {
       calls = calls,
       cursors = fn.cursors,
       fn = fn.original,
       loans = fn.loans,
       signature = fn.signature
-    }
+    },
+    sites = sites suspensions fn.original,
+    suspensions = suspensions
   }
   match fn.blocks with
   | [] -> Err "function has no entry"
@@ -627,9 +686,9 @@ let function calls fn =
       | None -> Ok ()
       | Some why -> Err why
 
-let verify calls result fn =
+let verify definition suspensions result fn =
   match result with
-  | Ok _ -> function calls fn
+  | Ok _ -> checkFunction suspensions definition.lambdas definition.calls fn
   | Err e -> Err e
 
 let validRetained sig =
@@ -661,7 +720,8 @@ let sameBody entry fn =
 internal check : Owned.Definition -> Result Unit String
 let check definition =
   let lifted = Dict.values definition.lambdas
-  let ordinary = List.foldl (verify definition.calls) (Ok ()) (definition.entry :: lifted)
+  let suspensions = Dict.foldl suspension Dict.empty definition.targets
+  let ordinary = List.foldl (verify definition suspensions) (Ok ()) (definition.entry :: lifted)
   let primary = definition.entry.signature
   if not (validRetained primary) || List.any (fun fn ->
     fn.signature.mode <> CallFacts.Ordinary) lifted then
@@ -672,7 +732,7 @@ let check definition =
     | (Some sig, Some fn) ->
       let name = CallFacts.alternateName definition.id primary
       if fn.original = definition.entry.original && sig = fn.signature && Dict.get definition.id definition.calls = Some primary && Dict.get name definition.calls = Some sig && sameBody definition.entry fn then
-        verify definition.calls ordinary fn
+        verify definition suspensions ordinary fn
       else
         Err "inconsistent retained entry"
     | _ -> Err "missing or unexpected retained entry"

@@ -93,6 +93,7 @@ internal tokenSize : CallFacts.Table -> Anf.Operator -> Option Int
 let tokenSize calls op =
   match op with
   | Anf.Make _ fields -> Some (List.length fields)
+  | Anf.Suspend _ _ _ captures -> Some (1 + List.length captures)
   | Anf.Direct id _ ->
     match Dict.get id calls with
     | Some signature -> signature.reuse

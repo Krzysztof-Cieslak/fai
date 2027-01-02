@@ -154,6 +154,9 @@ let evaluate ctx state binding =
   | Anf.StringValue _ | Anf.EmptyOption -> simple heap Provenance.Permanent
   | Anf.GlobalValue name -> (heap, Provenance.One (named (name, -1) Provenance.GlobalValue))
   | Anf.Make _ _ -> data heap fields
+  | Anf.Suspend _ _ _ _ -> data heap fields
+  | Anf.OpenSuspension _ owner -> (heap, Provenance.One (get owner))
+  | Anf.Resume _ _ _ _ -> barrier heap Provenance.Call fields
   | Anf.Closure index _ -> closure ctx heap binding.id index fields
   | Anf.Apply callee args | Anf.ApplyBorrowed callee args ->
     apply ctx heap (get callee) (List.map get args)
@@ -214,7 +217,8 @@ let step ctx label position pair item =
     let track action = observe label position binding.id action next report
     let result =
       match binding.op with
-      | Anf.Make _ _ -> track (if Option.isSome token then Reconstruct else Allocate)
+      | Anf.Make _ _ | Anf.Suspend _ _ _ _ ->
+        track (if Option.isSome token then Reconstruct else Allocate)
       | Anf.Closure _ _ -> track Closure
       | _ -> report
     (next, result)

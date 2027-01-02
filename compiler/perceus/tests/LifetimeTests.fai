@@ -744,6 +744,111 @@ let delayedOwner skip rt path temp =
     gone
   ]
 
+savedFile : FileSystem -> Path -> Io.Temporary -> PullSources.Pending Bool { FileSystem }
+let savedFile fs path temp = PullSources.apply (fun file -> fs.temporaryPath file = Ok path) temp
+
+pendingFile : Bool -> Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let pendingFile escape rt path temp =
+  let action = savedFile rt.fs path temp
+  let first = PullSources.run action
+  let held = exists rt.fs path true
+  let second =
+    if escape then
+      let read = PullSources.restore action
+      read ()
+    else
+      PullSources.run (PullSources.chain identity action)
+  let gone = exists rt.fs path false
+  Expect.all [held, Expect.isTrue "each invocation borrowed the file" (first && second), gone]
+
+abandonTail : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let abandonTail rt path temp =
+  let tail =
+    Stream.defer (fun _ ->
+      if rt.fs.temporaryPath temp = Ok path then Stream.singleton 7 else Stream.failed "expired")
+  let values = Stream.cons 3 tail
+  let one = Stream.head values
+  let held = exists rt.fs path true
+  let ignored = Stream.drain (Stream.take 0 values)
+  let gone = exists rt.fs path false
+  Expect.all [
+    held,
+    Expect.isTrue "no tail was requested" (one = Ok (Some 3) && ignored = Ok ()),
+    gone
+  ]
+
+readPrefix : Runtime -> Reader -> Result (Reader * Stream Bytes { FileSystem }) String / { FileSystem }
+let readPrefix rt reader =
+  let source = Stream.ofReader rt reader 1
+  let skipped = Stream.drain (Stream.take 0 source)
+  match Stream.uncons source with
+  | Ok (Some (x, rest)) ->
+    match Stream.uncons rest with
+    | Ok (Some (y, tail)) ->
+      if skipped = Ok () && Bytes.toString x = Some "x" && Bytes.toString y = Some "y" then
+        Ok (reader, tail)
+      else
+        Err "the cursor advanced outside a requested pull"
+    | _ -> Err "missing second byte"
+  | _ -> Err "missing first byte"
+
+readerTail : Test.Context -> Test.Check / { Concurrency, FileSystem }
+let readerTail ctx =
+  let rt = ctx.runtime
+  let path = Path.join ctx.tempRoot (Result.withDefault Path.empty (Path.fromString "three-bytes"))
+  match rt.fs.writeFile path "xyz" with
+  | Err why -> Test.error (FileSystem.errorToString why)
+  | Ok () ->
+    match File.withReader rt path (readPrefix rt) with
+    | Err (FileSystem.BodyError message) -> Expect.fail message
+    | Err _ -> Test.error "cannot scope the input file"
+    | Ok (reader, tail) ->
+      let after = Stream.head tail
+      match rt.fs.readChunk reader 1 with
+      | Err why ->
+        Expect.isTrue "the tail observes the original closed handle" (why.kind = FileSystem.Closed && after = Err (FileSystem.errorToString why))
+      | Ok _ -> Expect.fail "the retained tail kept its reader open"
+
+pausedFile : Runtime -> Path -> Io.Temporary -> Channel Unit -> Channel Unit -> Unit -> Bool / { Concurrency, FileSystem }
+let pausedFile rt path temp entered gate _ =
+  let c = rt.concurrency
+  let _ = c.send entered ()
+  let cancelled = c.recv gate
+  let readable = Wire.cleanup c (fun _ -> rt.fs.temporaryPath temp = Ok path)
+  cancelled = None && readable
+
+interrupt : Runtime -> Path -> Io.Temporary -> Nursery -> Test.Check / { Concurrency, FileSystem }
+let interrupt rt path temp nursery =
+  let c = rt.concurrency
+  let entered = c.channel 1
+  let gate = c.channel 1
+  let state = PullSources.apply (fun file -> pausedFile rt path file entered gate ()) temp
+  let child = c.spawn nursery (fun _ -> PullSources.run state)
+  let started = c.recv entered
+  let held = exists rt.fs path true
+  let _ = c.cancel child
+  let valid = c.await child
+  let after = exists rt.fs path false
+  Expect.all [
+    held,
+    Expect.isTrue "the interrupted action finished with its owner" (started = Some () && valid),
+    after
+  ]
+
+interruptFile : Runtime -> Path -> Io.Temporary -> Test.Check / { Concurrency, FileSystem }
+let interruptFile rt path temp = rt.concurrency.scope (interrupt rt path temp)
+
+partialOwner : FileSystem -> Path -> Io.Temporary -> Unit -> Test.Check / { FileSystem }
+let partialOwner fs path temp _ =
+  let read = fs.temporaryPath temp
+  Expect.all [Expect.isTrue "the prefix owns its file" (read = Ok path), exists fs path false]
+
+lastAction : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let lastAction rt path temp =
+  let pending = PullSources.supplied (partialOwner rt.fs path temp)
+  let (status, _) = PullSources.pair pending
+  status
+
 container : Path -> Io.Temporary -> RetainedView.Container
 let container path temp = { nested = { file = temp, path = path }, setting = "default" }
 
@@ -1769,5 +1874,11 @@ let tests = Test.describe "last use of native resources" [
   Test.test "two HTTP handlers keep the file until the last channel receive" (withOwner handlerOwners),
   Test.test "a send after close discards its sole owner immediately" (withOwner closed),
   Test.test "a delayed body's clock survives separate consumptions" (withOwner (delayedOwner false)),
+  Test.test "a restored function outlives its suspension" (withOwner (pendingFile true)),
+  Test.test "a nested action keeps the original owner through return" (withOwner (pendingFile false)),
+  Test.test "abandoning the final alias releases its unforced tail" (withOwner abandonTail),
+  Test.test "an unread stream tail expires when its reader scope closes" readerTail,
+  Test.test "a cancelled suspended action releases its owner after resuming" (withOwner interruptFile),
+  Test.test "a final one-field action transfers its saved partial before invocation" (withOwner lastAction),
   Test.test "discarding the last delayed body releases its clock" (withOwner (delayedOwner true))
 ]

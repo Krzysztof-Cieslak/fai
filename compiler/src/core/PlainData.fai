@@ -471,5 +471,6 @@ let resolve table requested =
     boxed = Set.fromList (List.filter pointer requested.boxed),
     hashTables = List.filter (hashTable table) requested.hashTables,
     parameterizedResults = parameterized,
-    plain = inputs
+    plain = inputs,
+    suspensions = Dict.empty
   }

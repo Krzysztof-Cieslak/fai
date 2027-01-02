@@ -1,0 +1,95 @@
+module PullSourceTests
+
+let count = RuntimeStats.count
+
+let bounded name answer cells bytes =
+  let inspect n stats = Expect.all [
+    count "fresh cells" (cells n) stats.allocations,
+    count "requested bytes" (bytes n) stats.allocatedBytes,
+    count "separate heap closures" 0 stats.closureAllocations,
+    count "heap partial applications" 0 stats.partialAllocations
+  ]
+  RuntimeStats.bounded name 8 100001 answer inspect
+
+let sum n = n * (n - 1) / 2
+
+let squares n =
+  let m = (n + 1) / 2
+  4 * m * (m - 1) * (2 * m - 1) / 6
+
+let resume = bounded "resumeSteps" (fun n -> sum (n + 1)) (fun n -> n + 1) (fun n -> 32 * n + 16)
+
+let range = bounded "pullRange" sum (fun n -> 4 * n + 1) (fun n -> 88 * n + 32)
+
+// The range and the two accepted-item continuations own distinct states.
+// Result wrappers and any unrecycled Yield cells also count against the bound.
+let pipeline =
+  bounded "pullPipeline" squares (fun n ->
+    2 * n + 2 * ((n + 1) / 2) + 5) (fun n -> 56 * n + 64 * ((n + 1) / 2) + 128)
+
+let held ctx =
+  let inspect n stats = Expect.all [
+    count "no heap closures on either traversal" 0 stats.closureAllocations,
+    Expect.isTrue "both readers hold only their active states" (stats.peakLiveBytes < 512)
+  ]
+  RuntimeStats.bounded "pullRetained" 8 100001 (fun n -> n * n) inspect ctx
+
+let shared = bounded "pullAgain" (fun n -> n * (n + 1)) (const 2) (const 56)
+
+let aliases ctx =
+  let inspect n stats = Expect.all [
+    count "one shared environment" 1 stats.closureAllocations,
+    count "one action, its wrapper and the result array" 3 stats.allocations,
+    Expect.isTrue "only the array grows with the alias count" (stats.peakLiveBytes <= n * 8 + 256)
+  ]
+  let n = 32768
+  RuntimeStats.measure ctx "pullAliases" n (n * n) (inspect n)
+
+let values (word, value) =
+  let n = Float.toBits word
+  let original = PullSources.save (n, value)
+  let returned = PullSources.restore original
+  let first = returned ()
+  let second = PullSources.run original
+  Expect.isTrue "direct and escaped calls preserve the complete words" (first = (n, value) && second = first)
+
+let snapshots xs =
+  let a = Array.fromList xs
+  let source = Stream.map (fun x -> x + 1) (Stream.fromArray a)
+  let consume = Stream.uncons
+  let expected = List.map (fun x -> x + 1) xs
+  let independent =
+    match consume source with
+    | Ok None -> List.isEmpty xs
+    | Ok (Some (x, rest)) ->
+      Some x = List.head expected && Stream.toList rest = Ok (List.tail expected) && Stream.toList rest = Ok (List.tail expected)
+    | _ -> false
+  Expect.isTrue "retaining the source and its tail leaves both traversable" (independent && Stream.toList source = Ok expected && Array.toList a = xs)
+
+let ends _ =
+  let high = 9223372036854775807
+  let low = -9223372036854775808
+  Expect.all [
+    Expect.isTrue "a descending interval is empty" (Stream.head (Stream.range high low) = Ok None),
+    Expect.isTrue "the exclusive end never increments past the maximum" (Stream.toList (Stream.range (high - 2) high) = Ok [
+      high - 2,
+      high - 1
+    ]),
+    Expect.isTrue "a bounded pull of the widest interval" (Stream.toList (Stream.take 2 (Stream.range low high)) = Ok [
+      low,
+      low + 1
+    ])
+  ]
+
+tests : Test.Suite Test.Context { Env, ProcessHost.Process }
+let tests = Test.describe "suspended producers" [
+  Test.test "an independent resumable calculation uses one state per step" resume,
+  Test.test "repeated uncons bounds both states and result cells" range,
+  Test.test "a selective pipeline counts every replacement cell" pipeline,
+  Test.test "a retained infinite source supports two finite traversals" held,
+  Test.test "repeatedly calling a saved action retains only its two states" shared,
+  Test.test "saving many function projections still shares one environment" aliases,
+  Test.property "function projections preserve integer and floating point bits" (Test.tuple2 Test.floatAll Test.floatAll) values,
+  Test.property "an array source and tail can be observed independently" (Test.list Test.int) snapshots,
+  Test.test "range handles full width integer endpoints" ends
+]

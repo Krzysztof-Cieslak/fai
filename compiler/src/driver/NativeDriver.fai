@@ -63,6 +63,7 @@ let control language mode =
   | Functional | Data | Program ->
     (language = Program && List.member mode [
       "complete-library",
+      "no-suspensions-complete",
       "no-aggregate-helpers",
       "no-int-state"
     ]) || List.member mode [
@@ -98,6 +99,7 @@ let control language mode =
       "no-reuse",
       "no-tokens",
       "no-static",
+      "no-suspensions",
       "no-jit-cache",
       "full-discovery",
       "no-stack"
@@ -236,6 +238,7 @@ let optimizations language selection = {
   spread = selection <> "no-spread" && selection <> "no-scalar-replacement",
   stack = selection <> "no-stack",
   staticData = language = Program && selection <> "no-static",
+  suspensions = selection <> "no-suspensions" && selection <> "no-suspensions-complete",
   tokens = selection <> "no-tokens"
 }
 
@@ -269,7 +272,11 @@ let initial fs language selection sdk =
     | Functional -> Ok (Functions (functionalDb language selection))
     | Data -> library fs sdk Library.modules [] (functionalDb language selection)
     | Program ->
-      let modules = if selection = "complete-library" then Library.complete else Library.standard
+      let modules =
+        if selection = "complete-library" || selection = "no-suspensions-complete" then
+          Library.complete
+        else
+          Library.standard
       library fs sdk modules [] (functionalDb language selection)
   Result.map (fun db -> {
     db = db,

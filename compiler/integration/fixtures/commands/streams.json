@@ -20,6 +20,34 @@
     "exit": 0,
     "stdout": "ok\n"
   },
+  "a suspended pipeline repeats only demanded effects in native code": {
+    "files": {"Main.fai": "module Main\nlet first xs =\n  match Stream.uncons xs with\n  | Ok (Some (x, _)) -> x\n  | _ -> -1\npublic main : Runtime -> Unit / { Console }\nlet main rt =\n  let mark n = rt.console.writeLine (Int.toString n)\n  let accept n =\n    let _ = mark n\n    if n > 2 then 1 / 0 = 0 else n = 2\n  let double n =\n    let _ = mark (10 + n)\n    n * 2\n  let values = Stream.map double (Stream.filter accept (Stream.range 1 10000))\n  let _ = Stream.drain (Stream.take 0 values)\n  let _ = mark 0\n  let _ = mark (first values)\n  let _ = mark (first values)\n  mark (compare values (Stream.singleton 4))\n"},
+    "args": ["build", "Main.fai"],
+    "execute": true,
+    "exit": 0,
+    "stdout": "0\n1\n2\n12\n4\n1\n2\n12\n4\n-1\n"
+  },
+  "a suspended pipeline repeats only demanded effects in the worker": {
+    "files": {"Main.fai": "module Main\nlet first xs =\n  match Stream.uncons xs with\n  | Ok (Some (x, _)) -> x\n  | _ -> -1\npublic main : Runtime -> Unit / { Console }\nlet main rt =\n  let mark n = rt.console.writeLine (Int.toString n)\n  let accept n =\n    let _ = mark n\n    if n > 2 then 1 / 0 = 0 else n = 2\n  let double n =\n    let _ = mark (10 + n)\n    n * 2\n  let values = Stream.map double (Stream.filter accept (Stream.range 1 10000))\n  let _ = Stream.drain (Stream.take 0 values)\n  let _ = mark 0\n  let _ = mark (first values)\n  let _ = mark (first values)\n  mark (compare values (Stream.singleton 4))\n"},
+    "args": ["run", "Main.fai"],
+    "exit": 0,
+    "stdout": "0\n1\n2\n12\n4\n1\n2\n12\n4\n-1\n"
+  },
+  "different suspension widths still reach a function in native code": {
+    "files": {"Main.fai": "module Main\npublic main : Runtime -> Unit / { Console }\nlet main rt = rt.console.writeLine (Int.toString (compare (Stream.range 0 1) (Stream.repeat 0)))\n"},
+    "args": ["build", "Main.fai"],
+    "execute": true,
+    "exit": 71,
+    "stderr": "fai: equality/ordering is not defined on functions\n",
+    "stdout": ""
+  },
+  "different suspension widths still reach a function in the worker": {
+    "files": {"Main.fai": "module Main\npublic main : Runtime -> Unit / { Console }\nlet main rt = rt.console.writeLine (Int.toString (compare (Stream.range 0 1) (Stream.repeat 0)))\n"},
+    "args": ["run", "Main.fai"],
+    "exit": 71,
+    "stderr": "fai: equality/ordering is not defined on functions\n",
+    "stdout": ""
+  },
   "four pulls run three successor effects": {
     "files": {"Main.fai": "module Main\nstep : Console -> Int -> Int / { Console }\nlet step console n =\n  let _ = console.writeLine \"step\"\n  n + 1\npublic main : Runtime -> Unit / { Console }\nlet main r =\n  let values = Stream.iterate (step r.console) 0\n  let _ = r.console.writeLine \"created\"\n  let result = Stream.toList (Stream.take 4 values)\n  r.console.writeLine (Int.toString (List.length (Result.withDefault [] result)))\n"},
     "args": ["run", "Main.fai"],

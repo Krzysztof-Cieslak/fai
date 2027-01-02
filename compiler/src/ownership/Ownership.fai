@@ -71,6 +71,20 @@ let binding callbacks parents ctx instruction future =
         { instruction with op = Anf.ApplyBorrowed callee args }
       else
         instruction
+    | Anf.Resume name false owner arg ->
+      if not callbacks then
+        instruction
+      else
+        // An opened action is an alias of the entire unary state. A
+        // parameter or capture lent for this call already keeps it live,
+        // even when only one successor branch invokes the action.
+        let source = Dict.getOr owner owner parents
+        if Set.member source ctx.loans then
+          { instruction with op = Anf.Resume name true source arg }
+        else if Set.member owner after then
+          { instruction with op = Anf.Resume name true owner arg }
+        else
+          instruction
     | Anf.Native (DataOp.Slice | DataOp.TextSlice as code) ([_, _, source] as args) ->
       // The slice can take the reference that would otherwise die after it.
       // Captures and borrowed parameters keep their loan on every path.
@@ -83,7 +97,11 @@ let binding callbacks parents ctx instruction future =
   let uses = CallFacts.inputs ctx.calls selected.op
   let cost = actions ctx after uses
   let run = Owned.Eval selected None :: List.append cost.after released
-  { live = cost.live, steps = List.append cost.before run }
+  let kept = { live = cost.live, steps = List.append cost.before run }
+  match instruction.op with
+  | Anf.OpenSuspension _ owner ->
+    if Set.member owner ctx.loans && not (Set.member id future.live) then future else kept
+  | _ -> kept
 
 let carried live label = Dict.getOr Set.empty label live
 
@@ -270,7 +288,7 @@ let insertWith options ordinary analysis profiles source =
     else
       let body =
         if options.loopFields && options.loops && options.constructors && options.spread then
-          LoopFields.optimize definition signature
+          LoopFields.optimize options.suspensions definition signature
         else
           definition.entry
       let entry =

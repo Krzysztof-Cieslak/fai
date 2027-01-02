@@ -138,7 +138,8 @@ let settings key input =
       returnContexts = opts.returnContexts,
       setDifferenceList = opts.setDifferenceList,
       shadow = opts.shadow,
-      spread = opts.spread
+      spread = opts.spread,
+      suspensions = opts.suspensions
     })
   else
     Query.Done (Options { defaults with
@@ -151,6 +152,7 @@ let settings key input =
       reuse = opts.reuse,
       stack = opts.stack,
       staticData = opts.staticData,
+      suspensions = opts.suspensions,
       tokens = opts.tokens
     })
 

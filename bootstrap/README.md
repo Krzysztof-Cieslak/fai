@@ -99,6 +99,7 @@ run the suites below, using the same command pattern as above.
 | Which arguments are borrowed, transferred or duplicated? | `ReferenceCountTests`, `ForwardingLawTests`, `BorrowSlotTests`, `BorrowScanTests`, `TreeScanTests` | `LifetimeTests`, `FixedSpaceTests` |
 | Which dead cell supplies a constructor or a call? | `ReuseLawTests`, `ResetTests`, `ReusePathTests`, `DriverCacheTests`, `OwnershipEditTests` | `RebuildTests`, `PerceusTests` |
 | Can a captured environment live on the stack? | `EscapeTests`, `ForwardingLawTests`, `NativeCallbackTests`, `CompositionTests` | `LifetimeTests`, `MapOwnerTests`, `PerceusTests` |
+| Can a unary suspension share the constructor cell? | `SuspensionTests`, `MemoryAnalysisTests`, `OptimizationControlTests` | `Suspensions`, `PullSourceTests`, `OrderTests`, `LifetimeTests` |
 | Can a map move its elements? Can stages interleave? | `SlotTransferTests`, `ProductStoreTests`, `PipelineTests`, `ModuleFusionTests`, `IterationTests` | `MapOwnerTests`, `OrderTests`, `LifetimeTests` |
 | Can a loop omit a bounds, ownership or layout check? | `IndexProofTests`, `ArrayBoundsTests`, `ArrayElementTests`, `NestedArrayTests`, `ArrayUpdateTests`, `BufferLoopTests`, `ArrayLayoutTests`, `NativeArrayTests` | `FixedSpaceTests`, `BufferSpaceTests`, `IntegerBufferTests` |
 | How do arguments, results and fields travel? | `SpreadTests`, `StateLayoutTests`, `SumLayoutTests`, `OwnedReturnTests`, `ResourceLayoutTests`, `ParameterizedResultTests`, `ParameterizedResultEditTests`, `ConstructorLayoutTests`, `IntegerBoxTests` | `MapOwnerTests`, `RebuildTests`, `PerceusTests`, `LifetimeTests` |
@@ -122,6 +123,7 @@ current `compiler/src`:
 
 ```sh
 python3 -B scripts/bootstrap_costs.py --kit "$kit" --control no-reuse
+python3 -B scripts/bootstrap_costs.py --kit "$kit" --control no-suspensions
 ```
 
 The command first runs the complete native package with the default build.

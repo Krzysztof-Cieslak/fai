@@ -1,0 +1,33 @@
+module PagedReadings
+
+// A reader can carry a different type of state from the items it yields.
+// Keeping the position avoids copying the unread suffix after every page.
+type Cursor 'a = { input : Array 'a, offset : Int, width : Int }
+
+read : Cursor 'a -> Option (Array 'a * Cursor 'a)
+let read cursor =
+  let left = Array.length cursor.input - cursor.offset
+  if cursor.width <= 0 || left <= 0 then
+    None
+  else
+    let count = if cursor.width < left then cursor.width else left
+    let page = Array.init count (fun i -> Array.unsafeGet (cursor.offset + i) cursor.input)
+    Some (page, { cursor with offset = cursor.offset + count })
+
+/// Nonpositive page sizes give no pages. The last page may be short.
+public pages : Int -> Array 'a -> Stream (Array 'a) 'e
+let pages width input = Stream.unfold read { input = input, offset = 0, width = width }
+example: Stream.toList (pages 2 [| 1, 2, 3 |]) = Ok [[| 1, 2 |], [| 3 |]]
+example: Stream.head (pages 0 [| "unused" |]) = Ok None
+example: Stream.head (pages 9223372036854775807 [| "α", "β" |]) = Ok (Some [| "α", "β" |])
+
+let flatten width xs =
+  let source = pages width (Array.fromList xs)
+  Stream.toList (Stream.flatMap Stream.fromArray source)
+forall xs n: flatten (1 + Int.and n 15) xs = Ok xs
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let sizes = Stream.map Array.length (pages 4 (Array.range 0 10))
+  let _ = Stream.toStdoutLines rt (Stream.map Int.toString sizes)
+  ()

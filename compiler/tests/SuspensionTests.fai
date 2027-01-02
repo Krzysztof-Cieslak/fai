@@ -1,0 +1,327 @@
+module SuspensionTests
+
+let subject = Global.name "M" "f"
+
+let load settings source =
+  let db = FunctionalBackend.configure settings (DataTests.source source)
+  let (next, answer) = Query.get (FunctionalBackend.OwnershipOf subject) db
+  match answer.result with
+  | Ok (FunctionalBackend.Function def) -> Some def
+  | _ -> None
+
+let inspect source check =
+  let settings = FunctionalOptimize.enabled
+  match (load settings source, load { settings with suspensions = false } source) with
+  | (Some def, Some control) ->
+    match NativeBatch.emit def with
+    | Ok batch ->
+      let imports = List.map (fun sig -> sig.name) batch.imports
+      Expect.all [
+        Expect.isTrue "both schedules verify" (OwnershipVerify.check def = Ok () && OwnershipVerify.check control = Ok ()),
+        Expect.isTrue "input loans are unchanged" (def.entry.signature.borrowed = control.entry.signature.borrowed),
+        check def control imports
+      ]
+    | Err message -> Expect.fail message
+  | _ ->
+    let messages = List.map (fun d -> d.issue.message) (DataTests.compile source).output.diagnostics
+    Expect.fail (source ++ ": " ++ String.join "; " messages)
+
+let operations fn =
+  List.map (fun b -> b.op) (List.concatMap (fun b -> b.bindings) fn.original.blocks)
+
+let saved op =
+  match op with
+  | Anf.Suspend _ _ _ args -> [List.length args]
+  | _ -> []
+
+let opened op =
+  match op with
+  | Anf.OpenSuspension _ _ -> true
+  | _ -> false
+
+let resumed loan op =
+  match op with
+  | Anf.Resume _ borrowed _ _ -> borrowed = loan
+  | _ -> false
+
+let environment op =
+  match op with
+  | Anf.Suspend _ _ index args | Anf.Closure index args -> [(index, args)]
+  | _ -> []
+
+let stored n source =
+  inspect source (fun def control imports -> Expect.all [
+    Expect.isTrue "one state with the original capture count" (List.concatMap saved (operations def.entry) = [
+      n
+    ]),
+    Expect.isTrue "keep the same lifted body and capture order" (List.concatMap environment (operations def.entry) = List.concatMap environment (operations control.entry)),
+    Expect.isTrue "the control still needs its heap closure" (List.member ClosureUse.Heap (Dict.values control.entry.closures)),
+    Expect.isTrue "no standalone closure" (not (List.member "fai_make_closure" imports))
+  ])
+
+let ordinary source =
+  inspect source (fun def control _ ->
+    Expect.isTrue "keep ordinary storage" (def = control && NativeBatch.emit def = NativeBatch.emit control))
+
+let delay = "type Delay = | Later (Unit -> Int)\n"
+
+let pending = delay ++ "let make n = Later (fun _ -> n)\n"
+
+let width n =
+  let args = List.map (fun i -> "v" ++ Int.toString i) (List.range 0 n)
+  delay ++ "let f " ++ String.join " " args ++ " = Later (fun _ -> " ++ String.join " + " args ++ ")"
+
+let environments number =
+  let n = 1 + Int.and number 15
+  if n <= 14 then stored n (width n) else ordinary (width n)
+
+let read _ =
+  inspect (pending ++ "let f (Later next) = next ()") (fun def _ imports -> Expect.all [
+    Expect.isTrue "the application selects the wrapper" (List.any (resumed false) (operations def.entry)),
+    Expect.isTrue "the field stays in its cell" (List.any opened (operations def.entry) && not (List.member "fai_make_closure" imports)),
+    Expect.isTrue "ordinary arguments can still reach dynamic dispatch" (List.any ScalarCodeTests.runtimeApply imports)
+  ])
+
+let scheduled fn =
+  let eval step =
+    match step with
+    | Owned.Eval b _ -> [b.op]
+    | _ -> []
+  List.concatMap (fun b -> List.concatMap eval b.steps) fn.blocks
+
+let captured _ =
+  let source = delay ++ "let f s = match s with | Later next -> Later (fun u -> next u + 1)"
+  let check def _ imports =
+    let lifted = List.concatMap scheduled (Dict.values def.lambdas)
+    Expect.all [
+      Expect.isTrue "the second state stores the entire first state" (List.any opened (operations def.entry) && List.concatMap saved (operations def.entry) = [
+        1
+      ]),
+      Expect.isTrue "the lifted invocation borrows its capture" (List.any (resumed true) lifted),
+      Expect.isTrue "neither state needs a closure" (not (List.member "fai_make_closure" imports))
+    ]
+  inspect source check
+
+let twice _ =
+  let source = pending ++ "let f (Later next) = next () + next ()"
+  let check def _ imports =
+    let ops = scheduled def.entry
+    Expect.all [
+      Expect.isTrue "both calls can borrow the same parameter" (List.length (List.filter (resumed true) ops) = 2 && not (List.any opened ops)),
+      Expect.isTrue "no environment copy" (not (List.member "fai_make_closure" imports))
+    ]
+  inspect source check
+
+let conditional _ =
+  let check def _ imports =
+    let ops = scheduled def.entry
+    Expect.all [
+      Expect.isTrue "the original caller holds the owner" (List.member true def.entry.signature.borrowed && List.any (resumed true) ops),
+      Expect.isTrue "skipping a call requires no reference count work" (not (List.any opened ops || List.member "fai_dup" imports))
+    ]
+  inspect (pending ++ "let f (Later work) take = if take then work () else 0") check
+
+let escape use = ordinary (delay ++ "let f n = Later (fun _ -> n)\n" ++ use)
+
+let discard _ =
+  inspect (pending ++ "let f (Later unused) = 42") (fun def _ imports ->
+    Expect.isTrue "the unused field needs no reconstruction" (not (List.any (resumed false) (operations def.entry)) && not (List.member "fai_make_closure" imports)))
+
+let malformed change =
+  let check def _ _ =
+    let action step =
+      match step with
+      | Owned.Eval ({ op = Anf.Suspend name tag i args | _ } as b) storage ->
+        Owned.Eval { b with op = change name tag i args } storage
+      | _ -> step
+    let alter b = { b with steps = List.map action b.steps }
+    let entry = def.entry
+    let broken = { def with entry = { entry with blocks = List.map alter entry.blocks } }
+    Expect.isTrue "an invalid state cannot reach emission" (OwnershipVerify.check broken = Err "invalid argument or result representation" && Result.isErr (NativeBatch.emit broken))
+  inspect (width 2) check
+
+let swapped _ =
+  let check def _ _ =
+    let change step =
+      match step with
+      | Owned.Eval ({ op = Anf.Resume name loan owner arg | _ } as b) storage ->
+        Owned.Eval { b with op = Anf.Resume name loan arg owner } storage
+      | _ -> step
+    let alter b = { b with steps = List.map change b.steps }
+    let entry = def.entry
+    let broken = { def with entry = { entry with blocks = List.map alter entry.blocks } }
+    Expect.isTrue "the Unit argument is never the callee" (OwnershipVerify.check broken = Err "invalid argument or result representation" && Result.isErr (NativeBatch.emit broken))
+  inspect (pending ++ "let f (Later k) = k ()") check
+
+let limit _ =
+  let values = String.join ", " (List.map (const "1") (List.range 0 2048))
+  escape ("let g (Later next) = [next (), " ++ values ++ "]")
+
+let loop _ =
+  let code =
+    "type State = First Int | Pair Int Int | Waiting (Unit -> Int)\nlet start x = Waiting (fun _ -> x)\nlet f state = match state with | First x -> if x = 0 then x else f (Pair x x) | Pair a b -> f (First (a - b)) | Waiting _ -> 0"
+  let recur b =
+    match b.exit with
+    | Anf.Recur _ -> true
+    | _ -> false
+  let check def control _ =
+    Expect.isTrue "only the fixed-width control may pre-load every arm" (List.any recur def.entry.blocks && not (List.any recur control.entry.blocks))
+  inspect code check
+
+let privateValue expression =
+  let source =
+    pending ++ "let f p a b =\n  let state = " ++ expression ++ "\n  let (Later call) = state\n  call ()"
+  let check def _ imports =
+    let ops = operations def.entry
+    let part op =
+      match op with
+      | Anf.Part _ 0 -> true
+      | _ -> false
+    Expect.all [
+      Expect.isTrue "the private function can pass through a register" (List.any part ops),
+      Expect.isTrue "no state cell survives" (not (List.any opened ops || List.member "fai_make_compact1" imports))
+    ]
+  inspect source check
+
+let hold _ =
+  let source = pending ++ "let f g =\n  let (Later work) = Later g\n  fun u -> work u"
+  inspect source (fun def _ _ ->
+    Expect.isTrue "a lifted reader must receive the original wrapper" (List.any opened (operations def.entry) && List.any (resumed true) (List.concatMap scheduled (Dict.values def.lambdas))))
+
+let emitted run =
+  let object key =
+    match key with
+    | FunctionalBackend.Object id -> [Global.text id]
+    | _ -> []
+  List.sort (List.concatMap object run.trace.runs)
+
+let revisions _ =
+  let put name source db =
+    FunctionalBackend.put name (Bytes.fromString ("module " ++ name ++ "\n" ++ source)) db
+  let make body =
+    "public opaque type TaskStep = | Waiting (Unit -> Int)\npublic next : TaskStep -> Int\nlet next (Waiting k) = k ()\npublic create : Int -> Int -> TaskStep\nlet create x b =\n  let a = x + b\n  Waiting (fun _ -> " ++ body ++ ")"
+  let use = "let run a b = Source.next (Source.create a b)"
+  let empty = put "Client" use (FunctionalBackend.empty 4096)
+  let compile body db =
+    let changed = put "Source" (make body) db
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["Source", "Client"] changed
+  let start = compile "a + 1" empty
+  let warm = compile "a + 1" start.db
+  let edited = compile "a + 2" warm.db
+  let wider = compile "a + b" edited.db
+  let error = compile "a + true" wider.db
+  let repair = compile "a + b" error.db
+  let restored = compile "a + 1" repair.db
+  let retained = compile "a + 1" start.db
+  Expect.all [
+    Expect.isTrue "warm and retained readers need no work" (List.isEmpty start.output.diagnostics && warm.trace.runs = [] && retained.trace.runs = []),
+    Expect.isTrue "the body edit is local" (emitted edited = [
+      "Source.create"
+    ] && edited.output = (compile "a + 2" empty).output),
+    Expect.equal identity "Source.create" (String.join ", " (emitted wider)),
+    Expect.isTrue "the reader supports a new capture without recompilation" (wider.output = (compile "a + b" empty).output),
+    Expect.isTrue "an invalid producer publishes no objects" (not (List.isEmpty error.output.diagnostics) && Dict.isEmpty error.output.objects && error.output = (compile "a + true" empty).output),
+    Expect.isTrue "repair and revert agree with both snapshots" (repair.output = wider.output && restored.output = start.output && retained.output = start.output)
+  ]
+
+let changedUse _ =
+  let input tail = pending ++ "let f (Later step) = step ()\n" ++ tail
+  let build tail db =
+    let source = Bytes.fromString ("module M\n" ++ input tail)
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] (FunctionalBackend.put "M" source db)
+  let empty = FunctionalBackend.empty 4096
+  let initial = build "let g n = n" empty
+  let exposed = build "let g (Later step) = step" initial.db
+  let warm = build "let g (Later step) = step" exposed.db
+  let repaired = build "let g n = n" warm.db
+  let changed name = Dict.get name initial.output.objects <> Dict.get name exposed.output.objects
+  Expect.all [
+    Expect.isTrue "the scope is valid" (List.isEmpty initial.output.diagnostics && List.isEmpty exposed.output.diagnostics),
+    Expect.isTrue "every affected producer and reader changes together" (changed "M.make" && changed "M.f"),
+    Expect.isTrue "a newly escaping projection agrees with a fresh compilation" (exposed.output = (build "let g (Later step) = step" empty).output),
+    Expect.isTrue "no work in the same revision" (warm.trace.runs = []),
+    Expect.isTrue "removing the escape restores the compact program" (repaired.output = initial.output)
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "suspended constructor fields" [
+  Test.test "one capture travels with its entry" (fun _ -> stored 1 (width 1)),
+  Test.test "the largest uniform environment fits a compact header" (fun _ -> stored 14 (width 14)),
+  Test.test "a wider environment retains its closure" (fun _ -> ordinary (width 15)),
+  Test.property "each environment preserves every saved operand in order" Test.int environments,
+  Test.test "a generic value can be captured" (fun _ ->
+    stored 1 "type Deferred 'a = | Get (Unit -> 'a)\nlet f x = Get (fun _ -> x)"),
+  Test.test "a transparent alias can describe the suspended function" (fun _ ->
+    stored 1 "type Request 'a = Unit -> 'a\ntype Task = | Get (Request Int)\nlet f x = Get (fun _ -> x)"),
+  Test.test "an unrelated binding can shadow the action name" (fun _ ->
+    stored 1 (width 1 ++ "\nlet g (Later next) =\n  let n = next ()\n  let next = n + 1\n  next")),
+  Test.test "an open effect row belongs to the stored computation" (fun _ ->
+    stored 2 "type Step 'a 'e = | Wait (Unit -> 'a / 'e)\nlet f advance seed = Wait (fun _ -> advance seed)"),
+  Test.test "a capture-free function keeps its permanent entry" (fun _ ->
+    ordinary (delay ++ "let f x = Later (fun _ -> 42)")),
+  Test.test "a function argument remains first class" (fun _ ->
+    ordinary (delay ++ "let f next = Later next")),
+  Test.test "families with only dynamic builders keep ordinary calls" (fun _ ->
+    ordinary (delay ++ "let make work = Later work\nlet f (Later work) = work ()")),
+  Test.test "a constructor visible outside the file may have unseen readers" (fun _ ->
+    ordinary ("public " ++ width 2)),
+  Test.test "an internal constructor can escape to another package member" (fun _ ->
+    ordinary ("internal " ++ width 2)),
+  Test.test "an instantiated type parameter cannot authorize the layout" (fun _ ->
+    ordinary "type Holder 'a = | Hold 'a\nlet f x = Hold (fun u -> if u = () then x else 0)"),
+  Test.test "a non-Unit argument keeps its closure" (fun _ ->
+    ordinary "type Step = | Step (Int -> Int)\nlet f x = Step (fun i -> x + i)"),
+  Test.test "a second field keeps its own release order" (fun _ ->
+    ordinary "type Step = | Step (Unit -> Int) Int\nlet f x = Step (fun _ -> x) 0"),
+  Test.test "a multi-argument body can return a partial application" (fun _ ->
+    ordinary "type Step = | Step (Unit -> Int -> Int)\nlet f x = Step (fun _ i -> x + i)"),
+  Test.test "an immediate pull retains the ordinary callable path" read,
+  Test.test "a nested suspension keeps a single-use action in its environment" captured,
+  Test.test "two calls share the action" twice,
+  Test.test "a conditional call can use a borrowed state on one path" conditional,
+  Test.test "a returned projection keeps a shared function" (fun _ ->
+    escape "let g (Later next) = next"),
+  Test.test "a stored projection keeps a shared function" (fun _ ->
+    escape "let g (Later next) = (next, next ())"),
+  Test.test "a captured escape keeps a shared function" (fun _ ->
+    escape "let g (Later next) = fun _ -> next"),
+  Test.test "passing the callback to an unknown function preserves its ABI" (fun _ ->
+    escape "let g k (Later next) = k next"),
+  Test.test "a locally aliased callback uses its ordinary convention" (fun _ ->
+    escape "let g (Later next) =\n  let k = next\n  k ()"),
+  Test.test "immediate constructor elimination keeps the original function" (fun _ ->
+    escape "let g x = match Later (fun _ -> x) with | Later call -> call ()"),
+  Test.test "an or-pattern can bind an action from either constructor" (fun _ ->
+    ordinary "type Delay = Later (Unit -> Int) | Other (Unit -> Int)\nlet f n = Later (fun _ -> n)\nlet g x = match x with | Later k | Other k -> k ()"),
+  Test.test "a nested module can expose an enclosing constructor's field" (fun _ ->
+    escape "module Nested =\n  let expose (Later k) = k"),
+  Test.test "a destructured local can expose its suspended field" (fun _ ->
+    escape "let g x =\n  let (Later read) = x\n  read"),
+  Test.test "a lambda parameter can expose its suspended field" (fun _ ->
+    escape "let g = fun (Later read) -> read"),
+  Test.test "a record pattern can expose its suspended field" (fun _ ->
+    escape "let g { item = Later read } = read"),
+  Test.test "a tuple pattern can expose its suspended field" (fun _ ->
+    escape "let g (Later read, _) = read"),
+  Test.test "an unexamined large reader keeps the normal layout" limit,
+  Test.test "a variable-width input cannot be preloaded as a fixed-width loop" loop,
+  Test.test "a private source wrapping a supplied function can disappear" (fun _ ->
+    privateValue "Later a"),
+  Test.test "a choice of two ordinary wrappers can disappear" (fun _ ->
+    privateValue "if p then Later a else Later b"),
+  Test.test "a future call keeps the wrapper when its reader is lifted" hold,
+  Test.test "one unproved alternative does not disable a different constructor" (fun _ ->
+    stored 1 "type Delay = Later (Unit -> Int) | Other (Unit -> Int)\nlet f n = Later (fun _ -> n)\nlet g x = match x with | Later k -> fun _ -> k () | Other k -> k"),
+  Test.test "an unused field stays unforced" discard,
+  Test.test "a different constructor tag cannot own this action" (fun _ ->
+    malformed (fun name tag i args -> Anf.Suspend name (tag + 1) i args)),
+  Test.test "an absent lifted body cannot be called" (fun _ ->
+    malformed (fun name tag i args -> Anf.Suspend name tag (i + 1) args)),
+  Test.test "a missing environment slot prevents emission" (fun _ ->
+    malformed (fun name tag i args -> Anf.Suspend name tag i (List.tail args))),
+  Test.test "an unrelated constructor cannot supply evidence" (fun _ ->
+    malformed (fun _ tag i args -> Anf.Suspend (Global.name "Other" "Later") tag i args)),
+  Test.test "the environment and argument cannot change places after lowering" swapped,
+  Test.test "body and capture changes leave remote readers warm" revisions,
+  Test.test "a new escape invalidates producers and readers in the same revision" changedUse
+]

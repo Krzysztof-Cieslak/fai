@@ -6,7 +6,7 @@ module Reset
 // different, potentially unique owner.
 let parent links binding =
   match binding.op with
-  | Anf.Field source _ _ | Anf.Part source _ | Anf.FieldAt source _ | Anf.Native (DataOp.Get _ _) [source, _] ->
+  | Anf.Field source _ _ | Anf.Part source _ | Anf.FieldAt source _ | Anf.OpenSuspension _ source | Anf.Native (DataOp.Get _ _) [source, _] ->
     Dict.insert binding.id source links
   | _ -> links
 
@@ -67,6 +67,7 @@ type Demand = { reset : Set Int, targets : Dict Int Int }
 
 let barrier op =
   match op with
+  | Anf.Resume _ _ _ _ | Anf.OpenSuspension _ _ -> true
   | Anf.Direct _ _ | Anf.Apply _ _ | Anf.ApplyBorrowed _ _ | Anf.External _ _ | Anf.Intrinsic _ _ | Anf.Native _ _ ->
     true
   | _ -> false

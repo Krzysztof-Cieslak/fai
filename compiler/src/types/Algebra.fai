@@ -23,6 +23,7 @@ internal type Constructor = {
   head : Alternative,
   hidden : Bool,
   scheme : Poly.Ty,
+  suspended : Bool,
   visibility : Ast.Visibility
 }
 
@@ -354,6 +355,7 @@ let constructors definitions declaration target family cases acc =
           head = alternative,
           hidden = declaration.hidden,
           scheme = ty,
+          suspended = false,
           visibility = declaration.visibility
         }
         constructors definitions declaration target family rest (Dict.insert v.name ctor acc)

@@ -348,6 +348,16 @@ fn polymorphic_key_worker() {
             let root = data(1, &[arr(&[imm_int(0)]), function]);
             _ = fai_equal_borrowed(root, root);
         }
+        "suspended-equal" => {
+            let plain = data(2, &[function]);
+            let captured = data(2, &[function, imm_int(2)]);
+            _ = fai_equal_borrowed(plain, captured);
+        }
+        "suspended-order" => {
+            let first = data(2, &[function, imm_int(3), imm_int(4)]);
+            let second = data(2, &[function, imm_int(2)]);
+            _ = fai_compare_borrowed(first, second);
+        }
         "order" => _ = fai_compare_borrowed(function, imm_int(0)),
         _ => panic!("unknown operation"),
     }
@@ -388,6 +398,32 @@ fn equality_rejects_a_function_even_under_identical_roots() {
 #[test]
 fn ordering_rejects_a_function_before_reading_its_payload() {
     check_function_error("order", "equality/ordering");
+}
+
+#[cfg(not(miri))]
+#[test]
+fn comparing_a_plain_and_captured_suspension_reaches_the_function() {
+    check_function_error("suspended-equal", "equality/ordering");
+}
+
+#[cfg(not(miri))]
+#[test]
+fn ordering_suspensions_cannot_observe_the_number_of_captures() {
+    check_function_error("suspended-order", "equality/ordering");
+}
+
+#[test]
+fn different_constructor_tags_skip_suspended_functions() {
+    let _guard = lock();
+    let before = live_count();
+    let function = (&raw const FAI_INT_SUB_CLOSURE) as usize as Value;
+    let a = data(0, &[function, imm_int(1)]);
+    let b = data(1, &[function]);
+    assert!(!values_equal(a, b));
+    assert!(values_compare(a, b).is_lt());
+    fai_drop(a);
+    fai_drop(b);
+    assert_eq!(live_count(), before);
 }
 
 #[test]

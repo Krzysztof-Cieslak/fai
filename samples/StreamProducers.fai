@@ -1,0 +1,25 @@
+module StreamProducers
+
+/// Count pulses starting at zero. Only the requested prefix of the
+/// unbounded source is needed, even for a zero or negative count.
+public pulses : Int -> Stream Int 'e
+let pulses count = Stream.take count (Stream.iterate (fun n -> n + 1) 0)
+example: Stream.toList (pulses 4) = Ok [0, 1, 2, 3]
+example: Stream.head (pulses (-1)) = Ok None
+
+/// An infinite supply of one value can label any finite source.
+public label : 'a -> Stream 'b 'e -> Stream ('b * 'a) 'e
+let label name readings = Stream.zip readings (Stream.repeat name)
+example: Stream.toList (label "west" (pulses 2)) = Ok [(0, "west"), (1, "west")]
+
+let agree n =
+  let expected = Ok (List.range 0 n)
+  Stream.toList (Stream.range 0 n) = expected && Stream.toList (pulses n) = expected && Stream.toList (Stream.fromArray (Array.range 0 n)) = expected
+forall n: agree (Int.and n 127)
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let display (number, name) = name ++ ": " ++ Int.toString number
+  let lines = Stream.map display (label "west" (pulses 4))
+  let _ = Stream.toStdoutLines rt lines
+  ()

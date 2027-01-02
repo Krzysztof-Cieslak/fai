@@ -1,0 +1,30 @@
+module LazyTreeTraversal
+
+public type Tree =
+  | Leaf Int
+  | Branch Tree Tree
+
+// The stack contains the subtrees still to visit. Stop on the first
+// leaf and wait for the consumer to ask for another one.
+let descend work =
+  match work with
+  | [] -> Stream.empty
+  | Leaf n :: rest -> Stream.cons n (Stream.defer (fun _ -> descend rest))
+  | Branch left right :: rest -> descend (left :: right :: rest)
+
+public leaves : Tree -> Stream Int 'e
+let leaves tree = Stream.defer (fun _ -> descend [tree])
+example: Stream.head (leaves (Branch (Leaf 4) (Leaf 7))) = Ok (Some 4)
+
+let visit tree =
+  match tree with
+  | Leaf n -> [n]
+  | Branch l r -> List.append (visit l) (visit r)
+forall tree: Stream.toList (leaves tree) = Ok (visit tree)
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let tree = Branch (Branch (Leaf 4) (Leaf 7)) (Leaf 12)
+  let first = Stream.take 2 (leaves tree)
+  let _ = Stream.toStdoutLines rt (Stream.map Int.toString first)
+  ()

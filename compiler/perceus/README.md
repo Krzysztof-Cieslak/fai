@@ -27,6 +27,17 @@ Each test observes the existence of a file inside its own temporary
 directory. The file belongs to an `Io.Temporary` whose last reference
 removes it. Checks before and after a call, overwrite, branch or channel
 transfer independently detect a premature release and a retained owner.
+
+[PullSourceTests](tests/PullSourceTests.fai) counts all fresh cells and
+requested bytes for a resumable calculation, a range consumed through
+`Stream.uncons`, and a filter/map/fold pipeline. The bounds include the
+replacement states, result wrappers and any lost reuse. A second traversal
+retains an infinite source while consuming two finite prefixes. An array of
+32,768 first-class projections must still share one environment.
+`LifetimeTests` checks last use in a supplied partial application, a
+captured action across cancellation and the release of an abandoned tail.
+`OrderTests` checks repeated calls, rejection order and failure after a prefix.
+
 In a private map, the second callback can see that the first payload
 has already been released. With a retained input the same payload must
 remain live. [OrderTests](tests/OrderTests.fai) records the order of

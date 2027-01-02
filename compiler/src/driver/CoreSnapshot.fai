@@ -145,6 +145,7 @@ let target value =
     ty ctor.scheme,
     ty ctor.declared,
     bool ctor.hidden,
+    bool ctor.suspended,
     visibility ctor.visibility
   ]
   | FunctionInfo.Missing why -> tag "missing" [text why.code, text why.message]
@@ -168,6 +169,7 @@ let view typed =
     ("parameterizedResults", array (List.map ty (Set.toList typed.layouts.parameterizedResults))),
     ("boxed", array (List.map text (Set.toList typed.layouts.boxed))),
     ("hashTables", array (List.map text typed.layouts.hashTables)),
+    ("suspensions", table number global typed.layouts.suspensions),
     ("types", array (List.map ty types)),
     ("terms", names typed.types),
     ("locals", names typed.locals),

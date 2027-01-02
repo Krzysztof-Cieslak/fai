@@ -7,6 +7,7 @@ module LocalCells
 type Shape = { tag : Int, width : Int }
 
 type Uses = {
+  actions : Dict Int Int,
   blocked : Set Int,
   converted : Set Int,
   incoming : Dict Int (List Int),
@@ -16,6 +17,7 @@ type Uses = {
 }
 
 let empty = {
+  actions = Dict.empty,
   blocked = Set.empty,
   converted = Set.empty,
   incoming = Dict.empty,
@@ -54,8 +56,31 @@ let observe repr state binding =
       exclude state [base]
     else
       { state with observed = Dict.insert base width state.observed }
+  | Anf.OpenSuspension _ base ->
+    if Dict.getOr 1 base state.observed <> 1 then
+      exclude state [base]
+    else
+      { state with
+        actions = Dict.insert binding.id base state.actions,
+        observed = Dict.insert base 1 state.observed
+      }
+  | Anf.Resume _ _ _ arg -> exclude state [arg]
   | Anf.Tag _ _ -> state
   | _ -> exclude state (Anf.inputs binding.op)
+
+// Only Make supplies a known ordinary function. If its reader leaves
+// this function (including in a capture), that reader still expects a
+// whole state. Otherwise each Resume can apply the original field.
+let retained uses =
+  let check action base blocked =
+    if Set.member action uses.blocked || Set.member action uses.sent then
+      Set.insert base blocked
+    else
+      blocked
+  if Dict.isEmpty uses.actions then
+    uses
+  else
+    { uses with blocked = Dict.foldl check uses.blocked uses.actions }
 
 // Every predecessor of a single-argument join must deliver the same
 // shape. A shared producer or another use of the joined value prevents
@@ -95,13 +120,20 @@ let join uses known block =
         known
   | _ -> known
 
-rewrite : Dict Int Shape -> Anf.Binding -> Anf.Binding
-let rewrite known binding =
+rewrite : Dict Int Int -> Dict Int Shape -> Anf.Binding -> Anf.Binding
+let rewrite actions known binding =
   match binding.op with
   | Anf.Make _ fields ->
     if Dict.member binding.id known then { binding with op = Anf.Pack fields } else binding
   | Anf.Field base index _ ->
     if Dict.member base known then { binding with op = Anf.Part base index } else binding
+  | Anf.OpenSuspension _ base ->
+    if Dict.member base known then { binding with op = Anf.Part base 0 } else binding
+  | Anf.Resume _ _ action arg ->
+    match Dict.get action actions with
+    | Some base ->
+      if Dict.member base known then { binding with op = Anf.Apply action [arg] } else binding
+    | None -> binding
   | Anf.Tag base layout ->
     match Dict.get base known with
     | None -> binding
@@ -129,13 +161,15 @@ let optimize fn =
     else
       let boundary known block = List.foldl (converted fn.repr) known block.bindings
       let initial = { empty with converted = List.foldl boundary Set.empty fn.blocks }
-      let uses = List.foldl (inspect fn.repr) initial fn.blocks
+      let uses = retained (List.foldl (inspect fn.repr) initial fn.blocks)
       let candidates = Dict.filter (local uses) uses.made
       let known = List.foldl (join uses) candidates fn.blocks
       if Dict.isEmpty known then
         fn
       else
-        let rewriteBlock block = { block with bindings = List.map (rewrite known) block.bindings }
+        let rewriteBlock block = { block with
+          bindings = List.map (rewrite uses.actions known) block.bindings
+        }
         let replace id shape repr = Dict.insert id (Anf.Fields shape.width) repr
         let retain acc binding =
           match binding.op with

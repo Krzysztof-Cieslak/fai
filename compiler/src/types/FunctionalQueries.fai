@@ -43,6 +43,7 @@ internal type Key =
   | Check String
   | Preview String String Key
   | TestLocations String
+  | SuspensionReaders Global.Name
 
 internal type Report = {
   discarded : Dict Global.Name (List Syntax.Issue),
@@ -90,6 +91,7 @@ internal type Value =
   | GeneratorTable ArbitraryGraph.Overrides
   | Reported Report
   | Sites (Dict String String)
+  | CallOnly Bool
 
 internal type Step = Query.Step ScalarQueries.Input Key ScalarQueries.Setting Value
 
@@ -1081,13 +1083,36 @@ let layoutFacts requested result =
   | Defined table -> Query.Done (Proven (PlainData.resolve table requested))
   | _ -> Query.Done result
 
+// Keep the file-wide decision independent of any producer's capture
+// count. Rebuild binder evidence only for the individual represented body.
+let readers name result =
+  match result with
+  | Collected file -> Query.Done (CallOnly (Suspension.local name file))
+  | _ -> Query.Done (CallOnly false)
+
+let storage typed facts remaining =
+  match remaining with
+  | [] -> Query.Done (Checked { typed with layouts = facts })
+  | ctor :: rest ->
+    let name = ctor.head.name
+    let proceed answer =
+      match answer with
+      | CallOnly true ->
+        let target = FunctionInfo.Variant { ctor with suspended = true }
+        let next = { typed with targets = Dict.insert name target typed.targets }
+        let add table slot = Dict.insert slot name table
+        let slots = List.foldl add facts.suspensions (Suspension.slots name typed.body)
+        storage next { facts with suspensions = slots } rest
+      | _ -> storage typed facts rest
+    Query.Demand (SuspensionReaders name) proceed
+
 let physical definition result =
   match result with
   | Layouts aliases ->
     let typed = TestSite.annotate (PhysicalTypes.apply aliases definition)
     Query.Demand (LayoutFacts (PlainData.requests typed)) (fun answer ->
       match answer with
-      | Proven facts -> Query.Done (Checked { typed with layouts = facts })
+      | Proven facts -> storage typed facts (Suspension.candidates typed.targets)
       | _ -> Query.Done answer)
   | _ -> Query.Done result
 
@@ -1378,6 +1403,7 @@ let evaluate key =
   | Typed id -> Query.Demand (Component id) (typed id)
   | Representations -> Query.Demand Catalog layouts
   | LayoutFacts requested -> Query.Demand Catalog (layoutFacts requested)
+  | SuspensionReaders name -> Query.Demand (Module name.scope) (readers name)
   | Represented id -> Query.Demand (Typed id) represented
   | Check path -> Query.Demand (File path) (check path)
 

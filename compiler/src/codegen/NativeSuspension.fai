@@ -1,0 +1,53 @@
+module NativeSuspension
+
+// A unary constructor can still contain an ordinary function, including
+// a partial application or a function supplied by a different module.
+// A larger cell owns a permanent entry and the lifted environment.
+let load base offset = Flow.emit Machine.I64 (Machine.Load Machine.I64 base offset)
+
+let parameter label = Option.withDefault (-1) (List.head label.params)
+
+internal make : Int -> Int -> List Int -> Option Int -> Flow.Builder -> NativeOps.Emission
+let make tag index captures token builder =
+  let (entry, next) = NativeOps.address (NativeLayout.lambdaCell index) builder
+  NativeOps.data tag (entry :: captures) token next
+
+let select owner packed plain builder =
+  let (header, a) = Flow.emit Machine.I64 (Machine.AtomicLoad owner) builder
+  let (entry, b) = load owner 8 a
+  let (multiple, c) =
+    // The compact bit is set in both layouts. Compare the field count
+    // without including the constructor tag or reference count.
+    Flow.emit Machine.I8 (Machine.Imm Machine.AtLeast header (NativeLayout.header 0 2 - 1)) b
+  (entry, header, Flow.enter packed (Flow.branch multiple packed plain c))
+
+// All children of a permanent cell are themselves permanent. The
+// original atomic header read is sufficient to transfer this field.
+let take owner header builder =
+  let (transfer, a) = Flow.reserve [] builder
+  let (ready, b) = Flow.reserve [] a
+  let (bit, c) = Flow.emit Machine.I64 (Machine.Imm Machine.BitAnd header NativeLayout.immortal) b
+  let (dynamic, d) = Flow.emit Machine.I8 (Machine.Imm Machine.Equal bit 0) c
+  let e = Flow.enter transfer (Flow.branch dynamic transfer ready d)
+  let sig = Machine.signature "fai_take_fields" [Machine.I64] []
+  let (_, f) = Flow.apply [] (Machine.Call sig [owner]) e
+  Flow.enter ready (Flow.jump ready [] f)
+
+// The lifted entry borrows its environment through return. The one-field
+// path transfers its function before applying it, so its last use can still
+// release a partial application's saved arguments inside the call.
+internal resume : Bool -> Int -> Int -> Flow.Builder -> NativeOps.Emission
+let resume borrowed owner arg builder =
+  let (packed, a) = Flow.reserve [] builder
+  let (plain, b) = Flow.reserve [] a
+  let (done, c) = Flow.reserve [Machine.I64] b
+  let (entry, header, d) = select owner packed plain c
+  let (code, e) = load entry 24 d
+  let (env, f) = Flow.emit Machine.I64 (Machine.Imm Machine.Add owner 16) e
+  let (ptr, g) = NativeOps.spill [arg] f
+  let invoke = Machine.Indirect code [Machine.I64, Machine.I64] [Machine.I64] [env, ptr]
+  let (value, h) = Flow.emit Machine.I64 invoke g
+  let i = Flow.enter plain (Flow.jump done [value] (if borrowed then h else NativeOps.drop owner h))
+  let j = if borrowed then i else take owner header i
+  let (result, k) = NativeOps.apply borrowed entry [arg] j
+  (parameter done, Flow.enter done (Flow.jump done [result] k))

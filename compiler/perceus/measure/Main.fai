@@ -349,6 +349,7 @@ let select key =
     MapOwners.select,
     OrderedUpdates.select,
     Persistent.select,
+    PullSources.select,
     TreeTraversal.select,
     ReturnContexts.select,
     ReturnForest.select,

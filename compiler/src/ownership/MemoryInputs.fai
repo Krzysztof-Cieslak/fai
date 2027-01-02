@@ -63,7 +63,7 @@ let temporary fn ops bindings =
       else
         let safe = remove (Anf.inputs b.op) known
         match b.op with
-        | Anf.Direct _ _ | Anf.Apply _ _ | Anf.ApplyBorrowed _ _ | Anf.External _ _ | Anf.Intrinsic _ _ | Anf.Native _ _ ->
+        | Anf.Direct _ _ | Anf.Apply _ _ | Anf.ApplyBorrowed _ _ | Anf.Resume _ _ _ _ | Anf.External _ _ | Anf.Intrinsic _ _ | Anf.Native _ _ ->
           (Set.difference safe live, live)
         | _ -> (safe, if Set.member b.id owned then Set.insert b.id live else live)
   let block known b =
@@ -89,7 +89,8 @@ let exposed calls fn temporaryFields known step =
       known
     else
       match op with
-      | Anf.Field base _ _ | Anf.FieldAt base _ | Anf.Part base _ -> Set.insert base known
+      | Anf.Field base _ _ | Anf.FieldAt base _ | Anf.Part base _ | Anf.OpenSuspension _ base ->
+        Set.insert base known
       | Anf.Native (DataOp.Get DataOp.ImmediateSlot _ | DataOp.TakeSlot DataOp.ImmediateSlot _) _ ->
         known
       | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_bytes_is_utf8_borrowed" | _ }) _ ->
@@ -161,6 +162,9 @@ let sizes fn table binding =
   | Anf.Make tag fields ->
     let n = List.length fields
     save n (MemoryEffects.cellBytes tag n (NativeLayout.bitmap fn.repr fields))
+  | Anf.Suspend _ tag _ captures ->
+    let n = 1 + List.length captures
+    save n (MemoryEffects.cellBytes tag n 0)
   | Anf.Update base _ _ ->
     // Updating several labels lowers to successive single-slot writes.
     // Through eight fields every replacement bitmap still fits the header.

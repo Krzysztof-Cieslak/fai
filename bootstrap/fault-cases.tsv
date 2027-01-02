@@ -306,6 +306,9 @@ StateLayoutTests	test	a Float state keeps a uniform result
 StateLayoutTests	test	a generic state keeps a uniform result
 StateLayoutTests	test	two register results and a first-class bridge
 SumLayoutTests	test	user type named Result
+SuspensionTests	test	a returned projection keeps a shared function
+SuspensionTests	property	each environment preserves every saved operand in order
+SuspensionTests	test	the largest uniform environment fits a compact header
 SyntaxLawTests	property	token positions agree with lines and scalar columns
 TailCellTests	test	two cells share the head and link outermost first
 TreeScanTests	test	a scalar tree search borrows either child and returns an owned option

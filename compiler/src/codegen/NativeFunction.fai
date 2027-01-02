@@ -244,6 +244,11 @@ let operation ctx state binding reuse =
       let mask = NativeLayout.bitmap ctx.fn.original.repr fields
       one (NativeOps.dataWith mask tag (List.map reg fields) reuse builder)
   | Anf.GlobalValue id -> one (NativeOps.address (NativeLayout.closureName id) builder)
+  | Anf.Suspend _ tag index captures ->
+    one (NativeSuspension.make tag index (List.map reg captures) reuse builder)
+  | Anf.OpenSuspension _ owner -> one (reg owner, builder)
+  | Anf.Resume _ borrowed owner arg ->
+    one (NativeSuspension.resume borrowed (reg owner) (reg arg) builder)
   | Anf.Closure index captures ->
     match Dict.get index ctx.definition.lambdas with
     | None -> ([], builder)
