@@ -209,6 +209,65 @@ fn deep_pending_siblings_drain_iteratively_through_spilled_storage() {
     assert_eq!((crate::live_count(), crate::live_bytes()), before);
 }
 
+fn with_permanent_heads(mut tail: crate::Value) -> crate::Value {
+    let entry = (&raw const crate::FAI_INT_SUB_CLOSURE) as usize as crate::Value;
+    for _ in 0..4096 {
+        // SAFETY: each cell owns a permanent function and the previous tail.
+        tail = unsafe { crate::fai_make_data(1, 2, [entry, tail].as_ptr()) };
+    }
+    tail
+}
+
+#[test]
+fn releasing_a_chain_with_permanent_entries_keeps_its_work_inline() {
+    let _guard = crate::tests::lock();
+    let before = (crate::live_count(), crate::live_bytes());
+    let mut work = DropWork::new();
+    work.push(with_permanent_heads(crate::make_str("last")));
+    crate::drain(&mut work);
+    assert_eq!((crate::live_count(), crate::live_bytes()), before);
+    assert_eq!(work.spill.capacity(), 0);
+}
+
+#[test]
+fn publishing_a_chain_with_permanent_entries_keeps_its_work_inline() {
+    let _guard = crate::tests::lock();
+    let before = (crate::live_count(), crate::live_bytes());
+    let leaf = crate::make_str("retained");
+    let root = with_permanent_heads(crate::fai_dup(leaf));
+    let mut work = DropWork::new();
+    // SAFETY: the root keeps all queued children alive throughout publication.
+    unsafe {
+        crate::mark_shared_one(crate::as_obj(root), &mut work);
+        while let Some(value) = work.pop() {
+            crate::mark_shared_one(crate::as_obj(value), &mut work);
+        }
+        assert_ne!(crate::header_word(crate::as_obj(leaf)) & crate::MT_FLAG, 0);
+    }
+    crate::fai_drop(root);
+    assert_eq!(crate::read_string(leaf), b"retained");
+    crate::fai_drop(leaf);
+    assert_eq!((crate::live_count(), crate::live_bytes()), before);
+    assert_eq!(work.spill.capacity(), 0);
+}
+
+#[test]
+fn a_deep_chain_still_releases_each_counted_shared_sibling() {
+    let _guard = crate::tests::lock();
+    let before = (crate::live_count(), crate::live_bytes());
+    let leaf = crate::fai_mark_shared(crate::make_str("shared"));
+    let mut root = crate::FAI_UNIT;
+    for _ in 0..4 * DROP_INLINE {
+        let fields = [crate::fai_dup(leaf), root];
+        // SAFETY: both initialized words transfer an owner or an immediate.
+        root = unsafe { crate::fai_make_data(1, 2, fields.as_ptr()) };
+    }
+    crate::fai_drop(root);
+    assert_eq!(crate::read_string(leaf), b"shared");
+    crate::fai_drop(leaf);
+    assert_eq!((crate::live_count(), crate::live_bytes()), before);
+}
+
 #[test]
 fn a_compact_chain_ending_in_bytes_needs_no_worklist() {
     assert_direct(|| {

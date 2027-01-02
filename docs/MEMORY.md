@@ -98,6 +98,13 @@ retired; IDs are not reused).
   A structural comparison checks tags first, then reaches the function
   diagnostic even when the two environments have different widths.
 
+  A chain of single-capture actions needs only its next child during
+  publication or destruction. Queuing the permanent entry at every link
+  would make the native worklist grow with the chain. At the end of the
+  inline buffer, check compact children for immortality before queuing
+  them, leaving room for the next counted child. Shared owners still need
+  their individual reference-count operations in the original order.
+
   [First-Order Laziness](https://doi.org/10.1145/3747530) motivates
   representing suspended work as data. Fai retains explicit demand and
   repeats the computation on each invocation. A shared pure stream can

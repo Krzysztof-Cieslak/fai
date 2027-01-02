@@ -55,6 +55,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   keep suspended work in one cell, avoiding a separate closure per step.
   The same optimization applies to eligible private and opaque constructors
   in user code. Each pull still runs its effects on demand.
+  Passing a chain of these states between tasks or abandoning it keeps
+  temporary storage for permanent function entries bounded.
   See [StreamDemand](samples/StreamDemand.fai) and
   [BudgetedSearch](samples/BudgetedSearch.fai).
 - A tail-recursive function that switches between differently sized
