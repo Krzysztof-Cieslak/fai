@@ -263,6 +263,17 @@ let loopFields _ =
   } source (fun on off ->
     on.lowered = off.lowered && on.owned.signature = off.owned.signature && group on && not (group off))
 
+let suspensions _ =
+  let source = "type T = | Wait (Unit -> Int)\nlet f x = Wait (fun _ -> x + $)"
+  let saved op =
+    match op with
+    | Anf.Suspend _ _ _ [_] -> true
+    | _ -> false
+  history "no-suspensions" { enabled with
+    suspensions = false
+  } source (fun on off ->
+    count saved on = 1 && count saved off = 0 && not (imports "fai_make_closure" on) && imports "fai_make_closure" off)
+
 let constructors _ =
   let boxed op =
     match op with
@@ -413,6 +424,7 @@ let tests = Test.describe "incremental optimization controls" [
   Test.test "the saved prefix control keeps the ordinary ordered fold" partialListFold,
   Test.test "the immediate application control leaves lowering unchanged" directPrefix,
   Test.test "the loop field control preserves lowering and the public entry" loopFields,
+  Test.test "the suspension control restores the capturing closure" suspensions,
   Test.test "a direct helper expands at its call" inline,
   Test.test "an Int cursor and owned list have a separate return control" intState,
   Test.test "a recursive map links its output spine instead of calling itself" recursive,

@@ -222,6 +222,15 @@ tests : Test.Suite Test.Context { }
 let tests = Test.describe "memory bounds and evidence" [
   Test.test "scalar operations need no storage" (fun _ ->
     source "let f n = n + 1" (fun report -> report.cost = MemoryCost.zero)),
+  Test.test "a suspended computation pays for its entry and both environment words" (fun _ ->
+    source "type Delay = | Wait (Unit -> Bool)\nlet f a b = Wait (fun _ -> if a then b else false)" (fun report ->
+      report.cost.total.always.allocation = once && report.cost.total.always.cells = once && has (MemoryCost.FreshCell 32) report && not (has (MemoryCost.HeapClosure 64) report))),
+  Test.test "a suspension reader includes the unknown work of the callback" (fun _ ->
+    source "type Delay = | Wait (Unit -> Bool)\nlet save x = Wait (fun _ -> x)\nlet f (Wait k) = k ()" (fun report ->
+      report.cost.total.always.allocation = MemoryCost.Unknown)),
+  Test.test "an exposed function keeps its heap cost alongside its wrapper" (fun _ ->
+    source "type Delay = | Wait (Unit -> Bool)\nlet expose (Wait k) = k\nlet f x = Wait (fun _ -> x)" (fun report ->
+      has (MemoryCost.HeapClosure 56) report && has (MemoryCost.FreshCell 16) report && report.cost.total.always.allocation = MemoryCost.AtMost 2)),
   Test.test "a unique spine is sufficient for reversal" (fun _ ->
     source reverse (fun report ->
       conditional report && report.cost.total.unique.deallocation = MemoryCost.NoneFreed && has (MemoryCost.UniqueCell 1 24 MemoryCost.Spine) report)),

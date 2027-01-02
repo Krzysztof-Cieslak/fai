@@ -181,6 +181,7 @@ let link block =
 let width repr maximum binding =
   let n =
     match binding.op with
+    | Anf.Suspend _ _ _ args -> 1 + List.length args
     | Anf.Make _ args | Anf.Closure _ args | Anf.Apply _ args | Anf.ApplyBorrowed _ args ->
       List.length args
     | Anf.Box id | Anf.Encode id -> widthOf (Dict.getOr Anf.Word id repr)

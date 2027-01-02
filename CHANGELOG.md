@@ -51,6 +51,12 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `Stream.range`, `iterate`, `unfold` and many stream transformations now
+  keep suspended work in one cell, avoiding a separate closure per step.
+  The same optimization applies to eligible private and opaque constructors
+  in user code. Each pull still runs its effects on demand.
+  See [StreamDemand](samples/StreamDemand.fai) and
+  [BudgetedSearch](samples/BudgetedSearch.fai).
 - A tail-recursive function that switches between differently sized
   constructors of a private union can carry the tag and fields in registers.
   This avoids rebuilding a heap cell on every switch. Stored values,

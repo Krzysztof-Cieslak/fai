@@ -116,6 +116,14 @@ let evaluate ctx binding token =
     | Anf.Direct target args ->
       call ctx target (List.map (MemoryInputs.forward ctx.inputs) args) payment
     | Anf.Apply callee args | Anf.ApplyBorrowed callee args -> apply ctx id callee args
+    | Anf.Suspend _ tag _ captures -> [
+      MemoryCost.Construct (MemoryEffects.cellBytes tag (1 + List.length captures) 0) payment
+    ]
+    | Anf.Resume _ borrowed _ _ ->
+      MemoryCost.Invoke MemoryCost.Other [
+        MemoryCost.Other
+      ] :: (if borrowed then [] else MemoryEffects.release)
+    | Anf.OpenSuspension _ _ -> []
     | Anf.Native DataOp.Unique [array] | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_array_unique" | _ }) [array] | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_array_reverse" | _ }) [array] -> [
       MemoryCost.CopyBuffer (arg array) MemoryCost.WholeBuffer
     ]

@@ -31,8 +31,15 @@ type Build = Anf.Builder
 
 let write = Global.name "$Runtime" "writeLine"
 
-matching : Context -> MatchLower.Context
-let matching ctx = { failure = ctx.failure, keys = ctx.keys, typed = ctx.typed }
+matchingAt : Context -> Anf.Label -> MatchLower.Context
+let matchingAt ctx failure = {
+  failure = failure,
+  keys = ctx.keys,
+  suspensions = ctx.options.suspensions,
+  typed = ctx.typed
+}
+
+let matching ctx = matchingAt ctx ctx.failure
 
 representation : Context -> Int -> Anf.Rep
 let representation ctx site =
@@ -719,6 +726,16 @@ let ordinaryCall ctx names site head args builder =
   let body = ctx.typed.body
   let bare = FunctionalOptimize.bare body head
   match Dict.get bare body.nodes with
+  | Some (Functional.Local slot) ->
+    let actions = ctx.typed.layouts.suspensions
+    if ctx.options.suspensions && not (Dict.isEmpty actions) then
+      match (args, Dict.get slot actions) with
+      | ([unit], Some name) ->
+        let (arg, first) = value ctx names unit builder
+        Anf.add site Anf.Word (Anf.Resume name false (argument names slot) arg) first
+      | _ -> indirect ctx names site head args builder
+    else
+      indirect ctx names site head args builder
   | Some (Functional.WriteLine host) ->
     let (_, first) = value ctx names host builder
     let (arguments, last) = values ctx names args [] first
@@ -753,6 +770,11 @@ let ordinaryCall ctx names site head args builder =
         apply site result (List.drop count inputs) next
   | _ -> indirect ctx names site head args builder
 
+let unary ctx index =
+  match Dict.get index ctx.lambdas with
+  | Some { parameters = [_] | _ } -> List.isEmpty (LocalEvidence.frame ctx.local index).own
+  | _ -> false
+
 applyTarget : Context -> EnvMap -> Int -> Int -> Global.Name -> FunctionInfo.Target -> List Int -> Int -> List Int -> Build -> Int * Build
 let applyTarget ctx names site bare name target args count inputs first =
   match target with
@@ -761,6 +783,19 @@ let applyTarget ctx names site bare name target args count inputs first =
       saturated ctx names site bare name target inputs first
     else
       direct ctx names site bare name target (List.take count inputs) first
+  | FunctionInfo.Variant ({ suspended = true | _ } as ctor) ->
+    match (args, inputs, first.bindings) with
+    | ([source], [arg], { id, op = Anf.Closure index captures | _ } :: rest) ->
+      // Only take the lambda just evaluated for this field. A local
+      // referring to the same closure can have other owners.
+      if ctx.options.suspensions && arg = id && index = FunctionalOptimize.bare ctx.typed.body source && Suspension.fits (List.length captures) && unary ctx index then
+        Anf.add site Anf.Word (Anf.Suspend name ctor.head.tag index captures) { first with
+          bindings = rest,
+          repr = Dict.remove id first.repr
+        }
+      else
+        direct ctx names site bare name target inputs first
+    | _ -> direct ctx names site bare name target (List.take count inputs) first
   | _ -> direct ctx names site bare name target (List.take count inputs) first
 
 concat : Context -> EnvMap -> Int -> Int -> Int -> Build -> Int * Build
@@ -1168,7 +1203,7 @@ let cases ctx names dest input arms builder =
   | [] -> Anf.finish Anf.Trap builder
   | first :: rest ->
     let (failure, a) = if List.isEmpty rest then (ctx.failure, builder) else Anf.reserve [] builder
-    let test = { failure = failure, keys = ctx.keys, typed = ctx.typed }
+    let test = matchingAt ctx failure
     let (locals, b) = selected test names first.pattern input a
     let c = into ctx locals dest first.body b
     if List.isEmpty rest then c else cases ctx names dest input rest (Anf.enter failure c)
@@ -1229,7 +1264,7 @@ let optional ctx names dest input recipe builder =
   let routes = {
     absent = absent,
     arms = selected,
-    context = { failure = absent, keys = ctx.keys, typed = ctx.typed },
+    context = matchingAt ctx absent,
     present = present,
     reps = reps,
     site = input,
@@ -1275,7 +1310,10 @@ let matchResult ctx names dest site arg ok error builder =
 ordinaryChoice : Context -> EnvMap -> Destination -> Int -> List Functional.Arm -> Build -> Build
 let ordinaryChoice ctx names dest input arms builder =
   let simplified =
-    if ctx.options.constructors then FunctionalOptimize.eliminate ctx.typed input arms else None
+    if ctx.options.constructors then
+      FunctionalOptimize.eliminate ctx.options.suspensions ctx.typed input arms
+    else
+      None
   match simplified with
   | Some (ids, patterns, result) ->
     let (args, next) = values ctx names ids [] builder
@@ -1660,7 +1698,7 @@ let merge _ helper targets = Dict.union helper.targets targets
 
 let defined binding =
   match binding.op with
-  | Anf.Closure site _ -> [site]
+  | Anf.Closure site _ | Anf.Suspend _ _ site _ -> [site]
   | _ -> []
 
 let closures fn = List.concatMap (fun block -> List.concatMap defined block.bindings) fn.blocks

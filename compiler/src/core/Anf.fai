@@ -18,6 +18,9 @@ internal type Rep =
 
 internal type Shape = { inputs : List Rep, output : Rep }
 
+// Suspend owns an entry and its captures in a single tagged cell.
+// OpenSuspension transfers that cell into the action's binding. Only
+// Resume can invoke it; the Boolean selects a loan through return.
 internal type Operator =
   | Literal Int
   | Immediate Int
@@ -54,6 +57,9 @@ internal type Operator =
   | Intrinsic FunctionInfo.Intrinsic (List Int)
   | Native DataOp.Code (List Int)
   | External NativeSignature.Call (List Int)
+  | Suspend Global.Name Int Int (List Int)
+  | OpenSuspension Global.Name Int
+  | Resume Global.Name Bool Int Int
 
 internal type Binding = { id : Int, op : Operator, origin : Int }
 
@@ -439,7 +445,9 @@ let inputs op =
   | Arithmetic _ x y | Compare _ x y | Update x _ y -> [x, y]
   | FieldAt base index -> [base, index]
   | UpdateAt base index value -> [base, index, value]
-  | Pack args | Bundle args | Make _ args | Closure _ args | Direct _ args | Intrinsic _ args | Native _ args ->
+  | OpenSuspension _ source -> [source]
+  | Resume _ _ source arg -> [source, arg]
+  | Pack args | Bundle args | Make _ args | Closure _ args | Direct _ args | Intrinsic _ args | Native _ args | Suspend _ _ _ args ->
     args
   | Apply head args | ApplyBorrowed head args -> head :: args
   | External _ args -> args
@@ -476,6 +484,9 @@ let substitute aliases op =
   | UpdateAt base index field -> UpdateAt (one base) (one index) (one field)
   | Direct name args -> Direct name (many args)
   | Closure site args -> Closure site (many args)
+  | Suspend name tag site args -> Suspend name tag site (many args)
+  | OpenSuspension name source -> OpenSuspension name (one source)
+  | Resume name borrowed source arg -> Resume name borrowed (one source) (one arg)
   | Apply head args -> Apply (one head) (many args)
   | ApplyBorrowed head args -> ApplyBorrowed (one head) (many args)
   | Intrinsic code args -> Intrinsic code (many args)

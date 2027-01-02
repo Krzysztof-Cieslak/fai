@@ -298,7 +298,7 @@ let cost n b =
 let compatible input b =
   match b.op with
   | Anf.GlobalValue name -> not (Set.member name input.members)
-  | Anf.Closure _ _ -> false
+  | Anf.Closure _ _ | Anf.Suspend _ _ _ _ | Anf.OpenSuspension _ _ | Anf.Resume _ _ _ _ -> false
   | _ -> true
 
 // The callback is forwarded unchanged and used only as a callee. A

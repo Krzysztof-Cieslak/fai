@@ -917,7 +917,10 @@ Key facts:
   forcing the stored arrow performs `'e`. This is how `Stream 'a 'e` (§13) carries
   its effect. `Stream.fromList` and `Stream.singleton` can hold existing values
   directly; mapping an effectful function over them still delays the effect until
-  consumption. A parameter used as both a type and an effect is `FAI3019`.
+  consumption. Calling the same suspended function twice repeats the work,
+  including effects. A private or opaque constructor can store a unary
+  suspension and its captures together. See `samples/BudgetedSearch.fai`.
+  A parameter used as both a type and an effect is `FAI3019`.
 
 Because effects are explicit, `fai query caps <symbol>` can report exactly which
 capabilities any function transitively reaches.
@@ -2236,9 +2239,14 @@ tail. Prepending to a suspended stream leaves the suspension untouched.
 `fold` consumes an available list directly. `map` and `filter` are lazy even
 over lists: a pull runs only the callbacks needed to produce that element.
 Transformers are pure (`Stream → Stream`) and pass a mid-stream failure through;
-terminal consumers return `Result _ String`, `Err` on the first failure. Consumed
-streams are constant-memory; an I/O handle closes when its stream is dropped
-(reference counting). Consume a stream **linearly** (force each element once).
+terminal consumers return `Result _ String`, `Err` on the first failure.
+`take 0` requests nothing. `iterate` returns the seed before invoking its
+successor. Many producers store the suspended entry and captures in one cell.
+Saving a pure stream or tail allows independent traversals. Repeating a pull
+can run the effects again. Consume an I/O stream **linearly**: after
+`Ok (Some (item, rest))`, continue with `rest`. The final owner of a captured
+handle releases it even when a tail is abandoned. Retaining earlier positions
+can keep their inputs live.
 
 ```
 // construct (qualified Stream.*)
@@ -2258,6 +2266,7 @@ iterate   : ('a -> 'a / 'e) -> 'a -> Stream 'a 'e    // seed first; f runs on la
 map / filter / filterMap / take / takeWhile / drop / dropWhile / append /
 flatMap / zip / zipWith / scan / mapAccum / chunksOf / enumerate / intersperse
 // consumers (effectful; Result _ String)
+uncons : Stream 'a 'e -> Result (Option ('a * Stream 'a 'e)) String / 'e
 fold : ('acc -> 'a -> 'acc / 'e) -> 'acc -> Stream 'a 'e -> Result 'acc String / 'e
 forEach / toList / toArray / drain / length / find / any / all / head / last
 // I/O sources (lazy; open + read errors become Fail; handle closes on drop)

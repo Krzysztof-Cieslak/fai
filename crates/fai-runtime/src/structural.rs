@@ -128,6 +128,16 @@ fn walk<const ORDER: bool>(mut a: Value, mut b: Value, mut kind: u64) -> Orderin
                     return x.tag.cmp(&y.tag);
                 }
                 if x.fields != y.fields {
+                    // A suspended function can share its cell with a variable
+                    // number of captures. Its first logical field is still a
+                    // function, so a comparison must reach the same diagnostic
+                    // before observing either environment's physical width.
+                    if x.fields > 0 && y.fields > 0 && (x.scalars | y.scalars) & 1 == 0 {
+                        // SAFETY: both shapes have an initialized uniform first
+                        // slot and the borrowed roots keep both values live.
+                        comparable_kind(read_i64(as_obj(a), x.offset));
+                        comparable_kind(read_i64(as_obj(b), y.offset));
+                    }
                     return x.fields.cmp(&y.fields);
                 }
                 (

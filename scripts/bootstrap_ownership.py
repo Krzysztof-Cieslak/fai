@@ -151,6 +151,19 @@ def group(op, args, result, types):
     elif op[0] in {"apply", "applyBorrowed"}:
         check(args and result == "word" and all(types[i] == "word" for i in args),
               "application requires a uniform callee, arguments and result")
+    elif op[0] in {"suspend", "openSuspension", "resume"}:
+        check(len(op) >= 2 and isinstance(op[1], list) and len(op[1]) == 2
+              and all(isinstance(s, str) and s for s in op[1])
+              and result == "word" and all(types[i] == "word" for i in args),
+              "suspension needs a named constructor and uniform slots")
+        if op[0] == "suspend":
+            check(len(op) == 4 and type(op[2]) is int and 0 <= op[2] <= 2047
+                  and type(op[3]) is int and op[3] >= 0 and 1 <= len(args) <= 14,
+                  "invalid compact suspension layout")
+        elif op[0] == "resume":
+            check(len(op) == 3 and type(op[2]) is bool and len(args) == 2, "invalid suspension call")
+        else:
+            check(len(op) == 2 and len(args) == 1, "invalid suspension binding")
     elif op[0] == "field":
         check(result in ("word", "float") and [types[i] for i in args] == ["word"],
               "field requires a boxed parent and a valid result")
@@ -217,8 +230,10 @@ def access(op, args, calls):
         return [True, False]
     if name == "applyBorrowed":
         return [True] + [False] * (len(args) - 1)
+    if name == "resume":
+        return [op[2], False]
     if name in {"tagged", "payload", "encode", "decode", "optionCast", "closure", "apply", "make", "pack", "unpack",
-                "update", "updateAt"}:
+                "update", "updateAt", "suspend", "openSuspension"}:
         return [False] * len(args)
     check(name in {"literal", "immediate", "text", "box", "unbox", "empty", "first",
                    "arithmetic", "compare", "negate", "bundle", "component", "tag", "field",
@@ -292,12 +307,52 @@ def steps(block, types, tracked, calls, tokens, blocks=None):
                       "direct call disagrees with the callee layout")
             if token is not None:
                 token = token_id(token)
-                check(op[0] in {"make", "call"}, "unexpected reuse token consumer")
-                width = len(args) if op[0] == "make" else calls[tuple(op[1])]["reuse"]
+                check(op[0] in {"make", "call", "suspend"}, "unexpected reuse token consumer")
+                if op[0] == "call":
+                    width = calls[tuple(op[1])]["reuse"]
+                else:
+                    width = len(args) + int(op[0] == "suspend")
                 check(width and width == tokens.pop(token, None), "invalid or mismatched reuse token")
             mask = access(op, args, calls)
             uses = [[reg, loan] for reg, loan in zip(args, mask, strict=True) if reg in tracked]
             yield {"eval": {"result": reg, "raw": reg not in tracked, "operands": uses, "reuse": token}}
+
+
+def suspensions(owned):
+    """Check the constructor, lifted parameter and complete environment against the snapshot."""
+    targets = {tuple(key): value for key, value in owned["targets"]}
+    lifted = dict(owned["lambdas"])
+    check(len(lifted) == len(owned["lambdas"]), "duplicate lifted entry")
+    functions = [owned["entry"], *lifted.values()]
+    if "alternate" in owned:
+        functions.append(owned["alternate"])
+    for fn in functions:
+        for block in fn["blocks"]:
+            for step in block["steps"]:
+                if step[0] != "eval" or step[3][0] not in {"suspend", "openSuspension", "resume"}:
+                    continue
+                _, _, _, op, args, _ = step
+                target = targets.get(tuple(op[1]))
+                check(target and target[0] == "constructor" and len(target) == 8,
+                      "missing suspension constructor")
+                _, head, family, scheme, _, hidden, eligible, visibility = target
+                match scheme:
+                    case ["apply", "->", [["apply", "->", [["apply", "Unit", []], _, _]], _, _]]:
+                        unary = True
+                    case _:
+                        unary = False
+                check(unary and len(head) == 3 and head[0] == op[1] and head[2] == 1
+                      and type(head[1]) is int and 0 <= head[1] <= 2047
+                      and head in family and eligible is True and (hidden is True or visibility == "private"),
+                      "unproved suspension constructor")
+                if op[0] == "suspend":
+                    body = lifted.get(op[3])
+                    registers = dict(body["registers"]) if body else {}
+                    check(head[1] == op[2] and body and body["id"] == op[3]
+                          and len(body["captures"]) == len(args) and body["signature"]["arguments"] == ["word"]
+                          and body["signature"]["result"] == "word"
+                          and all(registers.get(i) == "word" for i in body["captures"]),
+                          "suspension disagrees with its lifted entry")
 
 
 def destinations(block, types):

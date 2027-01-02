@@ -1,0 +1,57 @@
+module BudgetedSearch
+
+public type Status 'a =
+  | Searching
+  | Found 'a
+  | Absent
+
+public opaque type Search 'a 'e =
+  | Finished (Status 'a)
+  | Pending (Unit -> Search 'a 'e / 'e)
+
+/// Opening a search leaves even the first predicate call to the caller.
+public start : ('a -> Bool / 'e) -> List 'a -> Search 'a 'e
+let start matches items =
+  match items with
+  | [] -> Finished Absent
+  | x :: rest -> Pending (fun _ -> if matches x then Finished (Found x) else start matches rest)
+
+public status : Search 'a 'e -> Status 'a
+let status search =
+  match search with
+  | Finished result -> result
+  | Pending _ -> Searching
+
+/// Run at most `budget` predicate calls. An earlier snapshot can be
+/// resumed independently; doing that repeats its predicate calls.
+public advance : Int -> Search 'a 'e -> Search 'a 'e / 'e
+let advance budget search =
+  if budget <= 0 then
+    search
+  else
+    match search with
+    | Finished _ -> search
+    | Pending next -> advance (budget - 1) (next ())
+
+let positive n = n > 0
+
+let pending = start positive [-2, 0, 7, 8]
+example: status (advance 2 pending) = Searching
+example: status (advance 1 (advance 2 pending)) = Found 7
+example: status (advance 4 (start positive [-1, 0])) = Absent
+example: status (advance 1 (start (fun x -> 6 / x = 2) [3, 0])) = Found 3
+
+let expected xs =
+  match List.find positive xs with
+  | Some n -> Found n
+  | None -> Absent
+forall xs: status (advance (List.length xs) (start positive xs)) = expected xs
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let first = advance 2 pending
+  let next = advance 2 first
+  match status next with
+  | Found n -> rt.console.writeLine ("found " ++ Int.toString n)
+  | Absent -> rt.console.writeLine "no match"
+  | Searching -> rt.console.writeLine "more work"

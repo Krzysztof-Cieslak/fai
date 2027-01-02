@@ -1,0 +1,29 @@
+[
+  {
+    "module": "Suspension",
+    "fault": "Ignore a returned action at the root of a reader",
+    "before": "reads body.root || Dict.foldl escapes",
+    "after": "Dict.foldl escapes",
+    "tests": {
+      "SuspensionTests": ["a returned projection keeps a shared function"]
+    }
+  },
+  {
+    "module": "FunctionalLower",
+    "fault": "Reverse the capture order while keeping the lifted body unchanged",
+    "before": "(Anf.Suspend name ctor.head.tag index captures)",
+    "after": "(Anf.Suspend name ctor.head.tag index (List.reverse captures))",
+    "tests": {
+      "SuspensionTests": ["each environment preserves every saved operand in order"]
+    }
+  },
+  {
+    "module": "Suspension",
+    "fault": "Reject an environment that fills the final compact slot",
+    "before": "n > 0 && n < 15",
+    "after": "n > 0 && n < 14",
+    "tests": {
+      "SuspensionTests": ["the largest uniform environment fits a compact header"]
+    }
+  }
+]

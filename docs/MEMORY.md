@@ -73,6 +73,38 @@ retired; IDs are not reused).
 
 ## Decision log
 
+- **Suspended computations.** A constructor with a single `Unit -> …`
+  field has no sibling whose finalizer could run when opening it. A
+  private or opaque constructor also has a closed set of readers. A
+  per-constructor query checks the resolved file for a capturing unary
+  producer and for uses of each projected action. Only calls may read
+  the action, including calls inside another suspension. A projection
+  returned as a function must keep sharing its original closure: rebuilding
+  it at every extraction would allocate in proportion to the number of
+  aliases. Uncertain patterns, immediate constructor elimination or an
+  exhausted analysis budget preserve the original representation. The
+  query returns just the decision. Changing a producer body or its capture
+  count within the same decision leaves the reader's instructions valid.
+
+  Store a permanent reference to the lifted entry and one to fourteen
+  uniform captures in a compact cell with the declared constructor tag.
+  Passing the environment to the existing uniform entry keeps its types,
+  row offsets and effects paired with the code. A private binding holds
+  the whole state until the call or discard. Its owner can lend the state
+  through return. One-field cells still carry ordinary callables; a final
+  application can transfer a partial's prefix before entering the body.
+  A known local one-field wrapper can still disappear. Whole-arm loop
+  unpacking requires fixed widths and excludes these variable-width cells.
+  A structural comparison checks tags first, then reaches the function
+  diagnostic even when the two environments have different widths.
+
+  [First-Order Laziness](https://doi.org/10.1145/3747530) motivates
+  representing suspended work as data. Fai retains explicit demand and
+  repeats the computation on each invocation. A shared pure stream can
+  have several readers. I/O consumers must continue from each returned
+  tail; reusing an old position can repeat an effect. The private
+  `no-suspensions` control keeps ordinary closures throughout.
+
 - **Storage for changing constructors.** Give a private loop a common
   payload width only when its first operation reads the state tag, the
   remaining uses project one or more fields, and each back-edge supplies
@@ -3346,7 +3378,8 @@ server:
   composable abstraction for streaming data — generated sequences and progressive
   file/stdio reading — without materializing it. It is a **pure data type** (an
   effect-carrying ADT, D144), not an interface or a channel: `type Stream 'a 'e =
-  MkStream (Unit -> Step 'a 'e / 'e) | Materialized (List 'a)` with
+  MkStream (Unit -> Step 'a 'e / 'e) | Materialized (List 'a) |
+  Waiting (Int -> Unit / 'e) Int (List 'a)` with
   `Step = Done | Yield 'a (Stream 'a 'e) |
   Fail String`. A suspension yields one step when forced; the effect rides inside it,
   so **building** a stream is pure and only **consuming** it (forcing steps) performs

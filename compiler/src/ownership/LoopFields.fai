@@ -11,7 +11,7 @@ let at i args = Option.withDefault (-1) (List.head (List.drop i args))
 // Match the represented parameter type by declaration identity. Even
 // alternatives never constructed in the loop can arrive from a caller.
 // A generic parameter occupies a uniform word; a declared Float does not.
-let family targets name =
+let family suspensions targets name =
   let find _ target seen =
     match target with
     | FunctionInfo.Variant ctor ->
@@ -26,14 +26,14 @@ let family targets name =
   let valid (tag, arm) =
     match Dict.get arm.name targets with
     | Some (FunctionInfo.Variant ctor) ->
-      ctor.visibility = Ast.Private && not ctor.hidden && ctor.head = arm && arm.tag = tag && arm.count >= 0 && arm.count <= 8 && TagLayout.scalars ctor = 0
+      ctor.visibility = Ast.Private && not ctor.hidden && not (suspensions && ctor.suspended) && ctor.head = arm && arm.tag = tag && arm.count >= 0 && arm.count <= 8 && TagLayout.scalars ctor = 0
     | _ -> false
   if List.length (List.take 9 arms) <= 8 && List.all valid (List.zip (List.range 0 (List.length arms)) arms) then
     arms
   else
     []
 
-let layout def sig root =
+let layout suspensions def sig root =
   let args = def.entry.arguments
   let index = List.length (List.takeWhile (fun id -> id <> root) args)
   match Dict.get def.id def.targets with
@@ -45,7 +45,7 @@ let layout def sig root =
       | Some (inputs, _, _) ->
         match List.head (List.drop index inputs) with
         | Some (Poly.Apply name _) ->
-          let arms = family def.targets name
+          let arms = family suspensions def.targets name
           let largest n arm = if arm.count > n then arm.count else n
           let width = List.foldl largest 0 arms
           if List.any (fun arm -> arm.count > 0 && arm.count < width) arms then
@@ -216,9 +216,9 @@ let recurs block =
   | Anf.Recur _ -> true
   | _ -> false
 
-let consider def sig root test =
+let consider suspensions def sig root test =
   let fn = def.entry
-  match layout def sig root with
+  match layout suspensions def sig root with
   | None -> fn
   | Some plan ->
     let uses = BooleanFlow.usesWithin 2048 fn.blocks
@@ -237,8 +237,8 @@ let consider def sig root test =
           fn
       | None -> fn
 
-internal optimize : Anf.Definition -> CallFacts.Signature -> Anf.Function
-let optimize def sig =
+internal optimize : Bool -> Anf.Definition -> CallFacts.Signature -> Anf.Function
+let optimize suspensions def sig =
   let fn = def.entry
   match fn.blocks with
   | { bindings = ({ op = Anf.Tag root (TagLayout.Compact | TagLayout.Mixed) | _ } as test) :: _ | _ } :: _ ->
@@ -247,7 +247,7 @@ let optimize def sig =
     let bounded =
       List.length fn.arguments <= 8 && Dict.size fn.repr <= 512 && Dict.size def.targets <= 256
     if ordinary && bounded && List.member root fn.arguments && List.any recurs fn.blocks then
-      consider def sig root test
+      consider suspensions def sig root test
     else
       fn
   | _ -> fn

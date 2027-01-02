@@ -118,8 +118,13 @@ let wrapValue targets result id =
     | Some (FunctionInfo.Function _) -> Ok product
     | _ -> Err ("unknown closure " ++ Global.text id)
 
-lift : Owned.Definition -> Result Product String -> Owned.Function -> Result Product String
-let lift definition result fn =
+let suspended found binding =
+  match binding.op with
+  | Anf.Suspend _ _ index _ -> Set.insert index found
+  | _ -> found
+
+lift : Owned.Definition -> Set Int -> Result Product String -> Owned.Function -> Result Product String
+let lift definition stored result fn =
   match result with
   | Err why -> Err why
   | Ok product ->
@@ -135,7 +140,7 @@ let lift definition result fn =
     | Err why -> Err why
     | Ok (function, literals) ->
       let items =
-        if List.isEmpty fn.original.captures then
+        if List.isEmpty fn.original.captures || Set.member index stored then
           NativeLayout.closure false (NativeLayout.lambdaCell index) function.signature.name (List.length fn.original.arguments) :: product.data
         else
           product.data
@@ -246,7 +251,11 @@ let build definition entry literals =
     // Keep the direct entry followed by the lifted bodies in source order.
     // Calling-convention wrappers come after all source functions.
     { data = List.append literals data, functions = [entry] }
-  let base = List.foldl (lift definition) (Ok primary) lambdas
+  let stored =
+    // A suspended body needs a permanent entry even when its environment
+    // is nonempty. Only its containing state supplies those captures.
+    if List.isEmpty lambdas then Set.empty else List.foldl suspended Set.empty code
+  let base = List.foldl (lift definition stored) (Ok primary) lambdas
   let user =
     if List.isEmpty definition.entry.original.arguments || Option.isSome (Global.owner definition.id) then
       base

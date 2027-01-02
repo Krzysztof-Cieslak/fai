@@ -64,6 +64,91 @@ class InheritedWidthTests(unittest.TestCase):
             self.width()
 
 
+class SuspensionTests(unittest.TestCase):
+    def setUp(self):
+        self.name = ["M", "Later"]
+        self.op = ["suspend", self.name, 1, 17]
+        self.registers = {0: "word", 1: "word", 2: "word", 3: "int"}
+        self.block = {"steps": [["eval", 2, 4, self.op, [0, 1], None]]}
+        head = [self.name, 1, 1]
+        unit = ["apply", "Unit", []]
+        arrow = ["apply", "->", [unit, ["apply", "!", []], unit]]
+        scheme = ["apply", "->", [arrow, ["apply", "!", []], ["apply", "M.Delay", []]]]
+        self.target = ["constructor", head, [head], scheme, scheme, False, True, "private"]
+        self.body = {"id": 17, "captures": [0, 1], "parameters": [2], "blocks": [],
+                     "registers": list(self.registers.items()),
+                     "signature": {"arguments": ["word"], "result": "word"}}
+        self.owned = {"targets": [[self.name, self.target]], "lambdas": [[17, self.body]],
+                      "entry": {"blocks": [self.block]}}
+
+    def test_entry_agrees_with_both_captures(self):
+        ownership.suspensions(self.owned)
+        ownership.group(self.op, [0, 1], "word", self.registers)
+        self.assertEqual(ownership.access(self.op, [0, 1], {}), [False, False])
+
+    def test_an_opening_transfers_the_state(self):
+        op = ["openSuspension", self.name]
+        ownership.group(op, [0], "word", self.registers)
+        self.assertEqual(ownership.access(op, [0], {}), [False])
+
+    def test_only_the_callee_can_be_borrowed(self):
+        op = ["resume", self.name, True]
+        ownership.group(op, [0, 1], "word", self.registers)
+        self.assertEqual(ownership.access(op, [0, 1], {}), [True, False])
+        self.assertEqual(ownership.access(["resume", self.name, False], [0, 1], {}), [False, False])
+
+    def test_a_nonboolean_loan_is_invalid(self):
+        with self.assertRaisesRegex(ValueError, "suspension call"):
+            ownership.group(["resume", self.name, 1], [0, 1], "word", self.registers)
+
+    def test_raw_capture_is_invalid(self):
+        with self.assertRaisesRegex(ValueError, "uniform slots"):
+            ownership.group(self.op, [0, 3], "word", self.registers)
+
+    def test_the_entry_takes_one_compact_slot(self):
+        ownership.group(self.op, [0] * 14, "word", self.registers)
+        with self.assertRaisesRegex(ValueError, "compact suspension"):
+            ownership.group(self.op, [0] * 15, "word", self.registers)
+
+    def test_a_reuse_token_must_include_the_entry(self):
+        self.block["steps"][0][-1] = "incoming"
+        def apply(width):
+            return list(ownership.steps(self.block, self.registers, {0, 1, 2}, {}, {ownership.INCOMING: width}))
+        self.assertEqual(apply(3)[0]["eval"]["reuse"], ownership.INCOMING)
+        with self.assertRaisesRegex(ValueError, "mismatched reuse"):
+            apply(2)
+
+    def test_incomplete_environment_is_invalid(self):
+        self.body["captures"].pop()
+        with self.assertRaisesRegex(ValueError, "lifted entry"):
+            ownership.suspensions(self.owned)
+
+    def test_a_changed_tag_is_invalid(self):
+        self.op[2] = 0
+        with self.assertRaisesRegex(ValueError, "lifted entry"):
+            ownership.suspensions(self.owned)
+
+    def test_an_exported_constructor_cannot_authorize_storage(self):
+        self.target[-1] = "public"
+        with self.assertRaisesRegex(ValueError, "unproved suspension"):
+            ownership.suspensions(self.owned)
+
+    def test_a_declared_variable_does_not_prove_a_unit_input(self):
+        self.target[3][2][0][2][0] = ["parameter", 0]
+        with self.assertRaisesRegex(ValueError, "unproved suspension"):
+            ownership.suspensions(self.owned)
+
+    def test_a_repeated_body_cannot_replace_the_lifted_entry(self):
+        self.owned["lambdas"].append([17, self.body])
+        with self.assertRaisesRegex(ValueError, "duplicate lifted entry"):
+            ownership.suspensions(self.owned)
+
+    def test_a_single_argument_does_not_saturate_a_binary_lambda(self):
+        self.body["signature"]["arguments"].append("word")
+        with self.assertRaisesRegex(ValueError, "lifted entry"):
+            ownership.suspensions(self.owned)
+
+
 class OwnerPredicateTests(unittest.TestCase):
     def setUp(self):
         self.first = ["eval", 3, 10, ["native", ["slice"]], [0, 1, 2], None]

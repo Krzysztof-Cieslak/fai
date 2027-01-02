@@ -1,0 +1,29 @@
+module StreamDemand
+
+/// Read just through the first acceptable value. An error is visible
+/// only if the search actually reaches it.
+public firstAtLeast : Int -> Stream Int 'e -> Result (Option Int) String / 'e
+let firstAtLeast minimum source = Stream.head (Stream.filter (fun x -> x >= minimum) source)
+
+let partial = Stream.append (Stream.range 0 5) (Stream.failed "disconnected")
+example: firstAtLeast 3 partial = Ok (Some 3)
+example: firstAtLeast 5 partial = Err "disconnected"
+example: firstAtLeast 2 (Stream.map (fun x -> 6 / x) (Stream.fromList [6, 3, 0])) = Ok (Some 2)
+
+// A second pull of the same suspension repeats the callback. For an
+// input handle, continue with the returned tail instead.
+advance : Console -> Int -> Int / { Console }
+let advance console n =
+  let _ = console.writeLine ("after " ++ Int.toString n)
+  n + 1
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let source = Stream.iterate (advance rt.console) 10
+  match Stream.uncons source with
+  | Ok (Some (seed, tail)) ->
+    let _ = rt.console.writeLine (Int.toString seed)
+    let _ = Stream.head tail
+    let _ = Stream.head tail
+    ()
+  | _ -> rt.console.writeError "missing seed"

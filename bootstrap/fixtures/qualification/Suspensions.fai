@@ -1,0 +1,73 @@
+module Suspensions
+
+type Action 'a 'e =
+  | Later (Unit -> 'a / 'e)
+
+let read (Later f) = f ()
+
+let saved value = Later (fun _ -> value)
+
+let supplied fn = Later fn
+
+let change f (Later get) = Later (fun u -> f (get u))
+
+let twice (Later f) = f () + f ()
+
+let mapped (Later f) xs = Array.map (fun x -> x + f ()) xs
+
+let nested (Later f) = fun y -> fun z -> y + z + f ()
+
+let field row = Later (fun _ -> row.value)
+
+let wide a b c d e f g h i j k l m n =
+  Later (fun _ -> a + b + c + d + e + f + g + h + i + j + k + l + m + n)
+
+let wider a b c d e f g h i j k l m n o =
+  Later (fun _ -> a + b + c + d + e + f + g + h + i + j + k + l + m + n + o)
+
+let extra n = Later (fun _ x -> x + n)
+
+let prefix n _ = n
+
+let log n =
+  let _ = stdConsole.writeLine "tick"
+  n
+
+type Progress =
+  | Stop Int
+  | More (Unit -> Progress)
+
+let step left total =
+  if left <= 0 then Stop total else More (fun _ -> step (left - 1) (total + left))
+
+let run progress =
+  match progress with
+  | Stop total -> total
+  | More next -> run (next ())
+
+type Stored =
+  | Stored (Unit -> Int)
+
+let shared n = Stored (fun _ -> n)
+
+let expose (Stored f) = f
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let show n = rt.console.writeLine (Int.toString n)
+  let delayed = change log (saved 21)
+  let _ = rt.console.writeLine "ready"
+  let _ = show (twice delayed)
+  let wrap = Array.unsafeGet 0 [| supplied |]
+  let _ = show (read (wrap (prefix 17)))
+  let _ = show (read (extra 7) 35)
+  let _ = show (read (wide 1 2 3 4 5 6 7 8 9 10 11 12 13 14))
+  let _ = show (read (wider 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15))
+  let _ = show (read (field { a = 1, value = -9223372036854775808 }))
+  let _ = show (Float.toBits (read (saved (Float.fromBits 0x7ff8000000000042))))
+  let _ = show (Array.sum (mapped (saved 5) [| 1, 2, 3 |]))
+  let _ = show (nested (saved 7) 10 25)
+  let action = shared 21
+  let get = Array.unsafeGet 0 [| expose |]
+  let _ = show (get action () + get action ())
+  show (run (step 10000 0))

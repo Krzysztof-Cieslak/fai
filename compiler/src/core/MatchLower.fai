@@ -5,6 +5,7 @@ internal type Locals = Dict Int Int
 internal type Context = {
   failure : Anf.Label,
   keys : List OffsetEvidence.Key,
+  suspensions : Bool,
   typed : FunctionInfo.Typed
 }
 
@@ -233,6 +234,14 @@ let selected ctx locals pat value observed builder =
           let rep = Anf.payload ok error ctor.head.tag
           let (payload, ready) = Anf.add site rep (Anf.Unpack value ctor.head.tag) checked
           pattern ctx locals child payload ready
+        | (Some Anf.Word, [Functional.Pattern _ (Functional.Bind slot)]) ->
+          if ctx.suspensions && ctor.suspended then
+            // A distinct binding preserves the original field's release
+            // point and the enclosing parameter's borrow requirements.
+            let (field, a) = Anf.add site Anf.Word (Anf.OpenSuspension name value) checked
+            (Dict.insert slot field locals, a)
+          else
+            fields ctx (Some ctor.head.tag) locals site value ctor.head.count 0 args checked
         | _ -> fields ctx (Some ctor.head.tag) locals site value ctor.head.count 0 args checked
       | _ -> (locals, Anf.fail "unresolved pattern constructor" builder)
 

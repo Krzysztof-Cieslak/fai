@@ -1,0 +1,122 @@
+module Suspension
+
+// All readers of a private or opaque constructor are in its declaring
+// file. Decide from the declaration, never from a type argument at a use.
+internal accepts : Algebra.Constructor -> Bool
+let accepts ctor =
+  (ctor.hidden || ctor.visibility = Ast.Private) && ctor.head.count = 1 && ctor.head.tag >= 0 && ctor.head.tag <= 2047 && (match ctor.scheme with
+  | Poly.Apply "->" [Poly.Apply "->" [arg, _, _], _, _] -> arg = Poly.unit
+  | _ -> false)
+
+// One permanent entry followed by uniform environment words. Wider
+// captures and partial applications retain the ordinary one-field cell.
+internal fits : Int -> Bool
+let fits n = n > 0 && n < 15
+
+internal candidates : FunctionInfo.Environment -> List Algebra.Constructor
+let candidates targets =
+  let add _ target found =
+    match target with
+    | FunctionInfo.Variant ctor -> if accepts ctor then ctor :: found else found
+    | _ -> found
+  Dict.foldl add [] targets
+
+// A projection can keep its parent as long as every use calls the
+// action. Extracting a first-class function from a retained parent must
+// still share one closure. Or-pattern alternatives share their binders
+// and cannot establish a unique origin. A negative slot rejects the
+// constructor; pattern binders have nonnegative definition-local IDs.
+let fields name (Functional.Pattern _ shape) =
+  match shape with
+  | Functional.Case target items ->
+    if target = name then
+      match items with
+      | [Functional.Pattern _ Functional.Any] -> []
+      | [Functional.Pattern _ (Functional.Bind slot)] -> [slot]
+      | _ -> [-1]
+    else
+      List.concatMap (fields name) items
+  | Functional.Either choices ->
+    if List.isEmpty (List.concatMap (fields name) choices) then [] else [-1]
+  | Functional.As inner _ -> fields name inner
+  | Functional.TuplePattern items -> List.concatMap (fields name) items
+  | Functional.RecordPattern items _ -> List.concatMap (fun (_, p) -> fields name p) items
+  | _ -> []
+
+internal slots : Global.Name -> Functional.Body -> List Int
+let slots name body =
+  let patterns _ op known =
+    match op with
+    | Functional.Lambda params _ -> List.append (List.concatMap (fields name) params) known
+    | Functional.Match _ arms | Functional.Sequence arms _ ->
+      List.append (List.concatMap (fun arm -> fields name arm.pattern) arms) known
+    | _ -> known
+  Dict.foldl patterns (List.concatMap (fields name) body.parameters) body.nodes
+
+// Check every operand edge, including the root. Only the callee of
+// a unary application can refer to one of these binders. In particular
+// the argument itself cannot pass another action as an ordinary value.
+let uses body bound =
+  let reads site =
+    match Dict.get site body.nodes with
+    | Some (Functional.Local slot) -> Set.member slot bound
+    | _ -> false
+  let escapes _ op found =
+    match op with
+    | Functional.Application _ [arg] -> found || reads arg
+    | _ -> found || List.any reads (Functional.children op)
+  Set.isEmpty bound || not (Set.member (-1) bound || reads body.root || Dict.foldl escapes false body.nodes)
+
+// Exclude matches where constructor elimination passes the original
+// function straight to its binder. Such a call needs no state at all.
+let immediate name body _ op found =
+  match op with
+  | Functional.Match root _ ->
+    match Dict.get (FunctionalOptimize.bare body root) body.nodes with
+    | Some (Functional.Application head _) ->
+      found || FunctionalOptimize.direct body head = Some name
+    | _ -> found
+  | _ -> found
+
+// Avoid adding a dispatch test to a family with only supplied callbacks
+// or permanent functions. Count the actual free variables of the body.
+let creates name body =
+  let candidate _ op known =
+    match op with
+    | Functional.Application head [arg] ->
+      if FunctionalOptimize.direct body head = Some name then
+        FunctionalOptimize.bare body arg :: known
+      else
+        known
+    | _ -> known
+  match Dict.foldl candidate [] body.nodes with
+  | [] -> false
+  | sites ->
+    let lambdas = FreeVariables.collect body
+    let fresh id =
+      match Dict.get id lambdas with
+      | Some { captures, parameters = [_] | _ } -> fits (List.length captures)
+      | _ -> false
+    List.any fresh sites
+
+internal local : Global.Name -> Functional.Module -> Bool
+let local name file =
+  let visit _ body ((budget, found) as state) =
+    let size = Dict.size body.nodes
+    if budget < 0 then
+      state
+    else if not (List.member name body.globals) then
+      state
+    else if size > 2048 || size > budget then
+      (-1, false)
+    else
+      let bound = Set.fromList (slots name body)
+      if uses body bound && not (Dict.foldl (immediate name body) false body.nodes) then
+        (budget - size, found || creates name body)
+      else
+        (-1, false)
+  if Dict.size file.bodies > 512 then
+    false
+  else
+    let (_, found) = Dict.foldl visit (4096, false) file.bodies
+    found

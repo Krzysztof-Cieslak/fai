@@ -358,8 +358,70 @@ let vectorEdge log =
   | None -> -1
   | Some (_, rest) -> Vector.length (Vector.map (fun i -> mark log i i) rest)
 
+let streamOrder log =
+  let tick x = mark log (10 + x) (x + 1)
+  let select x = mark log (20 + x) (x % 2 = 0)
+  let convert x = mark log (30 + x) (x * x)
+  let source = Stream.iterate tick 1
+  let selected = Stream.map convert (Stream.filter select source)
+  let _ = mark log 1 ()
+  let ignored = Stream.drain (Stream.take 0 selected)
+  let _ = mark log 2 ()
+  let sum = Stream.fold (fun n x -> mark log (40 + x) (n + x)) 0 (Stream.take 2 selected)
+  if ignored = Ok () && sum = Ok 20 then 1 else 0
+
+let replay log =
+  let suspended = PullSources.apply (fun n -> mark log n (n + 1)) 10
+  let mapped = PullSources.chain (fun n -> mark log n (n * 2)) suspended
+  let _ = mark log 1 ()
+  let first = PullSources.run mapped
+  let saved = PullSources.restore mapped
+  let _ = mark log 2 ()
+  let second = saved ()
+  first + second
+
+let failure log =
+  let delayed _ = mark log 3 (Stream.failed "end")
+  let stream = Stream.cons 1 (Stream.cons 2 (Stream.defer delayed))
+  let mapped = Stream.map (fun x -> mark log x x) stream
+  let first = Stream.toList (Stream.take 2 mapped)
+  let _ = mark log 4 ()
+  let all = Stream.toList mapped
+  if first = Ok [1, 2] && all = Err "end" then 1 else 0
+
 tests : Test.Suite Test.Context { Concurrency }
 let tests = Test.describe "observable evaluation order" [
+  Test.test "each pull runs only through its next accepted item" (observe streamOrder 1 [
+    1,
+    2,
+    21,
+    11,
+    22,
+    32,
+    44,
+    12,
+    23,
+    13,
+    24,
+    34,
+    56
+  ]),
+  Test.test "a restored continuation repeats its effects on every call" (observe replay 44 [
+    1,
+    10,
+    11,
+    2,
+    10,
+    11
+  ]),
+  Test.test "a failed tail runs only after the complete demanded prefix" (observe failure 1 [
+    1,
+    2,
+    4,
+    1,
+    2,
+    3
+  ]),
   Test.test "a difference evaluates the predicate and both sets before visiting survivors" (observe (differenceOrder [
     9,
     4,

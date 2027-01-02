@@ -1,0 +1,88 @@
+module PullSources
+
+// Keep the action and the consumer in independent definitions. The same
+// reader accepts a directly stored body and an ordinary supplied callback.
+internal opaque type Pending 'a 'e =
+  | Later (Unit -> 'a / 'e)
+
+internal run : Pending 'a 'e -> 'a / 'e
+let run (Later work) = work ()
+
+internal restore : Pending 'a 'e -> (Unit -> 'a / 'e)
+let restore (Later work) = fun u -> work u
+
+internal supplied : (Unit -> 'a / 'e) -> Pending 'a 'e
+let supplied f = Later f
+
+internal pair : Pending 'a 'e -> 'a * Unit / 'e
+let pair (Later work) = (work (), ())
+
+internal chain : ('a -> 'b / 'e) -> Pending 'a 'e -> Pending 'b 'e
+let chain f (Later work) = Later (fun u -> f (work u))
+
+internal save : 'a -> Pending 'a 'e
+let save x = Later (fun _ -> x)
+
+internal apply : ('a -> 'b / 'e) -> 'a -> Pending 'b 'e
+let apply f x = Later (fun _ -> f x)
+
+type Progress =
+  | Done Int
+  | More (Unit -> Progress)
+
+let start n acc = if n <= 0 then Done acc else More (fun _ -> start (n - 1) (acc + n))
+
+let finish progress =
+  match progress with
+  | Done value -> value
+  | More resume -> finish (resume ())
+
+let resume n = finish (start n 0)
+
+let pull source total =
+  match Stream.uncons source with
+  | Ok None -> total
+  | Ok (Some (item, rest)) -> pull rest (total + item)
+  | Err _ -> -1
+
+let direct n = pull (Stream.range 0 n) 0
+
+let pipeline n =
+  let even = Stream.filter (fun i -> i % 2 = 0) (Stream.range 0 n)
+  let squares = Stream.map (fun i -> i * i) even
+  Result.withDefault (-1) (Stream.fold (fun total i -> total + i) 0 squares)
+
+let held n =
+  let source = Stream.iterate (fun i -> i + 1) 0
+  let short = pull (Stream.take n source) 0
+  let long = pull (Stream.take (n + 1) source) 0
+  short + long
+
+let replay n read total = if n <= 0 then total else replay (n - 1) read (total + run read)
+
+let shared n = replay n (chain (fun x -> x + 1) (save n)) 0
+
+// A genuine first-class projection must continue to share its single
+// environment across arbitrarily many aliases of the original value.
+type Saved =
+  | Saved (Unit -> Int)
+
+let remember x = Saved (fun _ -> x)
+
+let retrieve (Saved read) = read
+
+let aliases n =
+  let original = remember n
+  let calls = Array.init n (fun _ -> retrieve original)
+  Array.foldl (fun sum f -> sum + f ()) 0 calls
+
+internal select : String -> Option (Int -> Int)
+let select key =
+  match key with
+  | "resumeSteps" -> Some resume
+  | "pullRange" -> Some direct
+  | "pullPipeline" -> Some pipeline
+  | "pullRetained" -> Some held
+  | "pullAgain" -> Some shared
+  | "pullAliases" -> Some aliases
+  | _ -> None

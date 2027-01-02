@@ -332,6 +332,15 @@ representation for empty requests, buffered chunks and single-buffer replies.
 computes one successor. Consuming `n` elements invokes `f` at most `max(0, n - 1)`
 times, so dropping the tail never performs look-ahead effects or traps.
 
+For a private or opaque constructor whose only field is a `Unit` function,
+the compiler can store a permanent entry and up to fourteen captured words
+in the constructor cell. The file must use each projected function only
+for unary calls. Each invocation runs the body again, including effects.
+The original tag, capture order and ordinary calling convention remain
+intact. A supplied function, partial application or wider environment can
+still arrive in a one-field cell. An escaping projection keeps ordinary
+storage for the entire constructor. `no-suspensions` isolates this decision.
+
 Ordinary self-tail calls become loop back-edges even when the function also has
 non-tail recursive calls. Those calls retain the normal stack and evaluation
 order; constructor-modulo recursion keeps its stricter reordering checks.

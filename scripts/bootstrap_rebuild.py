@@ -243,6 +243,7 @@ def validate_core(name, row, expected):
             check((key[0], f'{key[1]}$borrowed{sig["offersLoan"]}') in calls,
                   f"{name}: missing result entry in call table")
     projections = [ownership.project(fn, calls) for fn in functions]
+    ownership.suspensions(owned)
     check(all(not fn["counts"] for fn in functions[1:]),
           f"{name}: a uniform lifted entry inherited its parent's physical type")
     shape = owned["entry"]["signature"]

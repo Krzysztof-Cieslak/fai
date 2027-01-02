@@ -1,0 +1,23 @@
+module StreamPipelines
+
+/// Skip empty batches and zero adjustments. Emit the balance after
+/// each remaining adjustment, in the original order.
+public balances : List (List Int) -> Stream Int 'e
+let balances batches =
+  Stream.fromList batches |> Stream.flatMap Stream.fromList |> Stream.filter (fun x ->
+    x <> 0) |> Stream.scan (fun total x -> total + x) 0
+example: Stream.toList (balances [[5, 0], [], [-2, 1]]) = Ok [5, 3, 4]
+
+let reference (total, reversed) x =
+  if x = 0 then (total, reversed) else (total + x, total + x :: reversed)
+
+let check batches =
+  let (_, reversed) = List.foldl reference (0, []) (List.concat batches)
+  Stream.toList (balances batches) = Ok (List.reverse reversed)
+forall batches: check batches
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let first = Stream.take 3 (balances [[5, 0], [], [-2, 1], [6]])
+  let _ = Stream.toStdoutLines rt (Stream.map Int.toString first)
+  ()

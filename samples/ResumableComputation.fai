@@ -1,0 +1,32 @@
+module ResumableComputation
+
+/// A client may finish the calculation, save the next action, or
+/// abandon it. The action carries exactly the effects of the update.
+public type Progress 'a 'e =
+  | Complete 'a
+  | Pause (Unit -> Progress 'a 'e / 'e)
+
+public start : Int -> ('a -> 'a / 'e) -> 'a -> Progress 'a 'e
+let start remaining update state =
+  if remaining <= 0 then
+    Complete state
+  else
+    Pause (fun _ -> start (remaining - 1) update (update state))
+
+public finish : Progress 'a 'e -> 'a / 'e
+let finish work =
+  match work with
+  | Complete value -> value
+  | Pause resume -> finish (resume ())
+example: finish (start 3 (fun x -> x * 2) 5) = 40
+example: finish (start 0 (fun n -> 1 / n) 0) = 0
+forall n x: finish (start (Int.and n 63) (fun v -> v + 1) x) = x + Int.and n 63
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let work = start 3 (fun s -> s ++ "!") "done"
+  match work with
+  | Pause resume ->
+    let later = resume ()
+    rt.console.writeLine (finish later)
+  | Complete value -> rt.console.writeLine value

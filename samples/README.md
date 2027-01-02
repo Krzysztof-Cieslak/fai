@@ -56,6 +56,27 @@ a constant-stack version for long inputs. Use `fai -C samples query memory
 ReadingColumns.columns --explain` and compare `ReadingColumns.columnsWithAccumulators`.
 The `forall` contracts check that the definitions agree on generated lists.
 
+## Streams and explicit suspension
+
+Start with [`Streams`](Streams.fai) for a range, filter, map and fold. Each
+example below runs independently with `fai run samples/Name.fai`. Use
+`fai test` on the same file to check its examples and properties.
+
+| Example | What to observe |
+|---|---|
+| [StreamProducers](StreamProducers.fai) | Take a finite prefix of an infinite recurrence and pair it with a repeated label. |
+| [StreamDemand](StreamDemand.fai) | Stop filtering at the first match, skip a failing tail, then pull the same effectful position twice. |
+| [StreamPipelines](StreamPipelines.fai) | Flatten batches, skip zero adjustments and report successive balances. |
+| [StreamSnapshots](StreamSnapshots.fai) | Read a preview and the complete remainder from the same pure tail. |
+| [PagedReadings](PagedReadings.fai) | Build pages with `unfold` using an array cursor and a short final page. |
+| [LazyTreeTraversal](LazyTreeTraversal.fai) | Defer the remaining subtrees until the reader requests another leaf. |
+| [ResumableComputation](ResumableComputation.fai) | Expose the next action to callers as an ordinary function. |
+| [BudgetedSearch](BudgetedSearch.fai) | Keep a pending search opaque and limit the number of predicate calls per advance. |
+
+`Stream.uncons` returns the next element and tail together. Continue from
+that tail for file or network input. Pulling the original position again
+can repeat an effect.
+
 ## Validating input
 
 [`ValidatedReadings.fai`](ValidatedReadings.fai) parses sensor data into

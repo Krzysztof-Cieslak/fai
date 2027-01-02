@@ -51,6 +51,9 @@ let inputs table op =
     (id, Consume)
   ]
   | Anf.Pack fields -> all Consume fields
+  | Anf.Suspend _ _ _ captures -> all Consume captures
+  | Anf.OpenSuspension _ owner -> [(owner, Consume)]
+  | Anf.Resume _ borrowed owner arg -> [(owner, if borrowed then Read else Consume), (arg, Consume)]
   | Anf.UpdateAt _ _ _ -> all Consume (Anf.inputs op)
   | Anf.Closure _ _ | Anf.Apply _ _ | Anf.Make _ _ | Anf.Update _ _ _ | Anf.Intrinsic _ _ ->
     all Consume (Anf.inputs op)
@@ -105,7 +108,7 @@ let ordinary facts pair =
 
 let builder binding =
   match binding.op with
-  | Anf.Make _ _ | Anf.Direct _ _ -> true
+  | Anf.Make _ _ | Anf.Suspend _ _ _ _ | Anf.Direct _ _ -> true
   | _ -> false
 
 let observeRaw repr facts id =
@@ -117,7 +120,7 @@ let uses repr reconstruct products facts binding =
     // The builder may move elements from an owned source.
     forward (Global.name "Array" "map") 0 [callback] (consumes facts source)
   | Anf.Direct target args -> forward target 0 args facts
-  | Anf.Field base _ _ ->
+  | Anf.Field base _ _ | Anf.OpenSuspension _ base ->
     if reconstruct || Set.member base products then consumes facts base else facts
   | Anf.FieldAt base offset -> consumes (consumes facts base) offset
   | op ->
@@ -344,7 +347,7 @@ let scalarBranches fn =
 consumer : Anf.Binding -> Bool
 let consumer binding =
   match binding.op with
-  | Anf.Make _ _ | Anf.Direct _ _ -> true
+  | Anf.Make _ _ | Anf.Suspend _ _ _ _ | Anf.Direct _ _ -> true
   | _ -> false
 
 rebuilding : Global.Name -> Bool -> Dict Int Anf.Rep -> Anf.Block -> Anf.Block -> Option Int
@@ -375,7 +378,9 @@ let descent name staticData fn =
       | None -> rebuilding name staticData fn.repr right left
   | _ -> None
 
-// Both direct and first-class entries accept a null token.
+// Both direct and first-class entries accept a null token. A suspension
+// can use a local reset but its capture count must not set the token
+// width in the caller's convention.
 reuse : Global.Name -> Bool -> Anf.Function -> Option Int
 let reuse name staticData fn =
   match fn.blocks with

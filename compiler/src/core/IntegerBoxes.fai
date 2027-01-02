@@ -25,7 +25,7 @@ let empty = {
 // Do not change capture storage or the lifetime of row-offset evidence.
 let size cost binding =
   match binding.op with
-  | Anf.Closure _ _ | Anf.FieldAt _ _ | Anf.UpdateAt _ _ _ -> 257
+  | Anf.Closure _ _ | Anf.Suspend _ _ _ _ | Anf.FieldAt _ _ | Anf.UpdateAt _ _ _ -> 257
   | op -> cost + 1 + List.length (Anf.inputs op)
 
 let boxed binding =

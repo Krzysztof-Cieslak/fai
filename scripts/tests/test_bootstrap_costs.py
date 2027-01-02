@@ -111,6 +111,40 @@ class CostControls(unittest.TestCase):
 
 
 class NativeControls(unittest.TestCase):
+    def suspensions(self):
+        native = {f"Suspensions.{key}": {"imports": []}
+                  for key in ("step", "saved", "wide", "change")}
+        objects = {f"Suspensions.{key}": "same"
+                   for key in ("wider", "extra", "supplied", "shared", "expose")}
+        enabled = {"native": native, "objects": objects, "signatures": "t", "locals": "l",
+                   "counters": {"allocations": 10001, "closureAllocations": 1}}
+        disabled = deepcopy(enabled)
+        disabled["counters"] = {"allocations": 20001, "closureAllocations": 10001}
+        for entry in disabled["native"].values():
+            entry["imports"].append("fai_make_closure")
+        return enabled, disabled
+
+    def test_suspensions_can_remove_closures_without_extra_state_cells(self):
+        verify.controls("Suspensions", *self.suspensions())
+
+    def test_replacing_each_closure_with_an_extra_cell_fails(self):
+        on, off = self.suspensions()
+        on["counters"]["allocations"] += 10000
+        with self.assertRaisesRegex(ValueError, "one allocation per step"):
+            verify.controls("Suspensions", on, off)
+
+    def test_suspension_control_checks_the_widest_supported_environment(self):
+        on, off = self.suspensions()
+        on["native"]["Suspensions.wide"]["imports"].append("fai_make_closure")
+        with self.assertRaisesRegex(ValueError, "embedded environment"):
+            verify.controls("Suspensions", on, off)
+
+    def test_escaping_projection_keeps_its_original_storage(self):
+        on, off = self.suspensions()
+        on["objects"]["Suspensions.expose"] = "changed"
+        with self.assertRaisesRegex(ValueError, "ordinary storage"):
+            verify.controls("Suspensions", on, off)
+
     def changing_state(self):
         native = {f"ChangingState.{key}": {"entry": key, "imports": ["fai_take_fields"], "selfCalls": 0}
                   for key in ("step", "ordered")}

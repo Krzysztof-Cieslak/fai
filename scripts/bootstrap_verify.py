@@ -115,6 +115,8 @@ CASES = {
                  "-9223372036854775808\n0\n-9223372036854775808\n1\n0\n"
                  "11\n12\n13\n11\n12\n1\n", "no-fusion"),
     "CallbackStorage": ("300150000\n171172:171172:17\n2\n-9223372036854775808\n42\n42\n", "no-stack"),
+    "Suspensions": ("ready\ntick\ntick\n42\n17\n42\n105\n120\n-9223372036854775808\n"
+                    "9221120237041090626\n21\n42\n42\n50005000\n", "no-suspensions"),
     "CheckedIndices": ("5\n-4\n-3\n-1\n5\n-1\n42\n-1\n9\n-2\n3\n0\n0\n63\n-1\n"
                        "9223372036854775807\n-1\n4611686018427387903\n0\n15\n4\n0\n", "shadow-bounds"),
     "Construction": ("10000100000\n250500\n125250\n14999950000\n1\n2\n3\n6\n"
@@ -585,6 +587,19 @@ def controls(name, enabled, disabled):
               "a carried callback needs storage across iterations")
         check(enabled["counters"]["partialAllocations"] >= 2,
               "a returned partial must retain its argument")
+    elif name == "Suspensions":
+        for member in ("step", "saved", "wide", "change"):
+            symbol = f"Suspensions.{member}"
+            on, off = (run["native"][symbol] for run in (enabled, disabled))
+            check("fai_make_closure" not in on["imports"] and "fai_make_closure" in off["imports"],
+                  f"{symbol}: expected an embedded environment and an ordinary closure control")
+        for member in ("wider", "extra", "supplied", "shared", "expose"):
+            symbol = f"Suspensions.{member}"
+            check(enabled["objects"][symbol] == disabled["objects"][symbol],
+                  f"{symbol}: ordinary storage or projection changed")
+        closures = disabled["counters"]["closureAllocations"] - enabled["counters"]["closureAllocations"]
+        check(closures >= 10_000 and savings >= 10_000,
+              "the resumable calculation must save one closure and one allocation per step")
     elif name == "CheckedIndices":
         for member in ("pivot", "mask", "repeated"):
             symbol = f"CheckedIndices.{member}"
