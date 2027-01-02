@@ -77,6 +77,52 @@ let scalar count fillers =
   let (_, previous) = Query.get object warm.db
   if Dict.size warm.output.objects = fillers + 2 && previous.trace.runs = [] then value else (-1)
 
+// Keep a second reader live across the conversion and the result's release.
+arena : Console -> Unit / { Console }
+let arena console =
+  let n = 4097
+  let node i = { kind = i, span = Syntax.span i (i + 1) }
+  let input =
+    List.foldl (fun arena i -> Cursor.Entry i (node i) arena) Cursor.Empty (List.range 0 n)
+  let _ = begin 0
+  let entries = Cursor.finish input
+  let valid =
+    Array.length entries = n && (Array.unsafeGet 0 entries).kind = 0 && (Array.unsafeGet (n - 1) entries).kind = n - 1
+  let _ = finish 0
+  match input with
+  | Cursor.Entry index last _ ->
+    console.writeLine (if valid && index = n - 1 && last.kind = index then
+      "ok"
+    else
+      "invalid arena")
+  | Cursor.Empty -> console.writeLine "empty arena"
+
+// Keep an old reader across a comment edit. The two revisions can share
+// the tokens and tree, including after the dependency index is cleared.
+scan : Console -> Bool -> Unit / { Console }
+let scan console indexed =
+  let body = String.join ", " (List.map Int.toString (List.range 0 2048))
+  let source note = Bytes.fromString ("module M\n// " ++ note ++ "\nlet xs = [" ++ body ++ "]\n")
+  let key = FunctionalQueries.Source (ScalarQueries.SyntaxOf (SyntaxQueries.Parse "M"))
+  let update note db = Query.set (ScalarQueries.Source "M") (ScalarQueries.Content (source note)) db
+  let (warm, _) = Query.get key (update "x" (FunctionalQueries.empty 64))
+  let before = if indexed then warm else Query.merge [] warm warm
+  let pending = update "y" before
+  let _ = begin 0
+  let (after, answer) = Query.get key pending
+  let _ = finish 0
+  let (_, hit) = Query.get key after
+  let (_, previous) = Query.get key warm
+  let valid =
+    match answer.result with
+    | Ok (FunctionalQueries.SourceValue (ScalarQueries.SyntaxValue (SyntaxQueries.Parsed parsed))) ->
+      List.isEmpty parsed.diagnostics && List.length parsed.tree.roots = 1
+    | _ -> false
+  let reused =
+    List.member (FunctionalQueries.Scan "M") answer.trace.runs && not (List.member key answer.trace.runs)
+  let stable = hit.trace.runs = [] && previous.trace.runs = [] && previous.result = answer.result
+  console.writeLine (if valid && reused && stable then "ok" else "invalid scan")
+
 run : Console -> Bool -> String -> String -> Unit / { Console }
 let run console native repetitions fillers =
   match (Int.fromString repetitions, Int.fromString fillers) with
@@ -96,6 +142,9 @@ let run console native repetitions fillers =
 public main : Runtime -> Unit / { Console, Env }
 let main host =
   match host.env.args () with
+  | ["arena"] -> arena host.console
+  | ["scan"] -> scan host.console true
+  | ["revalidate"] -> scan host.console false
   | [count, fillers] -> run host.console false count fillers
   | ["scalar", count, fillers] -> run host.console true count fillers
   | _ -> host.console.writeLine "expected edit count and unrelated module count"

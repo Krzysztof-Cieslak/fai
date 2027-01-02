@@ -1119,8 +1119,13 @@ let evaluate key =
 internal configure : FunctionalOptimize.Options -> Database -> Database
 let configure options db = Query.set Controls (Configuration options) db
 
+let shareSyntax key =
+  match key with
+  | Frontend request -> FunctionalQueries.shareSyntax request
+  | _ -> false
+
 internal empty : Int -> Database
-let empty capacity = Query.indexed capacity evaluate (fun left right -> left = right)
+let empty capacity = Query.indexedSharing capacity evaluate shareSyntax
 
 internal members : List String -> Database -> Database
 let members files db =

@@ -190,6 +190,28 @@ def timed(label, check, *args):
     print(f"Timing: {label} {time.monotonic() - start:.1f}s", flush=True)
 
 
+def syntax_storage(query):
+    """Keep shared cursor conversion and syntax revalidation bounded."""
+    def measure(mode):
+        run = subprocess.run([query, mode], capture_output=True, timeout=60, check=True,
+                             env={**os.environ, "FAI_REPORT_ALLOCATIONS": "1"})
+        check(run.stdout.strip() == b"ok", f"unexpected {mode} result: {run.stdout!r}")
+        return services.allocation_window(run.stderr)
+
+    arena = measure("arena")
+    check(arena["allocations"] == 1 and arena["arrayCopies"] == 0
+          and arena["finalLiveObjects"] == arena["baselineLiveObjects"]
+          and arena["finalLiveBytes"] == arena["baselineLiveBytes"],
+          f"expected only the result buffer when finishing a shared cursor: {arena}")
+    for mode in ("scan", "revalidate"):
+        scan = measure(mode)
+        # Allow the trace and rebuilt dependency index, well below even the
+        # 2,049 slots of a second expression array.
+        check(scan["finalLiveBytes"] <= scan["baselineLiveBytes"] + 8192
+              and scan["finalLiveObjects"] <= scan["baselineLiveObjects"] + 128,
+              f"{mode} retained extra syntax after a comment edit: {scan}")
+
+
 def execution(client, kit, info, work, junit):
     """Exercise generated programs and query behavior independently of the compiler's own suite."""
     project = ROOT / "compiler"
@@ -206,6 +228,7 @@ def execution(client, kit, info, work, junit):
     print(f"Incremental workspace: {edits['warm']} in-memory and {edits['disk']} disk hits", flush=True)
     query = work / ("query-work" + client.suffix)
     cli(client, project, "build", "--bin", "query-work", "--out", query)
+    syntax_storage(query)
     native.query_series(query, False)
     native.query_series(query, True)
     print("Query counts and storage verified through 10,000 edits", flush=True)

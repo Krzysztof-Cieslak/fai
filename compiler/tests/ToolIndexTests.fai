@@ -20,8 +20,10 @@ let metadata = {
 let descriptor =
   "[{\"path\":\"a\",\"label\":\"src/A.fai\",\"origin\":\"\",\"id\":4,\"readOnly\":false,\"selected\":true,\"standard\":false}]"
 
-let sample =
-  "/// Add λ.\npublic inc : Int -> Int\nlet inc n = n + 1\nexample: inc 1 = 2\nlet x = inc 3"
+let documented note =
+  "/// " ++ note ++ "\npublic inc : Int -> Int\nlet inc n = n + 1\nexample: inc 1 = 2\nlet x = inc 3"
+
+let sample = documented "Add λ."
 
 let navigation text db =
   let query = FunctionalBackend.Frontend (FunctionalQueries.Navigation "a" true)
@@ -52,6 +54,24 @@ let revision _ =
     | FunctionalBackend.Frontend (FunctionalQueries.Infer _) | FunctionalBackend.Object _ -> true
     | _ -> false
   Expect.isTrue "retain typed work and refresh source coordinates" (Result.isOk original && original = repeated && List.isEmpty hits && incremental <> original && incremental = cold && restored = original && not (List.any typeWork work))
+
+let sameRanges _ =
+  let updated = documented "Add π."
+  let (before, _, original) = navigation sample fresh
+  let (now, work, edited) = navigation updated before
+  let (_, _, clean) = navigation updated fresh
+  let (_, hits, old) = navigation sample before
+  let (_, _, restored) = navigation sample now
+  let doc result =
+    match result with
+    | Ok view -> ToolData.at ["doc", "markdown"] (target view "Docs" "A.inc").output
+    | Err _ -> Json.Null
+  let front key = List.member (FunctionalBackend.Frontend key) work
+  Expect.all [
+    Expect.isTrue "only the text changes" (front (FunctionalQueries.Scan "a") && not (front (FunctionalQueries.File "a"))),
+    Expect.isTrue "navigation reads the edited comment" (edited = clean && doc edited = Json.String "Add π."),
+    Expect.isTrue "the other revision keeps its documentation" (hits = [] && original = old && restored = old && doc old = Json.String "Add λ.")
+  ]
 
 let literal _ =
   let body value = "let value = 1\nexample: value = " ++ value
@@ -109,6 +129,7 @@ let coordinates text =
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "Code intelligence" [
   Test.test "a moved declaration refreshes navigation without type work" revision,
+  Test.test "equal syntax keeps revision-specific documentation" sameRanges,
   Test.test "same-width replacement refreshes contract text" literal,
   Test.test "a repeated request distinguishes source registries" warm,
   Test.test "position queries use the innermost declaration" (fun _ -> indexed sample point),

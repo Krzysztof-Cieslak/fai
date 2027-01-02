@@ -168,18 +168,20 @@ let parse bytes lexed layout =
   let initial = Cursor.begin bytes layout
   let (name, state) = header initial
   let area = Cursor.range (Cursor.start initial) state
-  let (imports, roots, last) = top [] [] state
+  let (imports, roots, { errors, expressions, items, patterns, types | _ }) =
+    // Release the cursor before conversion so each arena can drain independently.
+    top [] [] state
   let tree = {
-    expressions = Cursor.finish last.expressions,
+    expressions = Cursor.finish expressions,
     header = area,
     imports = imports,
-    items = Cursor.finish last.items,
+    items = Cursor.finish items,
     name = name,
-    patterns = Cursor.finish last.patterns,
+    patterns = Cursor.finish patterns,
     roots = roots,
-    types = Cursor.finish last.types
+    types = Cursor.finish types
   }
   {
-    diagnostics = List.concat [lexed.diagnostics, layout.diagnostics, List.reverse last.errors],
+    diagnostics = List.concat [lexed.diagnostics, layout.diagnostics, List.reverse errors],
     tree = tree
   }

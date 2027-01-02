@@ -158,6 +158,29 @@ let scanEdits key =
     ] && old.trace.runs = [] && warm.trace.runs = [])
   ]
 
+let skippedName _ =
+  let read name db =
+    let text = "module A\nlet x = 1 let unused = " ++ name ++ ".v\nlet y = 42\n"
+    let (scanned, tree) = Query.get (parse "A") (put "A" text db)
+    let (next, refs) = Query.get (identifiers "A") scanned
+    (next, tree.result, names refs.result)
+  let (before, first, original) = read "Alpha" fresh
+  let (_, after, edited) = read "Gamma" before
+  let (_, clean, expected) = read "Gamma" fresh
+  match first with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.SourceValue (ScalarQueries.SyntaxValue (SyntaxQueries.Parsed parsed)))) ->
+    let issues = List.map (fun issue -> (issue.code, issue.span, issue.message)) parsed.diagnostics
+    Expect.all [
+      Expect.isTrue "the trailing declaration is skipped" (issues = [
+        ("FAI1020", Syntax.span 19 22, "unexpected token after declaration")
+      ] && List.length parsed.tree.roots = 2),
+      Expect.isTrue "a recovered tree can stay equal while lexical references change" (first = after && after = clean && original = [
+        "A",
+        "Alpha"
+      ] && edited = ["A", "Gamma"] && edited = expected)
+    ]
+  | _ -> Expect.fail "missing recovered tree"
+
 let scopeCutoff _ =
   let base = FunctionalBackend.packages Dict.empty (empty ["A", "Alpha", "Gamma"])
   let provider name db = put name ("module " ++ name ++ "\npublic x : Int\nlet x = 0") db
@@ -190,6 +213,34 @@ let movement _ =
     column = 3,
     line = 2
   } && edited = Some { column = 3, line = 3 })
+
+let commentLines ctx =
+  let observe note db =
+    let text = "(* " ++ note ++ " *)\nmodule A\nlet x = 1\n"
+    let (next, formatted) = Query.get (syntax (SyntaxQueries.Format "A")) (put "A" text db)
+    let (last, positions) = Query.get (syntax (SyntaxQueries.Lines "A")) next
+    let point =
+      match positions.result with
+      | Ok (FunctionalBackend.Semantic (FunctionalQueries.SourceValue (ScalarQueries.SyntaxValue (SyntaxQueries.Positions lines)))) ->
+        Some (SourceLines.at 26 lines)
+      | _ -> None
+    (last, formatted, point)
+  let (warm, original, initial) = observe "λ" fresh
+  let ((edited, current, moved), (_, previous, oldPoint)) =
+    Async.parallel2 ctx.runtime.concurrency (fun _ ->
+      observe "\nx" warm) (fun _ -> observe "λ" warm)
+  let (_, clean, expected) = observe "\nx" fresh
+  let (_, restored, back) = observe "λ" edited
+  let rendered = SyntaxQueries.Formatted (Some "module A\n\n(* \nx *)\nlet x = 1\n")
+  Expect.all [
+    Expect.isTrue "unchanged byte spans keep the parse warm" (List.member (FunctionalBackend.Frontend (FunctionalQueries.Scan "A")) current.trace.runs && not (List.member (parse "A") current.trace.runs)),
+    Expect.isTrue "formatting uses this revision's comment" (current.result = Ok (FunctionalBackend.Semantic (FunctionalQueries.SourceValue (ScalarQueries.SyntaxValue rendered))) && original.result <> current.result && current.result = clean.result && restored.result = original.result),
+    Expect.isTrue "the concurrent reader keeps the original text" (previous.result = original.result && previous.trace.runs = [] && oldPoint = initial),
+    Expect.isTrue "one byte offset can move to a different line" (initial = Some {
+      column = 9,
+      line = 3
+    } && moved = Some { column = 9, line = 4 } && moved = expected && back = initial)
+  ]
 
 let lineCount _ =
   let query bytes db =
@@ -246,7 +297,7 @@ let interrupt _ =
   let clean = FunctionalWorkspace.run ScalarWorkspace.Check ["A", "B"] loaded
   Expect.isTrue "the pending diagnostic must see the newly available provider" (result.retries = 1 && result.run.output = clean.output && List.isEmpty clean.output.diagnostics)
 
-tests : Test.Suite Test.Context { }
+tests : Test.Suite Test.Context { Concurrency }
 let tests = Test.describe "source database observations" [
   Test.test "adding a file invalidates cached membership" addition,
   Test.test "body edits do not invalidate module membership" unchanged,
@@ -261,8 +312,10 @@ let tests = Test.describe "source database observations" [
   Test.test "an embedded name and parse agree after a same-width edit and repair" (fun _ ->
     scanEdits (Library.key "TextCells")),
   Test.test "editable token ranges do not hide a same-width rename" (fun _ -> scanEdits "M"),
+  Test.test "a renamed identifier in skipped input changes the scan" skippedName,
   Test.test "file scope observes only the upper-case names in the scan" scopeCutoff,
   Test.test "resolve multibyte source locations after movement" movement,
+  Test.test "a newline inside a comment preserves syntax but changes displayed positions" commentLines,
   Test.test "line index revisions agree with fresh indexes" lineCount,
   Test.test "comment edits stop at the item tree" (fun _ -> cutoff ("// comment\n" ++ plain)),
   Test.test "body edits stop at the item tree" (fun _ -> cutoff (plain ++ "000")),

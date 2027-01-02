@@ -1,4 +1,5 @@
 Fai module	Kind	Case
+ArenaTests	property	finishing a shared cursor preserves node order and spans
 ArrayBoundsTests	test	a fresh mapped array has no alias proof
 ArrayBoundsTests	test	a slot-replacing map preserves length on every back edge
 ArrayBoundsTests	test	a split call with the same name in another file has a real return
@@ -253,6 +254,8 @@ PackageScopeTests	test	an internal interface cannot be implemented in a differen
 ProgramEntryTests	test	label a custom runtime in the entry file
 ProgramEntryTests	test	report a missing main without a fabricated source site
 QueryTests	test	a changed child recomputes consumers
+QueryTests	test	a custom equivalence preserves the new indexed value
+QueryTests	test	a custom equivalence preserves the new revalidated value
 QueryTests	test	cold demand and warm hit
 QueryTests	test	equivalent child cuts off propagation
 RecordUpdateTests	test	a consumed literal record uses one permanent input

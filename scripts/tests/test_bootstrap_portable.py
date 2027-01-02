@@ -20,6 +20,7 @@ import bootstrap_portable as portable
 import bootstrap_rebuild as rebuild
 import bootstrap_services as services
 import bootstrap_workspace as workspace
+import compiler_tests
 
 
 CI_TARGETS = (
@@ -108,6 +109,31 @@ class QueryMeasurements(unittest.TestCase):
     def test_repeated_allocation_reports_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "unexpected query-work"):
             self.observation("win32", self.stats + self.stats)
+
+    def syntax(self, **changes):
+        def window(args, **options):
+            counters = json.loads(self.stats.removeprefix("fai-allocation-stats: "))
+            counters["allocations"] = 1
+            counters.update(changes.get(args[1], {}))
+            return SimpleNamespace(stdout=b"ok\n", stderr=b"fai-allocation-stats: " + json.dumps(counters).encode())
+
+        with patch.object(compiler_tests.subprocess, "run", side_effect=window):
+            compiler_tests.syntax_storage("program")
+
+    def test_syntax_allows_rebuilding_the_read_index(self):
+        self.syntax(revalidate={"finalLiveObjects": 25, "finalLiveBytes": 948})
+
+    def test_syntax_rejects_rebuilding_a_temporary_list(self):
+        with self.assertRaisesRegex(ValueError, "only the result buffer"):
+            self.syntax(arena={"allocations": 4098})
+
+    def test_syntax_rejects_a_second_array_on_refresh(self):
+        with self.assertRaisesRegex(ValueError, "scan retained"):
+            self.syntax(scan={"finalLiveBytes": 16568})
+
+    def test_syntax_rejects_extra_nodes_on_revalidation(self):
+        with self.assertRaisesRegex(ValueError, "revalidate retained"):
+            self.syntax(revalidate={"finalLiveObjects": 2053})
 
 
 class NativeObjects(unittest.TestCase):

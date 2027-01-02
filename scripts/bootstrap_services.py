@@ -122,14 +122,20 @@ def compiler_files(root):
     return files
 
 
-def allocation_report(stderr):
+def allocation_window(stderr):
+    """Read one native measurement, which can start and end with live owners."""
     prefix = b"fai-allocation-stats: "
     rows = [json.loads(line[len(prefix):]) for line in stderr.splitlines()
             if line.startswith(prefix)]
     check(len(rows) == 1, "expected one allocation window")
     stats = rows[0]
-    check(stats["domain"] == "fai-object-storage-v1"
-          and stats["baselineLiveObjects"] == stats["finalLiveObjects"] == 0
+    check(stats["domain"] == "fai-object-storage-v1", f"unexpected allocation domain: {stats}")
+    return stats
+
+
+def allocation_report(stderr):
+    stats = allocation_window(stderr)
+    check(stats["baselineLiveObjects"] == stats["finalLiveObjects"] == 0
           and stats["baselineLiveBytes"] == stats["finalLiveBytes"] == 0,
           f"unbalanced native owners: {stats}")
     return stats

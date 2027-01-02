@@ -45,18 +45,17 @@ let variants acc state =
 
 // The first variant in a union without a leading pipe has already been
 // parsed as a type. Walk its application spine backwards through the arena.
-let variantHead span wanted index nodes fields state =
+let variantHead span wanted nodes fields state =
   match nodes with
-  | [] ->
+  | Cursor.Empty ->
     ([], Cursor.report "FAI1020" span "expected a constructor name before `|` in the union" state)
-  | node :: rest ->
+  | Cursor.Entry index node rest ->
     if index <> wanted then
-      variantHead span wanted (index - 1) rest fields state
+      variantHead span wanted rest fields state
     else
       match node.kind with
-      | Ast.TyApp func arg ->
-        variantHead span (Ast.typeIndex func) (index - 1) rest (arg :: fields) state
-      | Ast.TyParen inner -> variantHead span (Ast.typeIndex inner) (index - 1) rest fields state
+      | Ast.TyApp func arg -> variantHead span (Ast.typeIndex func) rest (arg :: fields) state
+      | Ast.TyParen inner -> variantHead span (Ast.typeIndex inner) rest fields state
       | Ast.TyCon name ->
         if String.contains name "." then
           ([], Cursor.report "FAI1020" span "a union constructor name cannot be qualified" state)
@@ -72,8 +71,7 @@ let definition state =
     let (ty, next) = ParseType.parse state
     if Cursor.peek next = Syntax.Pipe then
       let span = Cursor.range (Cursor.start state) next
-      let (first, after) =
-        variantHead span (Ast.typeIndex ty) (next.types.size - 1) next.types.nodes [] next
+      let (first, after) = variantHead span (Ast.typeIndex ty) next.types [] next
       variants first after
     else
       (Ast.Alias ty, next)
