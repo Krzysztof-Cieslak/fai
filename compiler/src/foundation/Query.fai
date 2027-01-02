@@ -22,7 +22,8 @@ internal opaque type Database 'i 'q 'a 'v = {
   inputs : Dict 'i (Int * 'a),
   memos : Dict 'q (Memo 'i 'q 'v),
   rear : List 'q,
-  same : 'v -> 'v -> Bool
+  same : 'v -> 'v -> Bool,
+  share : 'q -> Bool
 }
 
 internal type Trace 'q = {
@@ -47,7 +48,8 @@ let create capacity evaluate same = {
   inputs = Dict.empty,
   memos = Dict.empty,
   rear = [],
-  same = same
+  same = same,
+  share = fun _ -> false
 }
 
 /// For repeated workspace requests, track the inverse dependency graph
@@ -56,6 +58,14 @@ internal indexed : Int -> ('q -> Step 'i 'q 'a 'v) -> ('v -> 'v -> Bool) -> Data
 let indexed capacity evaluate same =
   let db = create capacity evaluate same
   { db with index = Some QueryIndex.empty }
+
+/// Keep an equal value when other memos may still own its projections.
+/// Sharing requires structural equality. A custom equivalence can ignore
+/// fields that still have to be refreshed for a direct reader.
+internal indexedSharing : Int -> ('q -> Step 'i 'q 'a 'v) -> ('q -> Bool) -> Database 'i 'q 'a 'v
+let indexedSharing capacity evaluate share =
+  let db = indexed capacity evaluate (fun a b -> a = b)
+  { db with share = share }
 
 internal revision : Database 'i 'q 'a 'v -> Int
 let revision db = db.clock
@@ -223,20 +233,27 @@ let step budget work stack active trace db =
     | Demand child continue ->
       drive budget (Fetch child) (Resume key continue deps :: stack) active trace db
     | Done value ->
-      let stamp =
-        match Dict.get key db.memos with
-        | Some old -> if db.same old.value value then old.changed else db.clock
-        | None -> db.clock
-      let memo = {
-        changed = stamp,
+      let fresh = {
+        changed = db.clock,
         dependencies = List.reverse deps,
         value = value,
         verified = db.clock
       }
+      let memo =
+        match Dict.get key db.memos with
+        | Some old ->
+          if db.same old.value fresh.value then
+            { fresh with
+              changed = old.changed,
+              value = if db.share key then old.value else fresh.value
+            }
+          else
+            fresh
+        | None -> fresh
       let (next, count) = save key memo db
       drive budget (Deliver key memo) stack active { trace with
         evictions = trace.evictions + count,
-        unchanged = trace.unchanged + (if stamp <> db.clock then 1 else 0)
+        unchanged = trace.unchanged + (if memo.changed <> db.clock then 1 else 0)
       } next
   | Deliver key memo ->
     let remaining = Set.remove key active
@@ -389,7 +406,7 @@ let refresh budget root work index trace db =
           let entry = {
             changed = changed,
             dependencies = reads,
-            value = value,
+            value = if same && db.share key then memo.value else value,
             verified = db.clock
           }
           let replaced =

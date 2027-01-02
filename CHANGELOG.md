@@ -51,6 +51,12 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The parser stores each node's index in its temporary link, then restores
+  index order in a single pre-sized array. This cuts temporary allocations
+  without changing syntax trees or source ranges.
+- Editing a comment without moving any tokens lets cached revisions share
+  the token array and parsed tree. Editor requests and formatting still
+  use the latest source text.
 - `Stream.range`, `iterate`, `unfold` and many stream transformations now
   keep suspended work in one cell, avoiding a separate closure per step.
   The same optimization applies to eligible private and opaque constructors

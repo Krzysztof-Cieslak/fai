@@ -1,0 +1,117 @@
+module ArenaTests
+
+let order values =
+  let n = List.length values
+  let node (i, value) = { kind = value, span = Syntax.span i (i + 1) }
+  let expected = List.map node (List.zip (List.range 0 n) values)
+  let arena =
+    List.foldl (fun acc entry -> Cursor.Entry entry.span.start entry acc) Cursor.Empty expected
+  let first = Cursor.finish arena
+  let extra = node (n, 42)
+  let second = Cursor.finish (Cursor.Entry n extra arena)
+  Expect.all [
+    Expect.isTrue "original indices" (Array.toList first = expected),
+    Expect.isTrue "shared prefix and new last index" (Array.toList second = List.append expected [
+      extra
+    ]),
+    Expect.isTrue "the previous cursor remains readable" (Cursor.finish arena = first)
+  ]
+
+let parse input db =
+  let updated = Query.set "M" (Bytes.fromString input) db
+  Query.get (SyntaxQueries.Parse "M") updated
+
+let empty = SyntaxQueries.empty 64
+
+let change ctx =
+  let text seed = "module M\nlet seed = " ++ seed ++ "\nlet later step = step (step 42)\n"
+  let (before, initial) = parse (text "10000") empty
+  let ((current, edited), (_, old)) =
+    Async.parallel2 ctx.runtime.concurrency (fun _ ->
+      parse (text "1 + 2") before) (fun _ -> Query.get (SyntaxQueries.Parse "M") before)
+  let (_, clean) = parse (text "1 + 2") empty
+  let (_, reverted) = parse (text "10000") current
+  let valid offset answer =
+    match answer.result with
+    | Ok (SyntaxQueries.Parsed { diagnostics = [], tree }) ->
+      match (Ast.item tree (Ast.I 1)).kind with
+      | Ast.Binding _ "later" _ root ->
+        let app = Ast.App (Ast.E (1 + offset) 1) (Ast.E (5 + offset) 3)
+        root = Ast.E (6 + offset) 4 && Ast.expression tree root = {
+          kind = app,
+          span = Syntax.span 43 57
+        }
+      | _ -> false
+    | _ -> false
+  Expect.all [
+    Expect.isTrue "a same-width edit can renumber later expressions" (valid 0 initial && valid 3 edited && edited.result = clean.result),
+    Expect.isTrue "retained and restored IDs" (old.trace.runs = [] && old.result = initial.result && reverted.result = initial.result)
+  ]
+
+let unionHead _ =
+  let text = "module M\ntype Before = (Int * Int)\ntype T = (Head (List Int)) (Int -> Int) | Tail\n"
+  let (_, answer) = parse text empty
+  match answer.result with
+  | Ok (SyntaxQueries.Parsed { diagnostics = [], tree }) ->
+    match (Ast.item tree (Ast.I 1)).kind with
+    | Ast.TypeDecl _ _ "T" [] (Ast.Union [head, tail]) ->
+      let fields = [Ast.T 8 3, Ast.T 14 3]
+      Expect.all [
+        Expect.isTrue "first alternative from the unfinished type arena" (head = {
+          fields = fields,
+          name = "Head",
+          span = Syntax.span 44 74
+        }),
+        Expect.isTrue "nested argument ranges in the finished array" (List.map (fun id ->
+          (Ast.ty tree id).span) fields = [Syntax.span 50 60, Syntax.span 62 74]),
+        Expect.isTrue "the next constructor" (tail = {
+          fields = [],
+          name = "Tail",
+          span = Syntax.span 77 81
+        })
+      ]
+    | _ -> Expect.fail "missing union alternatives"
+  | _ -> Expect.fail "expected a valid type declaration"
+
+let move _ =
+  let text =
+    "module M\nlet build x =\n  let y = { name = \"λ\", value = x }\n  match x with\n  | 0 -> y\n  | _ -> { y with value = 1 }\n"
+  let (before, first) = parse text empty
+  let (_, moved) = parse ("// λ\n" ++ text) before
+  let ranges answer =
+    match answer.result with
+    | Ok (SyntaxQueries.Parsed { diagnostics = [], tree }) ->
+      match (Ast.item tree (Ast.I 0)).kind with
+      | Ast.Binding _ "build" _ root ->
+        match Ast.expression tree root with
+        | { kind = Ast.Block [stmt] tail, span = block } ->
+          match ((Ast.expression tree stmt.value).kind, (Ast.expression tree tail).kind) with
+          | (Ast.Record [name, value], Ast.Match _ [left, right]) -> [
+            block,
+            stmt.span,
+            name.span,
+            value.span,
+            left.span,
+            right.span,
+            (Ast.expression tree right.body).span
+          ]
+          | _ -> []
+        | _ -> []
+      | _ -> []
+    | _ -> []
+  let expected shift =
+    let span (start, finish) = Syntax.span (shift + start) (shift + finish)
+    List.map span [(25, 116), (25, 59), (35, 46), (48, 57), (77, 85), (88, 115), (95, 115)]
+  let show spans = JsonText.array (List.map TreeReport.span spans)
+  Expect.all [
+    Expect.equal show (expected 0) (ranges first),
+    Expect.equal show (expected 6) (ranges moved)
+  ]
+
+tests : Test.Suite Test.Context { Concurrency }
+let tests = Test.describe "syntax arenas" [
+  Test.property "finishing a shared cursor preserves node order and spans" (Test.list Test.int) order,
+  Test.test "inserting earlier nodes preserves later application depths and updates indices" change,
+  Test.test "a union without a leading pipe keeps nested argument indices" unionHead,
+  Test.test "a leading comment moves nested UTF-8 byte spans" move
+]

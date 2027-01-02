@@ -1,5 +1,16 @@
 [
   {
+    "module": "Cursor",
+    "fault": "Publish syntax nodes in reverse index order",
+    "before": "Array.reverse result",
+    "after": "result",
+    "tests": {
+      "ArenaTests": [
+        "finishing a shared cursor preserves node order and spans"
+      ]
+    }
+  },
+  {
     "module": "Query",
     "fault": "Revalidate the unchanged query graph even on an immediate warm hit",
     "before": "if memo.verified = db.clock || subscribed key db.index then",
@@ -13,8 +24,8 @@
   {
     "module": "Query",
     "fault": "Advance the revision of an equal result during demand validation",
-    "before": "if db.same old.value value then old.changed else db.clock",
-    "after": "db.clock",
+    "before": "if db.same old.value fresh.value then",
+    "after": "if false then",
     "tests": {
       "QueryTests": [
         "equivalent child cuts off propagation"
@@ -58,11 +69,33 @@
   {
     "module": "Query",
     "fault": "Keep the previous change stamp even when the child value changes",
-    "before": "if db.same old.value value then old.changed else db.clock",
-    "after": "old.changed",
+    "before": "if db.same old.value fresh.value then",
+    "after": "if true then",
     "tests": {
       "QueryTests": [
         "a changed child recomputes consumers"
+      ]
+    }
+  },
+  {
+    "module": "Query",
+    "fault": "Reuse an equivalent value even when demand validation requires fresh fields",
+    "before": "if db.share key then old.value else fresh.value",
+    "after": "old.value",
+    "tests": {
+      "QueryTests": [
+        "a custom equivalence preserves the new revalidated value"
+      ]
+    }
+  },
+  {
+    "module": "Query",
+    "fault": "Reuse an equivalent value even when indexed refresh requires fresh fields",
+    "before": "if same && db.share key then memo.value else value",
+    "after": "if same then memo.value else value",
+    "tests": {
+      "QueryTests": [
+        "a custom equivalence preserves the new indexed value"
       ]
     }
   },

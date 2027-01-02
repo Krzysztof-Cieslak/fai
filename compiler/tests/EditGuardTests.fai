@@ -89,6 +89,10 @@ let provider body = "public f : Int -> Int\nlet f x = " ++ body
 
 let consumer = "let apply x = Provider.f x"
 
+let renumber _ =
+  let source seed = "let seed = " ++ seed ++ "\n" ++ provider "(x + 1) * 2"
+  scale (source "10000") (source "1 + 2") consumer ["Provider.seed"] ["Provider.seed"]
+
 let helper n = "let step x = x + " ++ n ++ "\n" ++ provider "step x"
 
 let reuse n =
@@ -326,6 +330,7 @@ let tests = Test.describe "incremental work and eligibility" [
   Test.test "only callers of a changed signature are inferred again" signature,
   Test.test "a moved comment reuses every inferred and generated definition" (fun _ -> scale (provider "x+1") ("// λ\n" ++ provider "x+1") consumer [] []),
   Test.test "replacing identical source content reuses all answers" (fun _ -> scale (provider "x+1") (provider "x+1") consumer [] []),
+  Test.test "renumbered expression IDs preserve the next binding and its callers" renumber,
   Test.test "a local helper edit stays within its module" (fun _ -> scale (helper "1") (helper "2") consumer [
     "Provider.step"
   ] ["Provider.f", "Provider.step"]),

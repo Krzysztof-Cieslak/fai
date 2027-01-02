@@ -85,6 +85,36 @@ let equivalentBranch _ =
   let (_, second) = Query.get Root (Query.set 2 "longer" switched)
   Expect.isTrue "new input is tracked" (first.result = Ok 2 && second.result = Ok 7)
 
+let shareBranch indexed =
+  let start =
+    Query.indexedSharing 0 compute (fun key ->
+      key = Select) |> Query.set 0 "left" |> Query.set 1 "λ" |> Query.set 2 "r"
+  let (warm, _) = Query.get Root start
+  let (both, _) = Query.get (Length 2) warm
+  let db = if indexed then both else Query.merge [] both both
+  let (switched, same) = Query.get Root (Query.set 0 "right" db)
+  let (ignored, oldInput) = Query.get Root (Query.set 1 "longer" switched)
+  let (next, updated) = Query.get Root (Query.set 2 "two" ignored)
+  let (_, original) = Query.get Root both
+  let (_, again) = Query.get Root next
+  Expect.all [
+    Expect.isTrue "keep the stamp and replace dependencies" (same.trace.runs = [
+      Select
+    ] && same.trace.unchanged = 1 && same.result = Ok 2),
+    Expect.isTrue "only the new branch can wake the reader" (not (List.member Select oldInput.trace.runs) && oldInput.result = Ok 2 && updated.result = Ok 4),
+    Expect.isTrue "both snapshots stay warm" (original.result = Ok 2 && again.result = Ok 4 && original.trace.runs = [] && again.trace.runs = [])
+  ]
+
+let custom indexed =
+  let evaluate key = Query.Input key (fun text -> Query.Done (Option.withDefault "" text))
+  let same a b = String.length a = String.length b
+  let start = if indexed then Query.indexed 0 evaluate same else Query.create 0 evaluate same
+  let (warm, _) = Query.get 0 (Query.set 0 "λ" start)
+  let (changed, current) = Query.get 0 (Query.set 0 "π" warm)
+  let (_, hit) = Query.get 0 changed
+  let (_, previous) = Query.get 0 warm
+  Expect.isTrue "equivalent values still publish fresh details" (current.trace.unchanged = 1 && current.result = Ok "π" && hit.result = current.result && hit.trace.runs = [] && previous.result = Ok "λ")
+
 let membership _ =
   let (db, _) = Query.get Root (start 0)
   let (missing, first) = Query.get Root (Query.remove 1 db)
@@ -129,6 +159,10 @@ let tests = Test.describe "dependency tracking" [
   Test.test "a changed child recomputes consumers" propagation,
   Test.test "a changed branch replaces old dependencies" branch,
   Test.test "unchanged result still replaces edges" equivalentBranch,
+  Test.test "shared result updates indexed dependencies" (fun _ -> shareBranch true),
+  Test.test "shared result updates dependencies after merging readers" (fun _ -> shareBranch false),
+  Test.test "a custom equivalence preserves the new indexed value" (fun _ -> custom true),
+  Test.test "a custom equivalence preserves the new revalidated value" (fun _ -> custom false),
   Test.test "removal and re-addition invalidate readers" membership,
   Test.test "evicted children are recomputed" eviction,
   Test.test "edits preserve the original snapshot" snapshot,

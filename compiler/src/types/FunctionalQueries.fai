@@ -1407,5 +1407,14 @@ let evaluate key =
   | Represented id -> Query.Demand (Typed id) represented
   | Check path -> Query.Demand (File path) (check path)
 
+// Parse and Identifiers can still own the old scan, and another reader
+// can own its tokens. Spellings and comment text come from the current
+// source even when all token kinds and ranges are unchanged.
+internal shareSyntax : Key -> Bool
+let shareSyntax key =
+  match key with
+  | Scan _ | Source (ScalarQueries.SyntaxOf (SyntaxQueries.Tokens _)) -> true
+  | _ -> false
+
 internal empty : Int -> Database
-let empty capacity = Query.indexed capacity evaluate (fun a b -> a = b)
+let empty capacity = Query.indexedSharing capacity evaluate shareSyntax
