@@ -105,6 +105,7 @@ let tests = Test.describe "strict collection consumers" [
   Test.test "a trapping map finishes before the first dividing fold step" (fun _ -> loops "let f xs = List.foldl (fun a x -> a / x) 60 (List.map (fun x -> 10 / x) xs)" 1 [
     "List.map"
   ]),
+  Test.test "a total map fuses into the ordered fold loop" (fun _ -> loops "let f xs = List.foldl (fun a y -> a + y) 0 (List.map (fun x -> x + 1) xs)" 1 []),
   Test.test "a known binary function walks a materialized list" (fun _ -> loops "let div a b = a / b\nlet f xs = List.foldl div 60 xs" 1 []),
   Test.test "an evaluated prefix feeds the ordered loop" (fun _ -> loops "let step k a x = a + k / x\nlet f k xs = List.foldl (step k) 0 xs" 1 []),
   Test.test "a computed prefix stays at its application" (fun _ -> loops "let step k a x = a + k / x\nlet f k xs = List.foldl (step (1 / k)) 0 xs" 0 [
