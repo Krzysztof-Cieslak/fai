@@ -230,13 +230,43 @@ fn releasing_a_chain_with_permanent_entries_keeps_its_work_inline() {
 }
 
 #[test]
-fn publishing_a_chain_with_permanent_entries_keeps_its_work_inline() {
+fn pending_entries_can_fill_existing_spill_space_before_the_next_growth_check() {
+    let _guard = crate::tests::lock();
+    let before = (crate::live_count(), crate::live_bytes());
+    let mut work = DropWork::new();
+    work.spill.reserve_exact(8);
+    let capacity = work.spill.capacity();
+    let root = with_permanent_heads(crate::FAI_UNIT);
+    // SAFETY: this walk owns the only reference. After its decrement the
+    // dead root transfers all unprocessed children to the worklist.
+    unsafe {
+        let p = crate::as_obj(root);
+        assert!(crate::rc_dec_is_dead(p));
+        crate::release_queued(p, &mut work);
+    }
+    let pending = work.depth();
+    crate::drain(&mut work);
+    assert_eq!((crate::live_count(), crate::live_bytes()), before);
+    assert_eq!(work.spill.capacity(), capacity);
+    assert_eq!(pending, DROP_INLINE + capacity);
+}
+
+#[track_caller]
+fn publish_chain(spill: usize) {
     let _guard = crate::tests::lock();
     let before = (crate::live_count(), crate::live_bytes());
     let leaf = crate::make_str("retained");
     let root = with_permanent_heads(crate::fai_dup(leaf));
     let mut work = DropWork::new();
-    // SAFETY: the root keeps all queued children alive throughout publication.
+    work.spill.reserve_exact(spill);
+    let capacity = work.spill.capacity();
+    let sibling = crate::make_str("pending");
+    if capacity > 0 {
+        for _ in 0..DROP_INLINE + capacity - 1 {
+            work.push(sibling);
+        }
+    }
+    // SAFETY: the root and sibling keep every queued child alive during publication.
     unsafe {
         crate::mark_shared_one(crate::as_obj(root), &mut work);
         while let Some(value) = work.pop() {
@@ -244,11 +274,22 @@ fn publishing_a_chain_with_permanent_entries_keeps_its_work_inline() {
         }
         assert_ne!(crate::header_word(crate::as_obj(leaf)) & crate::MT_FLAG, 0);
     }
+    crate::fai_drop(sibling);
     crate::fai_drop(root);
     assert_eq!(crate::read_string(leaf), b"retained");
     crate::fai_drop(leaf);
     assert_eq!((crate::live_count(), crate::live_bytes()), before);
-    assert_eq!(work.spill.capacity(), 0);
+    assert_eq!(work.spill.capacity(), capacity);
+}
+
+#[test]
+fn publishing_a_chain_with_permanent_entries_keeps_its_work_inline() {
+    publish_chain(0);
+}
+
+#[test]
+fn publishing_a_chain_uses_the_last_existing_spill_slot_for_the_successor() {
+    publish_chain(8);
 }
 
 #[test]
