@@ -56,7 +56,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The same optimization applies to eligible private and opaque constructors
   in user code. Each pull still runs its effects on demand.
   Passing a chain of these states between tasks or abandoning it keeps
-  temporary storage for permanent function entries bounded.
+  temporary storage for permanent function entries bounded. The runtime
+  checks for those entries only when the worklist is about to grow.
   See [StreamDemand](samples/StreamDemand.fai) and
   [BudgetedSearch](samples/BudgetedSearch.fai).
 - A tail-recursive function that switches between differently sized

@@ -1695,7 +1695,7 @@ unsafe fn release_compact(
                 if is_boxed(value)
                     && let Some(earlier) = last.replace(value)
                 {
-                    work.push_compact_child(earlier);
+                    work.push_compact_child(earlier, 0);
                 }
             }
         }
@@ -1785,16 +1785,19 @@ impl DropWork {
     }
 
     /// A chain of suspended actions has one permanent entry beside each
-    /// successor. Leave room for the next child instead of spilling those
-    /// entries. Shallow walks need no extra header loads.
+    /// successor. Test for immortality only when approaching a new allocation.
+    /// Publication queues the successor too; release follows it directly.
     ///
     /// # Safety
     /// `child` is a live boxed field of the compact cell being visited.
     #[inline]
-    unsafe fn push_compact_child(&mut self, child: Value) {
+    unsafe fn push_compact_child(&mut self, child: Value, reserve: usize) {
         // SAFETY: the field still owns this reference. Only immortal values
         // need neither publication nor release; shared counts still matter.
-        if self.len < DROP_INLINE - 1 || unsafe { header_word(as_obj(child)) } & IMMORTAL_RC == 0 {
+        if self.len < DROP_INLINE - reserve
+            || self.spill.capacity() - self.spill.len() > reserve
+            || unsafe { header_word(as_obj(child)) } & IMMORTAL_RC == 0
+        {
             self.push(child);
         }
     }
@@ -1865,7 +1868,7 @@ unsafe fn scan_push(p: *mut u8, work: &mut DropWork) -> u64 {
     unsafe {
         let header = header_word(p);
         if header & COMPACT_DATA != 0 {
-            compact_children(p, header, |field| work.push_compact_child(field));
+            compact_children(p, header, |field| work.push_compact_child(field, 1));
             return KIND_DATA;
         }
         let kind = desc_kind(obj_descriptor(p));

@@ -340,9 +340,10 @@ The original tag, capture order and ordinary calling convention remain
 intact. A supplied function, partial application or wider environment can
 still arrive in a one-field cell. An escaping projection keeps ordinary
 storage for the entire constructor. `no-suspensions` isolates this decision.
-When dropping or publishing a chain of these cells, the runtime can
-skip permanent entries as its inline worklist fills. Counted children,
-including shared owners, retain their ordinary traversal order.
+When dropping or publishing a chain of these cells, the runtime checks
+for permanent entries only near a worklist allocation. It uses existing
+spill capacity first. Counted children, including shared owners, retain
+their ordinary traversal order.
 
 Ordinary self-tail calls become loop back-edges even when the function also has
 non-tail recursive calls. Those calls retain the normal stack and evaluation
